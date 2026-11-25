@@ -295,9 +295,13 @@ pub enum Command {
         #[arg(long)]
         all: bool,
         /// Scrub credentials, anonymize paths (~ for home, <ws> for the
-        /// workspace) and drop images.
-        #[arg(long)]
+        /// workspace) and drop images. This is the default.
+        #[arg(long, hide = true, conflicts_with = "no_redact")]
         redact: bool,
+        /// Export the transcript verbatim: no credential scrubbing, path
+        /// anonymization or image removal.
+        #[arg(long = "no-redact")]
+        no_redact: bool,
         /// Output format.
         #[arg(long, value_enum, default_value = "jsonl")]
         format: export::Format,
@@ -499,6 +503,7 @@ impl Ctx<'_> {
                 which,
                 all,
                 redact,
+                no_redact,
                 format,
                 output,
             } => export::run(
@@ -506,7 +511,7 @@ impl Ctx<'_> {
                 self.cwd,
                 which.as_deref(),
                 all,
-                redact,
+                redact || !no_redact,
                 format,
                 output.as_deref(),
             )?,

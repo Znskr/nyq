@@ -153,7 +153,9 @@ impl Agent {
         }
     }
 
-    pub fn push(&mut self, item: Item) {
+    pub fn push(&mut self, mut item: Item) {
+        // Secrets never reach the session file or a later provider request.
+        crate::tools::redact::scrub_item(&mut item);
         self.stats.item(&item);
         self.sync_prefs();
         if let Some(s) = &mut self.session {

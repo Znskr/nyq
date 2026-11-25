@@ -1,6 +1,7 @@
 //! `nyq export`: write a saved conversation to a local file. Nothing is
-//! uploaded; the only transformation is opt-in `--redact` (credential
-//! scrubbing, path anonymization and image removal).
+//! uploaded; the only transformation is credential scrubbing, path
+//! anonymization and image removal — on by default, `--no-redact`
+//! exports the transcript verbatim.
 
 use std::io::Write;
 use std::path::Path;
@@ -22,7 +23,7 @@ pub enum Format {
     Sharegpt,
 }
 
-/// `nyq export <session-id|--all> [--redact] [--format …] -o out`.
+/// `nyq export <session-id|--all> [--no-redact] [--format …] -o out`.
 pub fn run(
     sessions_dir: &Path,
     cwd: &Path,
