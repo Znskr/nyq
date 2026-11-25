@@ -938,7 +938,8 @@ pub(crate) async fn run_named(
         _ => Status::Interrupted,
     };
     record.items = agent.items.clone();
-    record.taint = agent.taint.ledger();
+    let ledger = agent.taint.ledger();
+    record.taint = ledger.clone();
     record.turns += 1;
     record.tool_calls += outcome.calls.len() as u64;
     record.usage.add(&agent.usage);
@@ -962,6 +963,21 @@ pub(crate) async fn run_named(
         _ => format!("; `{name}` can finish this with action \"resume\""),
     };
     let mut out = report(outcome, &agent, footer, &name, changes);
+    // Files the child wrote from untrusted content read as tainted here
+    // too — the parent's index sees this call's result, not the ledger.
+    if out.provenance.is_none() && !ledger.files.is_empty() {
+        let labels: std::collections::BTreeSet<crate::taint::Label> = ledger
+            .files
+            .iter()
+            .flat_map(|f| f.labels.iter().cloned())
+            .collect();
+        if !labels.is_empty() {
+            out.provenance = Some(Box::new(crate::taint::Provenance {
+                labels: labels.into_iter().collect(),
+                writes: ledger.files.iter().map(|f| f.path.clone()).collect(),
+            }));
+        }
+    }
     // An isolated child changed its worktree, not this workspace: only a
     // merge does that.
     if record.isolation.is_some() {

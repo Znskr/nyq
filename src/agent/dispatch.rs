@@ -911,6 +911,7 @@ impl Agent {
             &ready.taint,
             &ready.footprint.writes,
             &self.cwd,
+            self.permissions.taint.trust(),
         );
         self.taint.note_derived(&provenance, &self.cwd);
         // Inside a script, later sub-calls inherit what this one consumed.

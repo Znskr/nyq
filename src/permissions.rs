@@ -1487,7 +1487,7 @@ mod tests {
         assert_eq!(
             p.taint_rule(
                 "bash",
-                &json!({"command": "cargo build"}),
+                &json!({"command": "make all"}),
                 cwd,
                 &taint(&["mcp:wiki"])
             ),
