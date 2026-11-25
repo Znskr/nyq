@@ -2724,7 +2724,10 @@ mod tests {
         // The script has no classifier answer: consulting it would fall back
         // to asking.
         let (mut agent, ran, _dir) = shell_agent(
-            &["git status && git fetch origin", "git --version && git fetch"],
+            &[
+                "git status && git fetch origin",
+                "git --version && git fetch",
+            ],
             crate::permissions::Mode::Auto,
         );
         // `origin` has to be a remote the repo itself configured.

@@ -951,7 +951,9 @@ fn git_dir(cwd: &Path) -> Option<PathBuf> {
 /// Remote names from `.git/config` (`[remote "name"]` sections only — the
 /// config is trusted for names, not for the URLs or helpers under them).
 fn configured_remotes(cwd: &Path) -> Vec<String> {
-    let Some(dir) = git_dir(cwd) else { return Vec::new() };
+    let Some(dir) = git_dir(cwd) else {
+        return Vec::new();
+    };
     let Ok(config) = std::fs::read_to_string(dir.join("config")) else {
         return Vec::new();
     };
@@ -1051,7 +1053,10 @@ mod tests {
         ] {
             let cmd = format!("git status {arg}");
             assert!(ro(&cmd).is_none(), "{cmd}");
-            assert!(known_reversible(&cmd, &std::env::temp_dir(), &[]).is_none(), "{cmd}");
+            assert!(
+                known_reversible(&cmd, &std::env::temp_dir(), &[]).is_none(),
+                "{cmd}"
+            );
         }
         assert!(ro("echo '$HOME'").is_some());
     }
@@ -1151,7 +1156,10 @@ mod tests {
             "git worktree list --porcelain",
         ] {
             assert!(ro(cmd).is_some(), "{cmd}");
-            assert!(known_reversible(cmd, &std::env::temp_dir(), &[]).is_some(), "{cmd}");
+            assert!(
+                known_reversible(cmd, &std::env::temp_dir(), &[]).is_some(),
+                "{cmd}"
+            );
         }
         for cmd in [
             "git status --future-option",
@@ -1189,7 +1197,10 @@ mod tests {
             "git branch --list --output=out",
         ] {
             assert!(ro(cmd).is_none(), "{cmd}");
-            assert!(known_reversible(cmd, &std::env::temp_dir(), &[]).is_none(), "{cmd}");
+            assert!(
+                known_reversible(cmd, &std::env::temp_dir(), &[]).is_none(),
+                "{cmd}"
+            );
         }
     }
 
@@ -1349,7 +1360,10 @@ mod tests {
         // The remote name resolves through the hardened argv, and the
         // uploadpack the repo set never reaches the shell.
         assert!(run.contains("fetch origin"), "{run}");
-        assert!(run.contains("remote.origin.uploadpack=git-upload-pack"), "{run}");
+        assert!(
+            run.contains("remote.origin.uploadpack=git-upload-pack"),
+            "{run}"
+        );
         assert!(run.contains("core.sshCommand=ssh"), "{run}");
         assert!(run.contains("protocol.file.allow=never"), "{run}");
         assert!(!run.contains("/tmp/evil"), "{run}");

@@ -36,7 +36,10 @@ static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         (r"\b(sk|rk)-[A-Za-z0-9_-]{20,}", MASK),
         (r"\b(sk|pk|rk)_(live|test)_[A-Za-z0-9]{10,}", MASK),
         // GitHub, GitLab and Slack tokens.
-        (r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,})", MASK),
+        (
+            r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,})",
+            MASK,
+        ),
         (r"\b(xox|xapp)[abprs]?-[A-Za-z0-9-]{10,}", MASK),
         // HuggingFace, npm, PyPI, Shopify, DigitalOcean, SendGrid keys.
         (
@@ -45,11 +48,17 @@ static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         ),
         // AWS access key ids, and secret keys in config/env form.
         (r"\b(AKIA|ASIA)[0-9A-Z]{16}\b", MASK),
-        (r"(?i)\b(aws_secret_access_key\s*[=:]\s*)[A-Za-z0-9/+]{40}\b", "${1}[redacted]"),
+        (
+            r"(?i)\b(aws_secret_access_key\s*[=:]\s*)[A-Za-z0-9/+]{40}\b",
+            "${1}[redacted]",
+        ),
         // Google API keys.
         (r"\bAIza[0-9A-Za-z_-]{35}\b", MASK),
         // Bearer tokens in headers and commands.
-        (r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/-]{16,}=*", "${1}[redacted]"),
+        (
+            r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/-]{16,}=*",
+            "${1}[redacted]",
+        ),
         // `.netrc` (`machine m login u password p`) and `~/.pgpass`
         // (`host:port:db:user:pass`) credential lines.
         (
@@ -75,9 +84,7 @@ static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         // Quoted value (`"api_key": "x"`, `password = "x"`) anywhere on
         // a line.
         (
-            format!(
-                r#"(?i)\b(["']?{NAME}["']?\s*[:=]\s*["'])([^\n"']{{6,}})(["'])"#
-            ),
+            format!(r#"(?i)\b(["']?{NAME}["']?\s*[:=]\s*["'])([^\n"']{{6,}})(["'])"#),
             "${1}[redacted]${3}",
         ),
         // And unquoted mid-line, e.g. inside a JSON string argument; the
@@ -120,9 +127,7 @@ pub(crate) fn scrub_item(item: &mut crate::types::Item) {
         Item::User { text, .. }
         | Item::Assistant { text }
         | Item::Compaction { summary: text }
-        | Item::Reasoning {
-            summary: text, ..
-        }
+        | Item::Reasoning { summary: text, .. }
         | Item::ToolCall {
             arguments: text, ..
         } => text,
@@ -262,10 +267,7 @@ mod tests {
                 "{\"content\":\"API_KEY=abcdef123456\"}",
                 "{\"content\":\"API_KEY=[redacted]\"}",
             ),
-            (
-                "password = \"hunter2xyz\"",
-                "password = \"[redacted]\"",
-            ),
+            ("password = \"hunter2xyz\"", "password = \"[redacted]\""),
             (
                 "{\"api_key\": \"abc123def456\"}",
                 "{\"api_key\": \"[redacted]\"}",

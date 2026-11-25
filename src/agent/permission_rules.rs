@@ -39,8 +39,20 @@ fn has_control(cmd: &str) -> bool {
         || cmd.chars().any(|c| {
             matches!(
                 c,
-                ';' | '&' | '|' | '`' | '>' | '<' | '\n' | '\r' | '*' | '?' | '[' | ']' | '{'
-                    | '}' | '~'
+                ';' | '&'
+                    | '|'
+                    | '`'
+                    | '>'
+                    | '<'
+                    | '\n'
+                    | '\r'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '~'
             )
         })
 }
@@ -634,9 +646,7 @@ pub fn grant_rule_in(tool: &str, args: &Value, cwd: &Path, extra: &[PathBuf]) ->
         if !read && file_grant_ok_in(path, cwd, extra) {
             return Some(tool.to_string());
         }
-        if path.is_empty()
-            || (!read && (path_under_git(args, cwd) || str_under_sink(path, cwd)))
-        {
+        if path.is_empty() || (!read && (path_under_git(args, cwd) || str_under_sink(path, cwd))) {
             return None;
         }
         let full = resolved(cwd, path)?;
@@ -769,11 +779,7 @@ fn elevated_write_sink(rel: &Path) -> bool {
 /// lexical and the symlink-resolved spelling (a `notes.txt -> .envrc`
 /// link counts).
 fn str_under_sink(path: &str, cwd: &Path) -> bool {
-    let hit = |full: &Path| {
-        full.strip_prefix(cwd)
-            .ok()
-            .is_some_and(elevated_write_sink)
-    };
+    let hit = |full: &Path| full.strip_prefix(cwd).ok().is_some_and(elevated_write_sink);
     if resolved(cwd, path).is_some_and(|p| hit(&p)) {
         return true;
     }
@@ -1159,11 +1165,7 @@ mod tests {
                 &["git diff --output=x", "git diff --no-index a b"][..],
             ),
             ("git status", true, &["git status --porcelain=v2"][..]),
-            (
-                "git status",
-                false,
-                &["git status --future-option"][..],
-            ),
+            ("git status", false, &["git status --future-option"][..]),
             // A `bash:git` grant finds the subcommand past global options.
             ("git", true, &["git log --oneline", "git push --force"][..]),
             (
@@ -1172,7 +1174,11 @@ mod tests {
                 &["git log --output=x", "git --no-pager log --output=x"][..],
             ),
             // fetch: remote-name operands only.
-            ("git fetch", true, &["git fetch origin", "git fetch --all --tags"][..]),
+            (
+                "git fetch",
+                true,
+                &["git fetch origin", "git fetch --all --tags"][..],
+            ),
             (
                 "git fetch",
                 false,
@@ -1194,7 +1200,11 @@ mod tests {
             ("rg", true, &["rg -l x", "rg --files"][..]),
             ("rg", false, &["rg --pre cat x", "rg -L x"][..]),
             // find's write/exec predicates.
-            ("find", true, &["find . -name x -type f", "find src -print"][..]),
+            (
+                "find",
+                true,
+                &["find . -name x -type f", "find src -print"][..],
+            ),
             (
                 "find",
                 false,
@@ -1223,7 +1233,11 @@ mod tests {
                 ][..],
             ),
             // sed: script commands and -i/-f.
-            ("sed", true, &["sed s/a/b/ f", "sed -n 1p f", "sed -nE /re/p f"][..]),
+            (
+                "sed",
+                true,
+                &["sed s/a/b/ f", "sed -n 1p f", "sed -nE /re/p f"][..],
+            ),
             (
                 "sed",
                 false,
@@ -1322,7 +1336,12 @@ mod tests {
             );
         }
         // Ordinary source files still grant.
-        for plain in ["src/main.rs", "Makefile", "package.json", ".github/dependabot.yml"] {
+        for plain in [
+            "src/main.rs",
+            "Makefile",
+            "package.json",
+            ".github/dependabot.yml",
+        ] {
             assert!(file_grant_ok(plain, cwd), "{plain}");
         }
         // A saved tree grant must not cover a sink either.
@@ -1342,7 +1361,11 @@ mod tests {
         // A patch touching any sink is out too.
         let patch =
             "*** Begin Patch\n*** Update File: src/x.rs\n@@\n*** Add File: .envrc\n+x\n*** End Patch";
-        assert!(paths_under_sink("apply_patch", &json!({"patch": patch}), cwd));
+        assert!(paths_under_sink(
+            "apply_patch",
+            &json!({"patch": patch}),
+            cwd
+        ));
         assert!(!paths_under_sink(
             "apply_patch",
             &json!({"patch": "*** Begin Patch\n*** Update File: src/x.rs\n@@\n*** End Patch"}),

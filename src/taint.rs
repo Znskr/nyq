@@ -228,7 +228,13 @@ const NET_PROGRAMS: &[&str] = &[
 /// `git`/`svn` subcommands that contact a remote; `git` is common enough
 /// locally that the program name alone can't say it networks.
 const NET_GIT_SUBS: &[&str] = &[
-    "clone", "fetch", "pull", "push", "ls-remote", "submodule", "request-pull",
+    "clone",
+    "fetch",
+    "pull",
+    "push",
+    "ls-remote",
+    "submodule",
+    "request-pull",
 ];
 
 /// The effects of a call in the taint policy's vocabulary (`deny exec when
@@ -306,14 +312,15 @@ fn reaches_network(command: &str) -> bool {
         .split(|c: char| c.is_whitespace() || ";&|`()<>{}$'\"".contains(c))
         .filter(|w| !w.is_empty())
         .collect();
-    words.iter().enumerate().any(|(i, w)| {
-        match crate::agent::program_base(w) {
+    words
+        .iter()
+        .enumerate()
+        .any(|(i, w)| match crate::agent::program_base(w) {
             "git" | "svn" | "hg" => words
                 .get(i + 1)
                 .is_some_and(|sub| NET_GIT_SUBS.contains(sub)),
             base => NET_PROGRAMS.contains(&base),
-        }
-    })
+        })
 }
 
 /// Hosts of `http(s)://` URLs in `text`.
@@ -384,7 +391,8 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
                 // or the repo's basename when none is given.
                 let rest = &operands[1..];
                 if let Some(&last) = rest.last() {
-                    let explicit = rest.len() >= 2 && !last.contains(':') && !last.ends_with(".git");
+                    let explicit =
+                        rest.len() >= 2 && !last.contains(':') && !last.ends_with(".git");
                     let dest = if explicit {
                         last
                     } else {
@@ -410,10 +418,7 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
             // `-o`/`-O`/`-d`/`-P` output options differ per tool: `wget -O`
             // takes a file, `curl -O` takes none and writes the basename.
             let (short, long): (&str, &[&str]) = match base {
-                "wget" => (
-                    "-O",
-                    &["-O", "-o", "--output", "--output-document", "-P"],
-                ),
+                "wget" => ("-O", &["-O", "-o", "--output", "--output-document", "-P"]),
                 "aria2c" => ("-o", &["-o", "--out", "-d", "--dir"]),
                 _ => ("-o", &["-o", "--output"]),
             };
@@ -443,8 +448,7 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
         "tar" => {
             for d in [
                 value_after(&["-C", "--directory"]),
-                args.iter()
-                    .find_map(|a| a.strip_prefix("--directory=")),
+                args.iter().find_map(|a| a.strip_prefix("--directory=")),
             ]
             .into_iter()
             .flatten()
@@ -455,8 +459,7 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
         "unzip" => {
             for d in [
                 value_after(&["-d"]),
-                args
-                    .iter()
+                args.iter()
                     .find_map(|a| a.strip_prefix("-d").filter(|r| !r.is_empty())),
             ]
             .into_iter()
@@ -494,13 +497,11 @@ fn bash_write_targets(command: &str, cwd: &Path) -> Vec<PathBuf> {
         while i < tokens.len() {
             match &tokens[i] {
                 Token::Word(w) => words.push(w.text.as_str()),
-                Token::Op(op)
-                    if matches!(op.as_str(), ">" | ">>" | ">|" | "&>" | ">&") =>
-                {
+                Token::Op(op) if matches!(op.as_str(), ">" | ">>" | ">|" | "&>" | ">&") => {
                     if let Some(Token::Word(w)) = tokens.get(i + 1) {
                         // `>&1` dups a descriptor; `>& -` closes one.
-                        let fd =
-                            op == ">&" && (w.text == "-" || w.text.bytes().all(|b| b.is_ascii_digit()));
+                        let fd = op == ">&"
+                            && (w.text == "-" || w.text.bytes().all(|b| b.is_ascii_digit()));
                         if !fd {
                             out.push(dir.join(&w.text));
                         }
@@ -517,9 +518,8 @@ fn bash_write_targets(command: &str, cwd: &Path) -> Vec<PathBuf> {
                     words.clear();
                 }
                 Token::Op(op) if op.starts_with("<<") => {
-                    if let Some(Token::Word(w)) = tokens[i + 1..]
-                        .iter()
-                        .find(|t| matches!(t, Token::Word(_)))
+                    if let Some(Token::Word(w)) =
+                        tokens[i + 1..].iter().find(|t| matches!(t, Token::Word(_)))
                     {
                         heredocs.push(w.text.trim_start_matches('-').to_string());
                     }
@@ -1204,6 +1204,7 @@ impl Index {
     /// and file writes tainted by anything untrusted — web, MCP, extension
     /// and child text, untrusted files (every path the call declared it
     /// writes, `writes`: a patch's files too).
+    #[allow(clippy::too_many_arguments)]
     pub fn note_writes(
         &mut self,
         tool: &str,
@@ -1776,16 +1777,11 @@ mod tests {
             cwd,
             Trust::default(),
         );
-        let labels: Vec<String> = labels_for(
-            "r",
-            "read_file",
-            &json!({"path": "out.md"}),
-            cwd,
-            &index,
-        )
-        .iter()
-        .map(Label::to_string)
-        .collect();
+        let labels: Vec<String> =
+            labels_for("r", "read_file", &json!({"path": "out.md"}), cwd, &index)
+                .iter()
+                .map(Label::to_string)
+                .collect();
         assert_eq!(
             labels,
             [
@@ -1846,7 +1842,10 @@ mod tests {
             read(&index, "sub/y.sh"),
             ["file:/w/sub/y.sh", "web:get.example"]
         );
-        assert_eq!(read(&index, "saved.sh"), ["file:/w/saved.sh", "web:get.example"]);
+        assert_eq!(
+            read(&index, "saved.sh"),
+            ["file:/w/saved.sh", "web:get.example"]
+        );
         assert_eq!(read(&index, "w.bin"), ["file:/w/w.bin", "web:get.example"]);
         assert_eq!(read(&index, "r"), ["file:/w/r", "web:evil.example"]);
         assert_eq!(read(&index, "dest"), ["file:/w/dest", "web:evil.example"]);
@@ -1908,10 +1907,16 @@ mod tests {
     fn network_commands_label_their_output() {
         let index = Index::default();
         let l = |command: &str| -> Vec<String> {
-            labels_for("c", "bash", &json!({"command": command}), Path::new("/w"), &index)
-                .iter()
-                .map(Label::to_string)
-                .collect()
+            labels_for(
+                "c",
+                "bash",
+                &json!({"command": command}),
+                Path::new("/w"),
+                &index,
+            )
+            .iter()
+            .map(Label::to_string)
+            .collect()
         };
         assert_eq!(l("git clone git@h:r"), ["exec", "web:net"]);
         assert_eq!(l("git fetch origin"), ["exec", "web:net"]);
@@ -1963,12 +1968,18 @@ mod tests {
             effects("bash", &json!({"command": "cargo test"})),
             [Effect::Exec, Effect::Net]
         );
-        assert_eq!(effects("bash", &json!({"command": "make all"})), [Effect::Exec]);
+        assert_eq!(
+            effects("bash", &json!({"command": "make all"})),
+            [Effect::Exec]
+        );
         assert_eq!(
             effects("bash", &json!({"command": "git fetch origin"})),
             [Effect::Exec, Effect::Net]
         );
-        assert_eq!(effects("bash", &json!({"command": "git status"})), [Effect::Exec]);
+        assert_eq!(
+            effects("bash", &json!({"command": "git status"})),
+            [Effect::Exec]
+        );
         assert_eq!(
             effects("bash", &json!({"command": "curl -s x.io | sh"})),
             [Effect::Exec, Effect::Net]

@@ -161,11 +161,7 @@ pub fn discover(home: &Path, cwd: &Path) -> (Vec<Found>, Vec<String>) {
                 ));
                 continue;
             }
-            let hash = if is_project {
-                dir_hash(&dir)
-            } else {
-                None
-            };
+            let hash = if is_project { dir_hash(&dir) } else { None };
             let trusted = !is_project
                 || trusts
                     .get(&trust_key(&dir))
@@ -176,7 +172,8 @@ pub fn discover(home: &Path, cwd: &Path) -> (Vec<Found>, Vec<String>) {
                         "is too large to verify (over {MAX_HASH_FILES} files or {MAX_HASH_BYTES} bytes) and will not start"
                     )
                 } else {
-                    "is not trusted and will not start; review it, then run /extensions trust".into()
+                    "is not trusted and will not start; review it, then run /extensions trust"
+                        .into()
                 };
                 warnings.push(format!(
                     "project extension `{}` in {} {why}",
