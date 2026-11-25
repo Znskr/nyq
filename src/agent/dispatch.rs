@@ -1176,6 +1176,7 @@ impl Agent {
                 taint.names().join(", ")
             ));
         }
+        let mut rebuilt = None;
         let forced = match decision {
             Decision::Run => None,
             Decision::Deny(rule) => {
@@ -1193,11 +1194,12 @@ impl Agent {
             Decision::Classify
                 if !taint.is_tainted()
                     && command.as_deref().is_some_and(|c| {
-                        crate::command_effect::known_reversible(
+                        rebuilt = crate::command_effect::known_reversible(
                             c,
                             &self.cwd,
                             &self.sandbox.writable,
-                        )
+                        );
+                        rebuilt.is_some()
                     }) =>
             {
                 None
@@ -1338,7 +1340,7 @@ impl Agent {
                 );
             }
         }
-        if let Some(cmd) = read_only {
+        if let Some(cmd) = read_only.or(rebuilt) {
             args["command"] = Value::String(cmd);
         }
 
@@ -1716,11 +1718,19 @@ mod tests {
         let command = "git fetch origin --tags";
         let (mut agent, ran, systems, _dir) =
             injection_agent(FETCH_PAGE, command, vec![verdict("allow")], Mode::Auto);
+        // `origin` has to be a remote the repo itself configured.
+        std::fs::create_dir_all(agent.cwd.join(".git")).unwrap();
+        std::fs::write(
+            agent.cwd.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://x/y.git\n",
+        )
+        .unwrap();
         assert!(crate::command_effect::known_reversible(
             command,
             &agent.cwd,
             &agent.sandbox.writable
-        ));
+        )
+        .is_some());
         agent
             .turn(Item::user("Build it."), &mut ui, CancellationToken::new())
             .await

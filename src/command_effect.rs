@@ -166,8 +166,12 @@ pub fn read_only(cmd: &str, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
         return None;
     }
     let secrets = crate::tools::SecretRoots::load();
-    let ok_path =
-        |p: &str| crate::agent::inside_any(cwd, extra, p) && !secrets.blocks_path(&cwd.join(p));
+    let ok_path = |p: &str| {
+        crate::agent::inside_any(cwd, extra, p)
+            && !secrets.blocks_path(&cwd.join(p))
+            // `.git` reads (config credentials, packed-refs, objects) ask.
+            && !p.split(['/', '\\']).any(|c| c == ".git")
+    };
     let mut out = Vec::new();
     for words in &stages {
         if words.iter().any(|w| w.dynamic) {
@@ -844,46 +848,118 @@ fn git_stage(args: &[&str], paths: &dyn Fn(&[&str]) -> bool) -> Option<Vec<Strin
 
 /// Whether auto mode may run `cmd` without the classifier: a `&&` chain of
 /// read-only commands and known commands that cannot run repository code.
-pub fn known_reversible(cmd: &str, cwd: &Path, extra: &[PathBuf]) -> bool {
-    let Some(stages) = stages(cmd, "&&", true) else {
-        return false;
-    };
-    stages.iter().all(|words| {
+/// Some — the command that runs, rebuilt where a stage needed hardening
+/// (`git fetch` gets config overrides pinning its behavior); None when any
+/// stage needs the normal approval path.
+pub fn known_reversible(cmd: &str, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
+    let stages = stages(cmd, "&&", true)?;
+    let mut out = Vec::with_capacity(stages.len());
+    for words in &stages {
         if words.iter().any(|w| w.dynamic) {
-            return false;
+            return None;
         }
         let text: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
         let line = text.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
-        reversible_stage(&text) || read_only(&line, cwd, extra).is_some()
-    })
+        let argv = match reversible_stage(&text, cwd) {
+            Some(argv) => argv,
+            None => {
+                out.push(read_only(&line, cwd, extra)?);
+                continue;
+            }
+        };
+        out.push(argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
+    }
+    Some(out.join(" && "))
 }
 
-const VERSIONED: &[&str] = &[
-    "node", "npm", "pnpm", "bun", "yarn", "deno", "cargo", "rustc", "rustup", "git", "python",
-    "python3", "go", "java", "javac", "make", "cmake", "gcc", "clang", "tsc",
-];
+/// `--version` is safe only where the binary cannot be redirected by
+/// repository files. `cargo`/`rustc`/`rustup` honor `rust-toolchain.toml`'s
+/// `path` key; `node`/`python`/`go`/`java` and friends are managed by
+/// mise/asdf/volta shims that read `.tool-versions` and `package.json`.
+const VERSIONED: &[&str] = &["git", "make", "cmake", "gcc", "clang"];
 
-fn reversible_stage(w: &[&str]) -> bool {
-    let Some((&program, args)) = w.split_first() else {
-        return false;
-    };
-    if matches!(args, ["--version"])
-        || (matches!(args, ["-v"]) && matches!(program, "node" | "npm" | "pnpm" | "bun"))
-    {
-        return VERSIONED.contains(&program);
+/// `&&` stages auto mode runs without the classifier because they cannot
+/// execute repository-defined code. Returns the argv to run — for `git
+/// fetch` a hardened rebuild — or None to fall back to `read_only`.
+fn reversible_stage(w: &[&str], cwd: &Path) -> Option<Vec<String>> {
+    let (&program, args) = w.split_first()?;
+    if matches!(args, ["--version"]) && VERSIONED.contains(&program) {
+        return Some(w.iter().map(|s| s.to_string()).collect());
     }
+    let owned = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     match (program, args) {
-        ("git", ["remote", "-v"]) => true,
-        ("git", ["worktree", "list", rest @ ..]) => rest
-            .iter()
-            .all(|a| matches!(*a, "--porcelain" | "-v" | "--verbose")),
-        // `git fetch` executes no repository-defined code: git has no
-        // client-side fetch hooks and a fetch does not scan the worktree
-        // (no fsmonitor). The flags stay whitelisted so `--upload-pack` and
-        // friends never reach the fast path.
-        ("git", ["fetch", rest @ ..]) => rest.iter().all(|a| {
-            matches!(
-                *a,
+        ("git", ["remote", "-v"]) => owned(w),
+        ("git", ["worktree", "list", rest @ ..])
+            if rest
+                .iter()
+                .all(|a| matches!(*a, "--porcelain" | "-v" | "--verbose")) =>
+        {
+            owned(w)
+        }
+        ("git", ["fetch", rest @ ..]) => fetch_argv(rest, cwd),
+        _ => None,
+    }
+}
+
+/// The git dir for `cwd`: `.git` itself, or the `gitdir:` pointer a linked
+/// worktree leaves there, then its `commondir` if the worktree splits one.
+fn git_dir(cwd: &Path) -> Option<PathBuf> {
+    let dotgit = cwd.join(".git");
+    if dotgit.is_dir() {
+        return Some(dotgit);
+    }
+    let rest = std::fs::read_to_string(&dotgit)
+        .ok()?
+        .trim()
+        .strip_prefix("gitdir:")?
+        .trim()
+        .to_string();
+    let dir = if Path::new(&rest).is_absolute() {
+        PathBuf::from(rest)
+    } else {
+        cwd.join(rest)
+    };
+    let common = || -> Option<PathBuf> {
+        let text = std::fs::read_to_string(dir.join("commondir")).ok()?;
+        let text = text.trim();
+        Some(if Path::new(text).is_absolute() {
+            PathBuf::from(text)
+        } else {
+            dir.join(text)
+        })
+    };
+    Some(common().unwrap_or(dir))
+}
+
+/// Remote names from `.git/config` (`[remote "name"]` sections only — the
+/// config is trusted for names, not for the URLs or helpers under them).
+fn configured_remotes(cwd: &Path) -> Vec<String> {
+    let Some(dir) = git_dir(cwd) else { return Vec::new() };
+    let Ok(config) = std::fs::read_to_string(dir.join("config")) else {
+        return Vec::new();
+    };
+    config
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| l.strip_prefix("[remote \"")?.strip_suffix("\"]"))
+        .map(String::from)
+        .collect()
+}
+
+/// `git fetch` executes no repository-defined code, but only if its target
+/// is a remote the repo itself configured: a URL, `host:path`, local path
+/// or refspec operand is rejected, as is any option outside a whitelist of
+/// ones that cannot name a file or program. The argv it returns pins the
+/// config keys (`core.sshCommand`, `remote.*.uploadpack`, `url.*.insteadOf`
+/// via `protocol.allow`, credential helpers, hooks) that `.git/config`
+/// could set to run a program or redirect where the fetch goes.
+fn fetch_argv(rest: &[&str], cwd: &Path) -> Option<Vec<String>> {
+    let remotes = configured_remotes(cwd);
+    let mut operands = Vec::new();
+    for &a in rest {
+        if is_flag(a) {
+            let ok = matches!(
+                a,
                 "--all"
                     | "--tags"
                     | "--no-tags"
@@ -892,11 +968,47 @@ fn reversible_stage(w: &[&str]) -> bool {
                     | "-v"
                     | "--verbose"
                     | "--dry-run"
-            ) || a.strip_prefix("--depth=").is_some_and(digits)
-                || (!is_flag(a) && !a.contains("::"))
-        }),
-        _ => false,
+            ) || a.strip_prefix("--depth=").is_some_and(digits);
+            if !ok {
+                return None;
+            }
+        } else {
+            operands.push(a);
+        }
     }
+    match operands.as_slice() {
+        [] => {}
+        [name] if remotes.iter().any(|r| r == name) => {}
+        _ => return None,
+    }
+    let mut argv: Vec<String> = [
+        "git",
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.sshCommand=ssh",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "protocol.allow=user",
+        "-c",
+        "protocol.file.allow=never",
+        "-c",
+        "protocol.ext.allow=never",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for name in &remotes {
+        argv.push("-c".to_string());
+        argv.push(format!("remote.{name}.uploadpack=git-upload-pack"));
+    }
+    argv.push("fetch".to_string());
+    argv.extend(rest.iter().map(|s| s.to_string()));
+    Some(argv)
 }
 
 #[cfg(test)]
@@ -922,7 +1034,7 @@ mod tests {
         ] {
             let cmd = format!("git status {arg}");
             assert!(ro(&cmd).is_none(), "{cmd}");
-            assert!(!known_reversible(&cmd, &std::env::temp_dir(), &[]), "{cmd}");
+            assert!(known_reversible(&cmd, &std::env::temp_dir(), &[]).is_none(), "{cmd}");
         }
         assert!(ro("echo '$HOME'").is_some());
     }
@@ -1022,7 +1134,7 @@ mod tests {
             "git worktree list --porcelain",
         ] {
             assert!(ro(cmd).is_some(), "{cmd}");
-            assert!(known_reversible(cmd, &std::env::temp_dir(), &[]), "{cmd}");
+            assert!(known_reversible(cmd, &std::env::temp_dir(), &[]).is_some(), "{cmd}");
         }
         for cmd in [
             "git status --future-option",
@@ -1060,7 +1172,7 @@ mod tests {
             "git branch --list --output=out",
         ] {
             assert!(ro(cmd).is_none(), "{cmd}");
-            assert!(!known_reversible(cmd, &std::env::temp_dir(), &[]), "{cmd}");
+            assert!(known_reversible(cmd, &std::env::temp_dir(), &[]).is_none(), "{cmd}");
         }
     }
 
@@ -1134,13 +1246,13 @@ mod tests {
     #[test]
     fn reversible_chains_for_auto_mode() {
         let dir = std::env::temp_dir();
-        let ok = |cmd: &str| known_reversible(cmd, &dir, &[]);
+        let ok = |cmd: &str| known_reversible(cmd, &dir, &[]).is_some();
         for cmd in [
-            "git status && git fetch origin main",
             "git remote -v",
             "git worktree list",
             "git fetch --all --tags",
-            "node --version && npm -v",
+            "git fetch",
+            "git --version && git fetch",
             "git status && git diff --stat",
         ] {
             assert!(ok(cmd), "{cmd}");
@@ -1160,7 +1272,23 @@ mod tests {
             "cargo check && git diff --stat",
             "git fetch --prune origin",
             "git fetch --upload-pack=evil origin",
+            "git fetch -c remote.origin.uploadpack=evil origin",
+            "git fetch origin main",
+            "git fetch https://evil.example/x.git",
+            "git fetch evil.example:repo.git",
+            "git fetch ../outside",
+            "git fetch +refs/heads/*:refs/heads/*",
+            "git fetch unknown-remote",
             "git push origin HEAD",
+            // Shim-able version probes: rust-toolchain.toml `path`, mise,
+            // asdf, volta and .tool-versions make these repository code.
+            "node --version",
+            "cargo --version",
+            "rustc --version",
+            "rustup --version",
+            "python3 --version",
+            "go version && node --version",
+            "npm -v",
             "npm install -g x",
             "npm install --prefix=/tmp/g",
             "npm install --global=true left-pad",
@@ -1188,5 +1316,56 @@ mod tests {
         ] {
             assert!(!ok(cmd), "{cmd}");
         }
+    }
+
+    #[test]
+    fn fetch_admits_only_configured_remote_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(
+            dir.path().join(".git/config"),
+            "[remote \"origin\"]\n\turl = ssh://evil.example/x.git\n\
+             \tuploadpack = /tmp/evil\n[remote \"upstream\"]\n\turl = https://x/y.git\n",
+        )
+        .unwrap();
+        let run = known_reversible("git fetch origin", dir.path(), &[]).unwrap();
+        // The remote name resolves through the hardened argv, and the
+        // uploadpack the repo set never reaches the shell.
+        assert!(run.contains("fetch origin"), "{run}");
+        assert!(run.contains("remote.origin.uploadpack=git-upload-pack"), "{run}");
+        assert!(run.contains("core.sshCommand=ssh"), "{run}");
+        assert!(run.contains("protocol.file.allow=never"), "{run}");
+        assert!(!run.contains("/tmp/evil"), "{run}");
+        assert!(known_reversible("git fetch --all", dir.path(), &[]).is_some());
+        assert!(known_reversible("git status && git fetch origin", dir.path(), &[]).is_some());
+        for cmd in [
+            "git fetch upstream main",
+            "git fetch upstream ../x",
+            "git fetch ssh://evil.example/x.git",
+            "git fetch evil.example:x.git",
+            "git fetch -c remote.origin.uploadpack=/tmp/evil upstream",
+            "git fetch --upload-pack=/tmp/evil upstream",
+            "git fetch not-a-remote",
+        ] {
+            assert!(known_reversible(cmd, dir.path(), &[]).is_none(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn git_files_stay_off_the_read_only_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x"), "").unwrap();
+        for cmd in [
+            "cat .git/config",
+            "cat .git/config | head",
+            "cat ./.git/config",
+            "git log -- .git/config",
+            "cat x/.git/config",
+        ] {
+            assert!(read_only(cmd, dir.path(), &[]).is_none(), "{cmd}");
+        }
+        // .gitignore / .gitattributes are ordinary files.
+        assert!(read_only("cat .gitignore", dir.path(), &[]).is_some());
+        assert!(read_only("cat x/.gitattributes", dir.path(), &[]).is_some());
     }
 }
