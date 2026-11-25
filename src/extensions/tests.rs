@@ -270,11 +270,11 @@ fn project_extensions_need_trust_by_content_hash() {
     std::fs::write(dir.join("ext.py"), "print('changed')").unwrap();
     let (changed, _) = discover(home.path(), cwd.path());
     assert!(!changed[1].trusted);
-    // Dependency directories are not hashed.
+    // Dependency directories are hashed too: a write there changes it.
     let before = dir_hash(&dir);
     std::fs::create_dir_all(dir.join("node_modules/x")).unwrap();
     std::fs::write(dir.join("node_modules/x/i.js"), "1").unwrap();
-    assert_eq!(dir_hash(&dir), before);
+    assert_ne!(dir_hash(&dir), before);
 
     // Trusting what was listed refuses a directory that changed since.
     std::fs::write(dir.join("ext.py"), "print('changed again')").unwrap();

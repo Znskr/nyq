@@ -40,8 +40,12 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(600);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
 /// How often a crashed extension is started again before it is reported.
 const RESTARTS: u32 = 1;
-/// Directories the trust hash skips (dependencies installed in place).
-const UNHASHED: &[&str] = &[".git", "node_modules", "__pycache__", ".venv"];
+/// Most files and total bytes hashed when verifying a project extension.
+/// A bigger tree makes the hash fail closed — the extension is reported as
+/// untrusted — rather than skipping dependency directories like
+/// `node_modules` or `.venv`, which is exactly where a payload would hide.
+const MAX_HASH_FILES: usize = 50_000;
+const MAX_HASH_BYTES: u64 = 512 * 1024 * 1024;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -157,14 +161,25 @@ pub fn discover(home: &Path, cwd: &Path) -> (Vec<Found>, Vec<String>) {
                 ));
                 continue;
             }
-            let hash = is_project.then(|| dir_hash(&dir));
+            let hash = if is_project {
+                dir_hash(&dir)
+            } else {
+                None
+            };
             let trusted = !is_project
                 || trusts
                     .get(&trust_key(&dir))
                     .is_some_and(|h| Some(h) == hash.as_ref());
             if !trusted {
+                let why = if hash.is_none() {
+                    format!(
+                        "is too large to verify (over {MAX_HASH_FILES} files or {MAX_HASH_BYTES} bytes) and will not start"
+                    )
+                } else {
+                    "is not trusted and will not start; review it, then run /extensions trust".into()
+                };
                 warnings.push(format!(
-                    "project extension `{}` in {} is not trusted and will not start; review it, then run /extensions trust",
+                    "project extension `{}` in {} {why}",
                     manifest.name,
                     dir.display()
                 ));
@@ -184,39 +199,56 @@ pub fn discover(home: &Path, cwd: &Path) -> (Vec<Found>, Vec<String>) {
 }
 
 /// SHA-256 over the relative paths and contents of every file in `dir`
-/// (symlinks by target), skipping VCS and dependency directories.
-pub fn dir_hash(dir: &Path) -> String {
-    fn walk(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) {
+/// (symlinks by target). Every file counts — `node_modules`, `.venv`,
+/// `__pycache__` and `.git` included: writes under an ordinary file grant
+/// must not leave the trusted hash unchanged. `None` when the tree is too
+/// large to hash (see [`MAX_HASH_FILES`]/[`MAX_HASH_BYTES`]).
+pub fn dir_hash(dir: &Path) -> Option<String> {
+    fn walk(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> bool {
         let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
+            return true;
         };
         for e in entries.flatten() {
             let path = e.path();
             let Ok(ty) = e.file_type() else { continue };
             if ty.is_dir() {
-                if !UNHASHED.iter().any(|u| e.file_name() == *u) {
-                    walk(root, &path, files);
+                if !walk(root, &path, files) {
+                    return false;
                 }
             } else {
                 files.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
+                if files.len() > MAX_HASH_FILES {
+                    return false;
+                }
             }
         }
+        true
     }
     let mut files = Vec::new();
     walk(dir, dir, &mut files);
     files.sort();
     let mut h = Sha256::new();
+    let mut bytes = 0u64;
     for rel in files {
         let path = dir.join(&rel);
         h.update(crate::tools::slash_path(&rel).as_bytes());
         h.update([0]);
         match std::fs::read_link(&path) {
             Ok(target) => h.update(format!("link:{}", target.display()).as_bytes()),
-            Err(_) => h.update(std::fs::read(&path).unwrap_or_default()),
+            Err(_) => match std::fs::read(&path) {
+                Ok(data) => {
+                    bytes += data.len() as u64;
+                    if bytes > MAX_HASH_BYTES {
+                        return None;
+                    }
+                    h.update(data);
+                }
+                Err(_) => h.update([]),
+            },
         }
         h.update([0]);
     }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn trust_key(dir: &Path) -> String {
@@ -249,7 +281,12 @@ pub fn trust(home: &Path, found: &[Found]) -> Result<Vec<String>> {
     })?;
     let mut names = Vec::new();
     for f in found.iter().filter(|f| f.project && !f.trusted) {
-        let now = dir_hash(&f.dir);
+        let now = dir_hash(&f.dir).with_context(|| {
+            format!(
+                "{} is too large to verify (over {MAX_HASH_FILES} files or {MAX_HASH_BYTES} bytes)",
+                f.dir.display()
+            )
+        })?;
         anyhow::ensure!(
             f.hash.as_deref() == Some(now.as_str()),
             "{} changed since it was loaded; review it with /extensions, then trust it again",
