@@ -2723,9 +2723,16 @@ mod tests {
         // The script has no classifier answer: consulting it would fall back
         // to asking.
         let (mut agent, ran, _dir) = shell_agent(
-            &["git status && git fetch origin", "node --version && npm -v"],
+            &["git status && git fetch origin", "git --version && git fetch"],
             crate::permissions::Mode::Auto,
         );
+        // `origin` has to be a remote the repo itself configured.
+        std::fs::create_dir_all(agent.cwd.join(".git")).unwrap();
+        std::fs::write(
+            agent.cwd.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://x/y.git\n",
+        )
+        .unwrap();
         let mut ui = ScriptUi {
             answer: Approval::No,
             asked: Vec::new(),
@@ -2739,9 +2746,20 @@ mod tests {
             .await
             .unwrap();
         assert!(ui.asked.is_empty());
-        assert_eq!(
-            *ran.lock().unwrap(),
-            ["git status && git fetch origin", "node --version && npm -v"]
+        let ran = ran.lock().unwrap();
+        assert_eq!(ran.len(), 2);
+        // What ran is the rebuilt, hardened form of each stage.
+        assert!(
+            ran[0].contains("status")
+                && ran[0].contains("fetch origin")
+                && ran[0].contains("remote.origin.uploadpack=git-upload-pack"),
+            "{}",
+            ran[0]
+        );
+        assert!(
+            ran[1].contains("--version") && ran[1].contains("fetch"),
+            "{}",
+            ran[1]
         );
     }
 

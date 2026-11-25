@@ -30,12 +30,19 @@ const NETWORK_CLIENTS: &[&str] = &[
     "curl", "wget", "aria2c", "scp", "rsync", "sftp", "nc", "ncat", "socat", "ftp", "rclone",
 ];
 
-/// Whether a command chains, pipes, substitutes or redirects (or spans lines).
+/// Whether a command chains, pipes, substitutes or redirects (or spans
+/// lines). Glob, brace and tilde characters count as control too: a grant
+/// for `git log` must not cover `git log '*' -o /tmp/out`, a brace
+/// expansion or `~/`-expanded paths the user never saw.
 fn has_control(cmd: &str) -> bool {
     cmd.contains('$')
-        || cmd
-            .chars()
-            .any(|c| matches!(c, ';' | '&' | '|' | '`' | '>' | '<' | '\n' | '\r'))
+        || cmd.chars().any(|c| {
+            matches!(
+                c,
+                ';' | '&' | '|' | '`' | '>' | '<' | '\n' | '\r' | '*' | '?' | '[' | ']' | '{'
+                    | '}' | '~'
+            )
+        })
 }
 
 /// A plain command word: no flags, quotes, globs, variables or assignments.
@@ -249,16 +256,297 @@ pub fn bash_prefix(cmd: &str) -> Option<String> {
     Some(prefix.join(" "))
 }
 
-/// Whether `cmd` is covered by a granted prefix: same leading words and no
-/// control operators.
+/// Whether `cmd` is covered by a granted prefix: same leading words, no
+/// control operators, and for programs whose options can write files or
+/// start programs no dangerous trailing flags (see [`tail_flags_ok`]).
 pub fn bash_matches(prefix: &str, cmd: &str) -> bool {
     let want: Vec<&str> = prefix.split_whitespace().collect();
-    !want.is_empty()
-        && !has_control(cmd)
-        && cmd
-            .split_whitespace()
-            .take(want.len())
-            .eq(want.iter().copied())
+    if want.is_empty() || has_control(cmd) {
+        return false;
+    }
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    words.len() >= want.len()
+        && words[..want.len()] == want[..]
+        && tail_flags_ok(&want, &words[want.len()..])
+}
+
+/// Every flag in `tail` admitted by `allowed` (consuming its value word),
+/// and anything after `--` skipped as operands.
+fn flags_ok(tail: &[&str], allowed: impl Fn(&str) -> Option<(bool, bool)>) -> bool {
+    let mut i = 0;
+    while i < tail.len() {
+        let w = tail[i];
+        if w == "--" {
+            return true;
+        }
+        if is_flag(w) {
+            let Some((takes, _)) = allowed(w) else {
+                return false;
+            };
+            if takes {
+                if tail.get(i + 1).is_none_or(|v| v.starts_with('-')) {
+                    return false;
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `flag` names one of `long` (possibly by unique abbreviation) or a short
+/// option whose cluster contains one of `short`.
+fn danger_flag(flag: &str, short: &[char], long: &[&str]) -> bool {
+    if let Some(name) = flag.strip_prefix("--") {
+        let name = name.split('=').next().unwrap_or("");
+        return !name.is_empty() && long.iter().any(|d| d[2..].starts_with(name));
+    }
+    flag.strip_prefix('-')
+        .is_some_and(|rest| rest.chars().any(|c| short.contains(&c)))
+}
+
+/// `find` predicates that write files or run programs — a `find` grant
+/// covers the listing the user approved, never these.
+const FIND_DANGER: &[&str] = &[
+    "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls",
+];
+
+/// `sort` flags that write files or name a program (`-o`, `--output`,
+/// `--compress-program`, `--temporary-directory`, `--files0-from`).
+fn sort_danger(flag: &str) -> bool {
+    is_flag(flag)
+        && danger_flag(
+            flag,
+            &['o', 'T'],
+            &[
+                "--output",
+                "--compress-program",
+                "--temporary-directory",
+                "--files0-from",
+            ],
+        )
+}
+
+/// `tar` flags that run programs or write elsewhere (`-I`, `-F`,
+/// `--checkpoint-action`, `--to-command`, `--*-command`, `--*-script`,
+/// `--volno-file`).
+fn tar_danger(flag: &str) -> bool {
+    is_flag(flag)
+        && danger_flag(
+            flag,
+            &['I', 'F'],
+            &[
+                "--checkpoint-action",
+                "--to-command",
+                "--use-compress-program",
+                "--rsh-command",
+                "--rmt-command",
+                "--info-script",
+                "--new-volume-script",
+                "--volno-file",
+            ],
+        )
+}
+
+/// What a `sed` flag means for a grant: (consumes the next word, inline
+/// value to script-check). None when the flag can read or write files
+/// (`-i`, `-f`, `--in-place`, `--file`) or is unknown.
+fn sed_flag(flag: &str) -> Option<(bool, Option<String>)> {
+    if let Some(long) = flag.strip_prefix("--") {
+        let (name, value) = long
+            .split_once('=')
+            .map_or((long, None), |(n, v)| (n, Some(v)));
+        return match name {
+            "separate" | "unbuffered" | "null-data" | "posix" | "debug" | "binary"
+            | "follow-symlinks" | "sandbox" => value.is_none().then_some((false, None)),
+            "expression" | "line-length" => Some(match value {
+                Some(v) => (false, Some(v.to_string())),
+                None => (true, None),
+            }),
+            _ => None,
+        };
+    }
+    if !is_flag(flag) {
+        return None;
+    }
+    let mut i = 1;
+    for c in flag[1..].chars() {
+        match c {
+            'n' | 'r' | 'E' | 's' | 'u' | 'z' | 'b' => i += 1,
+            // `e` carries script text, `l` a number — either inline or next.
+            'e' | 'l' => {
+                let rest = &flag[i + 1..];
+                return Some(if rest.is_empty() {
+                    (true, None)
+                } else {
+                    (false, Some(rest.to_string()))
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some((false, None))
+}
+
+/// sed commands that read/write files or run programs (`w`, `W`, `e`, `r`,
+/// `R`), at a command boundary after an address or delimiter. `r`/`R` take
+/// their filename directly, so `/` counts after them; `w`/`W`/`e` would
+/// then also hit `s/o/w/`-style replacement text.
+static SED_DANGER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?:^|[\s0-9$,+~!'"/\\:._-])(?:[ewW](?:[\s'";{},]|$)|[rR](?:[\s'";{},/]|$))"#,
+    )
+    .expect("valid sed pattern")
+});
+
+/// `awk` options that name a program/library file or write a file: `-f`,
+/// `-i`, `-l`, `-o`, `-p`, `-d`, `-g`, `-e`, `-E`, `-D` and their long
+/// forms. A grant for `awk` covers field-splitting, never these.
+fn awk_flag_danger(flag: &str) -> bool {
+    if let Some(long) = flag.strip_prefix("--") {
+        let name = long.split('=').next().unwrap_or("");
+        [
+            "file",
+            "include",
+            "load",
+            "pretty-print",
+            "profile",
+            "dump-variables",
+            "gen-po",
+            "source",
+            "exec",
+            "debug",
+            "debug-start",
+        ]
+        .iter()
+        .any(|d| d.starts_with(name) || name.starts_with(d))
+    } else {
+        flag.strip_prefix('-')
+            .is_some_and(|rest| rest.chars().any(|c| "filopdgeED".contains(c)))
+    }
+}
+
+static AWK_SYSTEM: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"\bsystem\s*\(").expect("valid awk pattern"));
+
+/// Read-only-capable git subcommands, whose flags can write files or start
+/// programs (`--output`, `--ext-diff`, `--upload-pack`, `--textconv`,
+/// signature checks): a grant covering them admits only flags the
+/// read-only fast path accepts.
+const GIT_FLAG_CHECKED: &[&str] = &[
+    "status",
+    "ls-files",
+    "rev-parse",
+    "diff",
+    "log",
+    "show",
+    "branch",
+    "remote",
+    "worktree",
+    "fetch",
+];
+
+fn git_tail_ok(want: &[&str], tail: &[&str]) -> bool {
+    // The grant may end at `git`, at its global options or at the
+    // subcommand; parse the whole word list to find it.
+    let mut all: Vec<&str> = want.to_vec();
+    all.extend_from_slice(tail);
+    let mut i = 1;
+    while i < all.len() && is_flag(all[i]) {
+        match flag_operand("git", all[i]) {
+            Some(true) => i += 2,
+            Some(false) => i += 1,
+            None => return false,
+        }
+    }
+    let Some(&sub) = all.get(i) else {
+        return true;
+    };
+    if !GIT_FLAG_CHECKED.contains(&sub) {
+        return true;
+    }
+    let rest = &all[i + 1..];
+    // `git fetch` operands may only be plain remote names: no URLs,
+    // `host:path` targets, local paths or refspecs.
+    if sub == "fetch"
+        && !rest.iter().all(|w| {
+            is_flag(w) || (plain_word(w) && !w.contains([':', '/']) && !w.starts_with('+'))
+        })
+    {
+        return false;
+    }
+    flags_ok(rest, |f| crate::command_effect::git_option(sub, f))
+}
+
+/// Whether the words a `bash:` grant leaves unscoped stay within what the
+/// granted prefix suggests. Programs whose options write files or start
+/// programs only admit the flags the read-only fast path also accepts
+/// (`git`, `grep`, `rg`) or an explicit safe list; everything else keeps
+/// the grant's original meaning.
+fn tail_flags_ok(want: &[&str], tail: &[&str]) -> bool {
+    match program_base(want[0]) {
+        "git" => git_tail_ok(want, tail),
+        "grep" => flags_ok(tail, |f| crate::command_effect::search_flag(false, f)),
+        "rg" => flags_ok(tail, |f| crate::command_effect::search_flag(true, f)),
+        "find" => !tail.iter().any(|w| FIND_DANGER.contains(w)),
+        "sort" => !tail.iter().any(|w| sort_danger(w)),
+        "sed" => sed_tail_ok(tail),
+        "awk" => awk_tail_ok(tail),
+        "tar" => !tail.iter().any(|w| tar_danger(w)),
+        _ => true,
+    }
+}
+
+fn sed_tail_ok(tail: &[&str]) -> bool {
+    let mut scripts: Vec<String> = Vec::new();
+    let mut operands: Vec<&str> = Vec::new();
+    let mut past_dd = false;
+    let mut i = 0;
+    while i < tail.len() {
+        let w = tail[i];
+        if past_dd {
+            i += 1;
+            continue;
+        }
+        if w == "--" {
+            past_dd = true;
+            i += 1;
+            continue;
+        }
+        if is_flag(w) {
+            let Some((takes, inline)) = sed_flag(w) else {
+                return false;
+            };
+            if let Some(v) = inline {
+                scripts.push(v);
+            } else if takes {
+                let Some(&v) = tail.get(i + 1) else {
+                    return false;
+                };
+                scripts.push(v.to_string());
+                i += 1;
+            }
+        } else {
+            operands.push(w);
+        }
+        i += 1;
+    }
+    // Without `-e`/`--expression` the first operand is the script. The
+    // script text must not read/write files or run programs (e, r, R, w, W).
+    let text = if scripts.is_empty() {
+        operands.first().copied().unwrap_or("").to_string()
+    } else {
+        scripts.join(" ")
+    };
+    !SED_DANGER.is_match(&text)
+}
+
+fn awk_tail_ok(tail: &[&str]) -> bool {
+    if AWK_SYSTEM.is_match(&tail.join(" ")) {
+        return false;
+    }
+    !tail.iter().any(|w| is_flag(w) && awk_flag_danger(w))
 }
 
 /// A builtin tool by name, for effect queries independent of the session's
@@ -762,6 +1050,162 @@ mod tests {
             "git -C elsewhere reset --hard"
         ));
         assert!(!bash_matches("", "anything"));
+    }
+
+    #[test]
+    fn grants_do_not_cover_write_or_exec_flags() {
+        for (grant, ok, covered) in [
+            // A read-only subcommand's dangerous flags ask again.
+            (
+                "git log",
+                true,
+                &["git log --oneline", "git log -n 5 --all", "git log -- src"][..],
+            ),
+            (
+                "git log",
+                false,
+                &[
+                    "git log --output=/etc/cron.d/x",
+                    "git log --output out",
+                    "git log --ext-diff",
+                    "git log --pretty=format:%GG",
+                    "git log --show-signature",
+                ][..],
+            ),
+            (
+                "git diff",
+                false,
+                &["git diff --output=x", "git diff --no-index a b"][..],
+            ),
+            ("git status", true, &["git status --porcelain=v2"][..]),
+            (
+                "git status",
+                false,
+                &["git status --future-option"][..],
+            ),
+            // A `bash:git` grant finds the subcommand past global options.
+            ("git", true, &["git log --oneline", "git push --force"][..]),
+            (
+                "git",
+                false,
+                &["git log --output=x", "git --no-pager log --output=x"][..],
+            ),
+            // fetch: remote-name operands only.
+            ("git fetch", true, &["git fetch origin", "git fetch --all --tags"][..]),
+            (
+                "git fetch",
+                false,
+                &[
+                    "git fetch https://evil.example/x.git",
+                    "git fetch evil.example:repo.git",
+                    "git fetch ../path",
+                    "git fetch +refs/heads/a:refs/heads/b",
+                    "git fetch --upload-pack=evil origin",
+                ][..],
+            ),
+            // grep/rg reuse the read-only flag review.
+            ("grep", true, &["grep -n x file", "grep -iC2 -e x file"][..]),
+            (
+                "grep",
+                false,
+                &["grep -f patterns file", "grep --exclude-from=x -e p f"][..],
+            ),
+            ("rg", true, &["rg -l x", "rg --files"][..]),
+            ("rg", false, &["rg --pre cat x", "rg -L x"][..]),
+            // find's write/exec predicates.
+            ("find", true, &["find . -name x -type f", "find src -print"][..]),
+            (
+                "find",
+                false,
+                &[
+                    "find . -exec rm x +",
+                    "find . -execdir rm x +",
+                    "find . -delete",
+                    "find . -fprint /tmp/out",
+                    "find . -fprintf /tmp/out %p",
+                    "find . -fls /tmp/out",
+                    "find . -ok rm x +",
+                ][..],
+            ),
+            // sort's write flags.
+            ("sort", true, &["sort -n file", "sort -k2 -r file"][..]),
+            (
+                "sort",
+                false,
+                &[
+                    "sort -o /etc/passwd file",
+                    "sort -o/etc/passwd file",
+                    "sort --output=x file",
+                    "sort --compress-program=evil file",
+                    "sort -T /tmp file",
+                    "sort --files0-from=list",
+                ][..],
+            ),
+            // sed: script commands and -i/-f.
+            ("sed", true, &["sed s/a/b/ f", "sed -n 1p f", "sed -nE /re/p f"][..]),
+            (
+                "sed",
+                false,
+                &[
+                    "sed -i s/a/b/ f",
+                    "sed --in-place s/a/b/ f",
+                    "sed -f script f",
+                    "sed 'w /tmp/x' f",
+                    "sed '1r /etc/passwd' f",
+                    "sed e f",
+                    "sed 's/a/b/w /tmp/x' f",
+                    "sed --expression 'w /tmp/x' f",
+                ][..],
+            ),
+            // awk: program-file/write options and system().
+            ("awk", true, &["awk -F, 'x' f"][..]),
+            (
+                "awk",
+                false,
+                &[
+                    "awk -f prog.awk f",
+                    "awk --file prog.awk f",
+                    "awk 'system(\"id\")'",
+                    "awk -o pretty f",
+                    "awk -i inplace 'x'",
+                ][..],
+            ),
+            // tar's exec/write options.
+            ("tar", true, &["tar -tf a.tar", "tar -cf a.tar src"][..]),
+            (
+                "tar",
+                false,
+                &[
+                    "tar --checkpoint-action=exec=sh -xf a.tar",
+                    "tar --to-command=sh -xf a.tar",
+                    "tar -I evil -xf a.tar",
+                    "tar --use-compress-program=evil -xf a.tar",
+                ][..],
+            ),
+        ] {
+            for cmd in covered {
+                assert_eq!(bash_matches(grant, cmd), ok, "{grant} ~ {cmd}");
+            }
+        }
+    }
+
+    #[test]
+    fn grants_do_not_cover_globs_or_expansions() {
+        for cmd in [
+            "git log '*.rs'",
+            "git log src/*",
+            "git log a?.rs",
+            "git log src/[ab].rs",
+            "git log src/{a,b}.rs",
+            "git log ~/repo",
+            "grep x f*",
+            "cat ~/.ssh/config",
+        ] {
+            for grant in ["git log", "grep", "cat"] {
+                assert!(!bash_matches(grant, cmd), "{grant} ~ {cmd}");
+            }
+            assert!(bash_prefix(cmd).is_none(), "{cmd}");
+        }
     }
 
     #[test]

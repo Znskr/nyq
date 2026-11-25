@@ -312,7 +312,7 @@ fn split_options<'a>(
 
 /// Options `grep` / `rg` may use: none that run programs, read other files or
 /// follow symlinks out of the tree. See [`split_options`] for the result.
-fn search_flag(rg: bool, f: &str) -> Option<(bool, bool)> {
+pub(crate) fn search_flag(rg: bool, f: &str) -> Option<(bool, bool)> {
     if let Some(long) = f.strip_prefix("--") {
         let (name, value) = match long.split_once('=') {
             Some((n, _)) => (n, true),
@@ -454,7 +454,7 @@ fn search_flag(rg: bool, f: &str) -> Option<(bool, bool)> {
 }
 
 /// Only reviewed options enter the read-only Git path. Unknown options ask.
-fn git_option(sub: &str, flag: &str) -> Option<(bool, bool)> {
+pub(crate) fn git_option(sub: &str, flag: &str) -> Option<(bool, bool)> {
     let (name, value) = flag
         .split_once('=')
         .map_or((flag, None), |(n, v)| (n, Some(v)));
@@ -744,6 +744,23 @@ fn git_option(sub: &str, flag: &str) -> Option<(bool, bool)> {
                 }
             })
         }
+        // Also the subcommands `known_reversible`'s fast path and `bash:`
+        // grant matching admit, so grants and fetch get the same review.
+        "remote" => options(&["-v", "--verbose"], &[]),
+        "worktree" => options(&["-v", "--verbose", "--porcelain", "-z"], &[]),
+        "fetch" => options(
+            &[
+                "--all",
+                "--tags",
+                "--no-tags",
+                "-q",
+                "--quiet",
+                "-v",
+                "--verbose",
+                "--dry-run",
+            ],
+            &["--depth"],
+        ),
         _ => None,
     }
 }
