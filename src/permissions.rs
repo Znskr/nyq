@@ -182,7 +182,7 @@ impl Mode {
         match self {
             Mode::Ask => "ask before risky tool calls",
             Mode::Auto => "a classifier allows, asks, or denies risky tool calls",
-            Mode::Yolo => "run tools without asking (deny rules still block)",
+            Mode::Yolo => "run tools without asking (deny and ask rules still hold)",
         }
     }
 
@@ -590,12 +590,10 @@ impl Permissions {
         if let Some(r) = exact.filter(|r| !r.allow) {
             return Decision::Deny(format!("deny (session rule #{})", r.id));
         }
+        // An `ask` rule is user-declared friction: yolo may run anything
+        // unruled, but never past an explicit ask.
         if let Some(rule) = self.find(Action::Ask, tool, args, cwd) {
-            return if mode == Mode::Yolo {
-                Decision::Run
-            } else {
-                Decision::Ask { forced: Some(rule) }
-            };
+            return Decision::Ask { forced: Some(rule) };
         }
         // A path-scoped allow names its paths, so it may cover reads and
         // edits outside the workspace (never edits under `.git`). Workspace
@@ -605,7 +603,9 @@ impl Permissions {
                 .iter()
                 .chain(self.local.iter())
                 .any(|p| path_rule_matches(p, tool, args, cwd, true))
-                && !(is_file_tool(tool) && crate::agent::paths_under_git(tool, args, cwd))
+                && !(is_file_tool(tool)
+                    && (crate::agent::paths_under_git(tool, args, cwd)
+                        || crate::agent::paths_under_sink(tool, args, cwd)))
         };
         if exact.is_some()
             || path_allow()
@@ -812,7 +812,7 @@ impl Permissions {
                 grants.join("  ")
             }
         ));
-        out.push("Precedence: deny > ask > allow > session grants > mode (ask prompts, auto classifies, yolo runs). Deny wins in every mode. /permissions reload re-reads the files.".into());
+        out.push("Precedence: deny > ask > allow > session grants > mode (auto classifies, yolo runs what has no rule). Deny and ask win in every mode — even yolo. /permissions reload re-reads the files.".into());
         out
     }
 }
@@ -1858,14 +1858,14 @@ mod tests {
                 p.decide(&session, tool, &args, cwd, true, mode),
                 Decision::Deny(_)
             ));
-            // ask beats allow and a session grant; yolo skips it.
+            // ask beats allow and a session grant — and yolo too: an
+            // explicit ask is friction the user asked for in every mode.
             let p = perms(&["mcp__*"], &["mcp__wiki__*"], &[]);
             let d = p.decide(&session, tool, &args, cwd, true, mode);
-            if yolo {
-                assert_eq!(d, Decision::Run)
-            } else {
-                assert!(matches!(d, Decision::Ask { forced: Some(_) }))
-            }
+            assert!(
+                matches!(d, Decision::Ask { forced: Some(_) }),
+                "{mode:?}: {d:?}"
+            );
             // allow runs without asking.
             let p = perms(&["mcp__wiki__*"], &[], &[]);
             assert_eq!(p.decide(&none, tool, &args, cwd, true, mode), Decision::Run);
@@ -1960,10 +1960,11 @@ mod tests {
             asked.decide(&session, tool, &args, cwd, true, Mode::Auto),
             Decision::Ask { forced: Some(_) }
         ));
-        assert_eq!(
+        // An ask rule holds in yolo too: it is friction the user wrote.
+        assert!(matches!(
             asked.decide(&session, tool, &args, cwd, true, Mode::Yolo),
-            Decision::Run
-        );
+            Decision::Ask { forced: Some(_) }
+        ));
         let allowed = perms(&["mcp__wiki__*"], &[], &[]);
         assert_eq!(
             allowed.decide(&none, tool, &args, cwd, true, Mode::Auto),

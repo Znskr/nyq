@@ -634,7 +634,9 @@ pub fn grant_rule_in(tool: &str, args: &Value, cwd: &Path, extra: &[PathBuf]) ->
         if !read && file_grant_ok_in(path, cwd, extra) {
             return Some(tool.to_string());
         }
-        if path.is_empty() || (!read && path_under_git(args, cwd)) {
+        if path.is_empty()
+            || (!read && (path_under_git(args, cwd) || str_under_sink(path, cwd)))
+        {
             return None;
         }
         let full = resolved(cwd, path)?;
@@ -727,6 +729,84 @@ fn str_under_git(path: &str, cwd: &Path) -> bool {
     is_git(Path::new(path)) || resolved(cwd, path).is_none_or(|p| is_git(&p))
 }
 
+/// `.git` is not the only write that later executes: CI workflows run on
+/// push with the repo's secrets, direnv runs `.envrc` on `cd`, VS Code
+/// runs `.vscode` task/launch config on open, Cargo reads
+/// `.cargo/config`, git reads `.gitattributes` filters and `.gitmodules`
+/// on checkout, npm reads `.npmrc`, a `rust-toolchain` file may name a
+/// local toolchain, and `.nyq/permissions.json` is the session's own
+/// rule set. `rel` is the path relative to the workspace root; matches
+/// at any depth so nested checkouts and sub-crates count.
+fn elevated_write_sink(rel: &Path) -> bool {
+    let comps: Vec<&str> = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    let last = comps.last().copied().unwrap_or("");
+    let under = |dir: &str| comps.contains(&dir);
+    let under2 = |a: &str, b: &str| comps.windows(2).any(|w| w == [a, b]);
+    [".github", ".gitea", ".forgejo"]
+        .iter()
+        .any(|d| under2(d, "workflows"))
+        || under(".circleci")
+        || under(".vscode")
+        || under2(".cargo", "config")
+        || under2(".cargo", "config.toml")
+        || matches!(
+            last,
+            ".envrc"
+                | ".gitlab-ci.yml"
+                | ".gitattributes"
+                | ".gitmodules"
+                | ".npmrc"
+                | "rust-toolchain"
+                | "rust-toolchain.toml"
+        )
+        || comps == [".nyq", "permissions.json"]
+}
+
+/// Whether writing `path` hits an [`elevated_write_sink`], checking the
+/// lexical and the symlink-resolved spelling (a `notes.txt -> .envrc`
+/// link counts).
+fn str_under_sink(path: &str, cwd: &Path) -> bool {
+    let hit = |full: &Path| {
+        full.strip_prefix(cwd)
+            .ok()
+            .is_some_and(elevated_write_sink)
+    };
+    if resolved(cwd, path).is_some_and(|p| hit(&p)) {
+        return true;
+    }
+    // Follow links by hand: `canonicalize` gives up on a dangling link,
+    // which a `note.txt -> config/.envrc` write still lands inside.
+    let Some(mut p) = lexical(cwd, path) else {
+        return false;
+    };
+    for _ in 0..8 {
+        if hit(&p) {
+            return true;
+        }
+        match std::fs::read_link(&p) {
+            Ok(t) => p = p.parent().map_or(t.clone(), |dir| dir.join(&t)),
+            Err(_) => return false,
+        }
+    }
+    true // too many hops: treat as suspicious
+}
+
+/// [`str_under_sink`] over every path a call writes: a patch hits a sink
+/// when any file it names does.
+pub(crate) fn paths_under_sink(tool: &str, args: &Value, cwd: &Path) -> bool {
+    if tool == "apply_patch" {
+        let text = args.get("patch").and_then(Value::as_str).unwrap_or("");
+        return crate::tools::patch::paths(text)
+            .iter()
+            .any(|p| str_under_sink(p, cwd));
+    }
+    let path = args.get("path").and_then(Value::as_str).unwrap_or("");
+    str_under_sink(path, cwd)
+}
+
 /// `base.join(path)` normalized, with symlinks along its existing part
 /// resolved; None if it escapes via `..`.
 pub(crate) fn resolved(base: &Path, path: &str) -> Option<PathBuf> {
@@ -793,7 +873,8 @@ pub(crate) fn inside_any(primary: &Path, extra: &[PathBuf], path: &str) -> bool 
 }
 
 /// Whether a grant for a file tool may cover writing `path`: non-empty,
-/// inside the workspace, and nowhere under (or linked into) `.git`.
+/// inside the workspace, and neither under (or linked into) `.git` nor an
+/// [`elevated_write_sink`] — those always ask.
 pub(crate) fn file_grant_ok(path: &str, cwd: &Path) -> bool {
     // Hooks and config under .git run later with full permissions: always ask.
     let git_component = |p: &Path| {
@@ -832,7 +913,7 @@ pub(crate) fn file_grant_ok(path: &str, cwd: &Path) -> bool {
                 let root = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
                 git_component(real.strip_prefix(&root).unwrap_or(&real))
             });
-    !path.is_empty() && !in_git && inside(cwd, path)
+    !path.is_empty() && !in_git && !str_under_sink(path, cwd) && inside(cwd, path)
 }
 
 /// Like [`file_grant_ok`], also accepting paths inside `extra` directories.
@@ -893,7 +974,7 @@ pub fn is_allowed_in(
         }
         let path = args.get("path").and_then(Value::as_str).unwrap_or("");
         return (allowed.contains(tool) && file_grant_ok_in(path, cwd, extra))
-            || (tree() && !path_under_git(args, cwd));
+            || (tree() && !path_under_git(args, cwd) && !str_under_sink(path, cwd));
     }
     if tool == "subagent" {
         return allowed.contains(&format!("subagent:{}", subagent_mode(args)));
@@ -1205,6 +1286,73 @@ mod tests {
                 assert!(!bash_matches(grant, cmd), "{grant} ~ {cmd}");
             }
             assert!(bash_prefix(cmd).is_none(), "{cmd}");
+        }
+    }
+
+    /// Exec-at-load sinks (CI configs, direnv, editor/cargo/npm hooks,
+    /// the session's own rules) are like `.git`: no grant covers writing
+    /// them, and `Always` offers nothing.
+    #[test]
+    fn elevated_write_sinks_always_ask() {
+        use serde_json::json;
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path();
+        std::fs::create_dir_all(cwd.join(".github/workflows")).unwrap();
+        for sink in [
+            ".github/workflows/ci.yml",
+            ".gitlab-ci.yml",
+            ".circleci/config.yml",
+            ".envrc",
+            ".vscode/tasks.json",
+            ".vscode/settings.json",
+            ".cargo/config.toml",
+            ".cargo/config",
+            ".gitattributes",
+            ".gitmodules",
+            ".npmrc",
+            "rust-toolchain.toml",
+            ".nyq/permissions.json",
+            "sub/.envrc",
+            "sub/.github/workflows/x.yml",
+        ] {
+            assert!(!file_grant_ok(sink, cwd), "{sink}");
+            assert!(
+                grant_rule_in("write_file", &json!({"path": sink}), cwd, &[]).is_none(),
+                "{sink}"
+            );
+        }
+        // Ordinary source files still grant.
+        for plain in ["src/main.rs", "Makefile", "package.json", ".github/dependabot.yml"] {
+            assert!(file_grant_ok(plain, cwd), "{plain}");
+        }
+        // A saved tree grant must not cover a sink either.
+        let granted: HashSet<String> = ["write_file:**".into()].into();
+        assert!(!is_allowed(
+            &granted,
+            "write_file",
+            &json!({"path": ".envrc"}),
+            cwd
+        ));
+        assert!(is_allowed(
+            &granted,
+            "write_file",
+            &json!({"path": "src/x.rs"}),
+            cwd
+        ));
+        // A patch touching any sink is out too.
+        let patch =
+            "*** Begin Patch\n*** Update File: src/x.rs\n@@\n*** Add File: .envrc\n+x\n*** End Patch";
+        assert!(paths_under_sink("apply_patch", &json!({"patch": patch}), cwd));
+        assert!(!paths_under_sink(
+            "apply_patch",
+            &json!({"patch": "*** Begin Patch\n*** Update File: src/x.rs\n@@\n*** End Patch"}),
+            cwd
+        ));
+        // A symlink whose target is a sink counts.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("config/.envrc", cwd.join("note.txt")).unwrap();
+            assert!(!file_grant_ok("note.txt", cwd));
         }
     }
 
