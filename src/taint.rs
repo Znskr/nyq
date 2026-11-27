@@ -216,13 +216,24 @@ impl Effect {
     }
 }
 
-/// Programs that reach the network: fetchers, remote shells and file
-/// transfer, platform CLIs and package managers that download.
+/// Programs that reach the network by their nature: fetchers, remote shells
+/// and file transfer tools.
 const NET_PROGRAMS: &[&str] = &[
     "curl", "wget", "aria2c", "rclone", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat",
-    "telnet", "ftp", "socat", "gh", "docker", "podman", "kubectl", "helm", "pip", "pip3", "pipx",
-    "npm", "npx", "pnpm", "yarn", "bun", "bunx", "deno", "cargo", "go", "gem", "composer", "uv",
-    "poetry", "apt", "apt-get", "dnf", "yum", "zypper", "brew", "dotnet", "nuget",
+    "telnet", "ftp", "socat", "gh",
+];
+
+/// Package/image/platform tools whose offline subcommands are common. Only a
+/// fetching subcommand labels these as network use.
+const NET_FETCH_PROGRAMS: &[&str] = &[
+    "docker", "podman", "kubectl", "helm", "pip", "pip3", "pipx", "npm", "npx", "pnpm", "yarn",
+    "bun", "bunx", "deno", "cargo", "go", "gem", "composer", "uv", "poetry", "apt", "apt-get",
+    "dnf", "yum", "zypper", "brew", "dotnet", "nuget",
+];
+
+/// Subcommands that obtain or refresh remote content.
+const NET_FETCH_SUBS: &[&str] = &[
+    "install", "add", "fetch", "update", "upgrade", "clone", "pull", "get", "download",
 ];
 
 /// `git`/`svn` subcommands that contact a remote; `git` is common enough
@@ -236,6 +247,73 @@ const NET_GIT_SUBS: &[&str] = &[
     "submodule",
     "request-pull",
 ];
+
+/// The subcommand after git's global options, consuming the values of options
+/// such as `-C`, `-c` and `--git-dir` first.
+fn git_subcommand<'a>(words: &[&'a str], at: usize) -> Option<&'a str> {
+    let mut i = at + 1;
+    while i < words.len() {
+        let w = words[i];
+        if matches!(
+            w,
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--config-env"
+                | "--exec-path"
+                | "--super-prefix"
+        ) {
+            i += 2;
+        } else if w.starts_with("-C") && w.len() > 2 {
+            i += 1;
+        } else if w.starts_with("--git-dir=")
+            || w.starts_with("--work-tree=")
+            || w.starts_with("--namespace=")
+            || w.starts_with("--config-env=")
+            || w.starts_with("--exec-path=")
+            || w.starts_with("--super-prefix=")
+        {
+            i += 1;
+        } else if w.starts_with('-') {
+            i += 1;
+        } else {
+            return Some(w);
+        }
+    }
+    None
+}
+
+fn fetching_subcommand<'a>(words: &[&'a str], at: usize) -> Option<&'a str> {
+    words
+        .iter()
+        .skip(at + 1)
+        .find(|w| !w.starts_with('-'))
+        .copied()
+}
+
+fn reaches_network(command: &str) -> bool {
+    if command.contains("://") {
+        return true;
+    }
+    let words: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || ";&|`()<>{}$'\"".contains(c))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words
+        .iter()
+        .enumerate()
+        .any(|(i, w)| match crate::agent::program_base(w) {
+            "git" => git_subcommand(&words, i).is_some_and(|sub| NET_GIT_SUBS.contains(&sub)),
+            "svn" | "hg" => words
+                .get(i + 1)
+                .is_some_and(|sub| NET_GIT_SUBS.contains(sub)),
+            base if NET_FETCH_PROGRAMS.contains(&base) => {
+                fetching_subcommand(&words, i).is_some_and(|sub| NET_FETCH_SUBS.contains(&sub))
+            }
+            base => NET_PROGRAMS.contains(&base),
+        })
+}
 
 /// The effects of a call in the taint policy's vocabulary (`deny exec when
 /// tainted-by:web`, the classifier's `effects`). Built-in tools answer from
@@ -302,25 +380,6 @@ fn declared_effects(tool: &str, args: &Value) -> Vec<Effect> {
     } else {
         Vec::new()
     }
-}
-
-fn reaches_network(command: &str) -> bool {
-    if command.contains("://") {
-        return true;
-    }
-    let words: Vec<&str> = command
-        .split(|c: char| c.is_whitespace() || ";&|`()<>{}$'\"".contains(c))
-        .filter(|w| !w.is_empty())
-        .collect();
-    words
-        .iter()
-        .enumerate()
-        .any(|(i, w)| match crate::agent::program_base(w) {
-            "git" | "svn" | "hg" => words
-                .get(i + 1)
-                .is_some_and(|sub| NET_GIT_SUBS.contains(sub)),
-            base => NET_PROGRAMS.contains(&base),
-        })
 }
 
 /// Hosts of `http(s)://` URLs in `text`.
@@ -2107,6 +2166,12 @@ mod tests {
         };
         assert_eq!(l("git clone git@h:r"), ["exec", "web:net"]);
         assert_eq!(l("git fetch origin"), ["exec", "web:net"]);
+        assert_eq!(l("git -C repo fetch origin"), ["exec", "web:net"]);
+        assert_eq!(l("git --git-dir=repo/.git fetch"), ["exec", "web:net"]);
+        assert_eq!(
+            l("git --no-pager -c core.fsmonitor=false -c core.gitProxy= fetch origin"),
+            ["exec", "web:net"]
+        );
         assert_eq!(l("gh pr view 1"), ["exec", "web:net"]);
         assert_eq!(l("npm install left-pad"), ["exec", "web:net"]);
         assert_eq!(l("ssh host id"), ["exec", "web:net"]);
@@ -2114,8 +2179,13 @@ mod tests {
             l("curl https://api.example.io/x"),
             ["exec", "web:api.example.io"]
         );
-        // Local git and reads stay unlabeled.
+        // Local git, offline package-manager subcommands and reads stay unlabeled.
         assert_eq!(l("git status"), ["exec"]);
+        assert_eq!(l("pip list"), ["exec"]);
+        assert_eq!(l("cargo build"), ["exec"]);
+        assert_eq!(l("docker ps"), ["exec"]);
+        assert_eq!(l("cargo add serde"), ["exec", "web:net"]);
+        assert_eq!(l("docker pull alpine"), ["exec", "web:net"]);
         assert_eq!(l("cat f"), ["exec"]);
     }
 
@@ -2152,8 +2222,12 @@ mod tests {
     #[test]
     fn effects_by_tool() {
         assert_eq!(
-            effects("bash", &json!({"command": "cargo test"})),
+            effects("bash", &json!({"command": "cargo add serde"})),
             [Effect::Exec, Effect::Net]
+        );
+        assert_eq!(
+            effects("bash", &json!({"command": "cargo test"})),
+            [Effect::Exec]
         );
         assert_eq!(
             effects("bash", &json!({"command": "make all"})),
