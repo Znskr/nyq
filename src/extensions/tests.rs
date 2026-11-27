@@ -293,6 +293,29 @@ fn project_extensions_need_trust_by_content_hash() {
 }
 
 #[cfg(unix)]
+#[test]
+fn extension_hash_fails_closed_on_symlinks_and_unreadable_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("ext");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ext.py"), "print('x')").unwrap();
+    let outside = temp.path().join("outside");
+    std::fs::write(&outside, "x").unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("linked")).unwrap();
+    assert_eq!(dir_hash(&dir), None);
+
+    std::fs::remove_file(dir.join("linked")).unwrap();
+    assert!(dir_hash(&dir).is_some());
+    let secret = dir.join("secret");
+    std::fs::create_dir_all(&secret).unwrap();
+    std::fs::write(secret.join("x"), "x").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0)).unwrap();
+    assert_eq!(dir_hash(&dir), None);
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn cli_install_copies_and_runs_the_install_command() {
     let home = tempfile::tempdir().unwrap();

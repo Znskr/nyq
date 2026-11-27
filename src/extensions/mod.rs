@@ -196,18 +196,24 @@ pub fn discover(home: &Path, cwd: &Path) -> (Vec<Found>, Vec<String>) {
 }
 
 /// SHA-256 over the relative paths and contents of every file in `dir`
-/// (symlinks by target). Every file counts — `node_modules`, `.venv`,
+/// (symlinks make hashing fail closed). Every file counts — `node_modules`, `.venv`,
 /// `__pycache__` and `.git` included: writes under an ordinary file grant
 /// must not leave the trusted hash unchanged. `None` when the tree is too
 /// large to hash (see [`MAX_HASH_FILES`]/[`MAX_HASH_BYTES`]).
 pub fn dir_hash(dir: &Path) -> Option<String> {
     fn walk(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> bool {
         let Ok(entries) = std::fs::read_dir(dir) else {
-            return true;
+            return false;
         };
-        for e in entries.flatten() {
+        for entry in entries {
+            let Ok(e) = entry else { return false };
             let path = e.path();
-            let Ok(ty) = e.file_type() else { continue };
+            let Ok(ty) = e.file_type() else { return false };
+            // A symlink's target can change after trust is granted without
+            // changing the link text, so symlinked trees are not hashable.
+            if ty.is_symlink() {
+                return false;
+            }
             if ty.is_dir() {
                 if !walk(root, &path, files) {
                     return false;
@@ -242,7 +248,7 @@ pub fn dir_hash(dir: &Path) -> Option<String> {
                     }
                     h.update(data);
                 }
-                Err(_) => h.update([]),
+                Err(_) => return None,
             },
         }
         h.update([0]);
