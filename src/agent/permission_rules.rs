@@ -1077,217 +1077,6 @@ fn make_invocation_ok(words: &[&str]) -> bool {
     true
 }
 
-#[derive(Clone, Copy)]
-struct FileCommandSpec {
-    long_bool: &'static [&'static str],
-    long_value: &'static [&'static str],
-    long_path: &'static [&'static str],
-    short_bool: &'static [u8],
-    short_value: &'static [u8],
-    short_path: &'static [u8],
-}
-
-fn file_command_spec(base: &str) -> Option<FileCommandSpec> {
-    Some(match base {
-        "cp" => FileCommandSpec {
-            long_bool: &[
-                "archive",
-                "copy-contents",
-                "dereference",
-                "force",
-                "interactive",
-                "link",
-                "no-clobber",
-                "no-dereference",
-                "parents",
-                "recursive",
-                "remove-destination",
-                "strip-trailing-slashes",
-                "symbolic-link",
-                "update",
-                "verbose",
-                "one-file-system",
-            ],
-            long_value: &[],
-            long_path: &["target-directory"],
-            short_bool: b"abdfilnprRsuvxPLH",
-            short_value: b"",
-            short_path: b"t",
-        },
-        "mv" => FileCommandSpec {
-            long_bool: &[
-                "force",
-                "interactive",
-                "no-clobber",
-                "strip-trailing-slashes",
-                "update",
-                "verbose",
-            ],
-            long_value: &[],
-            long_path: &["target-directory"],
-            short_bool: b"bfinuvZ",
-            short_value: b"",
-            short_path: b"t",
-        },
-        "ln" => FileCommandSpec {
-            long_bool: &[
-                "force",
-                "interactive",
-                "logical",
-                "no-dereference",
-                "physical",
-                "relative",
-                "symbolic",
-                "verbose",
-            ],
-            long_value: &[],
-            long_path: &["target-directory"],
-            short_bool: b"bfiLnPrsv",
-            short_value: b"",
-            short_path: b"t",
-        },
-        "install" => FileCommandSpec {
-            long_bool: &[
-                "compare",
-                "directory",
-                "preserve-timestamps",
-                "strip",
-                "verbose",
-            ],
-            long_value: &["group", "mode", "owner"],
-            long_path: &["target-directory"],
-            short_bool: b"bCcDdpTvZ",
-            short_value: b"gmo",
-            short_path: b"t",
-        },
-        "rm" => FileCommandSpec {
-            long_bool: &[
-                "dir",
-                "force",
-                "interactive",
-                "one-file-system",
-                "no-preserve-root",
-                "preserve-root",
-                "recursive",
-                "verbose",
-            ],
-            long_value: &[],
-            long_path: &[],
-            short_bool: b"dfiIrRv",
-            short_value: b"",
-            short_path: b"",
-        },
-        "touch" => FileCommandSpec {
-            long_bool: &["no-create", "no-dereference"],
-            long_value: &["date", "time"],
-            long_path: &["reference"],
-            short_bool: b"achm",
-            short_value: b"dt",
-            short_path: b"r",
-        },
-        "mkdir" => FileCommandSpec {
-            long_bool: &["parents", "verbose"],
-            long_value: &["mode"],
-            long_path: &[],
-            short_bool: b"pvZ",
-            short_value: b"m",
-            short_path: b"",
-        },
-        "rmdir" => FileCommandSpec {
-            long_bool: &["ignore-fail-on-non-empty", "parents", "verbose"],
-            long_value: &[],
-            long_path: &[],
-            short_bool: b"pv",
-            short_value: b"",
-            short_path: b"",
-        },
-        "chmod" => FileCommandSpec {
-            long_bool: &[
-                "changes",
-                "dereference",
-                "no-preserve-root",
-                "preserve-root",
-                "quiet",
-                "recursive",
-                "silent",
-                "verbose",
-            ],
-            long_value: &[],
-            long_path: &["reference"],
-            short_bool: b"Rcfhv",
-            short_value: b"",
-            short_path: b"",
-        },
-        "chown" | "chgrp" => FileCommandSpec {
-            long_bool: &[
-                "changes",
-                "dereference",
-                "no-dereference",
-                "no-preserve-root",
-                "preserve-root",
-                "quiet",
-                "recursive",
-                "silent",
-                "verbose",
-            ],
-            long_value: &["from"],
-            long_path: &["reference"],
-            short_bool: b"RcfhvLHP",
-            short_value: b"",
-            short_path: b"",
-        },
-        "tee" => FileCommandSpec {
-            long_bool: &["append", "ignore-interrupts"],
-            long_value: &[],
-            long_path: &[],
-            short_bool: b"aip",
-            short_value: b"",
-            short_path: b"",
-        },
-        "truncate" => FileCommandSpec {
-            long_bool: &["no-create"],
-            long_value: &["size"],
-            long_path: &["reference"],
-            short_bool: b"c",
-            short_value: b"s",
-            short_path: b"r",
-        },
-        "mkfifo" | "mknod" => FileCommandSpec {
-            long_bool: &[],
-            long_value: &["mode"],
-            long_path: &[],
-            short_bool: b"Z",
-            short_value: b"m",
-            short_path: b"",
-        },
-        "mktemp" => FileCommandSpec {
-            long_bool: &["quiet", "dry-run"],
-            long_value: &[],
-            long_path: &["tmpdir"],
-            short_bool: b"qu",
-            short_value: b"",
-            short_path: b"p",
-        },
-        "unzip" => FileCommandSpec {
-            long_bool: &["help", "license", "version"],
-            long_value: &[],
-            long_path: &[],
-            short_bool: b"ZltpcfunoqjDKMCvx",
-            short_value: b"",
-            short_path: b"d",
-        },
-        "zip" => FileCommandSpec {
-            long_bool: &[],
-            long_value: &[],
-            long_path: &[],
-            short_bool: b"qrud9",
-            short_value: b"P",
-            short_path: b"",
-        },
-        _ => return None,
-    })
-}
-
 fn normalize_operand_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -1386,85 +1175,148 @@ fn write_operand_ok(path: &str, cwd: &Path, extra: &[PathBuf]) -> bool {
     false
 }
 
-fn file_command_invocation_ok(
-    words: &[&str],
-    spec: FileCommandSpec,
+fn copy_like_recursive(base: &str, parsed: &crate::fileutil::ParsedFileCommand<'_>) -> bool {
+    match base {
+        "cp" => {
+            parsed.has_bool_long("archive")
+                || parsed.has_bool_long("recursive")
+                || parsed.has_bool_short(b'a')
+                || parsed.has_bool_short(b'r')
+                || parsed.has_bool_short(b'R')
+        }
+        // `-R` is `--relative` rather than recursion for rsync, but both make
+        // the destination member set differ from basename(source); durable
+        // grants fail closed for either shape.
+        "rsync" => {
+            parsed.has_bool_long("archive")
+                || parsed.has_bool_long("recursive")
+                || parsed.has_bool_long("relative")
+                || parsed.has_bool_short(b'a')
+                || parsed.has_bool_short(b'r')
+                || parsed.has_bool_short(b'R')
+        }
+        _ => false,
+    }
+}
+
+fn copy_shape_unmodelled(base: &str, parsed: &crate::fileutil::ParsedFileCommand<'_>) -> bool {
+    match base {
+        // `--parents` writes DEST/path/of/source rather than DEST/basename.
+        "cp" => parsed.has_bool_long("parents"),
+        // Trailing-slash sources copy the directory's contents rather than a
+        // member named after the directory; `--relative` embeds source path
+        // components in the destination.
+        "rsync" => {
+            parsed.has_bool_long("relative")
+                || parsed.has_bool_short(b'R')
+                || parsed.operands().iter().any(|source| source.ends_with('/'))
+        }
+        _ => false,
+    }
+}
+
+fn copy_member_write_ok(destination: &str, source: &str, cwd: &Path, extra: &[PathBuf]) -> bool {
+    // A trailing slash changes copy semantics for several of these tools. The
+    // caller rejects the shapes where that can happen; do not guess here.
+    if source.ends_with('/') {
+        return false;
+    }
+    let Some(name) = Path::new(source).file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if matches!(name, "." | "..") {
+        return false;
+    }
+    let Some(destination) = lexical(cwd, destination) else {
+        return false;
+    };
+    let member = destination.join(name);
+    match std::fs::symlink_metadata(&member) {
+        Ok(meta) if meta.file_type().is_symlink() => return false,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    let Some(member) = member.to_str() else {
+        return false;
+    };
+    write_operand_ok(member, cwd, extra)
+}
+
+/// Model copy-like commands whose actual output is DEST/basename(source) when
+/// their destination is an existing directory. Reviewing only DEST misses a
+/// repository-controlled symlink already occupying that member. Recursive
+/// copies into an existing directory are rejected outright for durable grants:
+/// the set of members written below DEST is data-dependent, so a durable
+/// prefix cannot prove it remains inside the approved roots.
+fn copy_like_invocation_ok(
+    base: &str,
+    parsed: &crate::fileutil::ParsedFileCommand<'_>,
     cwd: &Path,
     extra: &[PathBuf],
 ) -> bool {
-    let mut past_dd = false;
-    let mut i = 1;
-    while i < words.len() {
-        let w = words[i];
-        if past_dd {
-            if !write_operand_ok(w, cwd, extra) {
-                return false;
-            }
-            i += 1;
-            continue;
-        }
-        if w == "--" {
-            past_dd = true;
-            i += 1;
-            continue;
-        }
-        if let Some(long) = w.strip_prefix("--") {
-            let (name, attached) = long
-                .split_once('=')
-                .map_or((long, None), |(n, v)| (n, Some(v)));
-            if spec.long_bool.contains(&name) {
-                if attached.is_some() {
-                    return false;
-                }
-            } else if spec.long_value.contains(&name) || spec.long_path.contains(&name) {
-                let value = if let Some(value) = attached {
-                    value
-                } else {
-                    let Some(value) = words.get(i + 1) else {
-                        return false;
-                    };
-                    i += 1;
-                    value
-                };
-                if spec.long_path.contains(&name) && !write_operand_ok(value, cwd, extra) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        } else if is_flag(w) {
-            let bytes = w.as_bytes();
-            let mut j = 1;
-            while j < bytes.len() {
-                let option = bytes[j];
-                if spec.short_bool.contains(&option) {
-                    j += 1;
-                    continue;
-                }
-                if spec.short_value.contains(&option) || spec.short_path.contains(&option) {
-                    let value = if j + 1 < bytes.len() {
-                        &w[j + 1..]
-                    } else {
-                        let Some(value) = words.get(i + 1) else {
-                            return false;
-                        };
-                        i += 1;
-                        value
-                    };
-                    if spec.short_path.contains(&option) && !write_operand_ok(value, cwd, extra) {
-                        return false;
-                    }
-                    j = bytes.len();
-                    continue;
-                }
-                return false;
-            }
-        } else if !write_operand_ok(w, cwd, extra) {
-            return false;
-        }
-        i += 1;
+    if !matches!(base, "cp" | "mv" | "install" | "ln" | "rsync") {
+        return true;
     }
-    true
+    // `install -d` creates the operand directories themselves; there is no
+    // copy-derived member hidden behind the operands.
+    if base == "install" && (parsed.has_bool_long("directory") || parsed.has_bool_short(b'd')) {
+        return true;
+    }
+    let operands = parsed.operands();
+    let (destination, sources) = if let Some(target) = parsed.target_directory() {
+        (target, operands)
+    } else if base == "ln" && operands.len() == 1 {
+        (".", operands)
+    } else {
+        let Some((destination, sources)) = operands.split_last() else {
+            return true;
+        };
+        (*destination, sources)
+    };
+    if sources.is_empty() {
+        return true;
+    }
+    let Some(destination_full) = lexical(cwd, destination) else {
+        return false;
+    };
+    let destination_is_dir = std::fs::metadata(&destination_full)
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false);
+    if !destination_is_dir {
+        return true;
+    }
+    if copy_like_recursive(base, parsed) || copy_shape_unmodelled(base, parsed) {
+        return false;
+    }
+    sources
+        .iter()
+        .all(|source| copy_member_write_ok(destination, source, cwd, extra))
+}
+
+fn file_command_invocation_ok(
+    words: &[&str],
+    spec: crate::fileutil::FileCommandSpec,
+    cwd: &Path,
+    extra: &[PathBuf],
+) -> bool {
+    let Some(parsed) = crate::fileutil::parse_file_command(&words[1..], spec) else {
+        return false;
+    };
+    if !parsed
+        .path_values()
+        .all(|value| write_operand_ok(value, cwd, extra))
+    {
+        return false;
+    }
+    if !parsed
+        .operands()
+        .iter()
+        .all(|operand| write_operand_ok(operand, cwd, extra))
+    {
+        return false;
+    }
+    copy_like_invocation_ok(program_base(words[0]), &parsed, cwd, extra)
 }
 
 fn rsync_remote_operand(w: &str) -> bool {
@@ -1481,73 +1333,10 @@ fn rsync_invocation_ok(words: &[&str], cwd: &Path, extra: &[PathBuf]) -> bool {
     if words[1..].iter().any(|w| rsync_remote_operand(w)) {
         return false;
     }
-    file_command_invocation_ok(
-        words,
-        FileCommandSpec {
-            long_bool: &[
-                "archive",
-                "acls",
-                "backup",
-                "checksum",
-                "copy-links",
-                "copy-unsafe-links",
-                "delete",
-                "dry-run",
-                "existing",
-                "executability",
-                "hard-links",
-                "human-readable",
-                "ignore-existing",
-                "inplace",
-                "itemize-changes",
-                "links",
-                "one-file-system",
-                "owner",
-                "partial",
-                "perms",
-                "progress",
-                "quiet",
-                "recursive",
-                "relative",
-                "safe-links",
-                "sparse",
-                "times",
-                "update",
-                "verbose",
-                "whole-file",
-                "xattrs",
-            ],
-            long_value: &[
-                "bwlimit",
-                "compress-level",
-                "contimeout",
-                "exclude",
-                "include",
-                "max-size",
-                "min-size",
-                "out-format",
-                "protocol",
-                "timeout",
-            ],
-            long_path: &[
-                "backup-dir",
-                "compare-dest",
-                "copy-dest",
-                "exclude-from",
-                "files-from",
-                "include-from",
-                "link-dest",
-                "log-file",
-                "partial-dir",
-                "temp-dir",
-            ],
-            short_bool: b"aAbcdDEghHiIkKlLnNoOpPqrRSstuvwxXz",
-            short_value: b"",
-            short_path: b"T",
-        },
-        cwd,
-        extra,
-    )
+    let Some(spec) = crate::fileutil::file_command_spec("rsync") else {
+        return false;
+    };
+    file_command_invocation_ok(words, spec, cwd, extra)
 }
 
 fn dd_invocation_ok(words: &[&str], cwd: &Path, extra: &[PathBuf]) -> bool {
@@ -1847,7 +1636,7 @@ fn tail_flags_ok_in(want: &[&str], tail: &[&str], cwd: &Path, extra: &[PathBuf])
         "cpio" | "7z" | "7za" | "7zr" | "patch" | "ed" | "ex" => false,
         base @ ("cp" | "mv" | "ln" | "install" | "rm" | "touch" | "mkdir" | "rmdir" | "chmod"
         | "chown" | "chgrp" | "tee" | "truncate" | "mkfifo" | "mknod" | "mktemp"
-        | "unzip" | "zip") => file_command_spec(base)
+        | "unzip" | "zip") => crate::fileutil::file_command_spec(base)
             .is_some_and(|spec| file_command_invocation_ok(&all, spec, cwd, extra)),
         // Wrapper programs execute their positional tail. No tail allowlist
         // can make a broad grant for one meaningful, so they always ask.
@@ -2763,6 +2552,54 @@ mod tests {
             cwd,
             &[]
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_into_directory_grants_reject_destination_member_symlinks() {
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path();
+        std::fs::write(cwd.join("evil.txt"), "payload").unwrap();
+        std::fs::write(cwd.join("inside-target"), "original").unwrap();
+        std::fs::create_dir(cwd.join("out")).unwrap();
+        // Even a symlink that stays inside the workspace is write-through:
+        // cp replaces the target's bytes while the member remains a symlink.
+        std::os::unix::fs::symlink("../inside-target", cwd.join("out/evil.txt")).unwrap();
+        for (grant, cmd) in [
+            ("cp evil.txt", "cp evil.txt out"),
+            ("cp evil.txt", "cp evil.txt -t out"),
+            ("cp evil.txt", "cp evil.txt --target-dir=out"),
+            ("mv evil.txt", "mv evil.txt out"),
+            ("install evil.txt", "install evil.txt out"),
+            ("ln evil.txt", "ln evil.txt out"),
+            ("rsync evil.txt", "rsync evil.txt out"),
+        ] {
+            assert!(!bash_matches_in(grant, cmd, cwd, &[]), "{grant} ~ {cmd}");
+        }
+
+        std::fs::remove_file(cwd.join("out/evil.txt")).unwrap();
+        for cmd in ["cp evil.txt out", "cp evil.txt -t out"] {
+            assert!(bash_matches_in("cp evil.txt", cmd, cwd, &[]), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn recursive_copy_into_existing_directory_fails_closed_for_grants() {
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path();
+        std::fs::create_dir(cwd.join("src")).unwrap();
+        std::fs::write(cwd.join("src/file"), "payload").unwrap();
+        std::fs::create_dir(cwd.join("out")).unwrap();
+        for (grant, cmd) in [
+            ("cp -r src", "cp -r src out"),
+            ("cp --recursive src", "cp --recursive src out"),
+            ("rsync -a src", "rsync -a src out"),
+        ] {
+            assert!(!bash_matches_in(grant, cmd, cwd, &[]), "{grant} ~ {cmd}");
+        }
+        // A recursive copy to a destination that does not yet exist writes only
+        // the reviewed destination tree itself, so that form can still match.
+        assert!(bash_matches_in("cp -r src", "cp -r src newdest", cwd, &[]));
     }
 
     #[test]
