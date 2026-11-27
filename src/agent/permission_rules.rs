@@ -1308,13 +1308,15 @@ pub(crate) fn paths_under_git(tool: &str, args: &Value, cwd: &Path) -> bool {
     path_under_git(args, cwd)
 }
 
+fn git_dir_component(s: &str) -> bool {
+    let s = s.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    s == ".git" || s.ends_with(".git")
+}
+
 fn str_under_git(path: &str, cwd: &Path) -> bool {
     let is_git = |p: &Path| {
-        p.components().any(|c| {
-            c.as_os_str()
-                .to_str()
-                .is_some_and(|s| s.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
-        })
+        p.components()
+            .any(|c| c.as_os_str().to_str().is_some_and(git_dir_component))
     };
     is_git(Path::new(path)) || resolved(cwd, path).is_none_or(|p| is_git(&p))
 }
@@ -1328,31 +1330,44 @@ fn str_under_git(path: &str, cwd: &Path) -> bool {
 /// rule set. `rel` is the path relative to the workspace root; matches
 /// at any depth so nested checkouts and sub-crates count.
 fn elevated_write_sink(rel: &Path) -> bool {
-    let comps: Vec<&str> = rel
+    let comps: Vec<String> = rel
         .components()
         .filter_map(|c| c.as_os_str().to_str())
+        .map(str::to_ascii_lowercase)
         .collect();
-    let last = comps.last().copied().unwrap_or("");
-    let under = |dir: &str| comps.contains(&dir);
-    let under2 = |a: &str, b: &str| comps.windows(2).any(|w| w == [a, b]);
+    let last = comps.last().map_or("", String::as_str);
+    let under = |dir: &str| comps.iter().any(|c| c == dir);
+    let under2 = |a: &str, b: &str| comps.windows(2).any(|w| w[0] == a && w[1] == b);
     [".github", ".gitea", ".forgejo"]
         .iter()
         .any(|d| under2(d, "workflows"))
+        || under2(".github", "actions")
+        || under2(".gitea", "actions")
         || under(".circleci")
         || under(".vscode")
+        || under(".husky")
+        || under2(".idea", "workspace.xml")
+        || under2(".idea", "runconfigurations")
         || under2(".cargo", "config")
         || under2(".cargo", "config.toml")
         || matches!(
             last,
-            ".envrc"
+            "jenkinsfile"
+                | "azure-pipelines.yml"
+                | "bitbucket-pipelines.yml"
+                | ".envrc"
+                | ".exrc"
+                | ".gdbinit"
+                | ".lldbinit"
                 | ".gitlab-ci.yml"
                 | ".gitattributes"
                 | ".gitmodules"
                 | ".npmrc"
+                | ".pre-commit-config.yaml"
                 | "rust-toolchain"
                 | "rust-toolchain.toml"
         )
-        || comps == [".nyq", "permissions.json"]
+        || comps.len() == 2 && comps[0] == ".nyq" && comps[1] == "permissions.json"
 }
 
 /// Whether writing `path` hits an [`elevated_write_sink`], checking the
@@ -1464,11 +1479,8 @@ pub(crate) fn inside_any(primary: &Path, extra: &[PathBuf], path: &str) -> bool 
 pub(crate) fn file_grant_ok(path: &str, cwd: &Path) -> bool {
     // Hooks and config under .git run later with full permissions: always ask.
     let git_component = |p: &Path| {
-        p.components().any(|c| {
-            c.as_os_str()
-                .to_str()
-                .is_some_and(|s| s.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
-        })
+        p.components()
+            .any(|c| c.as_os_str().to_str().is_some_and(git_dir_component))
     };
     let resolved = cwd.join(path);
     // Follow links by hand too: canonicalize fails on a dangling link
@@ -2023,6 +2035,19 @@ mod tests {
             ".npmrc",
             "rust-toolchain.toml",
             ".nyq/permissions.json",
+            "Jenkinsfile",
+            "azure-pipelines.yml",
+            "bitbucket-pipelines.yml",
+            ".github/actions/build/action.yml",
+            ".gitea/actions/x/action.yml",
+            ".idea/workspace.xml",
+            ".idea/runConfigurations/test.xml",
+            ".exrc",
+            ".gdbinit",
+            ".lldbinit",
+            ".pre-commit-config.yaml",
+            ".husky/pre-commit",
+            "SUB/.GITLAB-CI.YML",
             "sub/.envrc",
             "sub/.github/workflows/x.yml",
         ] {
@@ -2031,6 +2056,14 @@ mod tests {
                 grant_rule_in("write_file", &json!({"path": sink}), cwd, &[]).is_none(),
                 "{sink}"
             );
+        }
+        // Bare repository directories are protected like `.git`.
+        for gitfile in [
+            "repo.git/config",
+            "REPO.GIT/hooks/pre-push",
+            "x/repo.git/objects/x",
+        ] {
+            assert!(!file_grant_ok(gitfile, cwd), "{gitfile}");
         }
         // Ordinary source files still grant.
         for plain in [

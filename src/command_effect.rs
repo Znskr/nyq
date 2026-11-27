@@ -170,7 +170,10 @@ pub fn read_only(cmd: &str, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
         crate::agent::inside_any(cwd, extra, p)
             && !secrets.blocks_path(&cwd.join(p))
             // `.git` reads (config credentials, packed-refs, objects) ask.
-            && !p.split(['/', '\\']).any(|c| c == ".git")
+            && !p.split(['/', '\\']).any(|c| {
+                let c = c.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+                c == ".git" || c.ends_with(".git")
+            })
     };
     let mut out = Vec::new();
     for words in &stages {
@@ -1569,6 +1572,9 @@ mod tests {
             "cat ./.git/config",
             "git log -- .git/config",
             "cat x/.git/config",
+            "cat .GIT/config",
+            "cat repo.git/config",
+            "cat repo.git/hooks/x",
         ] {
             assert!(read_only(cmd, dir.path(), &[]).is_none(), "{cmd}");
         }
