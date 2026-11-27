@@ -1798,7 +1798,10 @@ mod tests {
             .unwrap();
         let ran_cmd = ran.lock().unwrap()[0].clone();
         assert!(ran_cmd.starts_with("env -u GIT_ASKPASS"), "{ran_cmd}");
-        assert!(ran_cmd.ends_with("fetch origin --tags"), "{ran_cmd}");
+        assert!(
+            ran_cmd.ends_with("fetch --recurse-submodules=no origin --tags"),
+            "{ran_cmd}"
+        );
         let systems = systems.lock().unwrap();
         assert_eq!(systems.len(), 4, "three model turns and one review");
         assert!(systems
@@ -2756,7 +2759,7 @@ mod tests {
         assert!(
             ran[0].contains("git --no-pager")
                 && ran[0].contains("-c core.fsmonitor=false")
-                && ran[0].ends_with("status --short"),
+                && ran[0].ends_with("status --ignore-submodules=all --short"),
             "{ran:?}"
         );
         assert_eq!(ran[1], "rm -rf x");
@@ -2818,7 +2821,7 @@ mod tests {
         // What ran is the rebuilt, hardened form of each stage.
         assert!(
             ran[0].contains("status")
-                && ran[0].contains("fetch origin")
+                && ran[0].contains("fetch --recurse-submodules=no origin")
                 && ran[0].contains("remote.origin.uploadpack=git-upload-pack"),
             "{}",
             ran[0]
@@ -2854,7 +2857,7 @@ mod tests {
             let ran = ran.lock().unwrap();
             assert_eq!(ran.len(), 1);
             assert!(
-                ran[0].contains("fetch origin")
+                ran[0].contains("fetch --recurse-submodules=no origin")
                     && ran[0].contains("core.gitProxy=")
                     && ran[0].contains("fetch.verifySignatures=false")
                     && ran[0].contains("remote.origin.uploadpack=git-upload-pack"),
@@ -2905,7 +2908,10 @@ mod tests {
         assert!(ran_cmd.contains("-c core.fsmonitor=false"), "{ran_cmd}");
         assert!(ran_cmd.contains("-c core.askPass="), "{ran_cmd}");
         assert!(ran_cmd.contains("-c credential.helper="), "{ran_cmd}");
-        assert!(ran_cmd.ends_with("status --short"), "{ran_cmd}");
+        assert!(
+            ran_cmd.ends_with("status --ignore-submodules=all --short"),
+            "{ran_cmd}"
+        );
 
         // An fsmonitor configured by the repository would execute even for
         // `git status`, so the grant cannot execute the command unattended.

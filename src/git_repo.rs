@@ -15,6 +15,17 @@ pub(crate) struct RepoSafety {
     pub remotes: BTreeSet<String>,
     pub aliases: BTreeSet<String>,
     pub risky: bool,
+    /// A bare repository has no workspace worktree to pin. Treating its
+    /// metadata directory as one would disclose the metadata itself, so
+    /// unattended git is refused for this layout.
+    pub bare: bool,
+    /// The per-worktree gitdir (for a normal repository, `.git` itself).
+    pub gitdir: PathBuf,
+    /// The shared gitdir (`commondir` resolution applied).
+    pub commondir: PathBuf,
+    /// The repository worktree root. This is distinct from the caller's cwd,
+    /// which may be any subdirectory of the worktree.
+    pub worktree: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -23,6 +34,10 @@ struct Layout {
     gitdir: PathBuf,
     /// The shared gitdir (`commondir` resolution applied).
     commondir: PathBuf,
+    /// Whether discovery found a bare repository rather than a worktree.
+    bare: bool,
+    /// Root of the worktree for non-bare layouts.
+    worktree: Option<PathBuf>,
 }
 
 fn normalize(path: &Path) -> PathBuf {
@@ -74,7 +89,7 @@ fn parse_gitdir_file(file: &Path, base: &Path) -> Option<PathBuf> {
     Some(joined(base, target))
 }
 
-fn finish_layout(gitdir: &Path) -> Option<Layout> {
+fn finish_layout(gitdir: &Path, bare: bool, worktree: Option<&Path>) -> Option<Layout> {
     let gitdir = std::fs::canonicalize(gitdir).ok()?;
     let commondir = match std::fs::read_to_string(gitdir.join("commondir")) {
         Ok(text) => {
@@ -88,7 +103,12 @@ fn finish_layout(gitdir: &Path) -> Option<Layout> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir.clone(),
         Err(_) => return None,
     };
-    Some(Layout { gitdir, commondir })
+    Some(Layout {
+        gitdir,
+        commondir,
+        bare,
+        worktree: worktree.map(canonical_or_normalized),
+    })
 }
 
 fn looks_like_bare_gitdir(dir: &Path) -> bool {
@@ -109,11 +129,11 @@ fn discover_layout(cwd: &Path) -> Option<Layout> {
         match std::fs::symlink_metadata(&dotgit) {
             Ok(_) => {
                 if dotgit.is_dir() {
-                    return finish_layout(&dotgit);
+                    return finish_layout(&dotgit, false, Some(dir));
                 }
                 if dotgit.is_file() {
                     let gitdir = parse_gitdir_file(&dotgit, dir)?;
-                    return finish_layout(&gitdir);
+                    return finish_layout(&gitdir, false, Some(dir));
                 }
                 // A dangling or otherwise unusable `.git` means git would not
                 // fall through to a parent repository here.
@@ -123,7 +143,7 @@ fn discover_layout(cwd: &Path) -> Option<Layout> {
             Err(_) => return None,
         }
         if looks_like_bare_gitdir(dir) {
-            return finish_layout(dir);
+            return finish_layout(dir, true, None);
         }
     }
     None
@@ -206,6 +226,7 @@ fn section_parts(header: &str) -> Option<(String, Option<String>)> {
 #[derive(Clone, Debug)]
 struct Entry {
     section: String,
+    subsection: Option<String>,
     key: String,
     value: Option<String>,
 }
@@ -278,7 +299,7 @@ fn parse_config(text: &str) -> Option<ParsedConfig> {
             section = Some((name, subsection));
             continue;
         }
-        let (name, _subsection) = section.clone()?;
+        let (name, subsection) = section.clone()?;
         let (key, value) = match line.split_once('=') {
             Some((key, value)) => (key.trim(), Some(value)),
             None => (line, None),
@@ -286,13 +307,30 @@ fn parse_config(text: &str) -> Option<ParsedConfig> {
         if !valid_key(key) {
             return None;
         }
+        let value = match value {
+            Some(raw) => Some(parse_value(raw)?),
+            None => None,
+        };
         out.entries.push(Entry {
             section: name,
+            subsection,
             key: key.to_ascii_lowercase(),
-            value: value.and_then(parse_value),
+            value,
         });
     }
     Some(out)
+}
+
+fn parse_bool(value: Option<&str>) -> Option<bool> {
+    let Some(value) = value else {
+        // A bare key is git's implicit true.
+        return Some(true);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "false" | "no" | "off" | "0" => Some(false),
+        "true" | "yes" | "on" | "1" => Some(true),
+        other => other.parse::<i64>().ok().map(|n| n != 0),
+    }
 }
 
 fn config_bool(value: Option<&str>) -> bool {
@@ -301,35 +339,561 @@ fn config_bool(value: Option<&str>) -> bool {
     };
     // Unknown boolean spellings are treated as enabled: reading one extra
     // config file is the fail-closed direction here.
-    !matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "false" | "no" | "off" | "0"
-    )
+    parse_bool(Some(value)).unwrap_or(true)
 }
 
-fn dangerous_entry(entry: &Entry) -> bool {
-    let section = entry.section.as_str();
-    let key = entry.key.as_str();
-    match section {
-        // Includes can hide every other key outside the file being reviewed.
-        "include" | "includeif" => true,
-        "core" => matches!(
-            key,
-            "fsmonitor" | "hookspath" | "pager" | "editor" | "sshcommand" | "gitproxy" | "askpass"
-        ),
-        "diff" => matches!(key, "external" | "command" | "textconv"),
-        "merge" => key == "driver",
-        // These sections either name programs directly or can redirect an
-        // operation; repo-local copies are outside what the hardened command
-        // can pin generically.
-        "filter" | "credential" | "gpg" | "pager" => true,
-        "url" => matches!(key, "insteadof" | "pushinsteadof"),
-        "remote" => matches!(key, "uploadpack" | "receivepack"),
-        "sequence" => key == "editor",
-        "uploadpack" => key == "packobjectshook",
-        "protocol" => key == "allow",
+fn bool_value(value: Option<&str>) -> bool {
+    parse_bool(value).is_some()
+}
+
+fn plain_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && !v.chars().any(char::is_control))
+}
+
+fn numeric_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn valid_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn clean_url_text(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.trim() == raw
+        && !raw.contains('\\')
+        && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Validate the authority of an explicitly-schemed URL without depending on
+/// URL-library policy differences for non-special schemes such as `git` and
+/// `ssh`.
+fn authority_safe(authority: &str) -> bool {
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some((userinfo, _)) = authority.rsplit_once('@') {
+        if userinfo.is_empty() {
+            return false;
+        }
+    }
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    if hostport.is_empty() {
+        return false;
+    }
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let Some((inside, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if inside.is_empty()
+            || !inside
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.' | b'%'))
+        {
+            return false;
+        }
+        return tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let (host, port) = match hostport.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (hostport, None),
+    };
+    valid_host(host)
+        && port.is_none_or(|p| {
+            !p.is_empty() && !p.contains(':') && p.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+fn hierarchical_url_safe(raw: &str, scheme: &str) -> bool {
+    let prefix = format!("{scheme}://");
+    let Some(rest) = raw.strip_prefix(&prefix) else {
+        return false;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    authority_safe(&rest[..end])
+}
+
+fn scp_url_safe(raw: &str) -> bool {
+    if raw.starts_with('-') || raw.contains("://") || raw.contains("::") {
+        return false;
+    }
+    let Some((hostpart, path)) = raw.split_once(':') else {
+        return false;
+    };
+    if hostpart.is_empty()
+        || hostpart.contains(['/', '\\'])
+        || path.is_empty()
+        || path.starts_with('-')
+        || path.contains(':')
+    {
+        return false;
+    }
+    let at = hostpart.matches('@').count();
+    if at > 1 {
+        return false;
+    }
+    let (user, host) = match hostpart.split_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, hostpart),
+    };
+    let user_ok = user.is_none_or(|u| {
+        !u.is_empty()
+            && !u.starts_with('-')
+            && u.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    });
+    user_ok && valid_host(host)
+}
+
+/// Remote transports the unattended fetch may use. Everything helper-shaped
+/// (`foo::…`), local (`file:`, bare paths), empty, or malformed is refused.
+fn remote_url_safe(value: Option<&str>) -> bool {
+    let Some(raw) = value else {
+        return false;
+    };
+    if !clean_url_text(raw) {
+        return false;
+    }
+    for scheme in ["https", "http", "ssh", "git"] {
+        let prefix = format!("{scheme}://");
+        if raw.starts_with(&prefix) {
+            return hierarchical_url_safe(raw, scheme);
+        }
+    }
+    // Without an explicit `scheme://`, any double colon is a remote-helper
+    // transport (`ext::`, `fd::`, `pwn::`). This spelling is never allowed.
+    if raw.contains("::") {
+        return false;
+    }
+    scp_url_safe(raw)
+}
+
+fn refspec_safe(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && !v.chars().any(|c| c.is_control() || c.is_whitespace()))
+}
+
+fn core_entry_safe(key: &str, value: Option<&str>) -> bool {
+    const BOOLS: &[&str] = &[
+        "filemode",
+        "logallrefupdates",
+        "ignorecase",
+        "precomposeunicode",
+        "symlinks",
+        "quotepath",
+        "sparsecheckout",
+        "sparsecheckoutcone",
+        "untrackedcache",
+        "splitindex",
+        "commitgraph",
+        "multipackindex",
+    ];
+    if BOOLS.contains(&key) {
+        return bool_value(value);
+    }
+    match key {
+        // A true bare bit changes the meaning of the entire layout; only the
+        // ordinary clone spelling `core.bare=false` is unattended-safe.
+        "bare" => parse_bool(value) == Some(false),
+        "repositoryformatversion" => numeric_value(value),
+        "autocrlf" => bool_value(value) || value == Some("input"),
+        "eol" => matches!(value, Some("lf" | "crlf" | "native")),
+        "safecrlf" => bool_value(value) || value == Some("warn"),
+        "abbrev"
+        | "compression"
+        | "loosecompression"
+        | "deltabasecachelimit"
+        | "bigfilethreshold"
+        | "whitespace" => plain_value(value),
         _ => false,
     }
+}
+
+fn remote_entry_safe(entry: &Entry) -> bool {
+    let Some(name) = entry.subsection.as_deref() else {
+        return false;
+    };
+    if !valid_remote_name(name) {
+        return false;
+    }
+    let value = entry.value.as_deref();
+    match entry.key.as_str() {
+        "url" | "pushurl" => remote_url_safe(value),
+        "fetch" | "push" => refspec_safe(value),
+        "tagopt" => matches!(value, Some("--tags" | "--no-tags")),
+        "prune" | "promisor" | "mirror" => bool_value(value),
+        "partialclonefilter" => plain_value(value),
+        _ => false,
+    }
+}
+
+fn branch_entry_safe(entry: &Entry) -> bool {
+    if entry.subsection.as_deref().is_none_or(str::is_empty) {
+        return false;
+    }
+    let value = entry.value.as_deref();
+    match entry.key.as_str() {
+        "remote" | "pushremote" | "merge" | "description" => plain_value(value),
+        "rebase" => {
+            bool_value(value) || matches!(value, Some("interactive" | "merges" | "preserve"))
+        }
+        _ => false,
+    }
+}
+
+fn entry_allowlisted(entry: &Entry, all: &[Entry]) -> bool {
+    let section = entry.section.as_str();
+    let key = entry.key.as_str();
+    let value = entry.value.as_deref();
+    let plain_section = entry.subsection.is_none();
+    match section {
+        "core" => plain_section && core_entry_safe(key, value),
+        "extensions" => {
+            if !plain_section {
+                return false;
+            }
+            match key {
+                "objectformat" => matches!(value, Some("sha1" | "sha256")),
+                "refstorage" => matches!(value, Some("files" | "reftable")),
+                "worktreeconfig" | "noop" | "preciousobjects" => bool_value(value),
+                // Cross-checked against the remote set after parsing.
+                "partialclone" => value.is_some_and(valid_remote_name),
+                _ => false,
+            }
+        }
+        "remote" => remote_entry_safe(entry),
+        "branch" => branch_entry_safe(entry),
+        "user" => {
+            plain_section && matches!(key, "name" | "email" | "signingkey") && plain_value(value)
+        }
+        "author" | "committer" => {
+            plain_section && matches!(key, "name" | "email") && plain_value(value)
+        }
+        "init" => plain_section && key == "defaultbranch" && plain_value(value),
+        "pull" => {
+            if !plain_section {
+                return false;
+            }
+            match key {
+                "rebase" => {
+                    bool_value(value)
+                        || matches!(value, Some("interactive" | "merges" | "preserve"))
+                }
+                "ff" => bool_value(value) || value == Some("only"),
+                _ => false,
+            }
+        }
+        "push" => {
+            plain_section
+                && match key {
+                    "default" => matches!(
+                        value,
+                        Some("simple" | "current" | "upstream" | "matching" | "nothing")
+                    ),
+                    "autosetupremote" => bool_value(value),
+                    _ => false,
+                }
+        }
+        "fetch" => plain_section && matches!(key, "prune" | "prunetags") && bool_value(value),
+        "merge" => {
+            plain_section
+                && match key {
+                    "ff" => bool_value(value) || value == Some("only"),
+                    "conflictstyle" => matches!(value, Some("merge" | "diff3" | "zdiff3")),
+                    _ => false,
+                }
+        }
+        "rebase" => {
+            plain_section
+                && matches!(key, "autosquash" | "autostash" | "updaterefs")
+                && bool_value(value)
+        }
+        "diff" => {
+            plain_section
+                && match key {
+                    "algorithm" => {
+                        matches!(value, Some("myers" | "minimal" | "patience" | "histogram"))
+                    }
+                    "renames" => bool_value(value) || matches!(value, Some("copies" | "copy")),
+                    "colormoved" | "mnemonicprefix" => {
+                        bool_value(value)
+                            || matches!(
+                                value,
+                                Some("default" | "plain" | "blocks" | "zebra" | "dimmed-zebra")
+                            )
+                    }
+                    _ => false,
+                }
+        }
+        // Color configuration is presentation state, not a program or path.
+        // Legacy `[color.branch]` spelling arrives as a subsection and is
+        // harmless for the same reason.
+        "color" => true,
+        "status" => {
+            plain_section
+                && match key {
+                    "showuntrackedfiles" => matches!(value, Some("no" | "normal" | "all")),
+                    "branch" => bool_value(value),
+                    _ => false,
+                }
+        }
+        "log" => {
+            plain_section
+                && match key {
+                    "date" => plain_value(value),
+                    "decorate" => {
+                        bool_value(value) || matches!(value, Some("auto" | "short" | "full" | "no"))
+                    }
+                    _ => false,
+                }
+        }
+        "gc" => {
+            plain_section
+                && match key {
+                    "auto" => numeric_value(value),
+                    "autodetach" => bool_value(value),
+                    _ => false,
+                }
+        }
+        "lfs" => match entry.subsection.as_deref() {
+            None => match key {
+                "repositoryformatversion" => numeric_value(value),
+                "url" => value.is_some_and(|v| {
+                    v.starts_with("https://") && hierarchical_url_safe(v, "https")
+                }),
+                _ => false,
+            },
+            Some(_) => key == "access" && matches!(value, Some("none" | "basic" | "private")),
+        },
+        "gpg" => {
+            plain_section && key == "format" && matches!(value, Some("openpgp" | "x509" | "ssh"))
+        }
+        "pager" => plain_section && bool_value(value),
+        "credential" => key == "username" && plain_value(value),
+        "filter" => {
+            let Some(name) = entry.subsection.as_deref() else {
+                return false;
+            };
+            key == "required"
+                && bool_value(value)
+                && !all.iter().any(|other| {
+                    other.section == "filter"
+                        && other.subsection.as_deref() == Some(name)
+                        && matches!(other.key.as_str(), "clean" | "smudge" | "process")
+                })
+        }
+        // Everything else — includes, hooks, aliases, http transport,
+        // credential helpers, programs, URL rewriting, submodules,
+        // maintenance and keys not reviewed above — needs a person.
+        _ => false,
+    }
+}
+
+fn entries_allowlisted(entries: &[Entry], remotes: &BTreeSet<String>) -> bool {
+    entries
+        .iter()
+        .all(|entry| entry_allowlisted(entry, entries))
+        && entries
+            .iter()
+            .filter(|entry| entry.section == "extensions" && entry.key == "partialclone")
+            .all(|entry| {
+                entry
+                    .value
+                    .as_deref()
+                    .is_some_and(|remote| remotes.contains(remote))
+            })
+}
+
+/// Most entries scanned while looking for `.gitattributes`. A bigger tree is
+/// not unsafe in itself, but the static scan cannot prove it cheaply, so the
+/// command asks rather than blocking the agent or skipping nested files.
+const MAX_ATTRIBUTES_SCAN_ENTRIES: usize = 100_000;
+const MAX_ATTRIBUTES_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Diff drivers built into git itself (hunk-header pattern definitions, not
+/// external commands). Custom names can resolve to user/global programs, so
+/// they are not unattended-safe when selected by repository attributes.
+const BUILTIN_DIFF_DRIVERS: &[&str] = &[
+    "ada",
+    "bash",
+    "bibtex",
+    "cpp",
+    "csharp",
+    "css",
+    "dart",
+    "elixir",
+    "fortran",
+    "fsharp",
+    "go",
+    "haskell",
+    "html",
+    "java",
+    "javascript",
+    "kotlin",
+    "markdown",
+    "matlab",
+    "objc",
+    "pascal",
+    "perl",
+    "php",
+    "python",
+    "ruby",
+    "rust",
+    "tex",
+];
+
+fn attribute_token_safe(token: &str) -> bool {
+    // `-attr` unsets and `!attr` leaves it unspecified; neither selects a driver.
+    if token.starts_with('-') || token.starts_with('!') {
+        return true;
+    }
+    let (name, value) = match token.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (token, None),
+    };
+    match name.to_ascii_lowercase().as_str() {
+        // git-lfs is the one widely deployed user-configured driver nyq
+        // deliberately trusts as the user's own program. Every other filter
+        // driver selection makes content-refreshing git ask.
+        "filter" => value == Some("lfs"),
+        // A bare `diff` attribute means textual diffing inside git. A string
+        // must be a built-in pattern driver or the trusted LFS driver.
+        "diff" => {
+            value.is_none_or(|driver| driver == "lfs" || BUILTIN_DIFF_DRIVERS.contains(&driver))
+        }
+        // A bare `merge` attribute selects git's built-in text driver. Custom
+        // values are repository-selected driver names; only LFS is trusted.
+        "merge" => value.is_none_or(|driver| driver == "lfs"),
+        _ => true,
+    }
+}
+
+fn attribute_line_safe(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return true;
+    }
+    // Attribute macros can hide a driver selection behind a benign-looking
+    // token. They are rare; refusing them is safer than implementing macro
+    // expansion incorrectly.
+    if line.to_ascii_lowercase().starts_with("[attr]") {
+        return false;
+    }
+    line.split_whitespace().skip(1).all(attribute_token_safe)
+}
+
+fn attributes_file_safe(path: &Path) -> bool {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_ATTRIBUTES_FILE_BYTES {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .all(attribute_line_safe)
+}
+
+fn dotgit_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| s.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git"))
+}
+
+fn scan_attributes_dir(dir: &Path, seen: &mut usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        *seen += 1;
+        if *seen > MAX_ATTRIBUTES_SCAN_ENTRIES {
+            return false;
+        }
+        let Ok(kind) = entry.file_type() else {
+            return false;
+        };
+        let name = entry.file_name();
+        if dotgit_name(&name) {
+            continue;
+        }
+        if kind.is_symlink() {
+            if name.eq_ignore_ascii_case(".gitattributes") {
+                return false;
+            }
+            continue;
+        }
+        if kind.is_dir() {
+            if !scan_attributes_dir(&entry.path(), seen) {
+                return false;
+            }
+        } else if name.eq_ignore_ascii_case(".gitattributes")
+            && (!kind.is_file() || !attributes_file_safe(&entry.path()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether no repository-selected attribute can invoke a non-built-in
+/// filter/diff/merge driver. This scans without running git: worktree
+/// `.gitattributes` files plus git's shared `info/attributes` indirection.
+fn attributes_safe(cwd: &Path, repo: &RepoSafety) -> bool {
+    let mut info_dirs = BTreeSet::new();
+    info_dirs.insert(repo.gitdir.clone());
+    info_dirs.insert(repo.commondir.clone());
+    for gitdir in info_dirs {
+        if !attributes_file_safe(&gitdir.join("info/attributes")) {
+            return false;
+        }
+    }
+    let Some(worktree) = repo.worktree.as_deref() else {
+        return false;
+    };
+    let _ = cwd; // The scan must cover the whole tree, not just this subdirectory.
+    let mut seen = 0usize;
+    scan_attributes_dir(worktree, &mut seen)
+}
+
+/// Repo-local config clean enough for unattended use of `sub`, without the
+/// content-attribute review that only status/diff-like commands need.
+pub(crate) fn config_safe(cwd: &Path, sub: &str) -> Option<RepoSafety> {
+    let config = inspect(cwd)?;
+    if config.bare || config.risky || config.aliases.contains(&sub.to_ascii_lowercase()) {
+        return None;
+    }
+    Some(config)
+}
+
+/// Config plus attribute safety for a subcommand that may refresh or compare
+/// worktree content.
+pub(crate) fn content_safe(cwd: &Path, sub: &str) -> Option<RepoSafety> {
+    let config = config_safe(cwd, sub)?;
+    if matches!(sub, "status" | "diff" | "log" | "show") && !attributes_safe(cwd, &config) {
+        return None;
+    }
+    Some(config)
 }
 
 /// Inspect the effective repo-local configuration git would read from `cwd`:
@@ -364,18 +928,16 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         .filter(|e| e.section == "alias")
         .map(|e| e.key.clone())
         .collect();
-    let risky = entries.iter().any(dangerous_entry);
+    let risky = !entries_allowlisted(&entries, &remotes);
     Some(RepoSafety {
         remotes,
         aliases,
         risky,
+        bare: layout.bare,
+        gitdir: layout.gitdir,
+        commondir: layout.commondir,
+        worktree: layout.worktree,
     })
-}
-
-/// Whether repo-local config is clean enough for unattended `git <sub>` use.
-pub(crate) fn subcommand_safe(cwd: &Path, sub: &str) -> bool {
-    inspect(cwd)
-        .is_some_and(|config| !config.risky && !config.aliases.contains(&sub.to_ascii_lowercase()))
 }
 
 fn add_path_and_target(path: &Path, out: &mut BTreeSet<PathBuf>) {
@@ -555,7 +1117,7 @@ mod tests {
         let safety = inspect(root).unwrap();
         assert!(safety.remotes.contains("origin"));
         assert!(safety.risky);
-        assert!(!subcommand_safe(root, "status"));
+        assert!(content_safe(root, "status").is_none());
         assert!(is_repo_metadata_path(root, "gitmeta/config"));
         assert!(is_repo_metadata_path(root, "gitmeta/hooks/pre-push"));
         assert!(!is_repo_metadata_path(root, "src/main.rs"));

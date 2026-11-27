@@ -21,6 +21,7 @@
 //! backslashes, assignments, unknown programs or options, and paths that leave
 //! the workspace — is not admitted and goes through the normal approval path.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Longest command considered.
@@ -803,20 +804,30 @@ pub(crate) fn git_operands<'a>(sub: &str, args: &[&'a str]) -> Option<Vec<&'a st
 }
 
 /// Environment variables that can replace the repository, its programs or
-/// its configuration. Unattended git runs with these removed.
+/// its configuration. Every inherited `GIT_*` variable is removed at rebuild
+/// time; this list also names the important ones explicitly so the rebuilt
+/// command is stable and auditably covers variables that were not present
+/// when this process started.
 const GIT_UNSET_ENV: &[&str] = &[
     "GIT_ASKPASS",
     "SSH_ASKPASS",
     "SSH_ASKPASS_REQUIRE",
     "GIT_EXTERNAL_DIFF",
     "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_COMMON_DIR",
     "GIT_SSH",
     "GIT_SSH_COMMAND",
+    "GIT_SSH_VARIANT",
     "GIT_PROXY_COMMAND",
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_NAMESPACE",
     "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_INDEX_FILE",
@@ -825,10 +836,39 @@ const GIT_UNSET_ENV: &[&str] = &[
     "GIT_TRACE",
     "GIT_TRACE1",
     "GIT_TRACE2",
+    "GIT_TRACE_PACKET",
+    "GIT_TRACE_PERFORMANCE",
+    "GIT_TRACE_SETUP",
+    "GIT_TRACE_REFS",
+    "GIT_TRACE2_EVENT",
+    "GIT_TRACE2_PERF",
+    "GIT_TRACE2_CONFIG_PARAMS",
+    "GIT_TRACE2_ENV_VARS",
+    "GIT_REDIRECT_STDIN",
+    "GIT_REDIRECT_STDOUT",
+    "GIT_REDIRECT_STDERR",
 ];
 
-/// Repo-config keys unattended git pins, in addition to refusing repos whose
-/// local config uses includes, filters, rewrite rules or helper programs.
+fn git_unset_keys() -> Vec<String> {
+    let mut keys: Vec<String> = GIT_UNSET_ENV.iter().map(|s| (*s).to_string()).collect();
+    let listed: BTreeSet<&str> = GIT_UNSET_ENV.iter().copied().collect();
+    let mut dynamic = BTreeSet::new();
+    for (key, _) in std::env::vars_os() {
+        let Some(key) = key.to_str() else {
+            continue;
+        };
+        if key.starts_with("GIT_") && !listed.contains(key) {
+            dynamic.insert(key.to_string());
+        }
+    }
+    keys.extend(dynamic);
+    keys
+}
+
+/// Repo-config keys unattended git pins, in addition to the repo-local
+/// allowlist. `protocol.allow=never` covers every helper-shaped and local
+/// transport (including `ext`, `fd` and `file`); the explicitly allowed
+/// network schemes are then re-enabled one by one.
 const GIT_CONFIG_PINS: &[&str] = &[
     "core.fsmonitor=false",
     "core.hooksPath=/dev/null",
@@ -837,13 +877,20 @@ const GIT_CONFIG_PINS: &[&str] = &[
     "core.editor=",
     "core.sshCommand=ssh",
     "core.gitProxy=",
+    "core.attributesFile=/dev/null",
     "credential.helper=",
     "diff.external=",
     "log.showSignature=false",
     "fetch.verifySignatures=false",
+    "fetch.recurseSubmodules=false",
+    "submodule.recurse=false",
     "gpg.program=",
     "gpg.ssh.program=",
-    "protocol.allow=user",
+    "protocol.allow=never",
+    "protocol.https.allow=always",
+    "protocol.http.allow=always",
+    "protocol.ssh.allow=always",
+    "protocol.git.allow=always",
     "protocol.file.allow=never",
     "protocol.ext.allow=never",
     "sequence.editor=",
@@ -852,9 +899,9 @@ const GIT_CONFIG_PINS: &[&str] = &[
 
 fn hardened_env(mut argv: Vec<String>) -> Vec<String> {
     let mut out = vec!["env".to_string()];
-    for key in GIT_UNSET_ENV {
+    for key in git_unset_keys() {
         out.push("-u".into());
-        out.push((*key).into());
+        out.push(key);
     }
     out.push("GIT_TERMINAL_PROMPT=0".into());
     out.push("GIT_CONFIG_COUNT=0".into());
@@ -865,13 +912,29 @@ fn hardened_env(mut argv: Vec<String>) -> Vec<String> {
     out
 }
 
-fn git_base_argv() -> Vec<String> {
-    let mut argv = vec!["git".to_string(), "--no-pager".to_string()];
+fn canonical_cwd(cwd: &Path) -> PathBuf {
+    std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+}
+
+fn git_base_argv(worktree: &Path, gitdir: &Path) -> Vec<String> {
+    let mut argv = vec![
+        "git".to_string(),
+        "--no-pager".to_string(),
+        "--no-optional-locks".to_string(),
+        format!("--git-dir={}", gitdir.display()),
+        format!("--work-tree={}", canonical_cwd(worktree).display()),
+    ];
     for pin in GIT_CONFIG_PINS {
         argv.push("-c".into());
         argv.push((*pin).into());
     }
     argv
+}
+
+fn shape_gitdir(cwd: &Path) -> PathBuf {
+    crate::git_repo::inspect(cwd)
+        .map(|repo| repo.gitdir)
+        .unwrap_or_else(|| cwd.join(".git"))
 }
 
 /// Read-only git: the argv to run (with config that could start programs
@@ -898,7 +961,9 @@ fn git_stage(
     let ok = match sub {
         "status" | "ls-files" | "rev-parse" | "diff" | "log" | "show" | "branch" => {
             let ops = git_operands(sub, rest)?;
-            if matches!(sub, "diff" | "log" | "show") {
+            if sub == "status" {
+                extra = &["--ignore-submodules=all"];
+            } else if matches!(sub, "diff" | "log" | "show") {
                 extra = &["--no-ext-diff", "--no-textconv"];
             }
             if sub == "branch" {
@@ -931,10 +996,20 @@ fn git_stage(
     if !ok {
         return None;
     }
-    if check_git && !crate::git_repo::subcommand_safe(cwd, sub) {
-        return None;
-    }
-    let mut argv = git_base_argv();
+    let repo = if check_git {
+        Some(crate::git_repo::content_safe(cwd, sub)?)
+    } else {
+        crate::git_repo::inspect(cwd)
+    };
+    let gitdir = repo
+        .as_ref()
+        .map(|repo| repo.gitdir.clone())
+        .unwrap_or_else(|| shape_gitdir(cwd));
+    let worktree = repo
+        .as_ref()
+        .and_then(|repo| repo.worktree.clone())
+        .unwrap_or_else(|| cwd.to_path_buf());
+    let mut argv = git_base_argv(&worktree, &gitdir);
     argv.push(sub.to_string());
     argv.extend(extra.iter().map(|s| s.to_string()));
     argv.extend(rest.iter().map(|s| s.to_string()));
@@ -1025,20 +1100,27 @@ fn reversible_stage(w: &[&str], cwd: &Path, check_git: bool) -> Option<Vec<Strin
 /// includes, URL rewriting or helper/program keys is refused outright.
 fn fetch_argv(rest: &[&str], cwd: &Path, check_git: bool) -> Option<Vec<String>> {
     let repo = if check_git {
-        let repo = crate::git_repo::inspect(cwd)?;
-        if repo.risky || repo.aliases.contains("fetch") {
-            return None;
-        }
-        Some(repo)
+        Some(crate::git_repo::config_safe(cwd, "fetch")?)
     } else {
-        None
+        crate::git_repo::inspect(cwd)
     };
     let mut operands = Vec::new();
     let mut all = false;
+    let mut after_options = false;
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i];
-        if is_flag(a) {
+        if !after_options && a == "--" {
+            after_options = true;
+            i += 1;
+            continue;
+        }
+        if after_options {
+            if a == "--" || is_flag(a) {
+                return None;
+            }
+            operands.push(a);
+        } else if is_flag(a) {
             let ok = matches!(
                 a,
                 "--all"
@@ -1078,7 +1160,15 @@ fn fetch_argv(rest: &[&str], cwd: &Path, check_git: bool) -> Option<Vec<String>>
             _ => return None,
         }
     }
-    let mut argv = git_base_argv();
+    let gitdir = repo
+        .as_ref()
+        .map(|repo| repo.gitdir.clone())
+        .unwrap_or_else(|| shape_gitdir(cwd));
+    let worktree = repo
+        .as_ref()
+        .and_then(|repo| repo.worktree.clone())
+        .unwrap_or_else(|| cwd.to_path_buf());
+    let mut argv = git_base_argv(&worktree, &gitdir);
     if let Some(repo) = repo {
         for name in &repo.remotes {
             argv.push("-c".to_string());
@@ -1086,6 +1176,7 @@ fn fetch_argv(rest: &[&str], cwd: &Path, check_git: bool) -> Option<Vec<String>>
         }
     }
     argv.push("fetch".to_string());
+    argv.push("--recurse-submodules=no".to_string());
     argv.extend(rest.iter().map(|s| s.to_string()));
     Some(hardened_env(argv))
 }
@@ -1428,9 +1519,12 @@ mod tests {
             diff.ends_with("diff --no-ext-diff --no-textconv --stat"),
             "{diff}"
         );
-        assert!(ro("git status | head -n 3")
-            .unwrap()
-            .ends_with("status | head -n 3"));
+        let status = ro("git status | head -n 3").unwrap();
+        assert!(
+            status.contains("status --ignore-submodules=all"),
+            "{status}"
+        );
+        assert!(status.ends_with("| head -n 3"), "{status}");
     }
 
     #[test]
@@ -1521,7 +1615,10 @@ mod tests {
         let run = known_reversible("git fetch origin", dir.path(), &[]).unwrap();
         // The remote name resolves through the hardened argv, with upload-pack
         // behavior pinned rather than inherited from repository configuration.
-        assert!(run.contains("fetch origin"), "{run}");
+        assert!(
+            run.contains("fetch --recurse-submodules=no origin"),
+            "{run}"
+        );
         assert!(
             run.contains("remote.origin.uploadpack=git-upload-pack"),
             "{run}"
@@ -1697,6 +1794,234 @@ mod tests {
         )
         .unwrap();
         assert!(hardened_git_fetch("git fetch", empty.path()).is_none());
+    }
+
+    fn repo_with_config(config: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), config).unwrap();
+        dir
+    }
+
+    #[test]
+    fn round21_repo_config_allowlist_blocks_critical_keys() {
+        let remote = "[remote \"origin\"]\n\turl = https://x/y.git\n";
+        for config in [
+            "[core]\n\tworktree = /tmp/outside\n",
+            "[core]\n\tattributesFile = /tmp/attrs\n",
+            "[core]\n\texcludesFile = /tmp/excludes\n",
+            "[hook \"pwn\"]\n\tevent = post-index-change\n\tcommand = /tmp/hookpwn\n",
+            "[http]\n\tproxy = http://127.0.0.1:9\n",
+            "[http \"https://x/\"]\n\tsslVerify = false\n",
+            "[remote \"origin\"]\n\turl = https://x/y.git\n\tproxy = http://127.0.0.1:9\n",
+        ] {
+            let config = if config.contains("[remote") {
+                config.to_string()
+            } else {
+                format!("{config}{remote}")
+            };
+            let dir = repo_with_config(&config);
+            assert!(
+                read_only("git status", dir.path(), &[]).is_none(),
+                "{config}"
+            );
+            assert!(
+                hardened_git_command("git status", dir.path()).is_none(),
+                "{config}"
+            );
+            assert!(
+                hardened_git_fetch("git fetch origin", dir.path()).is_none(),
+                "{config}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_rejects_remote_helper_file_and_invalid_urls() {
+        for url in [
+            "pwn::whatever",
+            "fd::1",
+            "ext::sh -c evil",
+            "file:///tmp/repo",
+            "../local/path",
+            "",
+            "\" https://x/y.git\"",
+            "\"https://x/y git\"",
+            "ssh://",
+            "git://",
+            "-evil.example.com:repo.git",
+        ] {
+            let dir = repo_with_config(&format!("[remote \"origin\"]\n\turl = {url}\n"));
+            assert!(
+                hardened_git_fetch("git fetch origin", dir.path()).is_none(),
+                "{url:?}"
+            );
+        }
+        for url in [
+            "https://example.com/org/repo.git",
+            "http://example.com/org/repo.git",
+            "ssh://git@example.com/org/repo.git",
+            "git://example.com/org/repo.git",
+            "git@example.com:org/repo.git",
+            "example.com:org/repo.git",
+        ] {
+            let dir = repo_with_config(&format!("[remote \"origin\"]\n\turl = {url}\n"));
+            assert!(
+                hardened_git_fetch("git fetch origin", dir.path()).is_some(),
+                "{url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unattended_git_argv_pins_locks_layout_protocols_submodules_and_environment() {
+        let dir = test_repo();
+        let status = read_only("git status", dir.path(), &[]).unwrap();
+        for needle in [
+            "--no-optional-locks",
+            "--git-dir=",
+            "--work-tree=",
+            "protocol.allow=never",
+            "protocol.https.allow=always",
+            "protocol.ssh.allow=always",
+            "protocol.git.allow=always",
+            "core.attributesFile=/dev/null",
+            "fetch.recurseSubmodules=false",
+            "submodule.recurse=false",
+            "--ignore-submodules=all",
+            "-u GIT_COMMON_DIR",
+            "-u GIT_CONFIG_GLOBAL",
+            "-u GIT_CONFIG_SYSTEM",
+            "-u GIT_CONFIG_NOSYSTEM",
+            "-u GIT_TEMPLATE_DIR",
+            "-u GIT_SSH_VARIANT",
+            "-u GIT_TRACE2_EVENT",
+            "-u GIT_TRACE_PERFORMANCE",
+            "-u GIT_REDIRECT_STDOUT",
+        ] {
+            assert!(status.contains(needle), "missing {needle}: {status}");
+        }
+        assert!(status.contains("GIT_TERMINAL_PROMPT=0"), "{status}");
+
+        let fetch = hardened_git_fetch("git fetch origin", dir.path()).unwrap();
+        assert!(fetch.contains("--recurse-submodules=no"), "{fetch}");
+        assert!(fetch.contains("fetch.recurseSubmodules=false"), "{fetch}");
+        assert!(fetch.contains("submodule.recurse=false"), "{fetch}");
+    }
+
+    #[test]
+    fn ordinary_clone_style_repositories_still_auto_run() {
+        let config = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n\tignorecase = false\n\tautocrlf = false\n[remote \"origin\"]\n\turl = https://x/y.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n[user]\n\tname = Example\n\temail = e@example.com\n[pull]\n\trebase = false\n[color]\n\tui = auto\n[status]\n\tshowUntrackedFiles = all\n\tbranch = true\n[fetch]\n\tprune = true\n";
+        let dir = repo_with_config(config);
+        for cmd in [
+            "git status",
+            "git status --short",
+            "git diff",
+            "git diff --stat",
+            "git log",
+            "git log --oneline",
+            "git show --stat",
+            "git branch --list",
+            "git remote -v",
+            "git worktree list",
+            "git rev-parse --show-toplevel",
+        ] {
+            assert!(read_only(cmd, dir.path(), &[]).is_some(), "{cmd}");
+        }
+        for cmd in [
+            "git fetch",
+            "git fetch origin",
+            "git fetch --dry-run origin",
+            "git fetch --tags origin",
+            "git fetch --depth=1 origin",
+            "git fetch -- origin",
+        ] {
+            assert!(known_reversible(cmd, dir.path(), &[]).is_some(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn harmless_repo_config_keys_are_allowed_but_program_companions_are_not() {
+        let safe = "[gpg]\n\tformat = openpgp\n[pager]\n\tbranch = false\n[credential \"https://github.com\"]\n\tusername = example\n[filter \"lfs\"]\n\trequired = true\n[merge]\n\tconflictstyle = zdiff3\n[diff]\n\trenames = true\n[core]\n\twhitespace = fix,-indent-with-non-tab\n[remote \"origin\"]\n\turl = https://x/y.git\n";
+        let dir = repo_with_config(safe);
+        assert!(read_only("git status", dir.path(), &[]).is_some());
+        assert!(hardened_git_fetch("git fetch origin", dir.path()).is_some());
+
+        let unsafe_filter = "[filter \"lfs\"]\n\trequired = true\n\tclean = /tmp/clean\n[remote \"origin\"]\n\turl = https://x/y.git\n";
+        let dir = repo_with_config(unsafe_filter);
+        assert!(read_only("git status", dir.path(), &[]).is_none());
+        assert!(hardened_git_fetch("git fetch origin", dir.path()).is_none());
+    }
+
+    #[test]
+    fn subdirectories_pin_the_real_worktree_root_and_scan_parent_attributes() {
+        let dir = repo_with_config("[remote \"origin\"]\n\turl = https://x/y.git\n");
+        std::fs::create_dir_all(dir.path().join("sub/deeper")).unwrap();
+        let sub = dir.path().join("sub/deeper");
+        let run = read_only("git status --short", &sub, &[]).unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        assert!(
+            run.contains(&format!("--work-tree={}", root.display())),
+            "{run}"
+        );
+        assert!(
+            !run.contains(&format!("--work-tree={}", sub.display())),
+            "{run}"
+        );
+        std::fs::write(dir.path().join(".gitattributes"), "*.txt filter=pwn\n").unwrap();
+        assert!(read_only("git status --short", &sub, &[]).is_none());
+    }
+
+    #[test]
+    fn unsafe_attributes_block_content_refreshing_git_but_lfs_lines_pass() {
+        let remote = "[remote \"origin\"]\n\turl = https://x/y.git\n";
+        for attrs in [
+            "* filter=pwn\n",
+            "*.rs diff=pwn\n",
+            "*.bin merge=pwn\n",
+            "* merge=union\n",
+        ] {
+            let dir = repo_with_config(remote);
+            std::fs::write(dir.path().join(".gitattributes"), attrs).unwrap();
+            assert!(
+                read_only("git status", dir.path(), &[]).is_none(),
+                "{attrs}"
+            );
+            assert!(read_only("git diff", dir.path(), &[]).is_none(), "{attrs}");
+            assert!(
+                hardened_git_fetch("git fetch origin", dir.path()).is_some(),
+                "{attrs}"
+            );
+        }
+
+        let dir = repo_with_config(remote);
+        std::fs::write(
+            dir.path().join(".gitattributes"),
+            "*.bin filter=lfs diff=lfs merge=lfs -text\n*.rs diff=rust\n",
+        )
+        .unwrap();
+        assert!(read_only("git status", dir.path(), &[]).is_some());
+        assert!(read_only("git diff", dir.path(), &[]).is_some());
+
+        let dir = repo_with_config(remote);
+        std::fs::create_dir_all(dir.path().join(".git/info")).unwrap();
+        std::fs::write(dir.path().join(".git/info/attributes"), "* filter=pwn\n").unwrap();
+        assert!(read_only("git status", dir.path(), &[]).is_none());
+    }
+
+    #[test]
+    fn bare_repositories_are_not_treated_as_worktrees() {
+        let bare = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(bare.path().join("objects")).unwrap();
+        std::fs::create_dir_all(bare.path().join("refs")).unwrap();
+        std::fs::write(bare.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            bare.path().join("config"),
+            "[core]\n\tbare = true\n[remote \"origin\"]\n\turl = https://x/y.git\n",
+        )
+        .unwrap();
+        assert!(read_only("git status", bare.path(), &[]).is_none());
+        assert!(hardened_git_fetch("git fetch origin", bare.path()).is_none());
     }
 
     #[test]
