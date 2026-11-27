@@ -48,6 +48,14 @@ pub(crate) struct RepoSafety {
     pub ignorecase: bool,
 }
 
+impl RepoSafety {
+    /// Whether `name` is exactly a configured remote with a validated fetch
+    /// URL. URL-, host- and path-shaped spellings are never remote names.
+    pub(crate) fn fetch_remote(&self, name: &str) -> bool {
+        valid_remote_name(name) && self.remotes.contains(name)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Layout {
     /// The per-worktree gitdir (for a normal repository, `.git` itself).
@@ -254,7 +262,6 @@ struct Entry {
 #[derive(Clone, Debug, Default)]
 struct ParsedConfig {
     entries: Vec<Entry>,
-    remotes: BTreeSet<String>,
 }
 
 fn valid_key(key: &str) -> bool {
@@ -311,11 +318,6 @@ fn parse_config(text: &str) -> Option<ParsedConfig> {
                 return None;
             }
             let (name, subsection) = section_parts(&line[1..end])?;
-            if name == "remote" {
-                if let Some(remote) = &subsection {
-                    out.remotes.insert(remote.clone());
-                }
-            }
             section = Some((name, subsection));
             continue;
         }
@@ -377,6 +379,8 @@ fn numeric_value(value: Option<&str>) -> bool {
 fn valid_remote_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
+        && !name.starts_with('.')
+        && !name.contains([':', '/', '@'])
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -501,6 +505,23 @@ fn remote_url_safe(value: Option<&str>) -> bool {
         return false;
     }
     scp_url_safe(raw)
+}
+
+/// Names of remotes real git can fetch from, derived from actual
+/// `remote.<name>.url` keys rather than section headers. Bare `[remote "x"]`
+/// sections are inert in git and never make `x` (least of all a URL-shaped x)
+/// an approved fetch operand here.
+fn fetch_remote_names(entries: &[Entry]) -> BTreeSet<String> {
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.section == "remote"
+                && entry.key == "url"
+                && entry.subsection.as_deref().is_some_and(valid_remote_name)
+                && remote_url_safe(entry.value.as_deref())
+        })
+        .filter_map(|entry| entry.subsection.clone())
+        .collect()
 }
 
 fn refspec_safe(value: Option<&str>) -> bool {
@@ -1246,7 +1267,6 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
     let config = std::fs::read_to_string(layout.commondir.join("config")).ok()?;
     let parsed = parse_config(&config)?;
     let mut entries = parsed.entries;
-    let mut remotes = parsed.remotes;
 
     let worktree_config = entries
         .iter()
@@ -1257,7 +1277,6 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
             Ok(text) => {
                 let parsed = parse_config(&text)?;
                 entries.extend(parsed.entries);
-                remotes.extend(parsed.remotes);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return None,
@@ -1281,6 +1300,7 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         .iter()
         .rfind(|e| e.section == "core" && e.subsection.is_none() && e.key == "ignorecase")
         .is_some_and(|e| config_bool(e.value.as_deref()));
+    let remotes = fetch_remote_names(&entries);
     let risky = !entries_allowlisted(&entries) || !gitmodules_safe(&layout);
     Some(RepoSafety {
         remotes,
@@ -1637,6 +1657,48 @@ mod tests {
         let mut existing = std::fs::read_to_string(&path).unwrap();
         existing.push_str(text);
         std::fs::write(path, existing).unwrap();
+    }
+
+    #[test]
+    fn remote_names_require_a_valid_url_and_never_look_like_locations() {
+        assert!(valid_remote_name("origin"));
+        assert!(valid_remote_name("upstream-2.x"));
+        for name in [
+            "",
+            ".hidden",
+            "-bad",
+            "https://attacker.example/repo.git",
+            "evil.example:repo",
+            "example.com/repo",
+            "user@example.com",
+        ] {
+            assert!(!valid_remote_name(name), "{name}");
+        }
+
+        let repo = tracked_repo(&[]);
+        let root = repo.path();
+        append_repo_config(
+            root,
+            "[remote \"https://attacker.example/repo.git\"]\n[remote \"upstream\"]\n\tfetch = +refs/heads/*:refs/remotes/upstream/*\n",
+        );
+        let safety = config_safe(root, "fetch").unwrap();
+        assert!(safety.remotes.is_empty(), "{:?}", safety.remotes);
+
+        append_repo_config(
+            root,
+            "[remote \"origin\"]\n\turl = https://example.com/repo.git\n",
+        );
+        let safety = config_safe(root, "fetch").unwrap();
+        assert_eq!(
+            safety
+                .remotes
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["origin"]
+        );
+        assert!(safety.fetch_remote("origin"));
+        assert!(!safety.fetch_remote("https://attacker.example/repo.git"));
     }
 
     #[test]

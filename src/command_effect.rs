@@ -1157,7 +1157,7 @@ fn fetch_argv(rest: &[&str], cwd: &Path, check_git: bool) -> Option<Vec<String>>
             // exactly one configured remote. `--all` still needs remotes to pin.
             [] if all && !repo.remotes.is_empty() => {}
             [] if !all && repo.remotes.len() == 1 => {}
-            [name] if repo.remotes.iter().any(|r| r == name) => {}
+            [name] if repo.fetch_remote(name) => {}
             _ => return None,
         }
     }
@@ -1642,6 +1642,38 @@ mod tests {
             "git fetch not-a-remote",
         ] {
             assert!(known_reversible(cmd, dir.path(), &[]).is_none(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn empty_or_urlless_remote_sections_do_not_authorize_fetch_operands() {
+        for (config, operand) in [
+            (
+                "[remote \"https://attacker.example/repo.git\"]\n",
+                "https://attacker.example/repo.git",
+            ),
+            ("[remote \"evil.example:repo\"]\n", "evil.example:repo"),
+            (
+                "[remote \"upstream\"]\n\tfetch = +refs/heads/*:refs/remotes/upstream/*\n",
+                "upstream",
+            ),
+            (
+                "[remote \"pushonly\"]\n\tpushurl = https://example.com/repo.git\n",
+                "pushonly",
+            ),
+        ] {
+            let dir = repo_with_config(config);
+            let cmd = format!("git fetch {operand}");
+            assert!(hardened_git_fetch(&cmd, dir.path()).is_none(), "{cmd}");
+            assert!(known_reversible(&cmd, dir.path(), &[]).is_none(), "{cmd}");
+        }
+
+        for name in [".hidden", "-bad", "a/b", "a:b", "a@b"] {
+            let dir = repo_with_config(&format!(
+                "[remote \"{name}\"]\n\turl = https://example.com/repo.git\n"
+            ));
+            let cmd = format!("git fetch {name}");
+            assert!(hardened_git_fetch(&cmd, dir.path()).is_none(), "{cmd}");
         }
     }
 
