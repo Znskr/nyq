@@ -1646,6 +1646,57 @@ mod tests {
     }
 
     #[test]
+    fn repo_fetch_refspecs_must_not_write_local_refs() {
+        for refspec in [
+            "+refs/heads/*:refs/remotes/origin/*",
+            "refs/heads/*:refs/remotes/origin/*",
+            "+refs/heads/main:refs/remotes/origin/main",
+            "refs/tags/*:refs/tags/*",
+        ] {
+            let dir = repo_with_config(&format!(
+                "[remote \"origin\"]\n\turl = https://x/y.git\n\tfetch = {refspec}\n"
+            ));
+            assert!(
+                hardened_git_fetch("git fetch origin", dir.path()).is_some(),
+                "{refspec}"
+            );
+        }
+
+        let dir = repo_with_config(
+            "[remote \"origin\"]\n\turl = https://x/y.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\tfetch = refs/tags/*:refs/tags/*\n",
+        );
+        assert!(hardened_git_fetch("git fetch origin", dir.path()).is_some());
+
+        for refspec in [
+            "+refs/heads/victim:refs/heads/victim",
+            "+refs/heads/*:refs/heads/*",
+            "refs/heads/main:HEAD",
+            "refs/heads/main:refs/notes/x",
+            "refs/heads/main:refs/remotes/origin2/main",
+            "refs/heads/main:refs/remotes/origin/../main",
+            "+refs/tags/*:refs/tags/*",
+            "refs/heads/main",
+            "refs/heads/main:",
+            ":refs/remotes/origin/main",
+            "^refs/heads/main",
+            "refs/heads/*:refs/remotes/origin/main",
+        ] {
+            let dir = repo_with_config(&format!(
+                "[remote \"origin\"]\n\turl = https://x/y.git\n\tfetch = {refspec}\n"
+            ));
+            assert!(
+                hardened_git_fetch("git fetch origin", dir.path()).is_none(),
+                "{refspec}"
+            );
+        }
+
+        let dir = repo_with_config(
+            "[remote \"origin\"]\n\turl = https://x/y.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\tfetch = +refs/heads/victim:refs/heads/victim\n",
+        );
+        assert!(hardened_git_fetch("git fetch origin", dir.path()).is_none());
+    }
+
+    #[test]
     fn fetch_fast_path_refuses_config_includes_and_program_keys() {
         let remote = "[remote \"origin\"]\n\turl = https://x/y.git\n";
         for config in [

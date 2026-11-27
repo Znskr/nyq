@@ -507,6 +507,70 @@ fn refspec_safe(value: Option<&str>) -> bool {
     value.is_some_and(|v| !v.is_empty() && !v.chars().any(|c| c.is_control() || c.is_whitespace()))
 }
 
+fn ref_pattern_wildcards(pattern: &str) -> Option<usize> {
+    if pattern.is_empty()
+        || pattern == "@"
+        || pattern.starts_with('/')
+        || pattern.ends_with('/')
+        || pattern.ends_with('.')
+        || pattern.contains("//")
+        || pattern.contains("..")
+        || pattern.contains("@{")
+    {
+        return None;
+    }
+    let mut wildcards = 0;
+    for component in pattern.split('/') {
+        if component.is_empty()
+            || component.starts_with('.')
+            || component.ends_with(".lock")
+            || component.chars().any(|c| {
+                c.is_control()
+                    || c.is_whitespace()
+                    || matches!(c, '~' | '^' | ':' | '?' | '[' | '\\')
+            })
+        {
+            return None;
+        }
+        if component.contains('*') {
+            if component != "*" {
+                return None;
+            }
+            wildcards += 1;
+        }
+    }
+    Some(wildcards)
+}
+
+fn fetch_refspec_safe(value: Option<&str>, remote: &str) -> bool {
+    let Some(raw) = value else {
+        return false;
+    };
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if raw == "refs/tags/*:refs/tags/*" {
+        return true;
+    }
+    let spec = raw.strip_prefix('+').unwrap_or(raw);
+    if spec.starts_with('^') {
+        return false;
+    }
+    let Some((source, destination)) = spec.split_once(':') else {
+        return false;
+    };
+    let source_wildcards = ref_pattern_wildcards(source);
+    let destination_wildcards = ref_pattern_wildcards(destination);
+    if source_wildcards.is_none()
+        || destination_wildcards.is_none()
+        || source_wildcards != destination_wildcards
+    {
+        return false;
+    }
+    let prefix = format!("refs/remotes/{remote}/");
+    destination.starts_with(&prefix)
+}
+
 fn core_entry_safe(key: &str, value: Option<&str>) -> bool {
     const BOOLS: &[&str] = &[
         "filemode",
@@ -553,7 +617,8 @@ fn remote_entry_safe(entry: &Entry) -> bool {
     let value = entry.value.as_deref();
     match entry.key.as_str() {
         "url" | "pushurl" => remote_url_safe(value),
-        "fetch" | "push" => refspec_safe(value),
+        "fetch" => fetch_refspec_safe(value, name),
+        "push" => refspec_safe(value),
         "tagopt" => matches!(value, Some("--tags" | "--no-tags")),
         "prune" | "mirror" => bool_value(value),
         _ => false,
