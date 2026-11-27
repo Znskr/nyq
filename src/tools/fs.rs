@@ -91,8 +91,9 @@ const DISPLAY_CHARS: usize = 2000;
 
 // --------------------------------------------------------------- read guard
 
-/// Per-session record of files `read_file` returned or the write tools
-/// touched, each with the size and mtime seen then. Mutating tools refuse an
+/// Per-session record of files `read_file` returned, simple shell commands
+/// printed or scanned, or the write tools touched, each with the size and
+/// mtime seen then. Mutating tools refuse an
 /// existing file that was never recorded ("read it first") or whose stamp
 /// changed ("re-read"); a missing file (a creation) passes unconditionally,
 /// as does the guard when the `read_before_edit` setting is off. Files the
@@ -112,11 +113,23 @@ impl FileLedger {
     /// Record `path`'s current stamp (a successful read or write).
     pub(crate) fn note(&self, path: &Path) {
         if let Ok(meta) = std::fs::metadata(path) {
-            self.seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(Self::key(path), (meta.len(), meta.modified().ok()));
+            self.note_stamp(path, meta.len(), meta.modified().ok());
         }
+    }
+
+    /// Record a stamp captured earlier. Shell reads are stamped when the
+    /// command starts and committed only after it succeeds, so a later change
+    /// in the same command still looks stale to the next edit.
+    pub(crate) fn note_stamp(
+        &self,
+        path: &Path,
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+    ) {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(Self::key(path), (len, modified));
     }
 
     /// Record `path` when it is a binary file (judged by its head): one the
