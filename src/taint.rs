@@ -447,10 +447,17 @@ fn cargo_downloads(words: &[&str], at: usize) -> bool {
             .any(|w| matches!(*w, "--offline" | "--frozen"))
 }
 
+fn dotnet_downloads(words: &[&str], at: usize) -> bool {
+    let sub = fetching_subcommand(words, at);
+    sub_is(sub, &["build", "run", "test", "publish", "pack"])
+        && !words[at + 1..].iter().any(|w| *w == "--no-restore")
+}
+
 fn downloading_command(words: &[&str], at: usize, base: &str) -> bool {
     let sub = fetching_subcommand(words, at);
     match base {
         "cargo" => cargo_downloads(words, at),
+        "dotnet" => dotnet_downloads(words, at),
         "npm" | "npx" | "pnpm" => sub_is(sub, &["ci", "i", "install", "add"]),
         "yarn" => sub.is_none_or(|s| {
             ["install", "add", "upgrade"]
@@ -2890,7 +2897,20 @@ mod tests {
             ["exec", "web:net"]
         );
         assert_eq!(l("dotnet nuget push package.nupkg"), ["exec", "web:net"]);
-        assert_eq!(l("dotnet publish"), ["exec"]);
+        for command in [
+            "dotnet build",
+            "dotnet run",
+            "dotnet test",
+            "dotnet publish",
+            "dotnet pack",
+        ] {
+            assert_eq!(l(command), ["exec", "web:net"], "{command}");
+            assert_eq!(
+                l(&format!("{command} --no-restore")),
+                ["exec"],
+                "{command} --no-restore"
+            );
+        }
         for command in [
             "pdm publish",
             "hatch publish",
