@@ -872,8 +872,142 @@ fn attributes_safe(cwd: &Path, repo: &RepoSafety) -> bool {
         return false;
     };
     let _ = cwd; // The scan must cover the whole tree, not just this subdirectory.
+                 // git applies worktree attributes only from directories on the path of a
+                 // file it processes; for status/diff/log/show that means tracked files.
+                 // Reading the index lets the check visit just those directories, so huge
+                 // untracked trees (node_modules, target) neither slow it down nor trip
+                 // the scan cap. Anything the index reader can't prove falls back to the
+                 // full walk.
+    if let Some(dirs) = tracked_dirs(&repo.gitdir.join("index")) {
+        return dirs
+            .iter()
+            .all(|d| attributes_file_safe(&worktree.join(d).join(".gitattributes")));
+    }
     let mut seen = 0usize;
     scan_attributes_dir(worktree, &mut seen)
+}
+
+/// Upper bound on index size read for the tracked-directory fast path.
+const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Every directory (relative to the worktree root, `""` for the root) that
+/// is an ancestor of a tracked path in the index at `path`. `None` when the
+/// index is absent, unreadable, a split index, or doesn't parse exactly —
+/// the caller then falls back to the full directory walk.
+fn tracked_dirs(path: &Path) -> Option<BTreeSet<String>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_INDEX_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    // The object format isn't recorded in the index header: accept only a
+    // hash length under which the whole file parses exactly.
+    parse_index_dirs(&bytes, 20).or_else(|| parse_index_dirs(&bytes, 32))
+}
+
+fn parse_index_dirs(b: &[u8], hash_len: usize) -> Option<BTreeSet<String>> {
+    let be32 = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    };
+    let be16 = |at: usize| -> Option<u16> {
+        Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
+    };
+    if b.get(0..4)? != b"DIRC" {
+        return None;
+    }
+    let version = be32(4)?;
+    if !(2..=4).contains(&version) {
+        return None;
+    }
+    let count = be32(8)? as usize;
+    let end = b.len().checked_sub(hash_len)?;
+    let mut pos = 12usize;
+    let mut prev: Vec<u8> = Vec::new();
+    let mut dirs = BTreeSet::new();
+    dirs.insert(String::new());
+    for _ in 0..count {
+        let start = pos;
+        // ctime, mtime, dev, ino, mode, uid, gid, size, then the object id
+        pos = pos.checked_add(40 + hash_len)?;
+        let flags = be16(pos)?;
+        pos += 2;
+        if flags & 0x4000 != 0 {
+            if version < 3 {
+                return None;
+            }
+            pos += 2;
+        }
+        let name = if version == 4 {
+            // offset varint: bytes to strip from the previous name
+            let mut byte = *b.get(pos)?;
+            pos += 1;
+            let mut strip = (byte & 0x7f) as usize;
+            while byte & 0x80 != 0 {
+                byte = *b.get(pos)?;
+                pos += 1;
+                strip = strip.checked_add(1)?.checked_mul(128)? | (byte & 0x7f) as usize;
+            }
+            let keep = prev.len().checked_sub(strip)?;
+            let nul = b.get(pos..end)?.iter().position(|&c| c == 0)?;
+            let mut name = prev[..keep].to_vec();
+            name.extend_from_slice(&b[pos..pos + nul]);
+            pos += nul + 1;
+            name
+        } else {
+            let nul = b.get(pos..end)?.iter().position(|&c| c == 0)?;
+            let name = b[pos..pos + nul].to_vec();
+            let len = (flags & 0x0fff) as usize;
+            if len < 0x0fff && len != nul {
+                return None;
+            }
+            // entries are NUL-padded (1..=8 bytes) to a multiple of 8
+            let used = pos + nul - start;
+            let padded = (used + 8) & !7;
+            let pad_end = start.checked_add(padded)?;
+            if b.get(pos + nul..pad_end)?.iter().any(|&c| c != 0) {
+                return None;
+            }
+            pos = pad_end;
+            name
+        };
+        if pos > end || name.is_empty() {
+            return None;
+        }
+        let text = std::str::from_utf8(&name).ok()?;
+        // sparse-directory entries end in '/': every component is a dir
+        let (trimmed, is_dir) = match text.strip_suffix('/') {
+            Some(t) => (t, true),
+            None => (text, false),
+        };
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        if parts
+            .iter()
+            .any(|c| c.is_empty() || *c == "." || *c == "..")
+        {
+            return None;
+        }
+        let dir_parts = if is_dir { parts.len() } else { parts.len() - 1 };
+        let mut acc = String::new();
+        for part in &parts[..dir_parts] {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(part);
+            dirs.insert(acc.clone());
+        }
+        prev = name;
+    }
+    // extensions must chain exactly to the trailing checksum
+    while pos < end {
+        let sig = b.get(pos..pos + 4)?;
+        let len = be32(pos + 4)? as usize;
+        // a split index keeps entries in a shared file we didn't read
+        if sig == b"link" {
+            return None;
+        }
+        pos = pos.checked_add(8)?.checked_add(len)?;
+    }
+    (pos == end).then_some(dirs)
 }
 
 /// Repo-local config clean enough for unattended use of `sub`, without the
@@ -1102,6 +1236,81 @@ pub(crate) fn is_repo_metadata_path(cwd: &Path, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    fn tracked_repo(extra_init: &[&str]) -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut init = vec!["init", "-q"];
+        init.extend_from_slice(extra_init);
+        run_git(root, &init);
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/c.txt"), "x").unwrap();
+        std::fs::write(root.join("top.txt"), "x").unwrap();
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-qm", "init"]);
+        temp
+    }
+
+    fn expected_dirs() -> BTreeSet<String> {
+        ["", "a", "a/b"].iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn index_reader_lists_tracked_directories() {
+        let repo = tracked_repo(&[]);
+        let idx = repo.path().join(".git/index");
+        assert_eq!(tracked_dirs(&idx), Some(expected_dirs()));
+        // index v4 (prefix-compressed names)
+        run_git(repo.path(), &["update-index", "--index-version", "4"]);
+        assert_eq!(tracked_dirs(&idx), Some(expected_dirs()));
+        // a truncated or corrupted index never parses
+        let bytes = std::fs::read(&idx).unwrap();
+        assert_eq!(parse_index_dirs(&bytes[..bytes.len() - 3], 20), None);
+        let mut bad = bytes.clone();
+        bad[0] = b'X';
+        assert_eq!(parse_index_dirs(&bad, 20), None);
+    }
+
+    #[test]
+    fn index_reader_handles_sha256_repositories() {
+        let repo = tracked_repo(&["--object-format=sha256"]);
+        let idx = repo.path().join(".git/index");
+        assert_eq!(tracked_dirs(&idx), Some(expected_dirs()));
+    }
+
+    #[test]
+    fn attribute_scan_covers_tracked_dirs_and_skips_untracked_trees() {
+        let repo = tracked_repo(&[]);
+        let root = repo.path();
+        let untracked = root.join("node_modules/pkg");
+        std::fs::create_dir_all(&untracked).unwrap();
+        std::fs::write(untracked.join(".gitattributes"), "* filter=evil\n").unwrap();
+        // git never applies those attributes to a tracked path
+        assert!(content_safe(root, "status").is_some());
+        // ...but one on a tracked file's path is checked even if untracked
+        std::fs::write(root.join("a/.gitattributes"), "* filter=evil\n").unwrap();
+        assert!(content_safe(root, "status").is_none());
+    }
 
     #[test]
     fn parses_custom_gitdir_and_worktree_config() {
