@@ -2754,7 +2754,8 @@ mod tests {
         assert_eq!(ui.asked.len(), 1, "only rm asks");
         let ran = ran.lock().unwrap().clone();
         assert!(
-            ran[0].starts_with("git --no-pager -c core.fsmonitor=false")
+            ran[0].contains("git --no-pager")
+                && ran[0].contains("-c core.fsmonitor=false")
                 && ran[0].ends_with("status --short"),
             "{ran:?}"
         );

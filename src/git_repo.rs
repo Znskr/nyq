@@ -345,8 +345,7 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
 
     let worktree_config = entries
         .iter()
-        .filter(|e| e.section == "extensions" && e.key == "worktreeconfig")
-        .last()
+        .rfind(|e| e.section == "extensions" && e.key == "worktreeconfig")
         .is_some_and(|e| config_bool(e.value.as_deref()));
     if worktree_config {
         match std::fs::read_to_string(layout.gitdir.join("config.worktree")) {
@@ -388,14 +387,11 @@ fn add_path_and_target(path: &Path, out: &mut BTreeSet<PathBuf>) {
 
 fn add_gitdir_and_commondir(gitdir: &Path, out: &mut BTreeSet<PathBuf>) {
     add_path_and_target(gitdir, out);
-    match std::fs::read_to_string(gitdir.join("commondir")) {
-        Ok(text) => {
-            let target = text.trim();
-            if !target.is_empty() {
-                add_path_and_target(&joined(gitdir, target), out);
-            }
+    if let Ok(text) = std::fs::read_to_string(gitdir.join("commondir")) {
+        let target = text.trim();
+        if !target.is_empty() {
+            add_path_and_target(&joined(gitdir, target), out);
         }
-        Err(_) => {}
     }
 }
 
@@ -502,10 +498,9 @@ fn metadata_dirs_near(cwd: &Path, candidate: &Path) -> BTreeSet<PathBuf> {
 /// symlinks (including a dangling final symlink) instead of relying only on
 /// literal path components.
 pub(crate) fn is_repo_metadata_path(cwd: &Path, path: &str) -> bool {
-    if !Path::new(path).is_absolute()
-        && Path::new(path)
-            .components()
-            .any(|c| c.as_os_str().to_str().is_some_and(git_dir_component))
+    if Path::new(path)
+        .components()
+        .any(|c| c.as_os_str().to_str().is_some_and(git_dir_component))
     {
         return true;
     }

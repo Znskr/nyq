@@ -310,7 +310,7 @@ fn extension_hash_fails_closed_on_symlinks_and_unreadable_entries() {
     std::fs::create_dir_all(&secret).unwrap();
     std::fs::write(secret.join("x"), "x").unwrap();
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o0)).unwrap();
     assert_eq!(dir_hash(&dir), None);
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o755)).unwrap();
 }

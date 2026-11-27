@@ -304,7 +304,10 @@ fn cargo_downloads(words: &[&str], at: usize) -> bool {
         sub,
         "build" | "b" | "test" | "t" | "run" | "r" | "check" | "c" | "bench" | "doc" | "rustc"
     );
-    buildish && !words[at + 1..].iter().any(|w| matches!(*w, "--offline" | "--frozen"))
+    buildish
+        && !words[at + 1..]
+            .iter()
+            .any(|w| matches!(*w, "--offline" | "--frozen"))
 }
 
 fn downloading_command(words: &[&str], at: usize, base: &str) -> bool {
@@ -315,13 +318,12 @@ fn downloading_command(words: &[&str], at: usize, base: &str) -> bool {
         "yarn" => sub.is_none_or(|s| matches!(s, "install" | "add" | "upgrade")),
         "go" => {
             sub.is_some_and(|s| matches!(s, "build" | "test" | "run" | "install"))
-                || (sub == Some("mod")
-                    && words[at + 1..].iter().any(|w| *w == "download"))
+                || (sub == Some("mod") && words[at + 1..].contains(&"download"))
         }
         "pip" | "pip3" | "pipx" => sub.is_some_and(|s| matches!(s, "download" | "install")),
         "uv" => {
             sub.is_some_and(|s| matches!(s, "sync" | "run" | "add"))
-                || (sub == Some("pip") && words[at + 1..].iter().any(|w| *w == "install"))
+                || (sub == Some("pip") && words[at + 1..].contains(&"install"))
         }
         "poetry" | "pipenv" | "pdm" | "hatch" => {
             sub.is_some_and(|s| matches!(s, "install" | "sync" | "run" | "add"))
@@ -347,13 +349,18 @@ fn reaches_network(command: &str) -> bool {
         .iter()
         .enumerate()
         .any(|(i, w)| match crate::agent::program_base(w) {
-            "git" => git_subcommand(&words, i).is_some_and(|sub| NET_GIT_SUBS.contains(&sub)),
+            "git" => git_subcommand(&words, i).is_some_and(|sub| {
+                NET_GIT_SUBS.contains(&sub)
+                    || matches!(sub, "lfs" | "svn" | "p4")
+                    || (sub == "remote" && words[i + 1..].contains(&"update"))
+            }),
             "svn" | "hg" => words
                 .get(i + 1)
                 .is_some_and(|sub| NET_GIT_SUBS.contains(sub)),
             base if NET_FETCH_PROGRAMS.contains(&base) => {
                 downloading_command(&words, i, base)
-                    || fetching_subcommand(&words, i).is_some_and(|sub| NET_FETCH_SUBS.contains(&sub))
+                    || fetching_subcommand(&words, i)
+                        .is_some_and(|sub| NET_FETCH_SUBS.contains(&sub))
             }
             base => NET_PROGRAMS.contains(&base),
         })
@@ -594,9 +601,10 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
                         out.push(dir.join(f));
                     }
                     for &a in args {
-                        if let Some(f) = a.strip_prefix("--out=").or_else(|| {
-                            a.strip_prefix("-o").filter(|f| !f.is_empty())
-                        }) {
+                        if let Some(f) = a
+                            .strip_prefix("--out=")
+                            .or_else(|| a.strip_prefix("-o").filter(|f| !f.is_empty()))
+                        {
                             explicit_output = true;
                             out.push(dir.join(f));
                         }
@@ -608,9 +616,10 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
                         out.push(dir.join(f));
                     }
                     for &a in args {
-                        if let Some(f) = a.strip_prefix("--output=").or_else(|| {
-                            a.strip_prefix("-o").filter(|f| !f.is_empty())
-                        }) {
+                        if let Some(f) = a
+                            .strip_prefix("--output=")
+                            .or_else(|| a.strip_prefix("-o").filter(|f| !f.is_empty()))
+                        {
                             explicit_output = true;
                             out.push(dir.join(f));
                         }
@@ -623,25 +632,31 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
             let outdir = match base {
                 "wget" => output_value(&["-P", "--directory-prefix"]).or_else(|| {
                     args.iter().find_map(|a| {
-                        a.strip_prefix("--directory-prefix=").or_else(|| {
-                            a.strip_prefix("-P").filter(|v| !v.is_empty())
-                        })
+                        a.strip_prefix("--directory-prefix=")
+                            .or_else(|| a.strip_prefix("-P").filter(|v| !v.is_empty()))
                     })
                 }),
                 "aria2c" => output_value(&["-d", "--dir"]).or_else(|| {
                     args.iter().find_map(|a| {
-                        a.strip_prefix("--dir=").or_else(|| {
-                            a.strip_prefix("-d").filter(|v| !v.is_empty())
-                        })
+                        a.strip_prefix("--dir=")
+                            .or_else(|| a.strip_prefix("-d").filter(|v| !v.is_empty()))
                     })
                 }),
                 _ => None,
             };
+            let content_disposition = base == "wget"
+                && args
+                    .iter()
+                    .any(|a| matches!(*a, "--content-disposition" | "--content-disposition=on"));
             let default_names = match base {
                 "curl" => args.iter().any(|a| matches!(*a, "-O" | "--remote-name")),
                 _ => !explicit_output,
             };
-            if default_names {
+            if content_disposition {
+                // The server chooses the name; hierarchical provenance lookup
+                // covers whatever file appears in this directory.
+                out.push(outdir.map_or_else(|| dir.clone(), |d| dir.join(d)));
+            } else if default_names {
                 for url in args.iter().filter_map(|a| url_basename(a)) {
                     let base_dir = outdir.map_or_else(|| dir.clone(), |d| dir.join(d));
                     out.push(base_dir.join(url));
@@ -2154,14 +2169,8 @@ mod tests {
             read(&index, "dl/p.bin"),
             ["file:/w/dl/p.bin", "web:get.example"]
         );
-        assert_eq!(
-            read(&index, "a.bin"),
-            ["file:/w/a.bin", "web:get.example"]
-        );
-        assert_eq!(
-            read(&index, "c.bin"),
-            ["file:/w/c.bin", "web:get.example"]
-        );
+        assert_eq!(read(&index, "a.bin"), ["file:/w/a.bin", "web:get.example"]);
+        assert_eq!(read(&index, "c.bin"), ["file:/w/c.bin", "web:get.example"]);
         assert_eq!(read(&index, "dest"), ["file:/w/dest", "web:evil.example"]);
         assert_eq!(
             read(&index, "sub/copied.txt"),
@@ -2330,6 +2339,9 @@ mod tests {
         );
         // Local git, offline package-manager subcommands and reads stay unlabeled.
         assert_eq!(l("git status"), ["exec"]);
+        assert_eq!(l("git remote update"), ["exec", "web:net"]);
+        assert_eq!(l("git lfs pull"), ["exec", "web:net"]);
+        assert_eq!(l("git svn fetch"), ["exec", "web:net"]);
         assert_eq!(l("pip list"), ["exec"]);
         assert_eq!(l("cargo build"), ["exec", "web:net"]);
         assert_eq!(l("cargo build --offline"), ["exec"]);
@@ -2344,6 +2356,8 @@ mod tests {
         assert_eq!(l("pip download x"), ["exec", "web:net"]);
         assert_eq!(l("uv sync"), ["exec", "web:net"]);
         assert_eq!(l("\"car\"go test"), ["exec", "web:net"]);
+        assert_eq!(l("w''get evil.example"), ["exec", "web:net"]);
+        assert_eq!(l("g''it fetch origin"), ["exec", "web:net"]);
         assert_eq!(l(r"c\argo test"), ["exec", "web:net"]);
         assert_eq!(l("cat f"), ["exec"]);
     }

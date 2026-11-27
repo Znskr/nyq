@@ -1102,21 +1102,26 @@ fn simple_words(cmd: &str) -> Option<Vec<String>> {
 
 fn git_fetch_words(cmd: &str) -> Option<Vec<String>> {
     let words = simple_words(cmd)?;
+    let fetch_at = if words.get(1).map(String::as_str) == Some("--no-pager") {
+        2
+    } else {
+        1
+    };
     (matches!(words.first().map(String::as_str), Some("git"))
-        && matches!(words.get(1).map(String::as_str), Some("fetch")))
+        && matches!(words.get(fetch_at).map(String::as_str), Some("fetch")))
     .then_some(words)
-}
-
-/// Whether `cmd` is one simple static `git fetch …` invocation.
-pub(crate) fn is_simple_git_fetch(cmd: &str) -> bool {
-    git_fetch_words(cmd).is_some()
 }
 
 /// The hardened command for a simple `git fetch …`, or None when its operands
 /// or the repository config do not fit the fast-path policy.
 pub(crate) fn hardened_git_fetch(cmd: &str, cwd: &Path) -> Option<String> {
     let words = git_fetch_words(cmd)?;
-    let rest: Vec<&str> = words[2..].iter().map(String::as_str).collect();
+    let fetch_at = if words.get(1).map(String::as_str) == Some("--no-pager") {
+        2
+    } else {
+        1
+    };
+    let rest: Vec<&str> = words[fetch_at + 1..].iter().map(String::as_str).collect();
     let argv = fetch_argv(&rest, cwd, true)?;
     Some(argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "))
 }
@@ -1158,13 +1163,11 @@ pub(crate) fn is_simple_git_command(cmd: &str) -> bool {
 /// the repository or operands do not fit the auto-run policy.
 pub(crate) fn hardened_git_command(cmd: &str, cwd: &Path) -> Option<String> {
     let words = simple_git_words(cmd)?;
-    let rest: Vec<&str> = words[1..].iter().map(String::as_str).collect();
-    let sub_at = if rest.first() == Some(&"--no-pager") {
-        1
-    } else {
-        0
-    };
-    if rest.get(sub_at) == Some(&"fetch") {
+    let mut rest: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    if rest.first() == Some(&"--no-pager") {
+        rest.remove(0);
+    }
+    if rest.first() == Some(&"fetch") {
         return hardened_git_fetch(cmd, cwd);
     }
     let argv = git_stage(&rest, &|_| true, cwd, true)?;
