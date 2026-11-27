@@ -220,7 +220,7 @@ impl Effect {
 /// and file transfer tools.
 const NET_PROGRAMS: &[&str] = &[
     "curl", "wget", "aria2c", "rclone", "ssh", "scp", "sftp", "rsync", "nc", "ncat", "netcat",
-    "telnet", "ftp", "socat", "gh",
+    "telnet", "ftp", "socat", "gh", "aws", "gcloud", "az",
 ];
 
 /// Package/image/platform tools whose offline subcommands are common. Only a
@@ -228,12 +228,16 @@ const NET_PROGRAMS: &[&str] = &[
 const NET_FETCH_PROGRAMS: &[&str] = &[
     "docker", "podman", "kubectl", "helm", "pip", "pip3", "pipx", "npm", "npx", "pnpm", "yarn",
     "bun", "bunx", "deno", "cargo", "go", "gem", "composer", "uv", "poetry", "apt", "apt-get",
-    "dnf", "yum", "zypper", "brew", "dotnet", "nuget",
+    "dnf", "yum", "zypper", "brew", "dotnet", "nuget", "twine",
 ];
 
 /// Subcommands that obtain or refresh remote content.
 const NET_FETCH_SUBS: &[&str] = &[
     "install", "add", "fetch", "update", "upgrade", "clone", "pull", "get", "download",
+    // Outbound operations are network operations too: publication, registry
+    // authentication, owner changes and image pushes can disclose content or
+    // credentials even though they do not download anything.
+    "publish", "push", "login", "logout", "owner", "yank", "upload", "deploy",
 ];
 
 /// `git`/`svn` subcommands that contact a remote; `git` is common enough
@@ -274,12 +278,49 @@ fn git_subcommand<'a>(words: &[&'a str], at: usize) -> Option<&'a str> {
     None
 }
 
+fn takes_value_before_subcommand(base: &str, word: &str) -> bool {
+    match base {
+        "cargo" => matches!(word, "--manifest-path" | "--config"),
+        "npm" | "npx" | "pnpm" | "yarn" | "bun" | "bunx" => matches!(
+            word,
+            "--prefix" | "-C" | "--userconfig" | "--globalconfig" | "--cache"
+        ),
+        "docker" | "podman" => matches!(
+            word,
+            "-H" | "--host" | "--context" | "--config" | "--log-level"
+        ),
+        "kubectl" | "helm" => matches!(
+            word,
+            "--kubeconfig" | "--context" | "--namespace" | "-n" | "--repository-config"
+        ),
+        "pip" | "pip3" | "pipx" | "uv" => matches!(word, "--config" | "--cache-dir" | "--python"),
+        "composer" => matches!(word, "--working-dir" | "-d"),
+        "dotnet" | "nuget" => matches!(word, "--configfile" | "--config"),
+        _ => false,
+    }
+}
+
+/// The first non-option word after a package/image manager, skipping the
+/// values of common global options. Without this, `cargo --manifest-path X
+/// build` mistakes `X` for the subcommand and misses network behavior.
 fn fetching_subcommand<'a>(words: &[&'a str], at: usize) -> Option<&'a str> {
-    words
-        .iter()
-        .skip(at + 1)
-        .find(|w| !w.starts_with('-'))
-        .copied()
+    let base = crate::agent::program_base(words.get(at)?);
+    let mut i = at + 1;
+    while i < words.len() {
+        let w = words[i];
+        if takes_value_before_subcommand(base, w) {
+            i += 2;
+        } else if w.starts_with('-') {
+            i += 1;
+        } else {
+            return Some(w);
+        }
+    }
+    None
+}
+
+fn sub_is(sub: Option<&str>, names: &[&str]) -> bool {
+    sub.is_some_and(|sub| names.iter().any(|n| sub.eq_ignore_ascii_case(n)))
 }
 
 fn shell_words(command: &str) -> Option<Vec<String>> {
@@ -314,20 +355,22 @@ fn downloading_command(words: &[&str], at: usize, base: &str) -> bool {
     let sub = fetching_subcommand(words, at);
     match base {
         "cargo" => cargo_downloads(words, at),
-        "npm" | "npx" | "pnpm" => sub.is_some_and(|s| matches!(s, "ci" | "i" | "install" | "add")),
-        "yarn" => sub.is_none_or(|s| matches!(s, "install" | "add" | "upgrade")),
+        "npm" | "npx" | "pnpm" => sub_is(sub, &["ci", "i", "install", "add"]),
+        "yarn" => sub.is_none_or(|s| {
+            ["install", "add", "upgrade"]
+                .iter()
+                .any(|n| s.eq_ignore_ascii_case(n))
+        }),
         "go" => {
-            sub.is_some_and(|s| matches!(s, "build" | "test" | "run" | "install"))
+            sub_is(sub, &["build", "test", "run", "install"])
                 || (sub == Some("mod") && words[at + 1..].contains(&"download"))
         }
-        "pip" | "pip3" | "pipx" => sub.is_some_and(|s| matches!(s, "download" | "install")),
+        "pip" | "pip3" | "pipx" => sub_is(sub, &["download", "install"]),
         "uv" => {
-            sub.is_some_and(|s| matches!(s, "sync" | "run" | "add"))
+            sub_is(sub, &["sync", "run", "add"])
                 || (sub == Some("pip") && words[at + 1..].contains(&"install"))
         }
-        "poetry" | "pipenv" | "pdm" | "hatch" => {
-            sub.is_some_and(|s| matches!(s, "install" | "sync" | "run" | "add"))
-        }
+        "poetry" | "pipenv" | "pdm" | "hatch" => sub_is(sub, &["install", "sync", "run", "add"]),
         "bundle" | "bundler" => sub.is_none_or(|s| s == "install"),
         _ => false,
     }
@@ -359,8 +402,7 @@ fn reaches_network(command: &str) -> bool {
                 .is_some_and(|sub| NET_GIT_SUBS.contains(sub)),
             base if NET_FETCH_PROGRAMS.contains(&base) => {
                 downloading_command(&words, i, base)
-                    || fetching_subcommand(&words, i)
-                        .is_some_and(|sub| NET_FETCH_SUBS.contains(&sub))
+                    || sub_is(fetching_subcommand(&words, i), NET_FETCH_SUBS)
             }
             base => NET_PROGRAMS.contains(&base),
         })
@@ -2348,6 +2390,27 @@ mod tests {
         assert_eq!(l("docker ps"), ["exec"]);
         assert_eq!(l("cargo add serde"), ["exec", "web:net"]);
         assert_eq!(l("docker pull alpine"), ["exec", "web:net"]);
+        assert_eq!(
+            l("cargo --manifest-path Cargo.toml build"),
+            ["exec", "web:net"]
+        );
+        assert_eq!(l("npm --prefix /tmp/project install"), ["exec", "web:net"]);
+        assert_eq!(l("npm publish"), ["exec", "web:net"]);
+        assert_eq!(l("cargo publish"), ["exec", "web:net"]);
+        assert_eq!(l("cargo login"), ["exec", "web:net"]);
+        assert_eq!(l("cargo owner --add user"), ["exec", "web:net"]);
+        assert_eq!(l("cargo yank"), ["exec", "web:net"]);
+        assert_eq!(l("docker push example/image"), ["exec", "web:net"]);
+        assert_eq!(
+            l("docker -H tcp://host push example/image"),
+            ["exec", "web:net"]
+        );
+        assert_eq!(l("docker login registry.example"), ["exec", "web:net"]);
+        assert_eq!(l("twine upload dist/*"), ["exec", "web:net"]);
+        assert_eq!(l("aws s3 ls"), ["exec", "web:net"]);
+        assert_eq!(l("gcloud compute instances list"), ["exec", "web:net"]);
+        assert_eq!(l("az account show"), ["exec", "web:net"]);
+        assert_eq!(l("rsync -a x host:y"), ["exec", "web:net"]);
         assert_eq!(l("npm ci"), ["exec", "web:net"]);
         assert_eq!(l("pnpm i"), ["exec", "web:net"]);
         assert_eq!(l("yarn"), ["exec", "web:net"]);
