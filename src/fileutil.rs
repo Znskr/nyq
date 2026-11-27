@@ -49,6 +49,12 @@ impl<'a> ParsedFileCommand<'a> {
         self.bools.contains(&FileOption::Short(option))
     }
 
+    pub(crate) fn has_path_value_short(&self, option: u8) -> bool {
+        self.values
+            .iter()
+            .any(|(opt, _, kind)| *kind == FileValueKind::Path && *opt == FileOption::Short(option))
+    }
+
     pub(crate) fn path_values(&self) -> impl Iterator<Item = &'a str> + '_ {
         self.values
             .iter()

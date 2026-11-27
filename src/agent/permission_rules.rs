@@ -210,6 +210,19 @@ fn flag_operand(program: &str, flag: &str) -> Option<bool> {
     }
 }
 
+/// Whether an unzip argv contains one of the modes that never writes archive
+/// members to the filesystem. This deliberately looks at spellings rather than
+/// paths; it is used only to avoid offering a durable grant for extraction.
+fn unzip_nonextracting_mode(words: &[&str]) -> bool {
+    words.iter().skip(1).any(|w| {
+        w.starts_with('-')
+            && !w.starts_with("--")
+            && w.as_bytes()[1..]
+                .iter()
+                .any(|b| matches!(b, b'l' | b't' | b'p' | b'v' | b'Z'))
+    })
+}
+
 /// The prefix "always" grants for a shell command: the program, known leading
 /// options together with their operands (`curl -o file`), and the following
 /// subcommand. Unknown options are not scoped; git's global options are never
@@ -231,6 +244,9 @@ pub fn bash_prefix(cmd: &str) -> Option<String> {
         return None;
     }
     if INTERPRETERS.contains(&base) && words.get(1).is_some_and(|w| is_flag(w)) {
+        return None;
+    }
+    if base == "unzip" && !unzip_nonextracting_mode(&words) {
         return None;
     }
     let mut prefix = vec![program];
@@ -1315,6 +1331,19 @@ fn file_command_invocation_ok(
         .all(|operand| write_operand_ok(operand, cwd, extra))
     {
         return false;
+    }
+    // Archive member names, not just `-d`, decide where extracting unzip
+    // writes; a symlinked directory already present below the extraction root
+    // can redirect those writes outside the approved tree. Durable grants are
+    // therefore limited to list/test/stdout forms, which write no filesystem
+    // members at all. Any `-d` makes the shape extraction-oriented and asks.
+    if program_base(words[0]) == "unzip" {
+        let nonextracting = [b'l', b't', b'p', b'v', b'Z']
+            .into_iter()
+            .any(|mode| parsed.has_bool_short(mode));
+        if !nonextracting || parsed.has_path_value_short(b'd') {
+            return false;
+        }
     }
     copy_like_invocation_ok(program_base(words[0]), &parsed, cwd, extra)
 }
@@ -2488,8 +2517,20 @@ mod tests {
             ),
             (
                 "unzip archive.zip",
-                &["unzip archive.zip -d out"][..],
-                &["unzip archive.zip -d .git", "unzip archive.zip -d /tmp/x"][..],
+                &[
+                    "unzip archive.zip -l",
+                    "unzip archive.zip -t",
+                    "unzip archive.zip -p",
+                    "unzip archive.zip -v",
+                    "unzip archive.zip -Z",
+                ][..],
+                &[
+                    "unzip archive.zip",
+                    "unzip archive.zip -d out",
+                    "unzip archive.zip -l -d out",
+                    "unzip archive.zip -d .git",
+                    "unzip archive.zip -d /tmp/x",
+                ][..],
             ),
         ] {
             for cmd in safe {
@@ -2581,6 +2622,39 @@ mod tests {
         for cmd in ["cp evil.txt out", "cp evil.txt -t out"] {
             assert!(bash_matches_in("cp evil.txt", cmd, cwd, &[]), "{cmd}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unzip_extraction_grants_fail_closed_below_symlinked_roots() {
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path();
+        std::fs::create_dir(cwd.join("out")).unwrap();
+        std::fs::create_dir(cwd.join("target")).unwrap();
+        std::os::unix::fs::symlink(cwd.join("target"), cwd.join("out/link")).unwrap();
+        std::fs::write(
+            cwd.join("archive.zip"),
+            "not a real zip; review is argv-only",
+        )
+        .unwrap();
+        assert!(!bash_matches_in(
+            "unzip archive.zip",
+            "unzip archive.zip -d out",
+            cwd,
+            &[]
+        ));
+        assert!(bash_matches_in(
+            "unzip archive.zip",
+            "unzip archive.zip -l",
+            cwd,
+            &[]
+        ));
+        assert_eq!(
+            bash_prefix("unzip archive.zip -l").as_deref(),
+            Some("unzip archive.zip")
+        );
+        assert!(bash_prefix("unzip archive.zip").is_none());
+        assert!(bash_prefix("unzip archive.zip -d out").is_none());
     }
 
     #[test]
