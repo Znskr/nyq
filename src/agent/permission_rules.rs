@@ -1077,12 +1077,499 @@ fn make_invocation_ok(words: &[&str]) -> bool {
     true
 }
 
-/// Tee's remaining words are additional output files. Even something that
-/// looks like a flag can become positional in implementations or environments
-/// that stop option parsing at the first file, so a tee grant covers only the
-/// exact invocation whose destination is already part of the prefix.
-fn tee_tail_ok(tail: &[&str]) -> bool {
-    tail.is_empty()
+#[derive(Clone, Copy)]
+struct FileCommandSpec {
+    long_bool: &'static [&'static str],
+    long_value: &'static [&'static str],
+    long_path: &'static [&'static str],
+    short_bool: &'static [u8],
+    short_value: &'static [u8],
+    short_path: &'static [u8],
+}
+
+fn file_command_spec(base: &str) -> Option<FileCommandSpec> {
+    Some(match base {
+        "cp" => FileCommandSpec {
+            long_bool: &[
+                "archive",
+                "copy-contents",
+                "dereference",
+                "force",
+                "interactive",
+                "link",
+                "no-clobber",
+                "no-dereference",
+                "parents",
+                "recursive",
+                "remove-destination",
+                "strip-trailing-slashes",
+                "symbolic-link",
+                "update",
+                "verbose",
+                "one-file-system",
+            ],
+            long_value: &[],
+            long_path: &["target-directory"],
+            short_bool: b"abdfilnprRsuvxPLH",
+            short_value: b"",
+            short_path: b"t",
+        },
+        "mv" => FileCommandSpec {
+            long_bool: &[
+                "force",
+                "interactive",
+                "no-clobber",
+                "strip-trailing-slashes",
+                "update",
+                "verbose",
+            ],
+            long_value: &[],
+            long_path: &["target-directory"],
+            short_bool: b"bfinuvZ",
+            short_value: b"",
+            short_path: b"t",
+        },
+        "ln" => FileCommandSpec {
+            long_bool: &[
+                "force",
+                "interactive",
+                "logical",
+                "no-dereference",
+                "physical",
+                "relative",
+                "symbolic",
+                "verbose",
+            ],
+            long_value: &[],
+            long_path: &["target-directory"],
+            short_bool: b"bfiLnPrsv",
+            short_value: b"",
+            short_path: b"t",
+        },
+        "install" => FileCommandSpec {
+            long_bool: &[
+                "compare",
+                "directory",
+                "preserve-timestamps",
+                "strip",
+                "verbose",
+            ],
+            long_value: &["group", "mode", "owner"],
+            long_path: &["target-directory"],
+            short_bool: b"bCcDdpTvZ",
+            short_value: b"gmo",
+            short_path: b"t",
+        },
+        "rm" => FileCommandSpec {
+            long_bool: &[
+                "dir",
+                "force",
+                "interactive",
+                "one-file-system",
+                "no-preserve-root",
+                "preserve-root",
+                "recursive",
+                "verbose",
+            ],
+            long_value: &[],
+            long_path: &[],
+            short_bool: b"dfiIrRv",
+            short_value: b"",
+            short_path: b"",
+        },
+        "touch" => FileCommandSpec {
+            long_bool: &["no-create", "no-dereference"],
+            long_value: &["date", "time"],
+            long_path: &["reference"],
+            short_bool: b"achm",
+            short_value: b"dt",
+            short_path: b"r",
+        },
+        "mkdir" => FileCommandSpec {
+            long_bool: &["parents", "verbose"],
+            long_value: &["mode"],
+            long_path: &[],
+            short_bool: b"pvZ",
+            short_value: b"m",
+            short_path: b"",
+        },
+        "rmdir" => FileCommandSpec {
+            long_bool: &["ignore-fail-on-non-empty", "parents", "verbose"],
+            long_value: &[],
+            long_path: &[],
+            short_bool: b"pv",
+            short_value: b"",
+            short_path: b"",
+        },
+        "chmod" => FileCommandSpec {
+            long_bool: &[
+                "changes",
+                "dereference",
+                "no-preserve-root",
+                "preserve-root",
+                "quiet",
+                "recursive",
+                "silent",
+                "verbose",
+            ],
+            long_value: &[],
+            long_path: &["reference"],
+            short_bool: b"Rcfhv",
+            short_value: b"",
+            short_path: b"",
+        },
+        "chown" | "chgrp" => FileCommandSpec {
+            long_bool: &[
+                "changes",
+                "dereference",
+                "no-dereference",
+                "no-preserve-root",
+                "preserve-root",
+                "quiet",
+                "recursive",
+                "silent",
+                "verbose",
+            ],
+            long_value: &["from"],
+            long_path: &["reference"],
+            short_bool: b"RcfhvLHP",
+            short_value: b"",
+            short_path: b"",
+        },
+        "tee" => FileCommandSpec {
+            long_bool: &["append", "ignore-interrupts"],
+            long_value: &[],
+            long_path: &[],
+            short_bool: b"aip",
+            short_value: b"",
+            short_path: b"",
+        },
+        "truncate" => FileCommandSpec {
+            long_bool: &["no-create"],
+            long_value: &["size"],
+            long_path: &["reference"],
+            short_bool: b"c",
+            short_value: b"s",
+            short_path: b"r",
+        },
+        "mkfifo" | "mknod" => FileCommandSpec {
+            long_bool: &[],
+            long_value: &["mode"],
+            long_path: &[],
+            short_bool: b"Z",
+            short_value: b"m",
+            short_path: b"",
+        },
+        "mktemp" => FileCommandSpec {
+            long_bool: &["quiet", "dry-run"],
+            long_value: &[],
+            long_path: &["tmpdir"],
+            short_bool: b"qu",
+            short_value: b"",
+            short_path: b"p",
+        },
+        "unzip" => FileCommandSpec {
+            long_bool: &["help", "license", "version"],
+            long_value: &[],
+            long_path: &[],
+            short_bool: b"ZltpcfunoqjDKMCvx",
+            short_value: b"",
+            short_path: b"d",
+        },
+        "zip" => FileCommandSpec {
+            long_bool: &[],
+            long_value: &[],
+            long_path: &[],
+            short_bool: b"qrud9",
+            short_value: b"P",
+            short_path: b"",
+        },
+        _ => return None,
+    })
+}
+
+fn normalize_operand_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn push_operand_component(out: &mut PathBuf, component: Component<'_>) {
+    match component {
+        Component::CurDir => {}
+        Component::ParentDir => {
+            out.pop();
+        }
+        other => out.push(other.as_os_str()),
+    }
+}
+
+fn resolve_operand_target(cwd: &Path, path: &str) -> Option<PathBuf> {
+    let full = lexical(cwd, path)?;
+    let mut current = normalize_operand_path(&full);
+    for _ in 0..64 {
+        let redirected = {
+            let components: Vec<_> = current.components().collect();
+            let mut resolved = PathBuf::new();
+            let mut redirect = None;
+            for (index, component) in components.iter().copied().enumerate() {
+                push_operand_component(&mut resolved, component);
+                if matches!(component, Component::RootDir | Component::Prefix(_)) {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&resolved) else {
+                    continue;
+                };
+                if !meta.file_type().is_symlink() {
+                    continue;
+                }
+                let target = std::fs::read_link(&resolved).ok()?;
+                let mut next = if target.is_absolute() {
+                    normalize_operand_path(&target)
+                } else {
+                    normalize_operand_path(
+                        &resolved
+                            .parent()
+                            .unwrap_or_else(|| Path::new(""))
+                            .join(&target),
+                    )
+                };
+                for rest in &components[index + 1..] {
+                    push_operand_component(&mut next, *rest);
+                }
+                redirect = Some(next);
+                break;
+            }
+            redirect
+        };
+        let Some(next) = redirected else {
+            return Some(current);
+        };
+        if next == current {
+            return None;
+        }
+        current = next;
+    }
+    None
+}
+
+fn write_operand_ok(path: &str, cwd: &Path, extra: &[PathBuf]) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let Some(full) = lexical(cwd, path) else {
+        return false;
+    };
+    let Some(resolved) = resolve_operand_target(cwd, path) else {
+        return false;
+    };
+    for root in std::iter::once(cwd).chain(extra.iter().map(PathBuf::as_path)) {
+        if !covers(root, &full) || !covers(root, &resolved) {
+            continue;
+        }
+        for candidate in [&full, &resolved] {
+            let text = candidate.to_string_lossy();
+            if crate::git_repo::is_repo_metadata_path(root, &text) || str_under_sink(&text, root) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn file_command_invocation_ok(
+    words: &[&str],
+    spec: FileCommandSpec,
+    cwd: &Path,
+    extra: &[PathBuf],
+) -> bool {
+    let mut past_dd = false;
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i];
+        if past_dd {
+            if !write_operand_ok(w, cwd, extra) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if w == "--" {
+            past_dd = true;
+            i += 1;
+            continue;
+        }
+        if let Some(long) = w.strip_prefix("--") {
+            let (name, attached) = long
+                .split_once('=')
+                .map_or((long, None), |(n, v)| (n, Some(v)));
+            if spec.long_bool.contains(&name) {
+                if attached.is_some() {
+                    return false;
+                }
+            } else if spec.long_value.contains(&name) || spec.long_path.contains(&name) {
+                let value = if let Some(value) = attached {
+                    value
+                } else {
+                    let Some(value) = words.get(i + 1) else {
+                        return false;
+                    };
+                    i += 1;
+                    value
+                };
+                if spec.long_path.contains(&name) && !write_operand_ok(value, cwd, extra) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else if is_flag(w) {
+            let bytes = w.as_bytes();
+            let mut j = 1;
+            while j < bytes.len() {
+                let option = bytes[j];
+                if spec.short_bool.contains(&option) {
+                    j += 1;
+                    continue;
+                }
+                if spec.short_value.contains(&option) || spec.short_path.contains(&option) {
+                    let value = if j + 1 < bytes.len() {
+                        &w[j + 1..]
+                    } else {
+                        let Some(value) = words.get(i + 1) else {
+                            return false;
+                        };
+                        i += 1;
+                        value
+                    };
+                    if spec.short_path.contains(&option) && !write_operand_ok(value, cwd, extra) {
+                        return false;
+                    }
+                    j = bytes.len();
+                    continue;
+                }
+                return false;
+            }
+        } else if !write_operand_ok(w, cwd, extra) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn rsync_remote_operand(w: &str) -> bool {
+    if is_flag(w) || w == "--" {
+        return false;
+    }
+    w.contains("::")
+        || w.starts_with("rsync://")
+        || w.split_once(':')
+            .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
+}
+
+fn rsync_invocation_ok(words: &[&str], cwd: &Path, extra: &[PathBuf]) -> bool {
+    if words[1..].iter().any(|w| rsync_remote_operand(w)) {
+        return false;
+    }
+    file_command_invocation_ok(
+        words,
+        FileCommandSpec {
+            long_bool: &[
+                "archive",
+                "acls",
+                "backup",
+                "checksum",
+                "copy-links",
+                "copy-unsafe-links",
+                "delete",
+                "dry-run",
+                "existing",
+                "executability",
+                "hard-links",
+                "human-readable",
+                "ignore-existing",
+                "inplace",
+                "itemize-changes",
+                "links",
+                "one-file-system",
+                "owner",
+                "partial",
+                "perms",
+                "progress",
+                "quiet",
+                "recursive",
+                "relative",
+                "safe-links",
+                "sparse",
+                "times",
+                "update",
+                "verbose",
+                "whole-file",
+                "xattrs",
+            ],
+            long_value: &[
+                "bwlimit",
+                "compress-level",
+                "contimeout",
+                "exclude",
+                "include",
+                "max-size",
+                "min-size",
+                "out-format",
+                "protocol",
+                "timeout",
+            ],
+            long_path: &[
+                "backup-dir",
+                "compare-dest",
+                "copy-dest",
+                "exclude-from",
+                "files-from",
+                "include-from",
+                "link-dest",
+                "log-file",
+                "partial-dir",
+                "temp-dir",
+            ],
+            short_bool: b"aAbcdDEghHiIkKlLnNoOpPqrRSstuvwxXz",
+            short_value: b"",
+            short_path: b"T",
+        },
+        cwd,
+        extra,
+    )
+}
+
+fn dd_invocation_ok(words: &[&str], cwd: &Path, extra: &[PathBuf]) -> bool {
+    const KEYS: &[&str] = &[
+        "bs", "cbs", "conv", "count", "ibs", "iflag", "obs", "oflag", "seek", "skip", "status",
+    ];
+    for w in &words[1..] {
+        if is_flag(w) {
+            return false;
+        }
+        let Some((key, value)) = w.split_once('=') else {
+            return false;
+        };
+        if matches!(key, "if" | "of") {
+            if !write_operand_ok(value, cwd, extra) {
+                return false;
+            }
+        } else if !KEYS.contains(&key) || value.is_empty() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Interpreter grants are scoped to a script word. A bare-program grant would
@@ -1355,7 +1842,13 @@ fn tail_flags_ok_in(want: &[&str], tail: &[&str], cwd: &Path, extra: &[PathBuf])
         "awk" | "gawk" | "mawk" => awk_invocation_ok(&all),
         "tar" => tar_invocation_ok(&all),
         "make" => make_invocation_ok(&all),
-        "tee" => tee_tail_ok(tail),
+        "dd" => dd_invocation_ok(&all, cwd, extra),
+        "rsync" => rsync_invocation_ok(&all, cwd, extra),
+        "cpio" | "7z" | "7za" | "7zr" | "patch" | "ed" | "ex" => false,
+        base @ ("cp" | "mv" | "ln" | "install" | "rm" | "touch" | "mkdir" | "rmdir" | "chmod"
+        | "chown" | "chgrp" | "tee" | "truncate" | "mkfifo" | "mknod" | "mktemp"
+        | "unzip" | "zip") => file_command_spec(base)
+            .is_some_and(|spec| file_command_invocation_ok(&all, spec, cwd, extra)),
         // Wrapper programs execute their positional tail. No tail allowlist
         // can make a broad grant for one meaningful, so they always ask.
         "env" | "xargs" => false,
@@ -2117,6 +2610,184 @@ mod tests {
     }
 
     #[test]
+    fn file_utility_grants_reject_metadata_sinks_and_outside_paths() {
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path();
+        for (grant, safe, dangerous) in [
+            (
+                "cp evil.txt",
+                &["cp evil.txt copy.txt", "cp evil.txt -t out"][..],
+                &[
+                    "cp evil.txt .git/index",
+                    "cp evil.txt /tmp/x",
+                    "cp evil.txt ../outside",
+                    "cp evil.txt -t .git",
+                    "cp evil.txt --target-directory=.git",
+                    "cp evil.txt --target-directory .git",
+                ][..],
+            ),
+            (
+                "mv evil.txt",
+                &["mv evil.txt copy.txt", "mv evil.txt --target-directory=out"][..],
+                &[
+                    "mv evil.txt .git/index",
+                    "mv evil.txt --target-directory=/tmp/x",
+                ][..],
+            ),
+            (
+                "rm target/file",
+                &["rm target/file other"][..],
+                &["rm target/file .git/config", "rm target/file /tmp/x"][..],
+            ),
+            (
+                "ln evil.txt",
+                &["ln evil.txt link.txt"][..],
+                &["ln evil.txt .git/hooks/x", "ln evil.txt /tmp/x"][..],
+            ),
+            (
+                "install evil.txt",
+                &["install evil.txt copy.txt", "install evil.txt -t out"][..],
+                &["install evil.txt .git/index", "install evil.txt -t /tmp/x"][..],
+            ),
+            (
+                "touch stamp",
+                &["touch stamp other"][..],
+                &["touch stamp .git/index", "touch stamp /tmp/x"][..],
+            ),
+            (
+                "mkdir newdir",
+                &["mkdir newdir other"][..],
+                &["mkdir newdir .git/x", "mkdir newdir /tmp/x"][..],
+            ),
+            (
+                "chmod 644",
+                &["chmod 644 file"][..],
+                &["chmod 644 .git/config", "chmod 644 /tmp/x"][..],
+            ),
+            (
+                "chown user",
+                &["chown user file"][..],
+                &["chown user .git/config", "chown user /tmp/x"][..],
+            ),
+            (
+                "tee approved",
+                &["tee approved extra", "tee approved -a extra"][..],
+                &["tee approved .git/index", "tee approved /tmp/x"][..],
+            ),
+            (
+                "truncate file",
+                &["truncate file -s 0"][..],
+                &["truncate file .git/config", "truncate file /tmp/x"][..],
+            ),
+            (
+                "dd",
+                &["dd if=in of=out"][..],
+                &[
+                    "dd if=in of=.git/index",
+                    "dd if=in of=/tmp/x",
+                    "dd if=/etc/passwd of=out",
+                ][..],
+            ),
+            (
+                "rsync src",
+                &["rsync src dst", "rsync src -a dst"][..],
+                &[
+                    "rsync src .git/",
+                    "rsync src /tmp/x",
+                    "rsync src example.com:dst",
+                ][..],
+            ),
+            (
+                "unzip archive.zip",
+                &["unzip archive.zip -d out"][..],
+                &["unzip archive.zip -d .git", "unzip archive.zip -d /tmp/x"][..],
+            ),
+        ] {
+            for cmd in safe {
+                assert!(bash_matches_in(grant, cmd, cwd, &[]), "{grant} ~ {cmd}");
+            }
+            for cmd in dangerous {
+                assert!(!bash_matches_in(grant, cmd, cwd, &[]), "{grant} ~ {cmd}");
+            }
+        }
+
+        assert!(!bash_matches_in(
+            "cp evil.txt",
+            "cp evil.txt .envrc",
+            cwd,
+            &[]
+        ));
+        assert!(!bash_matches_in(
+            "cp evil.txt",
+            "cp evil.txt .gitattributes",
+            cwd,
+            &[]
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_utility_grants_follow_symlinks_and_gitdir_pointers() {
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), cwd.join("outlink")).unwrap();
+        assert!(!bash_matches_in(
+            "cp evil.txt",
+            "cp evil.txt outlink/x",
+            cwd,
+            &[]
+        ));
+
+        std::fs::create_dir(cwd.join("gitmeta")).unwrap();
+        std::fs::write(cwd.join(".git"), "gitdir: gitmeta\n").unwrap();
+        std::os::unix::fs::symlink("gitmeta", cwd.join("meta")).unwrap();
+        assert!(!bash_matches_in(
+            "cp evil.txt",
+            "cp evil.txt gitmeta/config",
+            cwd,
+            &[]
+        ));
+        assert!(!bash_matches_in(
+            "cp evil.txt",
+            "cp evil.txt meta/config",
+            cwd,
+            &[]
+        ));
+
+        std::fs::create_dir(cwd.join("config")).unwrap();
+        std::os::unix::fs::symlink("config/.envrc", cwd.join("note.txt")).unwrap();
+        assert!(!bash_matches_in(
+            "cp evil.txt",
+            "cp evil.txt note.txt",
+            cwd,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn file_utility_grants_accept_extra_workspace_roots_only_when_granted() {
+        let work = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        let target = extra.path().join("copy.txt");
+        let cmd = format!("cp evil.txt {}", target.display());
+        assert!(!bash_matches_in("cp evil.txt", &cmd, work.path(), &[]));
+        assert!(bash_matches_in(
+            "cp evil.txt",
+            &cmd,
+            work.path(),
+            &[extra.path().to_path_buf()]
+        ));
+        let metadata = format!("cp evil.txt {}", extra.path().join(".git/config").display());
+        assert!(!bash_matches_in(
+            "cp evil.txt",
+            &metadata,
+            work.path(),
+            &[extra.path().to_path_buf()]
+        ));
+    }
+
+    #[test]
     fn grant_allowlists_reject_round15_bypasses() {
         for cmd in [
             "git -c alias.x='!rm -rf ~' x",
@@ -2206,6 +2877,8 @@ mod tests {
             ("sort", "sort --numeric-sort --reverse input"),
             ("find", "find src -type f -name x -print"),
             ("python script.py", "python script.py --verbose"),
+            ("tee approved", "tee approved extra"),
+            ("tee approved", "tee approved -a"),
         ] {
             assert!(bash_matches(grant, cmd), "{grant} ~ {cmd}");
         }
@@ -2215,8 +2888,6 @@ mod tests {
             ("make", "make -C ../other"),
             ("env", "env tar --checkpoint-action=exec=sh -tf a.tar"),
             ("xargs", "xargs rm"),
-            ("tee approved", "tee approved extra"),
-            ("tee approved", "tee approved -a"),
             ("python", "python -c 'print(1)'"),
             ("python script.py", "python script.py -c print"),
             ("node", "node -e 'console.log(1)'"),
