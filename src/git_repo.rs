@@ -639,6 +639,51 @@ fn branch_entry_safe(entry: &Entry) -> bool {
     }
 }
 
+fn submodule_entry_safe(entry: &Entry) -> bool {
+    let value = entry.value.as_deref();
+    if let Some(name) = entry.subsection.as_deref() {
+        if name.is_empty() {
+            return false;
+        }
+        return match entry.key.as_str() {
+            "url" => remote_url_safe(value),
+            "path" | "branch" => plain_value(value),
+            "active" | "shallow" => bool_value(value),
+            "ignore" => matches!(value, Some("all" | "dirty" | "untracked" | "none")),
+            "fetchrecursesubmodules" => parse_bool(value) == Some(false),
+            // `update = !command` is shell execution selected by repository
+            // data. Only git's built-in, non-command update modes are safe.
+            "update" => matches!(value, Some("checkout" | "rebase" | "merge" | "none")),
+            _ => false,
+        };
+    }
+    match entry.key.as_str() {
+        // The global active value is a pathspec, not a program or path to run.
+        "active" => plain_value(value),
+        "recurse" | "fetchrecursesubmodules" => parse_bool(value) == Some(false),
+        _ => false,
+    }
+}
+
+/// `.gitmodules` is repository-controlled input for submodule operations.
+/// Apply the same narrow submodule rules there as to repo-local config; in
+/// particular an `update = !…` command must never be treated as ordinary.
+fn gitmodules_safe(layout: &Layout) -> bool {
+    let Some(worktree) = layout.worktree.as_deref() else {
+        return true;
+    };
+    match std::fs::read_to_string(worktree.join(".gitmodules")) {
+        Ok(text) => parse_config(&text).is_some_and(|parsed| {
+            parsed
+                .entries
+                .iter()
+                .all(|entry| entry.section != "submodule" || submodule_entry_safe(entry))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
 fn entry_allowlisted(entry: &Entry, all: &[Entry]) -> bool {
     let section = entry.section.as_str();
     let key = entry.key.as_str();
@@ -659,6 +704,7 @@ fn entry_allowlisted(entry: &Entry, all: &[Entry]) -> bool {
         }
         "remote" => remote_entry_safe(entry),
         "branch" => branch_entry_safe(entry),
+        "submodule" => submodule_entry_safe(entry),
         "user" => {
             plain_section && matches!(key, "name" | "email" | "signingkey") && plain_value(value)
         }
@@ -1235,7 +1281,7 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         .iter()
         .rfind(|e| e.section == "core" && e.subsection.is_none() && e.key == "ignorecase")
         .is_some_and(|e| config_bool(e.value.as_deref()));
-    let risky = !entries_allowlisted(&entries);
+    let risky = !entries_allowlisted(&entries) || !gitmodules_safe(&layout);
     Some(RepoSafety {
         remotes,
         aliases,
@@ -1584,6 +1630,68 @@ mod tests {
             .contains_key(".GITATTRIBUTES"));
         run_git(root, &["config", "core.ignorecase", "true"]);
         assert!(content_safe(root, "status").is_none());
+    }
+
+    fn append_repo_config(root: &Path, text: &str) {
+        let path = root.join(".git/config");
+        let mut existing = std::fs::read_to_string(&path).unwrap();
+        existing.push_str(text);
+        std::fs::write(path, existing).unwrap();
+    }
+
+    #[test]
+    fn ordinary_submodule_configuration_still_allows_unattended_git() {
+        let repo = tracked_repo(&[]);
+        let root = repo.path();
+        std::fs::write(
+            root.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = https://example.com/sub.git\n\tupdate = checkout\n",
+        )
+        .unwrap();
+        append_repo_config(
+            root,
+            "[submodule \"sub\"]\n\turl = https://example.com/sub.git\n\tpath = sub\n\tbranch = main\n\tactive = true\n\tshallow = true\n\tignore = dirty\n\tfetchrecursesubmodules = false\n\tupdate = checkout\n[submodule]\n\tactive = sub\n\trecurse = false\n\tfetchrecursesubmodules = no\n",
+        );
+        assert!(config_safe(root, "status").is_some());
+        assert!(content_safe(root, "status").is_some());
+    }
+
+    #[test]
+    fn submodule_command_updates_and_unsafe_transports_fail_closed() {
+        for (config, gitmodules) in [
+            (
+                "[submodule \"sub\"]\n\turl = https://example.com/sub.git\n\tupdate = !sh -c evil\n",
+                "",
+            ),
+            (
+                "[submodule \"sub\"]\n\turl = https://example.com/sub.git\n",
+                "[submodule \"sub\"]\n\tpath = sub\n\turl = https://example.com/sub.git\n\tupdate = !sh -c evil\n",
+            ),
+            (
+                "[submodule \"sub\"]\n\turl = /tmp/sub\n",
+                "",
+            ),
+            (
+                "[submodule \"sub\"]\n\turl = https://example.com/sub.git\n\tfetchrecursesubmodules = true\n",
+                "",
+            ),
+            (
+                "[submodule]\n\trecurse = true\n",
+                "",
+            ),
+            (
+                "[submodule \"sub\"]\n\turl = https://example.com/sub.git\n\tupdate = checkout\n",
+                "[submodule \"sub\"\n\tpath = sub\n",
+            ),
+        ] {
+            let repo = tracked_repo(&[]);
+            let root = repo.path();
+            append_repo_config(root, config);
+            if !gitmodules.is_empty() {
+                std::fs::write(root.join(".gitmodules"), gitmodules).unwrap();
+            }
+            assert!(config_safe(root, "status").is_none(), "{config} / {gitmodules}");
+        }
     }
 
     #[test]
