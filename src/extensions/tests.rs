@@ -108,6 +108,17 @@ async fn call(tools: &Registry, name: &str, args: Value) -> ToolOutput {
         .await
 }
 
+#[test]
+fn dir_hash_fails_closed_past_the_file_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let seed = dir.path().join("seed");
+    std::fs::write(&seed, "x").unwrap();
+    for i in 0..MAX_HASH_FILES {
+        std::fs::hard_link(&seed, dir.path().join(format!("f{i}"))).unwrap();
+    }
+    assert_eq!(dir_hash(dir.path()), None);
+}
+
 #[tokio::test]
 async fn an_extension_registers_tools_commands_and_handles_events() {
     if python().is_none() {

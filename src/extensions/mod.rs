@@ -222,7 +222,9 @@ pub fn dir_hash(dir: &Path) -> Option<String> {
         true
     }
     let mut files = Vec::new();
-    walk(dir, dir, &mut files);
+    if !walk(dir, dir, &mut files) {
+        return None;
+    }
     files.sort();
     let mut h = Sha256::new();
     let mut bytes = 0u64;
