@@ -412,6 +412,7 @@ fn propagated_write_labels(
         match crate::agent::program_base(words[i]) {
             base @ ("cp" | "mv" | "install" | "ln" | "rsync") => {
                 let mut operands = Vec::new();
+                let mut target_dir: Option<&str> = None;
                 let mut j = i + 1;
                 while j < words.len()
                     && !matches!(
@@ -421,13 +422,32 @@ fn propagated_write_labels(
                 {
                     let w = words[j];
                     if matches!(w, "-t" | "--target-directory") {
-                        j += 1;
+                        if let Some(value) = words.get(j + 1) {
+                            target_dir = Some(value);
+                            j += 1;
+                        }
+                    } else if let Some(value) = w
+                        .strip_prefix("--target-directory=")
+                        .or_else(|| w.strip_prefix("-t").filter(|value| !value.is_empty()))
+                    {
+                        target_dir = Some(value);
                     } else if !w.starts_with('-') {
                         operands.push(w);
                     }
                     j += 1;
                 }
-                if operands.len() >= 2 {
+                if let Some(destroot) = target_dir {
+                    for src in &operands {
+                        let labels = labels_at(index, cwd, src);
+                        if labels.is_empty() {
+                            continue;
+                        }
+                        let name = Path::new(src).file_name().unwrap_or(src.as_ref());
+                        if let Some(root) = crate::agent::lexical(cwd, destroot) {
+                            out.push((root.join(name), labels));
+                        }
+                    }
+                } else if operands.len() >= 2 {
                     let (dest, sources) = operands.split_last().unwrap();
                     let labels: BTreeSet<Label> = sources
                         .iter()
@@ -2490,6 +2510,41 @@ mod tests {
             .labels_written_at(&cwd.path().join("copy.txt"))
             .iter()
             .any(|l| matches!(l, Label::Web(h) if h == "evil.example")));
+
+        for (program, attached) in [
+            ("cp", false),
+            ("mv", false),
+            ("install", false),
+            ("ln", false),
+            ("cp", true),
+        ] {
+            let mut index = Index::default();
+            index.written.insert(
+                cwd.path().join("evil.txt"),
+                BTreeSet::from([Label::Web("evil.example".into())]),
+            );
+            let command = if attached {
+                format!("{program} --target-directory=out evil.txt")
+            } else {
+                format!("{program} -t out evil.txt")
+            };
+            index.note_writes(
+                "bash",
+                &json!({"command": command}),
+                "",
+                &BTreeSet::new(),
+                &[],
+                cwd.path(),
+                Trust::default(),
+            );
+            assert!(
+                index
+                    .labels_written_at(&cwd.path().join("out/evil.txt"))
+                    .iter()
+                    .any(|l| matches!(l, Label::Web(h) if h == "evil.example")),
+                "{program} attached={attached}"
+            );
+        }
 
         let mut index = Index::default();
         index.written.insert(
