@@ -1115,6 +1115,170 @@ fn interpreter_tail_ok(program: &str, want: &[&str], tail: &[&str]) -> bool {
             .any(|w| eval_flag(program, w))
 }
 
+/// Cargo tails use an allowlist because cargo config flags can replace the
+/// compiler, runner, build script environment, config includes or output
+/// root. `--` ends cargo option parsing; everything after it is the test or
+/// program's own arguments.
+fn cargo_tail_ok(want: &[&str], tail: &[&str]) -> bool {
+    let mut all: Vec<&str> = want.to_vec();
+    all.extend_from_slice(tail);
+    const VALUES: &[&str] = &[
+        "--manifest-path",
+        "-p",
+        "--package",
+        "--target",
+        "--features",
+        "--jobs",
+        "-j",
+        "--color",
+        "--profile",
+        "--message-format",
+        "--bin",
+        "--test",
+        "--bench",
+        "--example",
+    ];
+    const BOOLS: &[&str] = &[
+        "--release",
+        "--offline",
+        "--locked",
+        "--frozen",
+        "--all-features",
+        "--no-default-features",
+        "--workspace",
+        "--all",
+        "--lib",
+        "--bins",
+        "--tests",
+        "--examples",
+        "--benches",
+        "--doc",
+        "--quiet",
+        "-q",
+        "--verbose",
+        "-v",
+        "--no-run",
+        "--no-fail-fast",
+    ];
+    let mut i = 1;
+    while i < all.len() {
+        let w = all[i];
+        if w == "--" {
+            return true;
+        }
+        if !is_flag(w) {
+            i += 1;
+            continue;
+        }
+        if w == "--config"
+            || w.starts_with("--config=")
+            || w == "-Z"
+            || w.starts_with("-Z")
+            || w == "--target-dir"
+            || w.starts_with("--target-dir=")
+        {
+            return false;
+        }
+        if VALUES.contains(&w) {
+            if all.get(i + 1).is_none() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if BOOLS.contains(&w)
+            || VALUES
+                .iter()
+                .any(|v| w.strip_prefix(v).is_some_and(|rest| rest.starts_with('=')))
+        {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Package-runner flags are npm config as much as CLI options: a long
+/// `--key=value` before the script separator can rewrite config, the shell a
+/// lifecycle script uses, or even node itself. Only a small set of behavior
+/// flags is therefore covered by a saved grant.
+fn package_runner_tail_ok(base: &str, want: &[&str], tail: &[&str]) -> bool {
+    let mut all: Vec<&str> = want.to_vec();
+    all.extend_from_slice(tail);
+    const BOOLS: &[&str] = &[
+        "--silent",
+        "--quiet",
+        "--verbose",
+        "--if-present",
+        "--workspace",
+        "--workspaces",
+        "--foreground-scripts",
+        "--ignore-scripts",
+        "--production",
+        "--frozen-lockfile",
+        "--offline",
+    ];
+    const VALUES: &[&str] = &["--workspace", "--filter", "--cwd"];
+    let mut i = 1;
+    while i < all.len() {
+        let w = all[i];
+        if w == "--" {
+            return true;
+        }
+        if !is_flag(w) {
+            i += 1;
+            continue;
+        }
+        let name = w.split('=').next().unwrap_or(w);
+        // These either name a program/config file directly or are npm's
+        // generic config channel. Reject them for every runner; flags not
+        // valid for one runner merely make its grant narrower.
+        if matches!(
+            name,
+            "--script-shell"
+                | "--userconfig"
+                | "--globalconfig"
+                | "--projectconfig"
+                | "--prefix"
+                | "--node-options"
+                | "--config"
+                | "--use-node"
+                | "--shell"
+        ) {
+            return false;
+        }
+        if BOOLS.contains(&name) && !w.contains('=') {
+            i += 1;
+            continue;
+        }
+        if VALUES.contains(&name) {
+            if w.contains('=') {
+                i += 1;
+            } else if all.get(i + 1).is_some() {
+                i += 2;
+            } else {
+                return false;
+            }
+            continue;
+        }
+        // npm accepts arbitrary `--config-key=value`; pnpm/yarn/bun/uv and
+        // the Python runners all have their own loaders. Unknown long flags
+        // are outside a durable grant.
+        if w.starts_with("--") {
+            return false;
+        }
+        // Short option bundling differs too much between the runners to be
+        // modeled safely. `-q`/`-s` are common booleans; everything else asks.
+        if !matches!(w, "-q" | "-s") {
+            return false;
+        }
+        i += 1;
+    }
+    let _ = base;
+    true
+}
+
 /// Whether the words a `bash:` grant leaves unscoped stay within what the
 /// granted prefix suggests. Programs whose options or operands can write
 /// files or start programs use explicit per-program allowlists; unknown or
@@ -1124,6 +1288,7 @@ fn tail_flags_ok(want: &[&str], tail: &[&str]) -> bool {
     all.extend_from_slice(tail);
     match program_base(want[0]) {
         "git" => git_tail_ok(want, tail),
+        "cargo" => cargo_tail_ok(want, tail),
         "grep" => flags_ok(tail, |f| crate::command_effect::search_flag(false, f)),
         "rg" => flags_ok(tail, |f| crate::command_effect::search_flag(true, f)),
         "find" => find_invocation_ok(&all),
@@ -1136,6 +1301,7 @@ fn tail_flags_ok(want: &[&str], tail: &[&str]) -> bool {
         // Wrapper programs execute their positional tail. No tail allowlist
         // can make a broad grant for one meaningful, so they always ask.
         "env" | "xargs" => false,
+        base if RUNNERS.contains(&base) => package_runner_tail_ok(base, want, tail),
         base if INTERPRETERS.contains(&base) => interpreter_tail_ok(base, want, tail),
         _ => true,
     }
@@ -1314,11 +1480,7 @@ fn git_dir_component(s: &str) -> bool {
 }
 
 fn str_under_git(path: &str, cwd: &Path) -> bool {
-    let is_git = |p: &Path| {
-        p.components()
-            .any(|c| c.as_os_str().to_str().is_some_and(git_dir_component))
-    };
-    is_git(Path::new(path)) || resolved(cwd, path).is_none_or(|p| is_git(&p))
+    crate::git_repo::is_repo_metadata_path(cwd, path)
 }
 
 /// `.git` is not the only write that later executes: CI workflows run on
@@ -1477,40 +1639,10 @@ pub(crate) fn inside_any(primary: &Path, extra: &[PathBuf], path: &str) -> bool 
 /// inside the workspace, and neither under (or linked into) `.git` nor an
 /// [`elevated_write_sink`] — those always ask.
 pub(crate) fn file_grant_ok(path: &str, cwd: &Path) -> bool {
-    // Hooks and config under .git run later with full permissions: always ask.
-    let git_component = |p: &Path| {
-        p.components()
-            .any(|c| c.as_os_str().to_str().is_some_and(git_dir_component))
-    };
-    let resolved = cwd.join(path);
-    // Follow links by hand too: canonicalize fails on a dangling link
-    // (e.g. `notes.txt -> .git/commondir`), which would otherwise slip by.
-    let link_into_git = |mut p: PathBuf| {
-        for _ in 0..8 {
-            let Ok(target) = std::fs::read_link(&p) else {
-                return false;
-            };
-            if git_component(&target) {
-                return true;
-            }
-            p = p.parent().map_or(target.clone(), |dir| dir.join(&target));
-        }
-        true // too many hops: treat as suspicious
-    };
-    let in_git = git_component(Path::new(path))
-        || resolved
-            .ancestors()
-            .take_while(|a| a.starts_with(cwd))
-            .any(|a| link_into_git(a.to_path_buf()))
-        || resolved
-            .ancestors()
-            .find_map(|a| std::fs::canonicalize(a).ok())
-            .is_some_and(|real| {
-                // Only what lies below the workspace counts; a workspace that
-                // itself sits under a directory named `.git` is fine.
-                let root = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-                git_component(real.strip_prefix(&root).unwrap_or(&real))
-            });
+    // Hooks, objects and config under repository metadata run later with
+    // full permissions. `.git` may be a pointer to a custom gitdir, and
+    // symlinks (including dangling final links) must not launder either one.
+    let in_git = crate::git_repo::is_repo_metadata_path(cwd, path);
     !path.is_empty() && !in_git && !str_under_sink(path, cwd) && inside(cwd, path)
 }
 
@@ -1717,6 +1849,52 @@ mod tests {
         assert!(!bash_matches("cargo test", "cargo test > log"));
         assert!(!bash_matches("cargo test", "cargo test $(evil)"));
         assert!(!bash_matches("cargo test", "cargo test\nrm x"));
+        assert!(bash_matches(
+            "cargo test",
+            "cargo test --release --lib -- --nocapture"
+        ));
+        assert!(!bash_matches(
+            "cargo test",
+            "cargo test --config build.rustc-wrapper=/tmp/evil"
+        ));
+        assert!(!bash_matches(
+            "cargo test",
+            "cargo test --config=build.rustc-wrapper=/tmp/evil"
+        ));
+        assert!(!bash_matches("cargo test", "cargo test -Zscript"));
+        assert!(!bash_matches(
+            "cargo test",
+            "cargo test --target-dir /tmp/out"
+        ));
+        assert!(!bash_matches(
+            "cargo test",
+            "cargo test --future-cargo-flag"
+        ));
+        assert!(bash_matches("npm run build", "npm run build -- --watch"));
+        assert!(!bash_matches(
+            "npm run build",
+            "npm run build --script-shell=/tmp/evil-shell"
+        ));
+        assert!(!bash_matches(
+            "npm run build",
+            "npm run build --script-shell /tmp/evil-shell"
+        ));
+        assert!(!bash_matches(
+            "npm run build",
+            "npm run build --userconfig=/tmp/npmrc"
+        ));
+        assert!(!bash_matches(
+            "npm run build",
+            "npm run build --prefix /tmp/x"
+        ));
+        assert!(!bash_matches(
+            "npm run build",
+            "npm run build --node-options=--require=/tmp/x"
+        ));
+        assert!(!bash_matches(
+            "pnpm run build",
+            "pnpm run build --script-shell=/tmp/evil-shell"
+        ));
         assert!(bash_matches("ls", "ls -la"));
         assert!(!bash_matches("ls", "lsof"));
         assert!(bash_matches("rm -rf", "rm -rf dir"));
@@ -2452,5 +2630,24 @@ mod tests {
             grant_rule_in("list_dir", &json!({"path": "/"}), cwd, &[]),
             None
         );
+    }
+    #[test]
+    fn git_pointer_and_symlinked_gitdirs_are_write_sinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("gitmeta/hooks")).unwrap();
+        std::fs::write(root.join(".git"), "gitdir: gitmeta\n").unwrap();
+        assert!(str_under_git("gitmeta/hooks/pre-push", root));
+        assert!(!file_grant_ok("gitmeta/hooks/pre-push", root));
+        assert!(file_grant_ok("src/main.rs", root));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("gitmeta", root.join("meta")).unwrap();
+            assert!(str_under_git("meta/config", root));
+            assert!(!file_grant_ok("meta/config", root));
+            std::os::unix::fs::symlink("gitmeta/config", root.join("dangling")).unwrap();
+            assert!(str_under_git("dangling", root));
+            assert!(!file_grant_ok("dangling", root));
+        }
     }
 }
