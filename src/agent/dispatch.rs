@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::ask::{ask_user, questions};
-use super::permission_rules::{grant_rule_in, inside, inside_any, rule_label};
+use super::permission_rules::{grant_rule_in, inside, inside_any, is_allowed_in, rule_label};
 use super::{Agent, Approval, ApprovalRequest, Ui, ASK_USER};
 use crate::permissions::Decision;
 use crate::tools::{Registry, ToolCtx, ToolOutput};
@@ -1131,6 +1131,14 @@ impl Agent {
                 request,
             });
         }
+        let covered_by_grant = command.is_some()
+            && is_allowed_in(
+                &self.allowed,
+                name,
+                &args,
+                &self.cwd,
+                &self.sandbox.writable,
+            );
         let mut decision = self.permissions.decide_in(
             &self.allowed,
             name,
@@ -1177,7 +1185,24 @@ impl Agent {
                 taint.names().join(", ")
             ));
         }
-        let mut rebuilt = None;
+        let mut grant_rebuilt = None;
+        if decision == Decision::Run && covered_by_grant {
+            if let Some(c) = command.as_deref() {
+                if crate::command_effect::is_simple_git_fetch(c) {
+                    match crate::command_effect::hardened_git_fetch(c, &self.cwd) {
+                        Some(hardened) => grant_rebuilt = Some(hardened),
+                        None => {
+                            decision = Decision::Ask {
+                                forced: Some(
+                                    "git fetch cannot be hardened for this repository".into(),
+                                ),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        let mut rebuilt = grant_rebuilt;
         let forced = match decision {
             Decision::Run => None,
             Decision::Deny(rule) => {
@@ -2765,6 +2790,59 @@ mod tests {
             "{}",
             ran[1]
         );
+    }
+
+    #[tokio::test]
+    async fn granted_git_fetch_runs_hardened_or_asks_when_unhardenable() {
+        let (mut agent, ran, _dir) =
+            shell_agent(&["git fetch origin"], crate::permissions::Mode::Ask);
+        std::fs::create_dir_all(agent.cwd.join(".git")).unwrap();
+        std::fs::write(
+            agent.cwd.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://x/y.git\n",
+        )
+        .unwrap();
+        agent.allowed.insert("bash:git fetch".into());
+        let mut ui = ScriptUi {
+            answer: Approval::No,
+            asked: Vec::new(),
+        };
+        agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(ui.asked.is_empty());
+        let ran = ran.lock().unwrap();
+        assert_eq!(ran.len(), 1);
+        assert!(
+            ran[0].contains("fetch origin")
+                && ran[0].contains("core.gitProxy=")
+                && ran[0].contains("fetch.verifySignatures=false")
+                && ran[0].contains("remote.origin.uploadpack=git-upload-pack"),
+            "{}",
+            ran[0]
+        );
+        drop(ran);
+
+        let (mut agent, ran, _dir) =
+            shell_agent(&["git fetch origin"], crate::permissions::Mode::Ask);
+        std::fs::create_dir_all(agent.cwd.join(".git")).unwrap();
+        std::fs::write(
+            agent.cwd.join(".git/config"),
+            "[include]\n\tpath = ../inc\n[remote \"origin\"]\n\turl = https://x/y.git\n",
+        )
+        .unwrap();
+        agent.allowed.insert("bash:git fetch".into());
+        let mut ui = ScriptUi {
+            answer: Approval::Yes,
+            asked: Vec::new(),
+        };
+        agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(ui.asked.len(), 1);
+        assert_eq!(*ran.lock().unwrap(), ["git fetch origin"]);
     }
 
     #[tokio::test]

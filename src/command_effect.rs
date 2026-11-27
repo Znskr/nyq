@@ -948,32 +948,137 @@ fn git_dir(cwd: &Path) -> Option<PathBuf> {
     Some(common().unwrap_or(dir))
 }
 
-/// Remote names from `.git/config` (`[remote "name"]` sections only — the
-/// config is trusted for names, not for the URLs or helpers under them).
-fn configured_remotes(cwd: &Path) -> Vec<String> {
+/// A comment-free view of one git config line. `#` and `;` start comments
+/// outside double quotes; backslash escapes the next character inside quotes.
+fn strip_git_comment(line: &str) -> &str {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '#' | ';' if !quoted => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn config_unescape(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Section name (lowercase) and subsection of a git config section header.
+/// Both modern `[remote "name"]` and legacy `[remote.name]` spellings are
+/// recognized; section and key names are case-insensitive in git.
+fn section_parts(header: &str) -> (String, Option<String>) {
+    let header = header.trim();
+    let split = header
+        .find(|c: char| c.is_whitespace())
+        .unwrap_or(header.len());
+    let (mut name, rest) = header.split_at(split);
+    let rest = rest.trim_start();
+    let mut subsection = None;
+    if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
+        subsection = Some(config_unescape(&rest[1..rest.len() - 1]));
+    } else if let Some((base, sub)) = name.split_once('.') {
+        name = base;
+        subsection = Some(config_unescape(sub));
+    }
+    (name.to_ascii_lowercase(), subsection)
+}
+
+/// Remote names declared directly by the repo config, plus whether that
+/// config delegates to includes or names keys the hardened fetch cannot
+/// control. The text is parsed once so the remote list and risk decision
+/// cannot disagree with one another.
+fn repo_config(cwd: &Path) -> (Vec<String>, bool) {
     let Some(dir) = git_dir(cwd) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Ok(config) = std::fs::read_to_string(dir.join("config")) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    config
-        .lines()
-        .map(str::trim)
-        .filter_map(|l| l.strip_prefix("[remote \"")?.strip_suffix("\"]"))
-        .map(String::from)
-        .collect()
+    let mut remotes = Vec::new();
+    let mut risky = false;
+    let mut section = String::new();
+    for raw in config.lines() {
+        let line = strip_git_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            let Some(end) = line.find(']') else {
+                section.clear();
+                continue;
+            };
+            let (name, subsection) = section_parts(&line[1..end]);
+            if matches!(name.as_str(), "include" | "includeif") {
+                risky = true;
+            }
+            if name == "remote" {
+                if let Some(remote) = subsection {
+                    remotes.push(remote);
+                }
+            }
+            section = name;
+            continue;
+        }
+        let key = line
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let in_section = match section.as_str() {
+            "core" => key == "gitproxy",
+            "gpg" => key == "program",
+            "url" => key == "insteadof",
+            "remote" => matches!(key.as_str(), "uploadpack" | "receivepack"),
+            _ => false,
+        };
+        // Dotted keys are not modern config-file syntax, but treating them
+        // as risky too keeps unusual/legacy spellings fail-closed.
+        let dotted = key == "core.gitproxy"
+            || key == "gpg.program"
+            || (key.starts_with("url.") && key.ends_with(".insteadof"))
+            || (key.starts_with("remote.")
+                && (key.ends_with(".uploadpack") || key.ends_with(".receivepack")));
+        risky |= in_section || dotted;
+    }
+    (remotes, risky)
 }
 
 /// `git fetch` executes no repository-defined code, but only if its target
 /// is a remote the repo itself configured: a URL, `host:path`, local path
 /// or refspec operand is rejected, as is any option outside a whitelist of
 /// ones that cannot name a file or program. The argv it returns pins the
-/// config keys (`core.sshCommand`, `remote.*.uploadpack`, `url.*.insteadOf`
-/// via `protocol.allow`, credential helpers, hooks) that `.git/config`
-/// could set to run a program or redirect where the fetch goes.
+/// config keys (`core.sshCommand`, `core.gitProxy`, credential helpers,
+/// signature verification, hooks) that configuration could set to run a
+/// program or redirect where the fetch goes. A repo config that uses
+/// includes, URL rewriting or helper/program keys is refused outright.
 fn fetch_argv(rest: &[&str], cwd: &Path) -> Option<Vec<String>> {
-    let remotes = configured_remotes(cwd);
+    let (remotes, risky) = repo_config(cwd);
+    if risky {
+        return None;
+    }
     let mut operands = Vec::new();
     for &a in rest {
         if is_flag(a) {
@@ -1010,6 +1115,12 @@ fn fetch_argv(rest: &[&str], cwd: &Path) -> Option<Vec<String>> {
         "-c",
         "core.sshCommand=ssh",
         "-c",
+        "core.gitProxy=",
+        "-c",
+        "fetch.verifySignatures=false",
+        "-c",
+        "gpg.program=",
+        "-c",
         "credential.helper=",
         "-c",
         "protocol.allow=user",
@@ -1028,6 +1139,38 @@ fn fetch_argv(rest: &[&str], cwd: &Path) -> Option<Vec<String>> {
     argv.push("fetch".to_string());
     argv.extend(rest.iter().map(|s| s.to_string()));
     Some(argv)
+}
+
+fn simple_words(cmd: &str) -> Option<Vec<String>> {
+    let tokens = lex(cmd.trim())?;
+    tokens
+        .into_iter()
+        .map(|token| match token {
+            Token::Word(w) if !w.dynamic => Some(w.text),
+            _ => None,
+        })
+        .collect()
+}
+
+fn git_fetch_words(cmd: &str) -> Option<Vec<String>> {
+    let words = simple_words(cmd)?;
+    (matches!(words.first().map(String::as_str), Some("git"))
+        && matches!(words.get(1).map(String::as_str), Some("fetch")))
+    .then_some(words)
+}
+
+/// Whether `cmd` is one simple static `git fetch …` invocation.
+pub(crate) fn is_simple_git_fetch(cmd: &str) -> bool {
+    git_fetch_words(cmd).is_some()
+}
+
+/// The hardened command for a simple `git fetch …`, or None when its operands
+/// or the repository config do not fit the fast-path policy.
+pub(crate) fn hardened_git_fetch(cmd: &str, cwd: &Path) -> Option<String> {
+    let words = git_fetch_words(cmd)?;
+    let rest: Vec<&str> = words[2..].iter().map(String::as_str).collect();
+    let argv = fetch_argv(&rest, cwd)?;
+    Some(argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "))
 }
 
 #[cfg(test)]
@@ -1353,18 +1496,21 @@ mod tests {
         std::fs::write(
             dir.path().join(".git/config"),
             "[remote \"origin\"]\n\turl = ssh://evil.example/x.git\n\
-             \tuploadpack = /tmp/evil\n[remote \"upstream\"]\n\turl = https://x/y.git\n",
+             \t[remote \"upstream\"]\n\turl = https://x/y.git\n",
         )
         .unwrap();
         let run = known_reversible("git fetch origin", dir.path(), &[]).unwrap();
-        // The remote name resolves through the hardened argv, and the
-        // uploadpack the repo set never reaches the shell.
+        // The remote name resolves through the hardened argv, with upload-pack
+        // behavior pinned rather than inherited from repository configuration.
         assert!(run.contains("fetch origin"), "{run}");
         assert!(
             run.contains("remote.origin.uploadpack=git-upload-pack"),
             "{run}"
         );
         assert!(run.contains("core.sshCommand=ssh"), "{run}");
+        assert!(run.contains("core.gitProxy="), "{run}");
+        assert!(run.contains("fetch.verifySignatures=false"), "{run}");
+        assert!(run.contains("gpg.program="), "{run}");
         assert!(run.contains("protocol.file.allow=never"), "{run}");
         assert!(!run.contains("/tmp/evil"), "{run}");
         assert!(known_reversible("git fetch --all", dir.path(), &[]).is_some());
@@ -1379,6 +1525,37 @@ mod tests {
             "git fetch not-a-remote",
         ] {
             assert!(known_reversible(cmd, dir.path(), &[]).is_none(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn fetch_fast_path_refuses_config_includes_and_program_keys() {
+        let remote = "[remote \"origin\"]\n\turl = https://x/y.git\n";
+        for config in [
+            "[include]\n\tpath = ../inc\n",
+            "[includeIf \"gitdir:/tmp/x\"]\n\tpath = ../inc\n",
+            "[core]\n\tgitProxy = /tmp/proxy\n",
+            "[gpg]\n\tprogram = /tmp/gpg\n",
+            "[url \"https://x/\"]\n\tinsteadOf = ssh://evil/\n",
+            "[remote \"origin\"]\n\turl = https://x/y.git\n\tuploadpack = /tmp/up\n",
+            "[remote \"origin\"]\n\turl = https://x/y.git\n\treceivepack = /tmp/receive\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+            let config = if config.contains("[remote") {
+                config.to_string()
+            } else {
+                format!("{config}{remote}")
+            };
+            std::fs::write(dir.path().join(".git/config"), &config).unwrap();
+            assert!(
+                known_reversible("git fetch origin", dir.path(), &[]).is_none(),
+                "{config}"
+            );
+            assert!(
+                hardened_git_fetch("git fetch origin", dir.path()).is_none(),
+                "{config}"
+            );
         }
     }
 
