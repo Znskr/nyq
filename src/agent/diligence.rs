@@ -16,7 +16,8 @@
 //!   to three times, never twice for the same state of the code);
 //! * **review** (high): once, a self-review of the diff before the final
 //!   answer (source of the problem, other call sites, edge cases,
-//!   preconditions, compatibility, honest reporting).
+//!   preconditions, compatibility, honest reporting), unless the change is
+//!   small and a run after the last edit passed.
 //!
 //! A run is a shell command that executes code (tests, scripts, `python -c`,
 //! build tools: [`runs_code`]); a change is a file tool's write or a change in
@@ -26,7 +27,7 @@
 //! `NYQ_AGENT_EFFORT` sets it for both. Subagents and typed tasks (which end
 //! through `submit` and their validators) are not gated.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -307,11 +308,7 @@ static PATCH_FILE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("patch regex")
 });
 
-/// A hash of the source files that differ from HEAD (or are new), contents
-/// included, so an edit made through the shell is seen. None outside a git
-/// work tree. Large change sets are hashed by size and modification time.
-pub(super) fn code_fingerprint(cwd: &std::path::Path) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
+fn source_status_entries(cwd: &Path) -> Option<Vec<(String, String)>> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -337,6 +334,15 @@ pub(super) fn code_fingerprint(cwd: &std::path::Path) -> Option<u64> {
         }
     }
     entries.sort();
+    Some(entries)
+}
+
+/// A hash of the source files that differ from HEAD (or are new), contents
+/// included, so an edit made through the shell is seen. None outside a git
+/// work tree. Large change sets are hashed by size and modification time.
+pub(super) fn code_fingerprint(cwd: &Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let entries = source_status_entries(cwd)?;
     let by_content = entries.len() <= 500;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for (status, path) in &entries {
@@ -355,6 +361,86 @@ pub(super) fn code_fingerprint(cwd: &std::path::Path) -> Option<u64> {
         }
     }
     Some(h.finish())
+}
+
+const SMALL_REVIEW_SOURCE_FILES: usize = 1;
+const SMALL_REVIEW_LINES: usize = 40;
+
+#[derive(Default)]
+struct ChangeSummary {
+    source_files: usize,
+    changed_lines: usize,
+}
+
+impl ChangeSummary {
+    fn small(&self) -> bool {
+        self.source_files > 0
+            && self.source_files <= SMALL_REVIEW_SOURCE_FILES
+            && self.changed_lines <= SMALL_REVIEW_LINES
+    }
+}
+
+fn diff_numstat(cwd: &Path) -> std::collections::HashMap<String, usize> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(diff) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["diff", "--no-renames", "--numstat", "-z", "HEAD"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return out;
+    };
+    if !diff.status.success() {
+        return out;
+    }
+    for record in diff.stdout.split(|b| *b == 0) {
+        let text = String::from_utf8_lossy(record);
+        let mut fields = text.splitn(3, '\t');
+        let (Some(add), Some(del), Some(path)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let lines = match (add.parse::<usize>(), del.parse::<usize>()) {
+            (Ok(a), Ok(d)) => a.saturating_add(d),
+            _ => usize::MAX / 4,
+        };
+        out.insert(path.to_string(), lines);
+    }
+    out
+}
+
+fn added_file_lines(path: &Path) -> usize {
+    let Ok(bytes) = std::fs::read(path) else {
+        return usize::MAX / 4;
+    };
+    if bytes.len() > 1 << 20 {
+        return usize::MAX / 4;
+    }
+    bytes.iter().filter(|b| **b == b'\n').count()
+        + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"))
+}
+
+fn change_summary(cwd: &Path) -> Option<ChangeSummary> {
+    let entries = source_status_entries(cwd)?;
+    let numstat = diff_numstat(cwd);
+    let mut summary = ChangeSummary::default();
+    for (status, path) in entries {
+        let lines = if status.starts_with('R') || status.starts_with('C') {
+            usize::MAX / 4
+        } else if status == "??" && !numstat.contains_key(&path) {
+            added_file_lines(&cwd.join(&path))
+        } else {
+            numstat.get(&path).copied().unwrap_or(0)
+        };
+        summary.source_files += 1;
+        summary.changed_lines = summary.changed_lines.saturating_add(lines);
+    }
+    Some(summary)
 }
 
 pub(crate) const APPROACH_NOTE: &str = "[Approach] This reads like a problem to fix in the code. Before editing, \
@@ -436,7 +522,7 @@ impl Agent {
         }
         let args: Value = serde_json::from_str(arguments).unwrap_or_default();
         let home = dirs::home_dir();
-        let (wrote, _) = super::drift::classify(name, &args, out, ran, &self.cwd, home.as_deref());
+        let wrote = super::drift::classify(name, &args, out, ran, &self.cwd, home.as_deref()).wrote;
         // A file tool's write to a source file (shell edits show in the git state).
         let wrote = wrote && tool_paths(&args).iter().any(|p| is_source_path(p));
         let command = args.get("command").and_then(Value::as_str);
@@ -463,7 +549,8 @@ impl Agent {
         if !self.task.diligence.active {
             return None;
         }
-        let now = code_fingerprint(&self.cwd);
+        let cwd = self.cwd.clone();
+        let now = code_fingerprint(&cwd);
         let d = &mut self.task.diligence;
         let changed = d.tool_wrote || (now.is_some() && now != d.baseline);
         if !changed {
@@ -474,6 +561,7 @@ impl Agent {
             Some(r) => d.wrote_since_run || (now.is_some() && r.after != now),
         };
         let failing = !unverified && d.last_run.as_ref().is_some_and(|r| r.failed);
+        let verified = !unverified && !failing;
         let can_note = d.notes < d.effort.verify_notes() && d.noted_at != Some(now);
         let (note, notice) = if (unverified || failing) && can_note {
             d.notes += 1;
@@ -487,6 +575,10 @@ impl Agent {
                 )
             }
         } else if d.effort == Effort::High && !d.reviewed {
+            let small = verified && change_summary(&cwd).is_some_and(|summary| summary.small());
+            if small {
+                return None;
+            }
             d.reviewed = true;
             (
                 REVIEW_NOTE,
@@ -613,7 +705,8 @@ mod tests {
         async fn run(&self, args: Value, _: &crate::tools::ToolCtx) -> ToolOutput {
             let cmd = args["command"].as_str().unwrap_or_default();
             if cmd.starts_with("sed -i") {
-                let path = self.0.join("x.py");
+                let name = if cmd.contains("y.py") { "y.py" } else { "x.py" };
+                let path = self.0.join(name);
                 let mut text = std::fs::read_to_string(&path).unwrap_or_default();
                 text.push_str(&format!("# {cmd}\n"));
                 std::fs::write(path, text).unwrap();
@@ -633,6 +726,7 @@ mod tests {
     fn git_workspace() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("x.py"), "x = 1\n").unwrap();
+        std::fs::write(dir.path().join("y.py"), "y = 1\n").unwrap();
         for args in [
             vec!["init", "-q"],
             vec!["add", "."],
@@ -735,7 +829,7 @@ mod tests {
                 bash("1", "sed -i 's/a/b/' x.py"),
                 bash("2", "python -m pytest FAIL"),
                 answer("done"),
-                bash("3", "sed -i 's/b/c/' x.py"),
+                bash("3", "sed -i 's/b/c/' y.py"),
                 bash("4", "python -m pytest tests"),
                 answer("fixed"),
                 answer("reviewed, 4 passed"),
@@ -749,6 +843,24 @@ mod tests {
         assert_eq!(notes(&agent, "[Approach]"), 0);
         assert_eq!(notes(&agent, "[Verify] The last run"), 1);
         assert_eq!(notes(&agent, "[Review]"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_small_verified_change_skips_the_review_at_high() {
+        let (agent, _, ok) = run_turn(
+            vec![
+                bash("1", "sed -i 's/a/b/' x.py"),
+                bash("2", "python -m pytest tests"),
+                answer("fixed, 4 passed"),
+            ],
+            true,
+            Some("high"),
+            "Add a flag",
+        )
+        .await;
+        assert!(ok);
+        assert_eq!(notes(&agent, "[Verify]"), 0);
+        assert_eq!(notes(&agent, "[Review]"), 0);
     }
 
     #[tokio::test]
