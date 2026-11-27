@@ -265,16 +265,6 @@ fn git_subcommand<'a>(words: &[&'a str], at: usize) -> Option<&'a str> {
                 | "--super-prefix"
         ) {
             i += 2;
-        } else if w.starts_with("-C") && w.len() > 2 {
-            i += 1;
-        } else if w.starts_with("--git-dir=")
-            || w.starts_with("--work-tree=")
-            || w.starts_with("--namespace=")
-            || w.starts_with("--config-env=")
-            || w.starts_with("--exec-path=")
-            || w.starts_with("--super-prefix=")
-        {
-            i += 1;
         } else if w.starts_with('-') {
             i += 1;
         } else {
@@ -542,8 +532,8 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
             let extracting = args.iter().enumerate().any(|(index, a)| {
                 if a.starts_with("--") {
                     matches!(*a, "--extract" | "--get")
-                } else if a.starts_with('-') {
-                    a[1..].contains('x')
+                } else if let Some(flags) = a.strip_prefix('-') {
+                    flags.contains('x')
                 } else {
                     // Old-style dashless keys: the first key bundle tells the mode.
                     index == 0 && a.contains('x')

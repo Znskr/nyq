@@ -2812,17 +2812,18 @@ mod tests {
             .await
             .unwrap();
         assert!(ui.asked.is_empty());
-        let ran = ran.lock().unwrap();
-        assert_eq!(ran.len(), 1);
-        assert!(
-            ran[0].contains("fetch origin")
-                && ran[0].contains("core.gitProxy=")
-                && ran[0].contains("fetch.verifySignatures=false")
-                && ran[0].contains("remote.origin.uploadpack=git-upload-pack"),
-            "{}",
-            ran[0]
-        );
-        drop(ran);
+        {
+            let ran = ran.lock().unwrap();
+            assert_eq!(ran.len(), 1);
+            assert!(
+                ran[0].contains("fetch origin")
+                    && ran[0].contains("core.gitProxy=")
+                    && ran[0].contains("fetch.verifySignatures=false")
+                    && ran[0].contains("remote.origin.uploadpack=git-upload-pack"),
+                "{}",
+                ran[0]
+            );
+        }
 
         let (mut agent, ran, _dir) =
             shell_agent(&["git fetch origin"], crate::permissions::Mode::Ask);
