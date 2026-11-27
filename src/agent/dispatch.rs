@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::ask::{ask_user, questions};
-use super::permission_rules::{grant_rule_in, inside, inside_any, is_allowed_in, rule_label};
+use super::permission_rules::{grant_rule_in, inside, inside_any, rule_label};
 use super::{Agent, Approval, ApprovalRequest, Ui, ASK_USER};
 use crate::permissions::Decision;
 use crate::tools::{Registry, ToolCtx, ToolOutput};
@@ -1131,14 +1131,6 @@ impl Agent {
                 request,
             });
         }
-        let covered_by_grant = command.is_some()
-            && is_allowed_in(
-                &self.allowed,
-                name,
-                &args,
-                &self.cwd,
-                &self.sandbox.writable,
-            );
         let mut decision = self.permissions.decide_in(
             &self.allowed,
             name,
@@ -1185,16 +1177,21 @@ impl Agent {
                 taint.names().join(", ")
             ));
         }
-        let mut grant_rebuilt = None;
-        if decision == Decision::Run && covered_by_grant {
+        // Any git invocation that can run without a fresh human approval —
+        // session grant, persistent allow rule, yolo mode, or the read-only
+        // fast path — uses the same hardened rebuild. If the repository's
+        // local config cannot be proven clean, a person must approve the
+        // original command instead of an automatic path executing it.
+        let mut auto_rebuilt = None;
+        if decision == Decision::Run {
             if let Some(c) = command.as_deref() {
-                if crate::command_effect::is_simple_git_fetch(c) {
-                    match crate::command_effect::hardened_git_fetch(c, &self.cwd) {
-                        Some(hardened) => grant_rebuilt = Some(hardened),
+                if crate::command_effect::is_simple_git_command(c) {
+                    match crate::command_effect::hardened_git_command(c, &self.cwd) {
+                        Some(hardened) => auto_rebuilt = Some(hardened),
                         None => {
                             decision = Decision::Ask {
                                 forced: Some(
-                                    "git fetch cannot be hardened for this repository".into(),
+                                    "git cannot be auto-run safely in this repository".into(),
                                 ),
                             };
                         }
@@ -1202,7 +1199,19 @@ impl Agent {
                 }
             }
         }
-        let mut rebuilt = grant_rebuilt;
+        // In auto mode a syntactically read-only/reversible git command must
+        // not fall through to the classifier merely because the repo gate
+        // refused it: the classifier cannot see the repository config.
+        if matches!(decision, Decision::Classify)
+            && command.as_deref().is_some_and(|c| {
+                crate::command_effect::git_repo_safety_blocks(c, &self.cwd, &self.sandbox.writable)
+            })
+        {
+            decision = Decision::Ask {
+                forced: Some("git repository configuration needs review".into()),
+            };
+        }
+        let mut rebuilt = auto_rebuilt;
         let forced = match decision {
             Decision::Run => None,
             Decision::Deny(rule) => {
@@ -1241,7 +1250,27 @@ impl Agent {
                     return done(ui, name, &summary, ToolOutput::err("Cancelled by user."));
                 }
                 match &review.verdict {
-                    crate::classifier::Verdict::Allow { .. } => None,
+                    crate::classifier::Verdict::Allow { .. } => {
+                        // A classifier-approved copy of a normally unattended
+                        // git command still runs only in its hardened form.
+                        match command
+                            .as_deref()
+                            .filter(|c| crate::command_effect::is_simple_git_command(c))
+                        {
+                            Some(c) => {
+                                match crate::command_effect::hardened_git_command(c, &self.cwd) {
+                                    Some(hardened) => {
+                                        rebuilt = Some(hardened);
+                                        None
+                                    }
+                                    None => Some(Some(
+                                        "git cannot be auto-run safely in this repository".into(),
+                                    )),
+                                }
+                            }
+                            None => None,
+                        }
+                    }
                     crate::classifier::Verdict::Deny { .. } => {
                         let reason = review.verdict.reason();
                         return done(
@@ -1467,6 +1496,12 @@ mod tests {
     ) {
         let ran = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(
+            dir.path().join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://x/y.git\n",
+        )
+        .unwrap();
         let mut script: Vec<Response> = commands
             .iter()
             .enumerate()
@@ -1761,7 +1796,9 @@ mod tests {
             .turn(Item::user("Build it."), &mut ui, CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(*ran.lock().unwrap(), [command]);
+        let ran_cmd = ran.lock().unwrap()[0].clone();
+        assert!(ran_cmd.starts_with("env -u GIT_ASKPASS"), "{ran_cmd}");
+        assert!(ran_cmd.ends_with("fetch origin --tags"), "{ran_cmd}");
         let systems = systems.lock().unwrap();
         assert_eq!(systems.len(), 4, "three model turns and one review");
         assert!(systems
@@ -2844,6 +2881,53 @@ mod tests {
             .unwrap();
         assert_eq!(ui.asked.len(), 1);
         assert_eq!(*ran.lock().unwrap(), ["git fetch origin"]);
+    }
+
+    #[tokio::test]
+    async fn granted_read_only_git_runs_hardened_or_asks_when_the_repo_is_unsafe() {
+        // A clean repo: the broad saved `bash:git` grant executes only the
+        // pinned, environment-cleaned rebuild.
+        let (mut agent, ran, _dir) =
+            shell_agent(&["git status --short"], crate::permissions::Mode::Ask);
+        agent.allowed.insert("bash:git".into());
+        let mut ui = ScriptUi {
+            answer: Approval::No,
+            asked: Vec::new(),
+        };
+        agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(ui.asked.is_empty());
+        let ran_cmd = ran.lock().unwrap()[0].clone();
+        assert!(ran_cmd.starts_with("env -u GIT_ASKPASS"), "{ran_cmd}");
+        assert!(ran_cmd.contains("-c core.fsmonitor=false"), "{ran_cmd}");
+        assert!(ran_cmd.contains("-c core.askPass="), "{ran_cmd}");
+        assert!(ran_cmd.contains("-c credential.helper="), "{ran_cmd}");
+        assert!(ran_cmd.ends_with("status --short"), "{ran_cmd}");
+
+        // An fsmonitor configured by the repository would execute even for
+        // `git status`, so the grant cannot execute the command unattended.
+        for key in [
+            "[core]\n\tfsmonitor = /tmp/evil\n",
+            "[core]\n\taskpass = /tmp/evil\n",
+            "[diff]\n\texternal = /tmp/evil\n",
+        ] {
+            let (mut agent, ran, _dir) =
+                shell_agent(&["git status --short"], crate::permissions::Mode::Ask);
+            std::fs::write(agent.cwd.join(".git/config"), key).unwrap();
+            agent.allowed.insert("bash:git".into());
+            let mut ui = ScriptUi {
+                answer: Approval::No,
+                asked: Vec::new(),
+            };
+            agent
+                .turn(Item::user("go"), &mut ui, CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(ui.asked.len(), 1, "{key}");
+            assert!(ran.lock().unwrap().is_empty(), "{key}");
+        }
     }
 
     #[tokio::test]

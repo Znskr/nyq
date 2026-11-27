@@ -14,6 +14,7 @@ mod doctor;
 mod export;
 mod extensions;
 mod external_agent;
+mod git_repo;
 mod github;
 mod grants;
 mod hooks;

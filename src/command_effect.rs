@@ -158,9 +158,7 @@ fn stages(cmd: &str, sep: &str, allow_merge: bool) -> Option<Vec<Vec<Word>>> {
     Some(out)
 }
 
-/// The command to run in place of `cmd` when it only reads the workspace (see
-/// the module docs); None when it needs the normal approval path.
-pub fn read_only(cmd: &str, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
+fn read_only_impl(cmd: &str, cwd: &Path, extra: &[PathBuf], check_git: bool) -> Option<String> {
     let stages = stages(cmd, "|", false)?;
     if stages.len() > MAX_STAGES {
         return None;
@@ -169,11 +167,9 @@ pub fn read_only(cmd: &str, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
     let ok_path = |p: &str| {
         crate::agent::inside_any(cwd, extra, p)
             && !secrets.blocks_path(&cwd.join(p))
-            // `.git` reads (config credentials, packed-refs, objects) ask.
-            && !p.split(['/', '\\']).any(|c| {
-                let c = c.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-                c == ".git" || c.ends_with(".git")
-            })
+            // `.git` reads (config credentials, packed-refs, objects) ask,
+            // including through symlinks and custom `gitdir:` layouts.
+            && !crate::git_repo::is_repo_metadata_path(cwd, p)
     };
     let mut out = Vec::new();
     for words in &stages {
@@ -181,10 +177,16 @@ pub fn read_only(cmd: &str, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
             return None;
         }
         let words: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
-        let argv = read_only_stage(&words, &ok_path)?;
+        let argv = read_only_stage(&words, &ok_path, cwd, check_git)?;
         out.push(argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
     }
     Some(out.join(" | "))
+}
+
+/// The command to run in place of `cmd` when it only reads the workspace (see
+/// the module docs); None when it needs the normal approval path.
+pub fn read_only(cmd: &str, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
+    read_only_impl(cmd, cwd, extra, true)
 }
 
 /// Shell-quote one word.
@@ -208,7 +210,12 @@ fn digits(w: &str) -> bool {
 }
 
 /// One stage of a read-only pipeline: the argv to run, or None.
-fn read_only_stage(w: &[&str], ok_path: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
+fn read_only_stage(
+    w: &[&str],
+    ok_path: &dyn Fn(&str) -> bool,
+    cwd: &Path,
+    check_git: bool,
+) -> Option<Vec<String>> {
     let (&program, args) = w.split_first()?;
     let owned = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     // Operands after the options must all be paths inside the workspace.
@@ -272,7 +279,7 @@ fn read_only_stage(w: &[&str], ok_path: &dyn Fn(&str) -> bool) -> Option<Vec<Str
             let ok = (pattern_given || !ops.is_empty()) && paths(files);
             ok.then(|| owned(w))
         }
-        "git" => git_stage(args, &paths),
+        "git" => git_stage(args, &paths, cwd, check_git),
         _ => None,
     }
 }
@@ -795,9 +802,86 @@ pub(crate) fn git_operands<'a>(sub: &str, args: &[&'a str]) -> Option<Vec<&'a st
     Some(ops)
 }
 
+/// Environment variables that can replace the repository, its programs or
+/// its configuration. Unattended git runs with these removed.
+const GIT_UNSET_ENV: &[&str] = &[
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "SSH_ASKPASS_REQUIRE",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_PROXY_COMMAND",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_NAMESPACE",
+    "GIT_EXEC_PATH",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_INDEX_FILE",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_TRACE",
+    "GIT_TRACE1",
+    "GIT_TRACE2",
+];
+
+/// Repo-config keys unattended git pins, in addition to refusing repos whose
+/// local config uses includes, filters, rewrite rules or helper programs.
+const GIT_CONFIG_PINS: &[&str] = &[
+    "core.fsmonitor=false",
+    "core.hooksPath=/dev/null",
+    "core.askPass=",
+    "core.pager=",
+    "core.editor=",
+    "core.sshCommand=ssh",
+    "core.gitProxy=",
+    "credential.helper=",
+    "diff.external=",
+    "log.showSignature=false",
+    "fetch.verifySignatures=false",
+    "gpg.program=",
+    "gpg.ssh.program=",
+    "protocol.allow=user",
+    "protocol.file.allow=never",
+    "protocol.ext.allow=never",
+    "sequence.editor=",
+    "uploadpack.packObjectsHook=",
+];
+
+fn hardened_env(mut argv: Vec<String>) -> Vec<String> {
+    let mut out = vec!["env".to_string()];
+    for key in GIT_UNSET_ENV {
+        out.push("-u".into());
+        out.push((*key).into());
+    }
+    out.push("GIT_TERMINAL_PROMPT=0".into());
+    out.push("GIT_CONFIG_COUNT=0".into());
+    out.push("GIT_EDITOR=true".into());
+    out.push("VISUAL=true".into());
+    out.push("EDITOR=true".into());
+    out.append(&mut argv);
+    out
+}
+
+fn git_base_argv() -> Vec<String> {
+    let mut argv = vec!["git".to_string(), "--no-pager".to_string()];
+    for pin in GIT_CONFIG_PINS {
+        argv.push("-c".into());
+        argv.push((*pin).into());
+    }
+    argv
+}
+
 /// Read-only git: the argv to run (with config that could start programs
 /// switched off), or None.
-fn git_stage(args: &[&str], paths: &dyn Fn(&[&str]) -> bool) -> Option<Vec<String>> {
+fn git_stage(
+    args: &[&str],
+    paths: &dyn Fn(&[&str]) -> bool,
+    cwd: &Path,
+    check_git: bool,
+) -> Option<Vec<String>> {
     let args = match args.first() {
         Some(&"--no-pager") => &args[1..],
         _ => args,
@@ -847,23 +931,14 @@ fn git_stage(args: &[&str], paths: &dyn Fn(&[&str]) -> bool) -> Option<Vec<Strin
     if !ok {
         return None;
     }
-    let argv = [
-        "git",
-        "--no-pager",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "log.showSignature=false",
-        sub,
-    ]
-    .iter()
-    .chain(extra)
-    .chain(rest)
-    .map(|s| s.to_string())
-    .collect();
-    Some(argv)
+    if check_git && !crate::git_repo::subcommand_safe(cwd, sub) {
+        return None;
+    }
+    let mut argv = git_base_argv();
+    argv.push(sub.to_string());
+    argv.extend(extra.iter().map(|s| s.to_string()));
+    argv.extend(rest.iter().map(|s| s.to_string()));
+    Some(hardened_env(argv))
 }
 
 /// Whether auto mode may run `cmd` without the classifier: a `&&` chain of
@@ -871,7 +946,12 @@ fn git_stage(args: &[&str], paths: &dyn Fn(&[&str]) -> bool) -> Option<Vec<Strin
 /// Some — the command that runs, rebuilt where a stage needed hardening
 /// (`git fetch` gets config overrides pinning its behavior); None when any
 /// stage needs the normal approval path.
-pub fn known_reversible(cmd: &str, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
+fn known_reversible_impl(
+    cmd: &str,
+    cwd: &Path,
+    extra: &[PathBuf],
+    check_git: bool,
+) -> Option<String> {
     let stages = stages(cmd, "&&", true)?;
     let mut out = Vec::with_capacity(stages.len());
     for words in &stages {
@@ -880,16 +960,30 @@ pub fn known_reversible(cmd: &str, cwd: &Path, extra: &[PathBuf]) -> Option<Stri
         }
         let text: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
         let line = text.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
-        let argv = match reversible_stage(&text, cwd) {
+        let argv = match reversible_stage(&text, cwd, check_git) {
             Some(argv) => argv,
             None => {
-                out.push(read_only(&line, cwd, extra)?);
+                out.push(read_only_impl(&line, cwd, extra, check_git)?);
                 continue;
             }
         };
         out.push(argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "));
     }
     Some(out.join(" && "))
+}
+
+pub fn known_reversible(cmd: &str, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
+    known_reversible_impl(cmd, cwd, extra, true)
+}
+
+/// Whether the only reason a syntactically unattended git command is not
+/// auto-runnable is the repository safety gate. Detection use only: the
+/// unchecked shape it compares against must never be executed.
+pub(crate) fn git_repo_safety_blocks(cmd: &str, cwd: &Path, extra: &[PathBuf]) -> bool {
+    (read_only_impl(cmd, cwd, extra, false).is_some()
+        && read_only_impl(cmd, cwd, extra, true).is_none())
+        || (known_reversible_impl(cmd, cwd, extra, false).is_some()
+            && known_reversible_impl(cmd, cwd, extra, true).is_none())
 }
 
 /// `--version` is safe only where the binary cannot be redirected by
@@ -901,7 +995,7 @@ const VERSIONED: &[&str] = &["git", "make", "cmake", "gcc", "clang"];
 /// `&&` stages auto mode runs without the classifier because they cannot
 /// execute repository-defined code. Returns the argv to run — for `git
 /// fetch` a hardened rebuild — or None to fall back to `read_only`.
-fn reversible_stage(w: &[&str], cwd: &Path) -> Option<Vec<String>> {
+fn reversible_stage(w: &[&str], cwd: &Path, check_git: bool) -> Option<Vec<String>> {
     let (&program, args) = w.split_first()?;
     if matches!(args, ["--version"]) && VERSIONED.contains(&program) {
         return Some(w.iter().map(|s| s.to_string()).collect());
@@ -916,157 +1010,9 @@ fn reversible_stage(w: &[&str], cwd: &Path) -> Option<Vec<String>> {
         {
             owned(w)
         }
-        ("git", ["fetch", rest @ ..]) => fetch_argv(rest, cwd),
+        ("git", ["fetch", rest @ ..]) => fetch_argv(rest, cwd, check_git),
         _ => None,
     }
-}
-
-/// The git dir for `cwd`: `.git` itself, or the `gitdir:` pointer a linked
-/// worktree leaves there, then its `commondir` if the worktree splits one.
-fn git_dir(cwd: &Path) -> Option<PathBuf> {
-    let dotgit = cwd.join(".git");
-    if dotgit.is_dir() {
-        return Some(dotgit);
-    }
-    let rest = std::fs::read_to_string(&dotgit)
-        .ok()?
-        .trim()
-        .strip_prefix("gitdir:")?
-        .trim()
-        .to_string();
-    let dir = if Path::new(&rest).is_absolute() {
-        PathBuf::from(rest)
-    } else {
-        cwd.join(rest)
-    };
-    let common = || -> Option<PathBuf> {
-        let text = std::fs::read_to_string(dir.join("commondir")).ok()?;
-        let text = text.trim();
-        Some(if Path::new(text).is_absolute() {
-            PathBuf::from(text)
-        } else {
-            dir.join(text)
-        })
-    };
-    Some(common().unwrap_or(dir))
-}
-
-/// A comment-free view of one git config line. `#` and `;` start comments
-/// outside double quotes; backslash escapes the next character inside quotes.
-fn strip_git_comment(line: &str) -> &str {
-    let mut quoted = false;
-    let mut escaped = false;
-    for (i, c) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match c {
-            '\\' if quoted => escaped = true,
-            '"' => quoted = !quoted,
-            '#' | ';' if !quoted => return &line[..i],
-            _ => {}
-        }
-    }
-    line
-}
-
-fn config_unescape(text: &str) -> String {
-    let mut out = String::new();
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Section name (lowercase) and subsection of a git config section header.
-/// Both modern `[remote "name"]` and legacy `[remote.name]` spellings are
-/// recognized; section and key names are case-insensitive in git.
-fn section_parts(header: &str) -> (String, Option<String>) {
-    let header = header.trim();
-    let split = header
-        .find(|c: char| c.is_whitespace())
-        .unwrap_or(header.len());
-    let (mut name, rest) = header.split_at(split);
-    let rest = rest.trim_start();
-    let mut subsection = None;
-    if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
-        subsection = Some(config_unescape(&rest[1..rest.len() - 1]));
-    } else if let Some((base, sub)) = name.split_once('.') {
-        name = base;
-        subsection = Some(config_unescape(sub));
-    }
-    (name.to_ascii_lowercase(), subsection)
-}
-
-/// Remote names declared directly by the repo config, plus whether that
-/// config delegates to includes or names keys the hardened fetch cannot
-/// control. The text is parsed once so the remote list and risk decision
-/// cannot disagree with one another.
-fn repo_config(cwd: &Path) -> (Vec<String>, bool) {
-    let Some(dir) = git_dir(cwd) else {
-        return (Vec::new(), false);
-    };
-    let Ok(config) = std::fs::read_to_string(dir.join("config")) else {
-        return (Vec::new(), false);
-    };
-    let mut remotes = Vec::new();
-    let mut risky = false;
-    let mut section = String::new();
-    for raw in config.lines() {
-        let line = strip_git_comment(raw).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') {
-            let Some(end) = line.find(']') else {
-                section.clear();
-                continue;
-            };
-            let (name, subsection) = section_parts(&line[1..end]);
-            if matches!(name.as_str(), "include" | "includeif") {
-                risky = true;
-            }
-            if name == "remote" {
-                if let Some(remote) = subsection {
-                    remotes.push(remote);
-                }
-            }
-            section = name;
-            continue;
-        }
-        let key = line
-            .split('=')
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let in_section = match section.as_str() {
-            "core" => key == "gitproxy",
-            "gpg" => key == "program",
-            "url" => key == "insteadof",
-            "remote" => matches!(key.as_str(), "uploadpack" | "receivepack"),
-            _ => false,
-        };
-        // Dotted keys are not modern config-file syntax, but treating them
-        // as risky too keeps unusual/legacy spellings fail-closed.
-        let dotted = key == "core.gitproxy"
-            || key == "gpg.program"
-            || (key.starts_with("url.") && key.ends_with(".insteadof"))
-            || (key.starts_with("remote.")
-                && (key.ends_with(".uploadpack") || key.ends_with(".receivepack")));
-        risky |= in_section || dotted;
-    }
-    (remotes, risky)
 }
 
 /// `git fetch` executes no repository-defined code, but only if its target
@@ -1077,13 +1023,21 @@ fn repo_config(cwd: &Path) -> (Vec<String>, bool) {
 /// signature verification, hooks) that configuration could set to run a
 /// program or redirect where the fetch goes. A repo config that uses
 /// includes, URL rewriting or helper/program keys is refused outright.
-fn fetch_argv(rest: &[&str], cwd: &Path) -> Option<Vec<String>> {
-    let (remotes, risky) = repo_config(cwd);
-    if risky {
-        return None;
-    }
+fn fetch_argv(rest: &[&str], cwd: &Path, check_git: bool) -> Option<Vec<String>> {
+    let repo = if check_git {
+        let repo = crate::git_repo::inspect(cwd)?;
+        if repo.risky || repo.aliases.contains("fetch") {
+            return None;
+        }
+        Some(repo)
+    } else {
+        None
+    };
     let mut operands = Vec::new();
-    for &a in rest {
+    let mut all = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i];
         if is_flag(a) {
             let ok = matches!(
                 a,
@@ -1097,53 +1051,44 @@ fn fetch_argv(rest: &[&str], cwd: &Path) -> Option<Vec<String>> {
                     | "--dry-run"
             ) || a.strip_prefix("--depth=").is_some_and(digits);
             if !ok {
-                return None;
+                if a == "--depth" {
+                    let value = rest.get(i + 1)?;
+                    if !digits(value) {
+                        return None;
+                    }
+                    i += 1;
+                } else {
+                    return None;
+                }
             }
+            all |= a == "--all";
         } else {
             operands.push(a);
         }
+        i += 1;
     }
-    match operands.as_slice() {
-        [] => {}
-        [name] if remotes.iter().any(|r| r == name) => {}
-        _ => return None,
+    if check_git {
+        let repo = repo.as_ref()?;
+        match operands.as_slice() {
+            // A no-operand fetch is unambiguous only when the repository has
+            // exactly one configured remote. `--all` still needs remotes to pin.
+            [] if all && !repo.remotes.is_empty() => {}
+            [] if !all && repo.remotes.len() == 1 => {}
+            [name] if repo.remotes.iter().any(|r| r == name) => {}
+            _ => return None,
+        }
     }
-    let mut argv: Vec<String> = [
-        "git",
-        "--no-pager",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.sshCommand=ssh",
-        "-c",
-        "core.gitProxy=",
-        "-c",
-        "fetch.verifySignatures=false",
-        "-c",
-        "gpg.program=",
-        "-c",
-        "credential.helper=",
-        "-c",
-        "protocol.allow=user",
-        "-c",
-        "protocol.file.allow=never",
-        "-c",
-        "protocol.ext.allow=never",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    for name in &remotes {
-        argv.push("-c".to_string());
-        argv.push(format!("remote.{name}.uploadpack=git-upload-pack"));
+    let mut argv = git_base_argv();
+    if let Some(repo) = repo {
+        for name in &repo.remotes {
+            argv.push("-c".to_string());
+            argv.push(format!("remote.{name}.uploadpack=git-upload-pack"));
+        }
     }
     argv.push("fetch".to_string());
     argv.extend(rest.iter().map(|s| s.to_string()));
-    Some(argv)
+    Some(hardened_env(argv))
 }
-
 fn simple_words(cmd: &str) -> Option<Vec<String>> {
     let tokens = lex(cmd.trim())?;
     tokens
@@ -1172,7 +1117,57 @@ pub(crate) fn is_simple_git_fetch(cmd: &str) -> bool {
 pub(crate) fn hardened_git_fetch(cmd: &str, cwd: &Path) -> Option<String> {
     let words = git_fetch_words(cmd)?;
     let rest: Vec<&str> = words[2..].iter().map(String::as_str).collect();
-    let argv = fetch_argv(&rest, cwd)?;
+    let argv = fetch_argv(&rest, cwd, true)?;
+    Some(argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "))
+}
+
+fn simple_git_words(cmd: &str) -> Option<Vec<String>> {
+    let words = simple_words(cmd)?;
+    matches!(words.first().map(String::as_str), Some("git")).then_some(words)
+}
+
+/// Whether this is one static single `git` invocation of a subcommand the
+/// unattended paths cover (read-only git or hardened fetch).
+pub(crate) fn is_simple_git_command(cmd: &str) -> bool {
+    let Some(words) = simple_git_words(cmd) else {
+        return false;
+    };
+    let sub_at = if words.get(1).map(String::as_str) == Some("--no-pager") {
+        2
+    } else {
+        1
+    };
+    words.get(sub_at).map(String::as_str).is_some_and(|sub| {
+        matches!(
+            sub,
+            "status"
+                | "ls-files"
+                | "rev-parse"
+                | "diff"
+                | "log"
+                | "show"
+                | "branch"
+                | "remote"
+                | "worktree"
+                | "fetch"
+        )
+    })
+}
+
+/// The hardened command for a simple unattended git invocation, or None when
+/// the repository or operands do not fit the auto-run policy.
+pub(crate) fn hardened_git_command(cmd: &str, cwd: &Path) -> Option<String> {
+    let words = simple_git_words(cmd)?;
+    let rest: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+    let sub_at = if rest.first() == Some(&"--no-pager") {
+        1
+    } else {
+        0
+    };
+    if rest.get(sub_at) == Some(&"fetch") {
+        return hardened_git_fetch(cmd, cwd);
+    }
+    let argv = git_stage(&rest, &|_| true, cwd, true)?;
     Some(argv.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "))
 }
 
@@ -1180,9 +1175,22 @@ pub(crate) fn hardened_git_fetch(cmd: &str, cwd: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn test_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(
+            dir.path().join(".git/config"),
+            "[remote \"origin\"]
+	url = https://x/y.git
+",
+        )
+        .unwrap();
+        dir
+    }
+
     fn ro(cmd: &str) -> Option<String> {
-        let dir = std::env::temp_dir();
-        read_only(cmd, &dir, &[])
+        let dir = test_repo();
+        read_only(cmd, dir.path(), &[])
     }
 
     #[test]
@@ -1279,6 +1287,7 @@ mod tests {
 
     #[test]
     fn git_options_must_be_known_safe_for_the_subcommand() {
+        let dir = test_repo();
         for cmd in [
             "git status --short",
             "git status -sb",
@@ -1302,10 +1311,7 @@ mod tests {
             "git worktree list --porcelain",
         ] {
             assert!(ro(cmd).is_some(), "{cmd}");
-            assert!(
-                known_reversible(cmd, &std::env::temp_dir(), &[]).is_some(),
-                "{cmd}"
-            );
+            assert!(known_reversible(cmd, dir.path(), &[]).is_some(), "{cmd}");
         }
         for cmd in [
             "git status --future-option",
@@ -1408,9 +1414,16 @@ mod tests {
             ro("grep -n \"it's here\" a.txt").unwrap(),
             "grep -n 'it'\\''s here' a.txt"
         );
-        assert_eq!(
-            ro("git diff --stat").unwrap(),
-            "git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null -c log.showSignature=false diff --no-ext-diff --no-textconv --stat"
+        let diff = ro("git diff --stat").unwrap();
+        assert!(diff.starts_with("env -u GIT_ASKPASS"), "{diff}");
+        assert!(diff.contains("GIT_TERMINAL_PROMPT=0"), "{diff}");
+        assert!(diff.contains("git --no-pager"), "{diff}");
+        assert!(diff.contains("-c core.askPass="), "{diff}");
+        assert!(diff.contains("-c credential.helper="), "{diff}");
+        assert!(diff.contains("-c diff.external="), "{diff}");
+        assert!(
+            diff.ends_with("diff --no-ext-diff --no-textconv --stat"),
+            "{diff}"
         );
         assert!(ro("git status | head -n 3")
             .unwrap()
@@ -1419,8 +1432,8 @@ mod tests {
 
     #[test]
     fn reversible_chains_for_auto_mode() {
-        let dir = std::env::temp_dir();
-        let ok = |cmd: &str| known_reversible(cmd, &dir, &[]).is_some();
+        let dir = test_repo();
+        let ok = |cmd: &str| known_reversible(cmd, dir.path(), &[]).is_some();
         for cmd in [
             "git remote -v",
             "git worktree list",
@@ -1560,6 +1573,127 @@ mod tests {
                 "{config}"
             );
         }
+    }
+
+    #[test]
+    fn git_fast_paths_refuse_every_repo_local_program_or_redirect_key() {
+        let cases = [
+            "[include]\n\tpath = ../inc\n",
+            "[includeIf \"gitdir:/tmp/x\"]\n\tpath = ../inc\n",
+            "[core]\n\tfsmonitor = /tmp/x\n",
+            "[core]\n\thooksPath = /tmp/x\n",
+            "[core]\n\tpager = /tmp/x\n",
+            "[core]\n\teditor = /tmp/x\n",
+            "[core]\n\tsshCommand = /tmp/x\n",
+            "[core]\n\tgitProxy = /tmp/x\n",
+            "[core]\n\taskpass = /tmp/x\n",
+            "[diff]\n\texternal = /tmp/x\n",
+            "[diff \"x\"]\n\tcommand = /tmp/x\n",
+            "[diff \"x\"]\n\ttextconv = /tmp/x\n",
+            "[merge \"x\"]\n\tdriver = /tmp/x\n",
+            "[filter \"x\"]\n\tclean = /tmp/x\n",
+            "[credential]\n\thelper = /tmp/x\n",
+            "[gpg]\n\tprogram = /tmp/x\n",
+            "[url \"https://x/\"]\n\tinsteadOf = evil:\n",
+            "[url \"https://x/\"]\n\tpushInsteadOf = evil:\n",
+            "[remote \"origin\"]\n\turl = https://x/y.git\n\tuploadpack = /tmp/x\n",
+            "[remote \"origin\"]\n\turl = https://x/y.git\n\treceivepack = /tmp/x\n",
+            "[pager]\n\tstatus = /tmp/x\n",
+            "[sequence]\n\teditor = /tmp/x\n",
+            "[uploadpack]\n\tpackObjectsHook = /tmp/x\n",
+            "[protocol \"ext\"]\n\tallow = always\n",
+        ];
+        for config in cases {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+            let config = if config.contains("[remote") {
+                config.to_string()
+            } else {
+                format!("{config}[remote \"origin\"]\n\turl = https://x/y.git\n")
+            };
+            std::fs::write(dir.path().join(".git/config"), &config).unwrap();
+            assert!(
+                read_only("git status", dir.path(), &[]).is_none(),
+                "{config}"
+            );
+            assert!(
+                hardened_git_command("git status", dir.path()).is_none(),
+                "{config}"
+            );
+            assert!(
+                hardened_git_fetch("git fetch origin", dir.path()).is_none(),
+                "{config}"
+            );
+            assert!(
+                git_repo_safety_blocks("git status", dir.path(), &[]),
+                "{config}"
+            );
+        }
+        // An alias named like the invoked subcommand is refused too.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(
+            dir.path().join(".git/config"),
+            "[alias]\n\tstatus = !/tmp/x\n[remote \"origin\"]\n\turl = https://x/y.git\n",
+        )
+        .unwrap();
+        assert!(read_only("git status", dir.path(), &[]).is_none());
+        assert!(hardened_git_command("git status", dir.path()).is_none());
+    }
+
+    #[test]
+    fn bare_and_worktree_config_are_not_hidden_from_the_gate() {
+        // Bare repository: `./config` is the config real git reads.
+        let bare = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(bare.path().join("objects")).unwrap();
+        std::fs::create_dir_all(bare.path().join("refs")).unwrap();
+        std::fs::write(bare.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            bare.path().join("config"),
+            "[core]\n\taskpass = /tmp/x\n[remote \"origin\"]\n\turl = https://x/y.git\n",
+        )
+        .unwrap();
+        assert!(hardened_git_fetch("git fetch", bare.path()).is_none());
+
+        // Linked-worktree layout: dangerous keys in config.worktree count when
+        // extensions.worktreeConfig is enabled in the common config.
+        let temp = tempfile::tempdir().unwrap();
+        let main_git = temp.path().join("main-git");
+        let wt_git = main_git.join("worktrees/wt");
+        let wt = temp.path().join("wt");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            main_git.join("config"),
+            "[extensions]\n\tworktreeConfig = true\n[remote \"origin\"]\n\turl = https://x/y.git\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt_git.join("config.worktree"),
+            "[core]\n\taskpass = /tmp/x\n",
+        )
+        .unwrap();
+        assert!(hardened_git_fetch("git fetch", &wt).is_none());
+    }
+
+    #[test]
+    fn fetch_needs_a_reviewed_remote_and_accepts_separate_depth() {
+        let dir = test_repo();
+        let inline = hardened_git_fetch("git fetch --depth=5 origin", dir.path());
+        let separate = hardened_git_fetch("git fetch --depth 5 origin", dir.path());
+        assert!(inline.is_some(), "inline depth");
+        assert!(separate.is_some(), "separate depth");
+        assert!(hardened_git_fetch("git fetch", dir.path()).is_some());
+        let empty = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(empty.path().join(".git")).unwrap();
+        std::fs::write(
+            empty.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
+        assert!(hardened_git_fetch("git fetch", empty.path()).is_none());
     }
 
     #[test]
