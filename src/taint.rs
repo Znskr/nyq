@@ -227,8 +227,9 @@ const NET_PROGRAMS: &[&str] = &[
 /// fetching subcommand labels these as network use.
 const NET_FETCH_PROGRAMS: &[&str] = &[
     "docker", "podman", "kubectl", "helm", "pip", "pip3", "pipx", "npm", "npx", "pnpm", "yarn",
-    "bun", "bunx", "deno", "cargo", "go", "gem", "composer", "uv", "poetry", "apt", "apt-get",
-    "dnf", "yum", "zypper", "brew", "dotnet", "nuget", "twine",
+    "bun", "bunx", "deno", "cargo", "go", "gem", "composer", "uv", "poetry", "pipenv", "pdm",
+    "hatch", "bundle", "bundler", "mvn", "gradle", "fly", "flyctl", "vercel", "netlify",
+    "wrangler", "apt", "apt-get", "dnf", "yum", "zypper", "brew", "dotnet", "nuget", "twine",
 ];
 
 /// Subcommands that obtain or refresh remote content.
@@ -278,45 +279,145 @@ fn git_subcommand<'a>(words: &[&'a str], at: usize) -> Option<&'a str> {
     None
 }
 
-fn takes_value_before_subcommand(base: &str, word: &str) -> bool {
-    match base {
-        "cargo" => matches!(word, "--manifest-path" | "--config"),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlobalOptionKind {
+    Boolean,
+    SeparateValue,
+    SelfContainedValue,
+    Unknown,
+}
+
+fn global_option_before_subcommand(base: &str, word: &str) -> GlobalOptionKind {
+    let (name, has_attached_value) = word
+        .strip_prefix("--")
+        .and_then(|long| long.split_once('='))
+        .map_or((word, false), |(name, _)| (name, true));
+    let value_taking = match base {
+        "cargo" => matches!(name, "-Z" | "--manifest-path" | "--config" | "--color"),
         "npm" | "npx" | "pnpm" | "yarn" | "bun" | "bunx" => matches!(
-            word,
-            "--prefix" | "-C" | "--userconfig" | "--globalconfig" | "--cache"
+            name,
+            "--prefix"
+                | "-C"
+                | "--userconfig"
+                | "--globalconfig"
+                | "--cache"
+                | "--config"
+                | "--registry"
+                | "--cwd"
+                | "--dir"
         ),
         "docker" | "podman" => matches!(
-            word,
-            "-H" | "--host" | "--context" | "--config" | "--log-level"
+            name,
+            "-H" | "--host"
+                | "--context"
+                | "--config"
+                | "--log-level"
+                | "--tlscacert"
+                | "--tlscert"
+                | "--tlskey"
         ),
         "kubectl" | "helm" => matches!(
-            word,
+            name,
             "--kubeconfig" | "--context" | "--namespace" | "-n" | "--repository-config"
         ),
-        "pip" | "pip3" | "pipx" | "uv" => matches!(word, "--config" | "--cache-dir" | "--python"),
-        "composer" => matches!(word, "--working-dir" | "-d"),
-        "dotnet" | "nuget" => matches!(word, "--configfile" | "--config"),
+        "pip" | "pip3" | "pipx" | "uv" => {
+            matches!(name, "--config" | "--cache-dir" | "--python")
+        }
+        "composer" => matches!(name, "--working-dir" | "-d"),
+        "dotnet" | "nuget" => matches!(
+            name,
+            "--configfile"
+                | "--config"
+                | "--additionalprobingpath"
+                | "--additional-deps"
+                | "--fx-version"
+                | "--roll-forward"
+                | "--runtime"
+                | "--runtimeconfig"
+                | "--deps"
+        ),
         _ => false,
+    };
+    if value_taking {
+        return if has_attached_value {
+            GlobalOptionKind::SelfContainedValue
+        } else {
+            GlobalOptionKind::SeparateValue
+        };
+    }
+    // Common short forms can attach their value directly (`cargo -Zfoo`,
+    // `npm -Cdir`). Treat them as one word rather than mistaking the next
+    // word for a subcommand.
+    if !word.starts_with("--") {
+        let short_value = match base {
+            "cargo" => word.starts_with("-Z"),
+            "npm" | "npx" | "pnpm" | "yarn" | "bun" | "bunx" => word.starts_with("-C"),
+            "docker" | "podman" => word.starts_with("-H"),
+            "kubectl" | "helm" => word.starts_with("-n"),
+            _ => false,
+        };
+        if short_value && word.len() > 2 {
+            return GlobalOptionKind::SelfContainedValue;
+        }
+    }
+    let boolean = matches!(
+        word,
+        "-h" | "--help" | "-v" | "--verbose" | "-q" | "--quiet" | "--version"
+    ) || match base {
+        "cargo" => matches!(word, "--offline" | "--frozen" | "--locked"),
+        "docker" | "podman" => matches!(word, "-D" | "--debug" | "--tlsverify"),
+        "dotnet" | "nuget" => matches!(word, "--info" | "--list-runtimes" | "--list-sdks"),
+        _ => false,
+    };
+    if boolean {
+        GlobalOptionKind::Boolean
+    } else {
+        GlobalOptionKind::Unknown
     }
 }
 
-/// The first non-option word after a package/image manager, skipping the
-/// values of common global options. Without this, `cargo --manifest-path X
-/// build` mistakes `X` for the subcommand and misses network behavior.
-fn fetching_subcommand<'a>(words: &[&'a str], at: usize) -> Option<&'a str> {
-    let base = crate::agent::program_base(words.get(at)?);
+struct ParsedSubcommand<'a> {
+    sub: Option<&'a str>,
+    index: Option<usize>,
+    unknown_global: bool,
+}
+
+/// The first non-option word after a package/image manager, consuming the
+/// values of known global options. Unknown global options are retained as a
+/// conservative network signal: they may consume a value that this parser
+/// would otherwise mistake for the subcommand.
+fn parse_fetching_subcommand<'a>(words: &[&'a str], at: usize) -> ParsedSubcommand<'a> {
+    let base = crate::agent::program_base(words.get(at).copied().unwrap_or(""));
+    let mut unknown_global = false;
     let mut i = at + 1;
     while i < words.len() {
         let w = words[i];
-        if takes_value_before_subcommand(base, w) {
-            i += 2;
-        } else if w.starts_with('-') {
-            i += 1;
-        } else {
-            return Some(w);
+        if !w.starts_with('-') || w == "-" {
+            return ParsedSubcommand {
+                sub: Some(w),
+                index: Some(i),
+                unknown_global,
+            };
+        }
+        match global_option_before_subcommand(base, w) {
+            GlobalOptionKind::Boolean | GlobalOptionKind::SelfContainedValue => i += 1,
+            GlobalOptionKind::SeparateValue => i += 2,
+            GlobalOptionKind::Unknown => {
+                unknown_global = true;
+                i += 1;
+            }
         }
     }
-    None
+    ParsedSubcommand {
+        sub: None,
+        index: None,
+        unknown_global,
+    }
+}
+
+/// Compatibility wrapper for download-specific classification.
+fn fetching_subcommand<'a>(words: &[&'a str], at: usize) -> Option<&'a str> {
+    parse_fetching_subcommand(words, at).sub
 }
 
 fn sub_is(sub: Option<&str>, names: &[&str]) -> bool {
@@ -501,6 +602,31 @@ fn propagated_write_labels(
     out
 }
 
+fn publication_or_deploy_command(words: &[&str], at: usize, base: &str) -> bool {
+    let parsed = parse_fetching_subcommand(words, at);
+    if parsed.unknown_global {
+        return true;
+    }
+    if base == "dotnet" && parsed.sub == Some("publish") {
+        return false;
+    }
+    if sub_is(parsed.sub, NET_FETCH_SUBS) {
+        return true;
+    }
+    match base {
+        "dotnet" | "nuget" if parsed.sub == Some("nuget") => parsed
+            .index
+            .and_then(|index| words.get(index + 1))
+            .is_some_and(|next| next.eq_ignore_ascii_case("push")),
+        // With no subcommand `vercel` performs a deployment. Help/version
+        // output is local, so keep those invocations unlabeled.
+        "vercel" if parsed.sub.is_none() => !words[at + 1..]
+            .iter()
+            .any(|w| matches!(*w, "-h" | "--help" | "--version")),
+        _ => false,
+    }
+}
+
 fn reaches_network(command: &str) -> bool {
     if command.contains("://") {
         return true;
@@ -527,7 +653,7 @@ fn reaches_network(command: &str) -> bool {
                 .is_some_and(|sub| NET_GIT_SUBS.contains(sub)),
             base if NET_FETCH_PROGRAMS.contains(&base) => {
                 downloading_command(&words, i, base)
-                    || sub_is(fetching_subcommand(&words, i), NET_FETCH_SUBS)
+                    || publication_or_deploy_command(&words, i, base)
             }
             base => NET_PROGRAMS.contains(&base),
         })
@@ -2639,6 +2765,41 @@ mod tests {
         assert_eq!(l("w''get evil.example"), ["exec", "web:net"]);
         assert_eq!(l("g''it fetch origin"), ["exec", "web:net"]);
         assert_eq!(l(r"c\argo test"), ["exec", "web:net"]);
+        assert_eq!(l("cargo -Z unstable-options build"), ["exec", "web:net"]);
+        assert_eq!(l("cargo -Zunstable-options publish"), ["exec", "web:net"]);
+        assert_eq!(l("cargo -Z unstable-options build --offline"), ["exec"]);
+        assert_eq!(l("cargo -Z unstable-options publish"), ["exec", "web:net"]);
+        assert_eq!(
+            l("cargo --unknown-global x build --offline"),
+            ["exec", "web:net"]
+        );
+        assert_eq!(l("npm --unknown-global x install"), ["exec", "web:net"]);
+        assert_eq!(l("docker --unknown-global x ps"), ["exec", "web:net"]);
+        assert_eq!(l("dotnet --unknown-global x build"), ["exec", "web:net"]);
+        assert_eq!(
+            l("docker --context remote pull alpine"),
+            ["exec", "web:net"]
+        );
+        assert_eq!(l("dotnet nuget push package.nupkg"), ["exec", "web:net"]);
+        assert_eq!(l("dotnet publish"), ["exec"]);
+        for command in [
+            "pdm publish",
+            "hatch publish",
+            "poetry publish",
+            "gem push package.gem",
+            "mvn deploy",
+            "gradle publish",
+            "helm push chart registry",
+            "fly deploy",
+            "flyctl deploy",
+            "netlify deploy",
+            "wrangler deploy",
+            "wrangler publish",
+        ] {
+            assert_eq!(l(command), ["exec", "web:net"], "{command}");
+        }
+        assert_eq!(l("vercel"), ["exec", "web:net"]);
+        assert_eq!(l("vercel --version"), ["exec"]);
         assert_eq!(l("cat f"), ["exec"]);
     }
 
