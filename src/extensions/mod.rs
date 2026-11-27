@@ -218,11 +218,16 @@ pub fn dir_hash(dir: &Path) -> Option<String> {
                 if !walk(root, &path, files) {
                     return false;
                 }
-            } else {
+            } else if ty.is_file() {
                 files.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
                 if files.len() > MAX_HASH_FILES {
                     return false;
                 }
+            } else {
+                // FIFOs, sockets and device nodes must never be opened while
+                // verifying a tree: opening them can block forever or interact
+                // with host devices. Refuse the tree without touching it.
+                return false;
             }
         }
         true
@@ -238,18 +243,24 @@ pub fn dir_hash(dir: &Path) -> Option<String> {
         let path = dir.join(&rel);
         h.update(crate::tools::slash_path(&rel).as_bytes());
         h.update([0]);
-        match std::fs::read_link(&path) {
-            Ok(target) => h.update(format!("link:{}", target.display()).as_bytes()),
-            Err(_) => match std::fs::read(&path) {
-                Ok(data) => {
-                    bytes += data.len() as u64;
-                    if bytes > MAX_HASH_BYTES {
-                        return None;
-                    }
-                    h.update(data);
+        // Re-check immediately before reading: only regular files are
+        // opened. This keeps FIFO/device entries fail-closed even if the
+        // directory listing representation changes underneath us.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return None;
+        };
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        match std::fs::read(&path) {
+            Ok(data) => {
+                bytes += data.len() as u64;
+                if bytes > MAX_HASH_BYTES {
+                    return None;
                 }
-                Err(_) => return None,
-            },
+                h.update(data);
+            }
+            Err(_) => return None,
         }
         h.update([0]);
     }

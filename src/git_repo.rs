@@ -1045,6 +1045,11 @@ fn metadata_dirs_near(cwd: &Path, candidate: &Path) -> BTreeSet<PathBuf> {
                 break;
             }
             add_metadata_at_worktree(&d, &mut out);
+            // Bare repositories need not be named `*.git`. A directory with
+            // git's bare-layout signature is metadata wherever it occurs.
+            if looks_like_bare_gitdir(&d) {
+                add_gitdir_and_commondir(&d, &mut out);
+            }
             if d == root {
                 break;
             }
@@ -1121,6 +1126,21 @@ mod tests {
         assert!(is_repo_metadata_path(root, "gitmeta/config"));
         assert!(is_repo_metadata_path(root, "gitmeta/hooks/pre-push"));
         assert!(!is_repo_metadata_path(root, "src/main.rs"));
+    }
+
+    #[test]
+    fn nested_bare_repository_metadata_is_protected() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let bare = root.join("nested-bare");
+        std::fs::create_dir_all(bare.join("objects")).unwrap();
+        std::fs::create_dir_all(bare.join("refs")).unwrap();
+        std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(bare.join("config"), "[core]\n\tbare = true\n").unwrap();
+        assert!(is_repo_metadata_path(root, "nested-bare/config"));
+        assert!(is_repo_metadata_path(root, "nested-bare/hooks/pre-push"));
+        assert!(is_repo_metadata_path(root, "nested-bare/refs/heads/main"));
+        assert!(!is_repo_metadata_path(root, "ordinary/config"));
     }
 
     #[test]

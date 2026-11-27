@@ -108,6 +108,17 @@ async fn call(tools: &Registry, name: &str, args: Value) -> ToolOutput {
         .await
 }
 
+#[cfg(unix)]
+#[test]
+fn dir_hash_refuses_fifos_without_opening_them() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("fifo");
+    let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    assert_eq!(dir_hash(dir.path()), None);
+}
+
 #[test]
 fn dir_hash_fails_closed_past_the_file_cap() {
     let dir = tempfile::tempdir().unwrap();
