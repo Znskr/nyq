@@ -660,14 +660,35 @@ fn branch_entry_safe(entry: &Entry) -> bool {
     }
 }
 
-fn submodule_entry_safe(entry: &Entry) -> bool {
+/// Relative submodule spellings git resolves against the superproject's
+/// remote. They are not local paths, but only when such a validated network
+/// remote exists; otherwise their resolution is unknowable and unsafe here.
+fn relative_submodule_url_safe(value: Option<&str>) -> bool {
+    let Some(raw) = value else {
+        return false;
+    };
+    clean_url_text(raw)
+        && (raw.starts_with("./") || raw.starts_with("../"))
+        && !raw.starts_with('-')
+        && !raw.contains(':')
+        && !raw.contains('\\')
+}
+
+fn submodule_url_safe(value: Option<&str>, allow_relative: bool) -> bool {
+    if value.is_some_and(|raw| raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("file:")) {
+        return false;
+    }
+    remote_url_safe(value) || (allow_relative && relative_submodule_url_safe(value))
+}
+
+fn submodule_entry_safe(entry: &Entry, allow_relative: bool) -> bool {
     let value = entry.value.as_deref();
     if let Some(name) = entry.subsection.as_deref() {
         if name.is_empty() {
             return false;
         }
         return match entry.key.as_str() {
-            "url" => remote_url_safe(value),
+            "url" => submodule_url_safe(value, allow_relative),
             "path" | "branch" => plain_value(value),
             "active" | "shallow" => bool_value(value),
             "ignore" => matches!(value, Some("all" | "dirty" | "untracked" | "none")),
@@ -689,16 +710,16 @@ fn submodule_entry_safe(entry: &Entry) -> bool {
 /// `.gitmodules` is repository-controlled input for submodule operations.
 /// Apply the same narrow submodule rules there as to repo-local config; in
 /// particular an `update = !…` command must never be treated as ordinary.
-fn gitmodules_safe(layout: &Layout) -> bool {
+fn gitmodules_safe(layout: &Layout, entries: &[Entry]) -> bool {
     let Some(worktree) = layout.worktree.as_deref() else {
         return true;
     };
     match std::fs::read_to_string(worktree.join(".gitmodules")) {
         Ok(text) => parse_config(&text).is_some_and(|parsed| {
-            parsed
-                .entries
-                .iter()
-                .all(|entry| entry.section != "submodule" || submodule_entry_safe(entry))
+            parsed.entries.iter().all(|entry| {
+                entry.section != "submodule"
+                    || submodule_entry_safe(entry, !fetch_remote_names(entries).is_empty())
+            })
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(_) => false,
@@ -725,7 +746,7 @@ fn entry_allowlisted(entry: &Entry, all: &[Entry]) -> bool {
         }
         "remote" => remote_entry_safe(entry),
         "branch" => branch_entry_safe(entry),
-        "submodule" => submodule_entry_safe(entry),
+        "submodule" => submodule_entry_safe(entry, !fetch_remote_names(all).is_empty()),
         "user" => {
             plain_section && matches!(key, "name" | "email" | "signingkey") && plain_value(value)
         }
@@ -1301,7 +1322,7 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         .rfind(|e| e.section == "core" && e.subsection.is_none() && e.key == "ignorecase")
         .is_some_and(|e| config_bool(e.value.as_deref()));
     let remotes = fetch_remote_names(&entries);
-    let risky = !entries_allowlisted(&entries) || !gitmodules_safe(&layout);
+    let risky = !entries_allowlisted(&entries) || !gitmodules_safe(&layout, &entries);
     Some(RepoSafety {
         remotes,
         aliases,
@@ -1716,6 +1737,57 @@ mod tests {
         );
         assert!(config_safe(root, "status").is_some());
         assert!(content_safe(root, "status").is_some());
+    }
+
+    #[test]
+    fn relative_submodule_urls_need_a_validated_superproject_remote() {
+        for url in ["../lib.git", "./lib.git"] {
+            let repo = tracked_repo(&[]);
+            let root = repo.path();
+            append_repo_config(
+                root,
+                "[remote \"origin\"]\n\turl = https://example.com/org/repo.git\n",
+            );
+            std::fs::write(
+                root.join(".gitmodules"),
+                format!("[submodule \"lib\"]\n\tpath = lib\n\turl = {url}\n\tupdate = checkout\n"),
+            )
+            .unwrap();
+            assert!(config_safe(root, "status").is_some(), "{url}");
+        }
+
+        // The same spelling is safe in repo-local submodule config when the
+        // superproject remote it resolves against is itself validated.
+        let repo = tracked_repo(&[]);
+        let root = repo.path();
+        append_repo_config(
+            root,
+            "[remote \"origin\"]\n\turl = https://example.com/org/repo.git\n[submodule \"lib\"]\n\turl = ../lib.git\n\tpath = lib\n\tupdate = checkout\n",
+        );
+        assert!(config_safe(root, "status").is_some());
+
+        for (origin, url) in [
+            (false, "../lib.git"),
+            (true, "file:../lib.git"),
+            (true, "helper::lib.git"),
+            (true, "../helper::lib.git"),
+            (true, "-lib.git"),
+        ] {
+            let repo = tracked_repo(&[]);
+            let root = repo.path();
+            if origin {
+                append_repo_config(
+                    root,
+                    "[remote \"origin\"]\n\turl = https://example.com/org/repo.git\n",
+                );
+            }
+            std::fs::write(
+                root.join(".gitmodules"),
+                format!("[submodule \"lib\"]\n\tpath = lib\n\turl = {url}\n\tupdate = checkout\n"),
+            )
+            .unwrap();
+            assert!(config_safe(root, "status").is_none(), "{origin} {url}");
+        }
     }
 
     #[test]
