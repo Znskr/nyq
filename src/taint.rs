@@ -375,8 +375,18 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
         }
         "tee" => out.extend(operands.iter().map(|a| dir.join(a))),
         "cp" | "mv" | "install" | "ln" | "rsync" | "scp" => {
-            // The last operand is the destination, unless it names a remote.
-            if let Some(dest) = operands.last().filter(|d| !d.contains(':')) {
+            // The last operand is usually the destination. `-t` reverses
+            // that: its value is the destination directory, and the last
+            // operand is just another source.
+            let target = value_after(&["-t", "--target-directory"]).or_else(|| {
+                args.iter().find_map(|a| {
+                    a.strip_prefix("--target-directory=")
+                        .or_else(|| a.strip_prefix("-t").filter(|v| !v.is_empty()))
+                })
+            });
+            if let Some(dest) = target {
+                out.push(dir.join(dest));
+            } else if let Some(dest) = operands.last().filter(|d| !d.contains(':')) {
                 out.push(dir.join(dest));
             }
         }
@@ -410,6 +420,30 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
             Some(&"init") => {
                 if let Some(d) = operands.get(1) {
                     out.push(dir.join(d));
+                }
+            }
+            Some(&"config") | Some(&"remote") => {
+                out.push(dir.join(".git/config"));
+            }
+            Some(&sub)
+                if matches!(
+                    sub,
+                    "checkout"
+                        | "restore"
+                        | "switch"
+                        | "apply"
+                        | "pull"
+                        | "merge"
+                        | "am"
+                        | "stash"
+                        | "reset"
+                        | "clean"
+                ) =>
+            {
+                out.push(dir.clone());
+                out.push(dir.join(".git"));
+                if matches!(sub, "checkout" | "restore" | "switch") {
+                    out.extend(operands[1..].iter().map(|a| dir.join(a)));
                 }
             }
             _ => {}
@@ -446,15 +480,90 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
             }
         }
         "tar" => {
+            let extracting = args.iter().enumerate().any(|(index, a)| {
+                if a.starts_with("--") {
+                    matches!(*a, "--extract" | "--get")
+                } else if a.starts_with('-') {
+                    a[1..].contains('x')
+                } else {
+                    // Old-style dashless keys: the first key bundle tells the mode.
+                    index == 0 && a.contains('x')
+                }
+            });
+            if extracting {
+                out.push(dir.clone());
+            }
             for d in [
                 value_after(&["-C", "--directory"]),
                 args.iter().find_map(|a| a.strip_prefix("--directory=")),
+                args.iter()
+                    .find_map(|a| a.strip_prefix("-C").filter(|v| !v.is_empty())),
             ]
             .into_iter()
             .flatten()
             {
                 out.push(dir.join(d));
             }
+        }
+        "sed" => {
+            let in_place = args.iter().any(|a| {
+                *a == "-i"
+                    || a.starts_with("--in-place")
+                    || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i'))
+            });
+            // The first operand is the script (including a `-e` value in
+            // this best-effort word stream); later operands are files.
+            if in_place {
+                out.extend(operands.iter().skip(1).map(|a| dir.join(a)));
+            }
+        }
+        "patch" => {
+            out.push(dir.clone());
+            out.extend(operands.iter().map(|a| dir.join(a)));
+            if let Some(d) = value_after(&["-d", "--directory"]) {
+                out.push(dir.join(d));
+            }
+        }
+        "sort" => {
+            for (i, &a) in args.iter().enumerate() {
+                if matches!(a, "-o" | "--output") {
+                    if let Some(f) = args.get(i + 1) {
+                        out.push(dir.join(f));
+                    }
+                } else if let Some(f) = a
+                    .strip_prefix("--output=")
+                    .or_else(|| a.strip_prefix("-o").filter(|v| !v.is_empty()))
+                {
+                    out.push(dir.join(f));
+                }
+            }
+        }
+        "zip" => {
+            if let Some(archive) = operands.first() {
+                out.push(dir.join(archive));
+            }
+        }
+        base @ ("gzip" | "bzip2" | "xz") => {
+            let suffix = match base {
+                "gzip" => ".gz",
+                "bzip2" => ".bz2",
+                _ => ".xz",
+            };
+            for file in operands {
+                out.push(dir.join(file));
+                out.push(dir.join(format!("{file}{suffix}")));
+                if let Some(stripped) = file.strip_suffix(suffix) {
+                    out.push(dir.join(stripped));
+                }
+            }
+        }
+        "split" => {
+            let dest = if operands.len() >= 2 {
+                operands[1]
+            } else {
+                "x"
+            };
+            out.push(dir.join(dest));
         }
         "unzip" => {
             for d in [
@@ -1929,6 +2038,43 @@ mod tests {
             read(&index, "seen.sh"),
             ["file:/w/seen.sh", "web:evil.example"]
         );
+
+        // Common write-producing argument forms are marked too.
+        let mut index = Index::default();
+        for command in [
+            "sed -i s/a/b/ inplace.txt",
+            "patch -p1 patch.diff",
+            "tar -xf bundle.tar",
+            "zip archive.zip input.txt",
+            "gzip input.txt",
+            "sort -o sorted.txt input.txt",
+            "git config x y",
+            "git checkout -- checkout.txt",
+            "cp -t destdir source.txt",
+        ] {
+            index.note_writes(
+                "bash",
+                &json!({"command": command}),
+                "",
+                &web("blog.example").into_iter().collect(),
+                &[],
+                cwd,
+                Trust::default(),
+            );
+        }
+        for (path, label) in [
+            ("inplace.txt", "file:/w/inplace.txt"),
+            ("patch.diff", "file:/w/patch.diff"),
+            ("archive.zip", "file:/w/archive.zip"),
+            ("input.txt.gz", "file:/w/input.txt.gz"),
+            ("sorted.txt", "file:/w/sorted.txt"),
+            (".git/config", "file:/w/.git/config"),
+            ("checkout.txt", "file:/w/checkout.txt"),
+            ("destdir", "file:/w/destdir"),
+        ] {
+            assert_eq!(read(&index, path), [label, "web:blog.example"], "{path}");
+        }
+        assert_eq!(read(&index, "."), ["file:/w", "web:blog.example"]);
 
         // A plain local write marks nothing.
         let mut index = Index::default();
