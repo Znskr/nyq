@@ -206,7 +206,6 @@ fn section_parts(header: &str) -> Option<(String, Option<String>)> {
 #[derive(Clone, Debug)]
 struct Entry {
     section: String,
-    subsection: Option<String>,
     key: String,
     value: Option<String>,
 }
@@ -279,7 +278,7 @@ fn parse_config(text: &str) -> Option<ParsedConfig> {
             section = Some((name, subsection));
             continue;
         }
-        let (name, subsection) = section.clone()?;
+        let (name, _subsection) = section.clone()?;
         let (key, value) = match line.split_once('=') {
             Some((key, value)) => (key.trim(), Some(value)),
             None => (line, None),
@@ -289,7 +288,6 @@ fn parse_config(text: &str) -> Option<ParsedConfig> {
         }
         out.entries.push(Entry {
             section: name,
-            subsection,
             key: key.to_ascii_lowercase(),
             value: value.and_then(parse_value),
         });
@@ -504,9 +502,10 @@ fn metadata_dirs_near(cwd: &Path, candidate: &Path) -> BTreeSet<PathBuf> {
 /// symlinks (including a dangling final symlink) instead of relying only on
 /// literal path components.
 pub(crate) fn is_repo_metadata_path(cwd: &Path, path: &str) -> bool {
-    if Path::new(path)
-        .components()
-        .any(|c| c.as_os_str().to_str().is_some_and(git_dir_component))
+    if !Path::new(path).is_absolute()
+        && Path::new(path)
+            .components()
+            .any(|c| c.as_os_str().to_str().is_some_and(git_dir_component))
     {
         return true;
     }
@@ -541,11 +540,6 @@ pub(crate) fn is_repo_metadata_path(cwd: &Path, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn repo(root: &Path, config: &str) {
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::write(root.join(".git/config"), config).unwrap();
-    }
 
     #[test]
     fn parses_custom_gitdir_and_worktree_config() {

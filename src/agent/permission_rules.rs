@@ -1474,11 +1474,6 @@ pub(crate) fn paths_under_git(tool: &str, args: &Value, cwd: &Path) -> bool {
     path_under_git(args, cwd)
 }
 
-fn git_dir_component(s: &str) -> bool {
-    let s = s.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-    s == ".git" || s.ends_with(".git")
-}
-
 fn str_under_git(path: &str, cwd: &Path) -> bool {
     crate::git_repo::is_repo_metadata_path(cwd, path)
 }
