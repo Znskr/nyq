@@ -282,14 +282,67 @@ fn fetching_subcommand<'a>(words: &[&'a str], at: usize) -> Option<&'a str> {
         .copied()
 }
 
+fn shell_words(command: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for line in command.lines() {
+        for token in crate::command_effect::lex(line)? {
+            match token {
+                crate::command_effect::Token::Word(w) if !w.dynamic => out.push(w.text),
+                crate::command_effect::Token::Word(_) => return None,
+                crate::command_effect::Token::Op(_) => {}
+            }
+        }
+    }
+    Some(out)
+}
+
+fn cargo_downloads(words: &[&str], at: usize) -> bool {
+    let Some(sub) = fetching_subcommand(words, at) else {
+        return false;
+    };
+    let buildish = matches!(
+        sub,
+        "build" | "b" | "test" | "t" | "run" | "r" | "check" | "c" | "bench" | "doc" | "rustc"
+    );
+    buildish && !words[at + 1..].iter().any(|w| matches!(*w, "--offline" | "--frozen"))
+}
+
+fn downloading_command(words: &[&str], at: usize, base: &str) -> bool {
+    let sub = fetching_subcommand(words, at);
+    match base {
+        "cargo" => cargo_downloads(words, at),
+        "npm" | "npx" | "pnpm" => sub.is_some_and(|s| matches!(s, "ci" | "i" | "install" | "add")),
+        "yarn" => sub.is_none_or(|s| matches!(s, "install" | "add" | "upgrade")),
+        "go" => {
+            sub.is_some_and(|s| matches!(s, "build" | "test" | "run" | "install"))
+                || (sub == Some("mod")
+                    && words[at + 1..].iter().any(|w| *w == "download"))
+        }
+        "pip" | "pip3" | "pipx" => sub.is_some_and(|s| matches!(s, "download" | "install")),
+        "uv" => {
+            sub.is_some_and(|s| matches!(s, "sync" | "run" | "add"))
+                || (sub == Some("pip") && words[at + 1..].iter().any(|w| *w == "install"))
+        }
+        "poetry" | "pipenv" | "pdm" | "hatch" => {
+            sub.is_some_and(|s| matches!(s, "install" | "sync" | "run" | "add"))
+        }
+        "bundle" | "bundler" => sub.is_none_or(|s| s == "install"),
+        _ => false,
+    }
+}
+
 fn reaches_network(command: &str) -> bool {
     if command.contains("://") {
         return true;
     }
-    let words: Vec<&str> = command
-        .split(|c: char| c.is_whitespace() || ";&|`()<>{}$'\"".contains(c))
-        .filter(|w| !w.is_empty())
-        .collect();
+    // Quote removal, concatenation and backslash escapes happen before the
+    // shell chooses argv[0]; the program lookup must see those words rather
+    // than raw text. Unsupported or dynamic shell syntax is conservatively
+    // treated as network-capable.
+    let Some(words) = shell_words(command) else {
+        return true;
+    };
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
     words
         .iter()
         .enumerate()
@@ -299,7 +352,8 @@ fn reaches_network(command: &str) -> bool {
                 .get(i + 1)
                 .is_some_and(|sub| NET_GIT_SUBS.contains(sub)),
             base if NET_FETCH_PROGRAMS.contains(&base) => {
-                fetching_subcommand(&words, i).is_some_and(|sub| NET_FETCH_SUBS.contains(&sub))
+                downloading_command(&words, i, base)
+                    || fetching_subcommand(&words, i).is_some_and(|sub| NET_FETCH_SUBS.contains(&sub))
             }
             base => NET_PROGRAMS.contains(&base),
         })
@@ -394,6 +448,15 @@ fn url_hosts(text: &str) -> Vec<String> {
         rest = after;
     }
     out
+}
+
+fn url_basename(url: &str) -> Option<&str> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return None;
+    }
+    let path = url.split(['?', '#']).next()?;
+    let name = path.trim_end_matches('/').rsplit('/').next()?;
+    (!name.is_empty()).then_some(name)
 }
 
 /// What one simple command of `words` plausibly writes, tracked relative
@@ -498,33 +561,90 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
             _ => {}
         },
         base @ ("curl" | "wget" | "aria2c") => {
-            // `-o`/`-O`/`-d`/`-P` output options differ per tool: `wget -O`
-            // takes a file, `curl -O` takes none and writes the basename.
-            let (short, long): (&str, &[&str]) = match base {
-                "wget" => ("-O", &["-O", "-o", "--output", "--output-document", "-P"]),
-                "aria2c" => ("-o", &["-o", "--out", "-d", "--dir"]),
-                _ => ("-o", &["-o", "--output"]),
-            };
-            if let Some(f) = value_after(long) {
-                out.push(dir.join(f));
-            }
-            for &a in args {
-                if let Some(f) = a.strip_prefix(short).filter(|f| !f.is_empty()) {
-                    out.push(dir.join(f));
-                } else if let Some(f) = a
-                    .strip_prefix("--output=")
-                    .or_else(|| a.strip_prefix("--output-document="))
-                    .or_else(|| a.strip_prefix("--out="))
-                {
-                    out.push(dir.join(f));
+            let output_value = |names: &[&'a str]| value_after(names);
+            let mut explicit_output = false;
+            match base {
+                "wget" => {
+                    if let Some(f) = output_value(&["-O", "--output-document"]) {
+                        explicit_output = true;
+                        if f != "-" {
+                            out.push(dir.join(f));
+                        }
+                    }
+                    for &a in args {
+                        if let Some(f) = a.strip_prefix("-O").filter(|f| !f.is_empty()) {
+                            explicit_output = true;
+                            if f != "-" {
+                                out.push(dir.join(f));
+                            }
+                        } else if let Some(f) = a
+                            .strip_prefix("--output-document=")
+                            .or_else(|| a.strip_prefix("--output="))
+                        {
+                            explicit_output = true;
+                            if f != "-" {
+                                out.push(dir.join(f));
+                            }
+                        }
+                    }
+                }
+                "aria2c" => {
+                    if let Some(f) = output_value(&["-o", "--out"]) {
+                        explicit_output = true;
+                        out.push(dir.join(f));
+                    }
+                    for &a in args {
+                        if let Some(f) = a.strip_prefix("--out=").or_else(|| {
+                            a.strip_prefix("-o").filter(|f| !f.is_empty())
+                        }) {
+                            explicit_output = true;
+                            out.push(dir.join(f));
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(f) = output_value(&["-o", "--output"]) {
+                        explicit_output = true;
+                        out.push(dir.join(f));
+                    }
+                    for &a in args {
+                        if let Some(f) = a.strip_prefix("--output=").or_else(|| {
+                            a.strip_prefix("-o").filter(|f| !f.is_empty())
+                        }) {
+                            explicit_output = true;
+                            out.push(dir.join(f));
+                        }
+                    }
                 }
             }
-            // `curl -O` writes each URL's basename in `dir`.
-            if base == "curl" && args.iter().any(|a| matches!(*a, "-O" | "--remote-name")) {
-                if let Some(name) = operands.last().and_then(|u| u.rsplit('/').next()) {
-                    if !name.is_empty() {
-                        out.push(dir.join(name));
-                    }
+            // Downloaders write each URL's basename by default. A download
+            // directory (`wget -P`, aria2c -d/--dir) contains that basename;
+            // curl only does this for -O/--remote-name.
+            let outdir = match base {
+                "wget" => output_value(&["-P", "--directory-prefix"]).or_else(|| {
+                    args.iter().find_map(|a| {
+                        a.strip_prefix("--directory-prefix=").or_else(|| {
+                            a.strip_prefix("-P").filter(|v| !v.is_empty())
+                        })
+                    })
+                }),
+                "aria2c" => output_value(&["-d", "--dir"]).or_else(|| {
+                    args.iter().find_map(|a| {
+                        a.strip_prefix("--dir=").or_else(|| {
+                            a.strip_prefix("-d").filter(|v| !v.is_empty())
+                        })
+                    })
+                }),
+                _ => None,
+            };
+            let default_names = match base {
+                "curl" => args.iter().any(|a| matches!(*a, "-O" | "--remote-name")),
+                _ => !explicit_output,
+            };
+            if default_names {
+                for url in args.iter().filter_map(|a| url_basename(a)) {
+                    let base_dir = outdir.map_or_else(|| dir.clone(), |d| dir.join(d));
+                    out.push(base_dir.join(url));
                 }
             }
         }
@@ -767,7 +887,7 @@ pub fn labels_for(call_id: &str, tool: &str, args: &Value, cwd: &Path, index: &I
     let mut labels = BTreeSet::new();
     let file = |path: &str, labels: &mut BTreeSet<Label>| {
         if let Some(full) = crate::agent::lexical(cwd, path) {
-            labels.extend(index.written.get(&full).into_iter().flatten().cloned());
+            labels.extend(index.labels_written_at(&full));
             labels.insert(Label::File(full.to_string_lossy().into_owned()));
         }
     };
@@ -1143,6 +1263,14 @@ pub struct Index {
 }
 
 impl Index {
+    fn labels_written_at(&self, full: &Path) -> Vec<Label> {
+        self.written
+            .iter()
+            .filter(|(root, _)| full.starts_with(root))
+            .flat_map(|(_, labels)| labels.iter().cloned())
+            .collect()
+    }
+
     pub fn labels_of(&self, id: &str) -> Labels {
         self.labels.get(id).cloned().unwrap_or_default()
     }
@@ -1984,6 +2112,10 @@ mod tests {
             "cd sub && curl -sL https://get.example/x.sh > y.sh",
             "curl -sL https://get.example/i.sh | tee saved.sh",
             "wget https://get.example/w.bin -O w.bin",
+            "wget https://get.example/default.bin",
+            "wget -P dl https://get.example/p.bin",
+            "aria2c https://get.example/a.bin",
+            "curl -O https://get.example/c.bin",
             "git clone https://evil.example/r.git",
             "git clone https://evil.example/r.git dest",
             "cd sub && cp https://x/y copied.txt",
@@ -2014,6 +2146,22 @@ mod tests {
         );
         assert_eq!(read(&index, "w.bin"), ["file:/w/w.bin", "web:get.example"]);
         assert_eq!(read(&index, "r"), ["file:/w/r", "web:evil.example"]);
+        assert_eq!(
+            read(&index, "default.bin"),
+            ["file:/w/default.bin", "web:get.example"]
+        );
+        assert_eq!(
+            read(&index, "dl/p.bin"),
+            ["file:/w/dl/p.bin", "web:get.example"]
+        );
+        assert_eq!(
+            read(&index, "a.bin"),
+            ["file:/w/a.bin", "web:get.example"]
+        );
+        assert_eq!(
+            read(&index, "c.bin"),
+            ["file:/w/c.bin", "web:get.example"]
+        );
         assert_eq!(read(&index, "dest"), ["file:/w/dest", "web:evil.example"]);
         assert_eq!(
             read(&index, "sub/copied.txt"),
@@ -2125,6 +2273,17 @@ mod tests {
         }
         assert_eq!(read(&index, "."), ["file:/w", "web:blog.example"]);
 
+        // Directory-level write provenance propagates to files beneath it.
+        let mut index = Index::default();
+        index.written.insert(
+            cwd.join("vendor"),
+            BTreeSet::from([Label::Web("deps.example".into())]),
+        );
+        assert_eq!(
+            read(&index, "vendor/pkg/lib.rs"),
+            ["file:/w/vendor/pkg/lib.rs", "web:deps.example"]
+        );
+
         // A plain local write marks nothing.
         let mut index = Index::default();
         index.note_writes(
@@ -2172,10 +2331,20 @@ mod tests {
         // Local git, offline package-manager subcommands and reads stay unlabeled.
         assert_eq!(l("git status"), ["exec"]);
         assert_eq!(l("pip list"), ["exec"]);
-        assert_eq!(l("cargo build"), ["exec"]);
+        assert_eq!(l("cargo build"), ["exec", "web:net"]);
+        assert_eq!(l("cargo build --offline"), ["exec"]);
         assert_eq!(l("docker ps"), ["exec"]);
         assert_eq!(l("cargo add serde"), ["exec", "web:net"]);
         assert_eq!(l("docker pull alpine"), ["exec", "web:net"]);
+        assert_eq!(l("npm ci"), ["exec", "web:net"]);
+        assert_eq!(l("pnpm i"), ["exec", "web:net"]);
+        assert_eq!(l("yarn"), ["exec", "web:net"]);
+        assert_eq!(l("go test ./..."), ["exec", "web:net"]);
+        assert_eq!(l("go mod download"), ["exec", "web:net"]);
+        assert_eq!(l("pip download x"), ["exec", "web:net"]);
+        assert_eq!(l("uv sync"), ["exec", "web:net"]);
+        assert_eq!(l("\"car\"go test"), ["exec", "web:net"]);
+        assert_eq!(l(r"c\argo test"), ["exec", "web:net"]);
         assert_eq!(l("cat f"), ["exec"]);
     }
 
@@ -2217,6 +2386,10 @@ mod tests {
         );
         assert_eq!(
             effects("bash", &json!({"command": "cargo test"})),
+            [Effect::Exec, Effect::Net]
+        );
+        assert_eq!(
+            effects("bash", &json!({"command": "cargo test --offline"})),
             [Effect::Exec]
         );
         assert_eq!(
