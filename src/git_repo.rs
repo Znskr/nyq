@@ -555,8 +555,7 @@ fn remote_entry_safe(entry: &Entry) -> bool {
         "url" | "pushurl" => remote_url_safe(value),
         "fetch" | "push" => refspec_safe(value),
         "tagopt" => matches!(value, Some("--tags" | "--no-tags")),
-        "prune" | "promisor" | "mirror" => bool_value(value),
-        "partialclonefilter" => plain_value(value),
+        "prune" | "mirror" => bool_value(value),
         _ => false,
     }
 }
@@ -590,8 +589,6 @@ fn entry_allowlisted(entry: &Entry, all: &[Entry]) -> bool {
                 "objectformat" => matches!(value, Some("sha1" | "sha256")),
                 "refstorage" => matches!(value, Some("files" | "reftable")),
                 "worktreeconfig" | "noop" | "preciousobjects" => bool_value(value),
-                // Cross-checked against the remote set after parsing.
-                "partialclone" => value.is_some_and(valid_remote_name),
                 _ => false,
             }
         }
@@ -723,19 +720,10 @@ fn entry_allowlisted(entry: &Entry, all: &[Entry]) -> bool {
     }
 }
 
-fn entries_allowlisted(entries: &[Entry], remotes: &BTreeSet<String>) -> bool {
+fn entries_allowlisted(entries: &[Entry]) -> bool {
     entries
         .iter()
         .all(|entry| entry_allowlisted(entry, entries))
-        && entries
-            .iter()
-            .filter(|entry| entry.section == "extensions" && entry.key == "partialclone")
-            .all(|entry| {
-                entry
-                    .value
-                    .as_deref()
-                    .is_some_and(|remote| remotes.contains(remote))
-            })
 }
 
 /// Most entries scanned while looking for `.gitattributes`. A bigger tree is
@@ -1182,7 +1170,7 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         .iter()
         .rfind(|e| e.section == "core" && e.subsection.is_none() && e.key == "ignorecase")
         .is_some_and(|e| config_bool(e.value.as_deref()));
-    let risky = !entries_allowlisted(&entries, &remotes);
+    let risky = !entries_allowlisted(&entries);
     Some(RepoSafety {
         remotes,
         aliases,

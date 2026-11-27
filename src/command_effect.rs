@@ -904,6 +904,7 @@ fn hardened_env(mut argv: Vec<String>) -> Vec<String> {
         out.push(key);
     }
     out.push("GIT_TERMINAL_PROMPT=0".into());
+    out.push("GIT_NO_LAZY_FETCH=1".into());
     out.push("GIT_CONFIG_COUNT=0".into());
     out.push("GIT_EDITOR=true".into());
     out.push("VISUAL=true".into());
@@ -1837,6 +1838,31 @@ mod tests {
     }
 
     #[test]
+    fn partial_clone_and_promisor_config_require_review() {
+        let remote = "[remote \"origin\"]\n\turl = https://x/y.git\n";
+        for config in [
+            "[extensions]\n\tpartialClone = origin\n",
+            "[remote \"origin\"]\n\turl = https://x/y.git\n\tpromisor = true\n",
+            "[remote \"origin\"]\n\turl = https://x/y.git\n\tpartialCloneFilter = blob:none\n",
+        ] {
+            let config = if config.contains("[remote") {
+                config.to_string()
+            } else {
+                format!("{config}{remote}")
+            };
+            let dir = repo_with_config(&config);
+            assert!(
+                read_only("git log -p", dir.path(), &[]).is_none(),
+                "{config}"
+            );
+            assert!(
+                hardened_git_fetch("git fetch origin", dir.path()).is_none(),
+                "{config}"
+            );
+        }
+    }
+
+    #[test]
     fn fetch_rejects_remote_helper_file_and_invalid_urls() {
         for url in [
             "pwn::whatever",
@@ -1902,6 +1928,7 @@ mod tests {
             assert!(status.contains(needle), "missing {needle}: {status}");
         }
         assert!(status.contains("GIT_TERMINAL_PROMPT=0"), "{status}");
+        assert!(status.contains("GIT_NO_LAZY_FETCH=1"), "{status}");
 
         let fetch = hardened_git_fetch("git fetch origin", dir.path()).unwrap();
         assert!(fetch.contains("--recurse-submodules=no"), "{fetch}");
