@@ -675,7 +675,10 @@ fn relative_submodule_url_safe(value: Option<&str>) -> bool {
 }
 
 fn submodule_url_safe(value: Option<&str>, allow_relative: bool) -> bool {
-    if value.is_some_and(|raw| raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("file:")) {
+    if value.is_some_and(|raw| {
+        raw.get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+    }) {
         return false;
     }
     remote_url_safe(value) || (allow_relative && relative_submodule_url_safe(value))
