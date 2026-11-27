@@ -292,49 +292,44 @@ fn global_option_before_subcommand(base: &str, word: &str) -> GlobalOptionKind {
         .strip_prefix("--")
         .and_then(|long| long.split_once('='))
         .map_or((word, false), |(name, _)| (name, true));
+    let name = name.strip_prefix("--").unwrap_or(name);
     let value_taking = match base {
-        "cargo" => matches!(name, "-Z" | "--manifest-path" | "--config" | "--color"),
+        "cargo" => matches!(name, "-Z" | "manifest-path" | "config" | "color"),
         "npm" | "npx" | "pnpm" | "yarn" | "bun" | "bunx" => matches!(
             name,
-            "--prefix"
+            "prefix"
                 | "-C"
-                | "--userconfig"
-                | "--globalconfig"
-                | "--cache"
-                | "--config"
-                | "--registry"
-                | "--cwd"
-                | "--dir"
+                | "userconfig"
+                | "globalconfig"
+                | "cache"
+                | "config"
+                | "registry"
+                | "cwd"
+                | "dir"
         ),
         "docker" | "podman" => matches!(
             name,
-            "-H" | "--host"
-                | "--context"
-                | "--config"
-                | "--log-level"
-                | "--tlscacert"
-                | "--tlscert"
-                | "--tlskey"
+            "-H" | "host" | "context" | "config" | "log-level" | "tlscacert" | "tlscert" | "tlskey"
         ),
         "kubectl" | "helm" => matches!(
             name,
-            "--kubeconfig" | "--context" | "--namespace" | "-n" | "--repository-config"
+            "kubeconfig" | "context" | "namespace" | "-n" | "repository-config"
         ),
         "pip" | "pip3" | "pipx" | "uv" => {
-            matches!(name, "--config" | "--cache-dir" | "--python")
+            matches!(name, "config" | "cache-dir" | "python")
         }
-        "composer" => matches!(name, "--working-dir" | "-d"),
+        "composer" => matches!(name, "working-dir" | "-d"),
         "dotnet" | "nuget" => matches!(
             name,
-            "--configfile"
-                | "--config"
-                | "--additionalprobingpath"
-                | "--additional-deps"
-                | "--fx-version"
-                | "--roll-forward"
-                | "--runtime"
-                | "--runtimeconfig"
-                | "--deps"
+            "configfile"
+                | "config"
+                | "additionalprobingpath"
+                | "additional-deps"
+                | "fx-version"
+                | "roll-forward"
+                | "runtime"
+                | "runtimeconfig"
+                | "deps"
         ),
         _ => false,
     };
@@ -2737,6 +2732,11 @@ mod tests {
             l("cargo --manifest-path Cargo.toml build"),
             ["exec", "web:net"]
         );
+        assert_eq!(
+            l("cargo --manifest-path=Cargo.toml build --offline"),
+            ["exec"]
+        );
+        assert_eq!(l("npm --userconfig=/tmp/rc install"), ["exec", "web:net"]);
         assert_eq!(l("npm --prefix /tmp/project install"), ["exec", "web:net"]);
         assert_eq!(l("npm publish"), ["exec", "web:net"]);
         assert_eq!(l("cargo publish"), ["exec", "web:net"]);
