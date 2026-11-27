@@ -1338,9 +1338,7 @@ fn file_command_invocation_ok(
     // therefore limited to list/test/stdout forms, which write no filesystem
     // members at all. Any `-d` makes the shape extraction-oriented and asks.
     if program_base(words[0]) == "unzip" {
-        let nonextracting = [b'l', b't', b'p', b'v', b'Z']
-            .into_iter()
-            .any(|mode| parsed.has_bool_short(mode));
+        let nonextracting = b"ltpvZ".iter().any(|mode| parsed.has_bool_short(*mode));
         if !nonextracting || parsed.has_path_value_short(b'd') {
             return false;
         }

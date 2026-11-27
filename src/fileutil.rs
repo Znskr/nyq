@@ -66,13 +66,12 @@ impl<'a> ParsedFileCommand<'a> {
     pub(crate) fn target_directory(&self) -> Option<&'a str> {
         self.values
             .iter()
-            .filter(|(option, _, _)| {
+            .rfind(|(option, _, _)| {
                 matches!(
                     option,
                     FileOption::Long("target-directory") | FileOption::Short(b't')
                 )
             })
-            .last()
             .map(|(_, value, _)| *value)
     }
 }
@@ -150,9 +149,7 @@ pub(crate) fn parse_file_command<'a>(
             let (name, attached) = long
                 .split_once('=')
                 .map_or((long, None), |(n, v)| (n, Some(v)));
-            let Some((canonical, kind)) = resolve_long(spec, name) else {
-                return None;
-            };
+            let (canonical, kind) = resolve_long(spec, name)?;
             match kind {
                 LongKind::Bool => {
                     if attached.is_some() {
@@ -164,9 +161,7 @@ pub(crate) fn parse_file_command<'a>(
                     let value = if let Some(value) = attached {
                         value
                     } else {
-                        let Some(value) = args.get(i + 1).copied() else {
-                            return None;
-                        };
+                        let value = args.get(i + 1).copied()?;
                         i += 1;
                         value
                     };
@@ -198,9 +193,7 @@ pub(crate) fn parse_file_command<'a>(
                 let value = if j + 1 < bytes.len() {
                     &w[j + 1..]
                 } else {
-                    let Some(value) = args.get(i + 1).copied() else {
-                        return None;
-                    };
+                    let value = args.get(i + 1).copied()?;
                     i += 1;
                     value
                 };

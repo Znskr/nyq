@@ -450,7 +450,7 @@ fn cargo_downloads(words: &[&str], at: usize) -> bool {
 fn dotnet_downloads(words: &[&str], at: usize) -> bool {
     let sub = fetching_subcommand(words, at);
     sub_is(sub, &["build", "run", "test", "publish", "pack"])
-        && !words[at + 1..].iter().any(|w| *w == "--no-restore")
+        && !words[at + 1..].contains(&"--no-restore")
 }
 
 fn downloading_command(words: &[&str], at: usize, base: &str) -> bool {
