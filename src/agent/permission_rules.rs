@@ -211,9 +211,10 @@ fn flag_operand(program: &str, flag: &str) -> Option<bool> {
 }
 
 /// The prefix "always" grants for a shell command: the program, known leading
-/// options together with their operands (`git -C foo`, `curl -o file`), and
-/// the following subcommand (`git -C foo status`). Unknown options are not
-/// scoped. Wrappers and interpreters are matched on the program name with any
+/// options together with their operands (`curl -o file`), and the following
+/// subcommand. Unknown options are not scoped; git's global options are never
+/// scoped because they can replace the repository or its configuration.
+/// Wrappers and interpreters are matched on the program name with any
 /// directory stripped (`./sh`, `bin/bash`, `./python`).
 pub fn bash_prefix(cmd: &str) -> Option<String> {
     if has_control(cmd) {
@@ -235,6 +236,9 @@ pub fn bash_prefix(cmd: &str) -> Option<String> {
     let mut prefix = vec![program];
     let mut i = 1;
     while words.get(i).is_some_and(|w| is_flag(w)) {
+        if base == "git" {
+            return None;
+        }
         match flag_operand(program, words[i]) {
             Some(true) => {
                 let operand = words.get(i + 1).copied().filter(|w| plain_word(w))?;
@@ -276,7 +280,21 @@ pub fn bash_matches(prefix: &str, cmd: &str) -> bool {
     if want.is_empty() || has_control(cmd) {
         return false;
     }
-    let words: Vec<&str> = cmd.split_whitespace().collect();
+    // Match the words the shell will see, not quote fragments. Operators are
+    // already rejected by `has_control`, but requiring all-static words here
+    // also fails closed for quoting/backslash forms the lexer does not model.
+    let Some(words) = crate::command_effect::lex(cmd).and_then(|tokens| {
+        tokens
+            .into_iter()
+            .map(|token| match token {
+                crate::command_effect::Token::Word(w) if !w.dynamic => Some(w.text),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+    }) else {
+        return false;
+    };
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
     words.len() >= want.len()
         && words[..want.len()] == want[..]
         && tail_flags_ok(&want, &words[want.len()..])
@@ -307,146 +325,75 @@ fn flags_ok(tail: &[&str], allowed: impl Fn(&str) -> Option<(bool, bool)>) -> bo
     true
 }
 
-/// `flag` names one of `long` (possibly by unique abbreviation) or a short
-/// option whose cluster contains one of `short`.
-fn danger_flag(flag: &str, short: &[char], long: &[&str]) -> bool {
-    if let Some(name) = flag.strip_prefix("--") {
-        let name = name.split('=').next().unwrap_or("");
-        return !name.is_empty() && long.iter().any(|d| d[2..].starts_with(name));
+/// Whether a git fetch flag and its operands are limited to a configured
+/// remote name. This deliberately mirrors the hardened fast path: no URLs,
+/// `host:path` targets, local paths, refspecs or upload-pack overrides.
+fn git_fetch_tail_ok(rest: &[&str]) -> bool {
+    fn digits(w: &str) -> bool {
+        !w.is_empty() && w.len() <= 9 && w.bytes().all(|b| b.is_ascii_digit())
     }
-    flag.strip_prefix('-')
-        .is_some_and(|rest| rest.chars().any(|c| short.contains(&c)))
-}
-
-/// `find` predicates that write files or run programs — a `find` grant
-/// covers the listing the user approved, never these.
-const FIND_DANGER: &[&str] = &[
-    "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf", "-fls",
-];
-
-/// `sort` flags that write files or name a program (`-o`, `--output`,
-/// `--compress-program`, `--temporary-directory`, `--files0-from`).
-fn sort_danger(flag: &str) -> bool {
-    is_flag(flag)
-        && danger_flag(
-            flag,
-            &['o', 'T'],
-            &[
-                "--output",
-                "--compress-program",
-                "--temporary-directory",
-                "--files0-from",
-            ],
-        )
-}
-
-/// `tar` flags that run programs or write elsewhere (`-I`, `-F`,
-/// `--checkpoint-action`, `--to-command`, `--*-command`, `--*-script`,
-/// `--volno-file`).
-fn tar_danger(flag: &str) -> bool {
-    is_flag(flag)
-        && danger_flag(
-            flag,
-            &['I', 'F'],
-            &[
-                "--checkpoint-action",
-                "--to-command",
-                "--use-compress-program",
-                "--rsh-command",
-                "--rmt-command",
-                "--info-script",
-                "--new-volume-script",
-                "--volno-file",
-            ],
-        )
-}
-
-/// What a `sed` flag means for a grant: (consumes the next word, inline
-/// value to script-check). None when the flag can read or write files
-/// (`-i`, `-f`, `--in-place`, `--file`) or is unknown.
-fn sed_flag(flag: &str) -> Option<(bool, Option<String>)> {
-    if let Some(long) = flag.strip_prefix("--") {
-        let (name, value) = long
-            .split_once('=')
-            .map_or((long, None), |(n, v)| (n, Some(v)));
-        return match name {
-            "separate" | "unbuffered" | "null-data" | "posix" | "debug" | "binary"
-            | "follow-symlinks" | "sandbox" => value.is_none().then_some((false, None)),
-            "expression" | "line-length" => Some(match value {
-                Some(v) => (false, Some(v.to_string())),
-                None => (true, None),
-            }),
-            _ => None,
-        };
+    fn remote_name(w: &str) -> bool {
+        !w.is_empty()
+            && w.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     }
-    if !is_flag(flag) {
-        return None;
-    }
-    let mut i = 1;
-    for c in flag[1..].chars() {
-        match c {
-            'n' | 'r' | 'E' | 's' | 'u' | 'z' | 'b' => i += 1,
-            // `e` carries script text, `l` a number — either inline or next.
-            'e' | 'l' => {
-                let rest = &flag[i + 1..];
-                return Some(if rest.is_empty() {
-                    (true, None)
-                } else {
-                    (false, Some(rest.to_string()))
-                });
+
+    let mut operands = 0usize;
+    let mut i = 0;
+    while i < rest.len() {
+        let w = rest[i];
+        if w == "--" {
+            for v in &rest[i + 1..] {
+                operands += 1;
+                if !remote_name(v) {
+                    return false;
+                }
             }
-            _ => return None,
+            return operands <= 1;
         }
+        if is_flag(w) {
+            if matches!(
+                w,
+                "--all"
+                    | "--tags"
+                    | "--no-tags"
+                    | "-q"
+                    | "--quiet"
+                    | "-v"
+                    | "--verbose"
+                    | "--dry-run"
+            ) {
+                // Boolean, self-contained.
+            } else if w.strip_prefix("--depth=").is_some_and(digits) {
+                // Numeric depth, inline.
+            } else if w == "--depth" {
+                let Some(value) = rest.get(i + 1) else {
+                    return false;
+                };
+                if !digits(value) {
+                    return false;
+                }
+                i += 1;
+            } else {
+                return false;
+            }
+        } else {
+            operands += 1;
+            if !remote_name(w) {
+                return false;
+            }
+        }
+        i += 1;
     }
-    Some((false, None))
+    operands <= 1
 }
 
-/// sed commands that read/write files or run programs (`w`, `W`, `e`, `r`,
-/// `R`), at a command boundary after an address or delimiter. `r`/`R` take
-/// their filename directly, so `/` counts after them; `w`/`W`/`e` would
-/// then also hit `s/o/w/`-style replacement text.
-static SED_DANGER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(
-        r#"(?:^|[\s0-9$,+~!'"/\\:._-])(?:[ewW](?:[\s'";{},]|$)|[rR](?:[\s'";{},/]|$))"#,
-    )
-    .expect("valid sed pattern")
-});
-
-/// `awk` options that name a program/library file or write a file: `-f`,
-/// `-i`, `-l`, `-o`, `-p`, `-d`, `-g`, `-e`, `-E`, `-D` and their long
-/// forms. A grant for `awk` covers field-splitting, never these.
-fn awk_flag_danger(flag: &str) -> bool {
-    if let Some(long) = flag.strip_prefix("--") {
-        let name = long.split('=').next().unwrap_or("");
-        [
-            "file",
-            "include",
-            "load",
-            "pretty-print",
-            "profile",
-            "dump-variables",
-            "gen-po",
-            "source",
-            "exec",
-            "debug",
-            "debug-start",
-        ]
-        .iter()
-        .any(|d| d.starts_with(name) || name.starts_with(d))
-    } else {
-        flag.strip_prefix('-')
-            .is_some_and(|rest| rest.chars().any(|c| "filopdgeED".contains(c)))
-    }
-}
-
-static AWK_SYSTEM: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(r"\bsystem\s*\(").expect("valid awk pattern"));
-
-/// Read-only-capable git subcommands, whose flags can write files or start
-/// programs (`--output`, `--ext-diff`, `--upload-pack`, `--textconv`,
-/// signature checks): a grant covering them admits only flags the
-/// read-only fast path accepts.
-const GIT_FLAG_CHECKED: &[&str] = &[
+/// Read-only-capable git subcommands a `bash:git…` grant may cover. Every
+/// other subcommand falls back to asking: git's write/config/hook surface is
+/// too large for a denylist. Global options before the subcommand are never
+/// covered either — `-c`, `--git-dir` and `-C` can replace the repository or
+/// its configuration wholesale.
+const GIT_GRANT_SUBS: &[&str] = &[
     "status",
     "ls-files",
     "rev-parse",
@@ -460,63 +407,342 @@ const GIT_FLAG_CHECKED: &[&str] = &[
 ];
 
 fn git_tail_ok(want: &[&str], tail: &[&str]) -> bool {
-    // The grant may end at `git`, at its global options or at the
-    // subcommand; parse the whole word list to find it.
+    // The grant may end at `git` or at the subcommand; inspect the complete
+    // invocation so an unsafe word in either part fails closed.
     let mut all: Vec<&str> = want.to_vec();
     all.extend_from_slice(tail);
-    let mut i = 1;
-    while i < all.len() && is_flag(all[i]) {
-        match flag_operand("git", all[i]) {
-            Some(true) => i += 2,
-            Some(false) => i += 1,
-            None => return false,
-        }
-    }
-    let Some(&sub) = all.get(i) else {
-        return true;
-    };
-    if !GIT_FLAG_CHECKED.contains(&sub) {
+    if all.len() == 1 {
         return true;
     }
-    let rest = &all[i + 1..];
-    // `git fetch` operands may only be plain remote names: no URLs,
-    // `host:path` targets, local paths or refspecs.
-    if sub == "fetch"
-        && !rest.iter().all(|w| {
-            is_flag(w) || (plain_word(w) && !w.contains([':', '/']) && !w.starts_with('+'))
-        })
-    {
+    let sub = all[1];
+    if is_flag(sub) || !GIT_GRANT_SUBS.contains(&sub) {
         return false;
     }
-    flags_ok(rest, |f| crate::command_effect::git_option(sub, f))
-}
-
-/// Whether the words a `bash:` grant leaves unscoped stay within what the
-/// granted prefix suggests. Programs whose options write files or start
-/// programs only admit the flags the read-only fast path also accepts
-/// (`git`, `grep`, `rg`) or an explicit safe list; everything else keeps
-/// the grant's original meaning.
-fn tail_flags_ok(want: &[&str], tail: &[&str]) -> bool {
-    match program_base(want[0]) {
-        "git" => git_tail_ok(want, tail),
-        "grep" => flags_ok(tail, |f| crate::command_effect::search_flag(false, f)),
-        "rg" => flags_ok(tail, |f| crate::command_effect::search_flag(true, f)),
-        "find" => !tail.iter().any(|w| FIND_DANGER.contains(w)),
-        "sort" => !tail.iter().any(|w| sort_danger(w)),
-        "sed" => sed_tail_ok(tail),
-        "awk" => awk_tail_ok(tail),
-        "tar" => !tail.iter().any(|w| tar_danger(w)),
+    let rest = &all[2..];
+    if sub == "fetch" {
+        return git_fetch_tail_ok(rest);
+    }
+    let Some(ops) = crate::command_effect::git_operands(sub, rest) else {
+        return false;
+    };
+    match sub {
+        // Bare operands create or delete branches. Listing forms are read-only;
+        // a pattern after `--list` is still just a filter.
+        "branch" => {
+            ops.is_empty()
+                || rest.iter().any(|a| {
+                    matches!(
+                        a.split('=').next().unwrap_or(a),
+                        "--list"
+                            | "--merged"
+                            | "--no-merged"
+                            | "--contains"
+                            | "--no-contains"
+                            | "--points-at"
+                    )
+                })
+        }
+        "remote" => {
+            matches!(rest, [] | ["-v"] | ["--verbose"])
+                || matches!(rest, ["get-url", name] if !is_flag(name))
+        }
+        "worktree" => {
+            matches!(rest.first(), Some(&"list"))
+                && rest[1..]
+                    .iter()
+                    .all(|a| matches!(*a, "--porcelain" | "-v" | "--verbose" | "-z"))
+        }
         _ => true,
     }
 }
 
-fn sed_tail_ok(tail: &[&str]) -> bool {
-    let mut scripts: Vec<String> = Vec::new();
+/// Scan one substitution field up to an unescaped delimiter.
+fn sed_scan_field(bytes: &[u8], i: &mut usize, delimiter: u8, allow_empty: bool) -> bool {
+    let start = *i;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'\\' => {
+                if *i + 1 >= bytes.len() {
+                    return false;
+                }
+                *i += 2;
+            }
+            b if b == delimiter => return allow_empty || *i > start,
+            _ => *i += 1,
+        }
+    }
+    false
+}
+
+fn sed_address(bytes: &[u8], i: &mut usize) -> bool {
+    if *i >= bytes.len() {
+        return false;
+    }
+    if bytes[*i].is_ascii_digit() {
+        while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        return true;
+    }
+    if bytes[*i] == b'$' {
+        *i += 1;
+        return true;
+    }
+    if bytes[*i] == b'/' {
+        *i += 1;
+        if !sed_scan_field(bytes, i, b'/', false) {
+            return false;
+        }
+        *i += 1;
+        return true;
+    }
+    false
+}
+
+fn sed_blanks(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t') {
+        *i += 1;
+    }
+}
+
+/// A deliberately small sed grammar: line or regex addresses (optionally a
+/// range and `!`) followed by `p` or `d`, or `s/…/…/[gip0-9]*`. Since every
+/// command must be in that grammar, separators cannot smuggle in `e`, `r`,
+/// `w` or their uppercase forms; those letters remain harmless when they are
+/// part of a substitution pattern or replacement.
+fn sed_script_safe(script: &str) -> bool {
+    let bytes = script.as_bytes();
+    let mut i = 0usize;
+    sed_blanks(bytes, &mut i);
+    if i == bytes.len() {
+        return false;
+    }
+    loop {
+        if sed_address(bytes, &mut i) {
+            sed_blanks(bytes, &mut i);
+            if i < bytes.len() && bytes[i] == b',' {
+                i += 1;
+                if !sed_address(bytes, &mut i) {
+                    return false;
+                }
+            }
+        }
+        sed_blanks(bytes, &mut i);
+        if i < bytes.len() && bytes[i] == b'!' {
+            i += 1;
+            sed_blanks(bytes, &mut i);
+        }
+        if i >= bytes.len() {
+            return false;
+        }
+        match bytes[i] {
+            b'p' | b'd' => i += 1,
+            b's' => {
+                i += 1;
+                if i >= bytes.len() || bytes[i] != b'/' {
+                    return false;
+                }
+                i += 1;
+                if !sed_scan_field(bytes, &mut i, b'/', false) {
+                    return false;
+                }
+                i += 1;
+                if !sed_scan_field(bytes, &mut i, b'/', true) {
+                    return false;
+                }
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_digit() || matches!(bytes[i], b'g' | b'i' | b'p'))
+                {
+                    i += 1;
+                }
+            }
+            _ => return false,
+        }
+        sed_blanks(bytes, &mut i);
+        if i == bytes.len() {
+            return true;
+        }
+        if !matches!(bytes[i], b';' | b'\n') {
+            return false;
+        }
+        while i < bytes.len() && matches!(bytes[i], b';' | b'\n' | b' ' | b'\t') {
+            i += 1;
+        }
+        if i == bytes.len() {
+            return true;
+        }
+    }
+}
+
+/// `sed` can write in place (`-i`), read script files (`-f`) and run commands
+/// from scripts. The allowlist therefore has no file or script-loading flags;
+/// only self-contained output/regex flags plus `-e`/`--expression` remain,
+/// and every script must fit [`sed_script_safe`].
+fn sed_invocation_ok(words: &[&str]) -> bool {
+    let mut scripts: Vec<&str> = Vec::new();
     let mut operands: Vec<&str> = Vec::new();
     let mut past_dd = false;
-    let mut i = 0;
-    while i < tail.len() {
-        let w = tail[i];
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i];
+        if past_dd {
+            operands.push(w);
+            i += 1;
+            continue;
+        }
+        if w == "--" {
+            past_dd = true;
+            i += 1;
+            continue;
+        }
+        if let Some(long) = w.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(n, v)| (n, Some(v)));
+            match name {
+                "quiet" | "silent" | "regexp-extended" | "separate" | "unbuffered"
+                | "null-data" | "posix" | "binary" | "sandbox" => {
+                    if value.is_some() {
+                        return false;
+                    }
+                }
+                "expression" => {
+                    if let Some(v) = value {
+                        scripts.push(v);
+                    } else {
+                        let Some(&v) = words.get(i + 1) else {
+                            return false;
+                        };
+                        scripts.push(v);
+                        i += 1;
+                    }
+                }
+                _ => return false,
+            }
+        } else if is_flag(w) {
+            let bytes = w.as_bytes();
+            let mut j = 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'n' | b'r' | b'E' | b's' | b'u' | b'z' | b'b' => j += 1,
+                    b'e' => {
+                        if j + 1 < bytes.len() {
+                            scripts.push(&w[j + 1..]);
+                        } else {
+                            let Some(&v) = words.get(i + 1) else {
+                                return false;
+                            };
+                            scripts.push(v);
+                            i += 1;
+                        }
+                        j = bytes.len();
+                    }
+                    _ => return false,
+                }
+            }
+        } else {
+            operands.push(w);
+        }
+        i += 1;
+    }
+    if scripts.is_empty() {
+        operands.first().is_some_and(|s| sed_script_safe(s))
+    } else {
+        scripts.iter().all(|s| sed_script_safe(s))
+    }
+}
+
+/// `awk` programs are allowed only when they cannot spawn commands, use
+/// coprocesses, redirect output or load extensions. The string check is
+/// deliberately over-broad: even a mention in a string literal rejects the
+/// program, and anything nuanced falls back to asking.
+fn awk_script_safe(script: &str) -> bool {
+    !["system", "getline", "|", ">", "@", "close", "fflush"]
+        .iter()
+        .any(|bad| script.contains(bad))
+}
+
+/// Only field separator and variable-assignment options are in awk's grant
+/// allowlist. In particular `-f` (program file), `-i` (inplace/include in
+/// gawk-compatible implementations) and `-E` (execute/debug forms) are absent.
+fn awk_invocation_ok(words: &[&str]) -> bool {
+    let mut program: Option<&str> = None;
+    let mut past_dd = false;
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i];
+        if past_dd {
+            if program.is_none() {
+                program = Some(w);
+            }
+            i += 1;
+            continue;
+        }
+        if w == "--" {
+            past_dd = true;
+            i += 1;
+            continue;
+        }
+        if let Some(long) = w.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(n, v)| (n, Some(v)));
+            match name {
+                "field-separator" | "assign" => {
+                    if value.is_none() {
+                        if words.get(i + 1).is_none() {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                }
+                "posix" | "traditional" | "lint" => {
+                    if value.is_some() {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        } else if is_flag(w) {
+            let bytes = w.as_bytes();
+            if !matches!(bytes.get(1), Some(b'F' | b'v')) {
+                return false;
+            }
+            if bytes.len() == 2 {
+                if words.get(i + 1).is_none() {
+                    return false;
+                }
+                i += 1;
+            }
+        } else if program.is_none() {
+            program = Some(w);
+        }
+        i += 1;
+    }
+    program.is_some_and(awk_script_safe)
+}
+
+fn tar_mode(mode: &mut Option<u8>, new: u8) -> bool {
+    match *mode {
+        None => {
+            *mode = Some(new);
+            true
+        }
+        Some(old) => old == new,
+    }
+}
+
+/// Tar is covered only for listing or extraction to stdout. That excludes
+/// archive creation and filesystem extraction entirely, as well as dashless
+/// old-style keys (`tar xI …`) and every program-writing option.
+fn tar_invocation_ok(words: &[&str]) -> bool {
+    let mut mode: Option<u8> = None;
+    let mut stdout = false;
+    let mut past_dd = false;
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i];
         if past_dd {
             i += 1;
             continue;
@@ -526,39 +752,393 @@ fn sed_tail_ok(tail: &[&str]) -> bool {
             i += 1;
             continue;
         }
-        if is_flag(w) {
-            let Some((takes, inline)) = sed_flag(w) else {
-                return false;
-            };
-            if let Some(v) = inline {
-                scripts.push(v);
-            } else if takes {
-                let Some(&v) = tail.get(i + 1) else {
-                    return false;
-                };
-                scripts.push(v.to_string());
-                i += 1;
+        if let Some(long) = w.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(n, v)| (n, Some(v)));
+            match name {
+                "list" => {
+                    if value.is_some() || !tar_mode(&mut mode, b't') {
+                        return false;
+                    }
+                }
+                "extract" | "get" => {
+                    if value.is_some() || !tar_mode(&mut mode, b'x') {
+                        return false;
+                    }
+                }
+                "to-stdout" => {
+                    if value.is_some() {
+                        return false;
+                    }
+                    stdout = true;
+                }
+                "file" => {
+                    if let Some(v) = value {
+                        if v.is_empty() {
+                            return false;
+                        }
+                    } else {
+                        if words.get(i + 1).is_none() {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                }
+                "verbose"
+                | "gzip"
+                | "bzip2"
+                | "xz"
+                | "no-same-owner"
+                | "no-same-permissions"
+                | "numeric-owner" => {
+                    if value.is_some() {
+                        return false;
+                    }
+                }
+                _ => return false,
             }
-        } else {
-            operands.push(w);
+        } else if is_flag(w) {
+            let bytes = w.as_bytes();
+            let mut j = 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b't' => {
+                        if !tar_mode(&mut mode, b't') {
+                            return false;
+                        }
+                        j += 1;
+                    }
+                    b'x' => {
+                        if !tar_mode(&mut mode, b'x') {
+                            return false;
+                        }
+                        j += 1;
+                    }
+                    b'O' => {
+                        stdout = true;
+                        j += 1;
+                    }
+                    b'z' | b'j' | b'J' | b'v' => j += 1,
+                    b'f' => {
+                        if j + 1 == bytes.len() {
+                            if words.get(i + 1).is_none() {
+                                return false;
+                            }
+                            i += 1;
+                        }
+                        j = bytes.len();
+                    }
+                    _ => return false,
+                }
+            }
+        } else if mode.is_none() {
+            // The first bare word in old-style tar syntax is a key bundle,
+            // not an operand. Requiring a dashed operation rejects `tar xI`.
+            return false;
         }
         i += 1;
     }
-    // Without `-e`/`--expression` the first operand is the script. The
-    // script text must not read/write files or run programs (e, r, R, w, W).
-    let text = if scripts.is_empty() {
-        operands.first().copied().unwrap_or("").to_string()
-    } else {
-        scripts.join(" ")
-    };
-    !SED_DANGER.is_match(&text)
+    mode == Some(b't') || (mode == Some(b'x') && stdout)
 }
 
-fn awk_tail_ok(tail: &[&str]) -> bool {
-    if AWK_SYSTEM.is_match(&tail.join(" ")) {
+/// Find's allowlist contains only tests, comparisons and printing. Every
+/// exec/delete/write predicate (`-exec`, `-delete`, `-fprintf`, …) is absent
+/// by construction rather than matched by a denylist.
+fn find_invocation_ok(words: &[&str]) -> bool {
+    const VALUES: &[&str] = &[
+        "-name",
+        "-iname",
+        "-path",
+        "-ipath",
+        "-regex",
+        "-iregex",
+        "-regextype",
+        "-type",
+        "-perm",
+        "-user",
+        "-group",
+        "-size",
+        "-mtime",
+        "-mmin",
+        "-atime",
+        "-amin",
+        "-ctime",
+        "-cmin",
+        "-newer",
+        "-anewer",
+        "-cnewer",
+        "-maxdepth",
+        "-mindepth",
+        "-used",
+    ];
+    const BOOLS: &[&str] = &[
+        "-H",
+        "-L",
+        "-P",
+        "-print",
+        "-print0",
+        "-prune",
+        "-quit",
+        "-empty",
+        "-depth",
+        "-xdev",
+        "-mount",
+        "-nogroup",
+        "-nouser",
+        "-true",
+        "-false",
+        "-readable",
+        "-writable",
+        "-executable",
+        "-not",
+        "-and",
+        "-or",
+        "-a",
+        "-o",
+        "!",
+    ];
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i];
+        if VALUES.contains(&w) {
+            if words.get(i + 1).is_none() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if BOOLS.contains(&w) || matches!(w, "(" | ")") || !is_flag(w) {
+            i += 1;
+            continue;
+        }
         return false;
     }
-    !tail.iter().any(|w| is_flag(w) && awk_flag_danger(w))
+    true
+}
+
+/// Sort is read-only only without output files, alternate temporary dirs,
+/// input-file lists or a compression program. Its allowlist is the common
+/// ordering/selecting flags and nothing else.
+fn sort_invocation_ok(words: &[&str]) -> bool {
+    let mut past_dd = false;
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i];
+        if past_dd || !is_flag(w) {
+            i += 1;
+            continue;
+        }
+        if w == "--" {
+            past_dd = true;
+            i += 1;
+            continue;
+        }
+        if let Some(long) = w.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(n, v)| (n, Some(v)));
+            match name {
+                "ignore-leading-blanks"
+                | "check"
+                | "check-quiet"
+                | "dictionary-order"
+                | "ignore-case"
+                | "general-numeric-sort"
+                | "human-numeric-sort"
+                | "ignore-nonprinting"
+                | "month-sort"
+                | "merge"
+                | "numeric-sort"
+                | "random-sort"
+                | "reverse"
+                | "stable"
+                | "unique"
+                | "zero-terminated"
+                | "version-sort" => {
+                    if value.is_some() {
+                        return false;
+                    }
+                }
+                "key" | "field-separator" => {
+                    if value.is_none() {
+                        if words.get(i + 1).is_none() {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => return false,
+            }
+        } else {
+            let bytes = w.as_bytes();
+            let mut j = 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'b' | b'c' | b'C' | b'd' | b'f' | b'g' | b'h' | b'i' | b'M' | b'm' | b'n'
+                    | b'R' | b'r' | b's' | b'u' | b'z' | b'V' => j += 1,
+                    b'k' | b't' => {
+                        if j + 1 == bytes.len() {
+                            if words.get(i + 1).is_none() {
+                                return false;
+                            }
+                            i += 1;
+                        }
+                        j = bytes.len();
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Make already executes repository code; the grant review only keeps its
+/// argv from widening that execution to a different makefile, directory or
+/// evaluated makefile text.
+fn make_invocation_ok(words: &[&str]) -> bool {
+    let mut past_dd = false;
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i];
+        if past_dd || !is_flag(w) {
+            i += 1;
+            continue;
+        }
+        if w == "--" {
+            past_dd = true;
+            i += 1;
+            continue;
+        }
+        if let Some(long) = w.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(n, v)| (n, Some(v)));
+            match name {
+                "always-make"
+                | "keep-going"
+                | "just-print"
+                | "dry-run"
+                | "recon"
+                | "question"
+                | "silent"
+                | "quiet"
+                | "ignore-errors"
+                | "print-directory"
+                | "no-print-directory"
+                | "warn-undefined-variables"
+                | "help"
+                | "version" => {
+                    if value.is_some() {
+                        return false;
+                    }
+                }
+                "jobs" => {
+                    if value.is_some_and(|v| v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()))
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        } else {
+            let bytes = w.as_bytes();
+            let mut j = 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'B' | b'k' | b'n' | b'q' | b's' | b'i' | b'w' => j += 1,
+                    b'j' => {
+                        if j + 1 < bytes.len() && !bytes[j + 1..].iter().all(u8::is_ascii_digit) {
+                            return false;
+                        }
+                        j = bytes.len();
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Tee's remaining words are additional output files. Even something that
+/// looks like a flag can become positional in implementations or environments
+/// that stop option parsing at the first file, so a tee grant covers only the
+/// exact invocation whose destination is already part of the prefix.
+fn tee_tail_ok(tail: &[&str]) -> bool {
+    tail.is_empty()
+}
+
+/// Interpreter grants are scoped to a script word. A bare-program grant would
+/// cover inline evaluation (`-e`, `-c`, module loaders), so it never matches;
+/// eval/module flags are rejected conservatively even when they appear later.
+fn interpreter_tail_ok(program: &str, want: &[&str], tail: &[&str]) -> bool {
+    fn eval_flag(program: &str, flag: &str) -> bool {
+        if !is_flag(flag) {
+            return false;
+        }
+        let short_has = |c: char| {
+            flag.strip_prefix('-')
+                .is_some_and(|rest| !rest.starts_with('-') && rest.contains(c))
+        };
+        match program {
+            "python" | "python3" => short_has('c') || short_has('m'),
+            "perl" => short_has('e') || short_has('E') || short_has('m') || short_has('M'),
+            "ruby" => short_has('e') || short_has('r'),
+            "node" => {
+                short_has('e')
+                    || short_has('p')
+                    || short_has('r')
+                    || matches!(
+                        flag,
+                        "--eval" | "--print" | "--require" | "--import" | "--experimental-loader"
+                    )
+                    || flag.starts_with("--eval=")
+                    || flag.starts_with("--print=")
+                    || flag.starts_with("--require=")
+                    || flag.starts_with("--import=")
+                    || flag.starts_with("--experimental-loader=")
+            }
+            "php" => short_has('r'),
+            "lua" => short_has('e'),
+            _ => false,
+        }
+    }
+    want.len() >= 2
+        && !want[1..]
+            .iter()
+            .copied()
+            .chain(tail.iter().copied())
+            .any(|w| eval_flag(program, w))
+}
+
+/// Whether the words a `bash:` grant leaves unscoped stay within what the
+/// granted prefix suggests. Programs whose options or operands can write
+/// files or start programs use explicit per-program allowlists; unknown or
+/// unmodelled forms fall back to asking.
+fn tail_flags_ok(want: &[&str], tail: &[&str]) -> bool {
+    let mut all: Vec<&str> = want.to_vec();
+    all.extend_from_slice(tail);
+    match program_base(want[0]) {
+        "git" => git_tail_ok(want, tail),
+        "grep" => flags_ok(tail, |f| crate::command_effect::search_flag(false, f)),
+        "rg" => flags_ok(tail, |f| crate::command_effect::search_flag(true, f)),
+        "find" => find_invocation_ok(&all),
+        "sort" => sort_invocation_ok(&all),
+        "sed" => sed_invocation_ok(&all),
+        "awk" | "gawk" | "mawk" => awk_invocation_ok(&all),
+        "tar" => tar_invocation_ok(&all),
+        "make" => make_invocation_ok(&all),
+        "tee" => tee_tail_ok(tail),
+        // Wrapper programs execute their positional tail. No tail allowlist
+        // can make a broad grant for one meaningful, so they always ask.
+        "env" | "xargs" => false,
+        base if INTERPRETERS.contains(&base) => interpreter_tail_ok(base, want, tail),
+        _ => true,
+    }
 }
 
 /// A builtin tool by name, for effect queries independent of the session's
@@ -1019,7 +1599,8 @@ mod tests {
             Some("cargo test")
         );
         assert_eq!(p("  git   status  ").as_deref(), Some("git status"));
-        assert_eq!(p("git -C foo status").as_deref(), Some("git -C foo status"));
+        assert_eq!(p("git -C foo status"), None);
+        assert_eq!(p("git --no-pager status"), None);
         assert_eq!(p("npm run build").as_deref(), Some("npm run build"));
         assert_eq!(
             p("npm run build -- --watch").as_deref(),
@@ -1131,11 +1712,8 @@ mod tests {
         assert!(bash_matches("ls -la", "ls -la src"));
         assert!(!bash_matches("ls -la", "ls src"));
         assert!(!bash_matches("git -C", "git status"));
-        assert!(bash_matches("git -C", "git -C elsewhere reset --hard"));
-        assert!(!bash_matches(
-            "git -C safe status",
-            "git -C elsewhere reset --hard"
-        ));
+        assert!(!bash_matches("git -C", "git -C elsewhere status"));
+        assert!(!bash_matches("git -C safe status", "git -C safe status"));
         assert!(!bash_matches("", "anything"));
     }
 
@@ -1166,12 +1744,20 @@ mod tests {
             ),
             ("git status", true, &["git status --porcelain=v2"][..]),
             ("git status", false, &["git status --future-option"][..]),
-            // A `bash:git` grant finds the subcommand past global options.
-            ("git", true, &["git log --oneline", "git push --force"][..]),
+            // A broad `bash:git` grant covers only reviewed read-only subcommands.
+            (
+                "git",
+                true,
+                &["git log --oneline", "git status --short"][..],
+            ),
             (
                 "git",
                 false,
-                &["git log --output=x", "git --no-pager log --output=x"][..],
+                &[
+                    "git push --force",
+                    "git log --output=x",
+                    "git --no-pager log --output=x",
+                ][..],
             ),
             // fetch: remote-name operands only.
             (
@@ -1265,8 +1851,8 @@ mod tests {
                     "awk -i inplace 'x'",
                 ][..],
             ),
-            // tar's exec/write options.
-            ("tar", true, &["tar -tf a.tar", "tar -cf a.tar src"][..]),
+            // tar's grant coverage is limited to listing/extracting to stdout.
+            ("tar", true, &["tar -tf a.tar", "tar -xOf a.tar"][..]),
             (
                 "tar",
                 false,
@@ -1281,6 +1867,117 @@ mod tests {
             for cmd in covered {
                 assert_eq!(bash_matches(grant, cmd), ok, "{grant} ~ {cmd}");
             }
+        }
+    }
+
+    #[test]
+    fn grant_allowlists_reject_round15_bypasses() {
+        for cmd in [
+            "git -c alias.x='!rm -rf ~' x",
+            "git -c remote.origin.uploadpack=/evil fetch origin",
+            "git -c core.fsmonitor=/evil status",
+            "git -c core.hooksPath=/x status",
+            "git -c core.pager=/evil --paginate diff",
+            "git --git-dir=/tmp/attacker status",
+            "git -C /tmp/attacker status",
+            "git --config-env=alias.x=PWN x",
+            "git config include.path ../inc",
+            "git clean -fdx",
+            "git checkout -- file",
+            "git apply patch",
+        ] {
+            assert!(!bash_matches("git", cmd), "{cmd}");
+        }
+
+        for cmd in [
+            "sed '1d;w /tmp/x' f",
+            "sed '{w /tmp/x}' f",
+            "sed 's/a/b/;e id' f",
+            "sed '1d;R /etc/passwd' f",
+            "sed --line-length 5 'w /tmp/x' f",
+            "sed -l5 'w /tmp/x' f",
+        ] {
+            assert!(!bash_matches("sed", cmd), "{cmd}");
+        }
+        for script in [
+            "1d;w /tmp/x",
+            "{w /tmp/x}",
+            "s/a/b/;e id",
+            "1d;R /etc/passwd",
+            "w /tmp/x",
+            "1r /etc/passwd",
+            "s/a/b/w /tmp/x",
+        ] {
+            assert!(!sed_script_safe(script), "{script}");
+        }
+        for script in ["s/a/b/2gp", "s/a/w/", "1p", "1,2d", "/re/p"] {
+            assert!(sed_script_safe(script), "{script}");
+        }
+
+        for cmd in [
+            r#"awk 'BEGIN{"id"|getline x; print x}'"#,
+            r#"awk 'BEGIN{print | "sh"}'"#,
+            r#"awk 'BEGIN{getline v < "/etc/passwd"; print v}'"#,
+            r#"awk 'BEGIN{print > "/tmp/x"}'"#,
+            r#"awk '@load "evil_ext"; BEGIN{}'"#,
+        ] {
+            assert!(!bash_matches("awk", cmd), "{cmd}");
+        }
+        for program in [
+            r#"BEGIN{"id"|getline x; print x}"#,
+            r#"BEGIN{print | "sh"}"#,
+            r#"BEGIN{getline v < "/etc/passwd"; print v}"#,
+            r#"BEGIN{print > "/tmp/x"}"#,
+            r#"@load "evil_ext"; BEGIN{}"#,
+        ] {
+            assert!(!awk_script_safe(program), "{program}");
+        }
+
+        for cmd in [
+            "tar xI /tmp/fetchtest/tarpwn.sh -f ../a.tar",
+            "tar xFf script a.tar",
+            "tar -I /evil -xf a.tar",
+            "tar --use-compress-program=/evil -xf a.tar",
+            "tar -cf a.tar src",
+            "tar -xf a.tar",
+        ] {
+            assert!(!bash_matches("tar", cmd), "{cmd}");
+        }
+        for cmd in [
+            "tar -tf a.tar",
+            "tar -xOf a.tar",
+            "tar --extract --to-stdout --file a.tar",
+        ] {
+            assert!(bash_matches("tar", cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn other_risky_program_grants_use_allowlists() {
+        for (grant, cmd) in [
+            ("make", "make -j4 test"),
+            ("make", "make --dry-run --keep-going"),
+            ("sort", "sort --numeric-sort --reverse input"),
+            ("find", "find src -type f -name x -print"),
+            ("python script.py", "python script.py --verbose"),
+        ] {
+            assert!(bash_matches(grant, cmd), "{grant} ~ {cmd}");
+        }
+        for (grant, cmd) in [
+            ("make", "make -f evil.mk"),
+            ("make", "make --eval='$(shell id)'"),
+            ("make", "make -C ../other"),
+            ("env", "env tar --checkpoint-action=exec=sh -tf a.tar"),
+            ("xargs", "xargs rm"),
+            ("tee approved", "tee approved extra"),
+            ("tee approved", "tee approved -a"),
+            ("python", "python -c 'print(1)'"),
+            ("python script.py", "python script.py -c print"),
+            ("node", "node -e 'console.log(1)'"),
+            ("perl", "perl -e print"),
+            ("ruby", "ruby -e puts"),
+        ] {
+            assert!(!bash_matches(grant, cmd), "{grant} ~ {cmd}");
         }
     }
 

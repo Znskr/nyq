@@ -766,7 +766,7 @@ pub(crate) fn git_option(sub: &str, flag: &str) -> Option<(bool, bool)> {
 }
 
 /// Git has optional option values. Never let a value hide another option.
-fn git_operands<'a>(sub: &str, args: &[&'a str]) -> Option<Vec<&'a str>> {
+pub(crate) fn git_operands<'a>(sub: &str, args: &[&'a str]) -> Option<Vec<&'a str>> {
     let mut ops = Vec::new();
     let mut i = 0;
     while i < args.len() {
