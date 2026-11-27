@@ -60,6 +60,7 @@ tokio-util = { version = "0.7", features = ["compat"] }
 unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
 toml_edit = { version = "0.25.17", default-features = false, features = ["parse", "display"] }
+sha1 = "0.10.6"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

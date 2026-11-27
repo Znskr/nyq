@@ -6,8 +6,25 @@
 //! deliberately conservative: malformed layouts or config syntax make a
 //! repository unsuitable for unattended execution.
 
-use std::collections::{BTreeSet, HashSet};
+use sha2::Digest;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ObjectFormat {
+    #[default]
+    Sha1,
+    Sha256,
+}
+
+impl ObjectFormat {
+    fn hash_len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+        }
+    }
+}
 
 /// Repo-local configuration relevant to unattended git execution.
 #[derive(Clone, Debug, Default)]
@@ -26,6 +43,9 @@ pub(crate) struct RepoSafety {
     /// The repository worktree root. This is distinct from the caller's cwd,
     /// which may be any subdirectory of the worktree.
     pub worktree: Option<PathBuf>,
+    pub object_format: ObjectFormat,
+    pub object_format_configured: bool,
+    pub ignorecase: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -856,6 +876,16 @@ fn scan_attributes_dir(dir: &Path, seen: &mut usize) -> bool {
     true
 }
 
+fn tracked_attributes_file_safe(path: &Path, flags: IndexEntryFlags) -> bool {
+    if flags.skip_worktree || flags.intent_to_add {
+        return false;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => attributes_file_safe(path),
+        _ => false,
+    }
+}
+
 /// Whether no repository-selected attribute can invoke a non-built-in
 /// filter/diff/merge driver. This scans without running git: worktree
 /// `.gitattributes` files plus git's shared `info/attributes` indirection.
@@ -878,10 +908,20 @@ fn attributes_safe(cwd: &Path, repo: &RepoSafety) -> bool {
                  // untracked trees (node_modules, target) neither slow it down nor trip
                  // the scan cap. Anything the index reader can't prove falls back to the
                  // full walk.
-    if let Some(dirs) = tracked_dirs(&repo.gitdir.join("index")) {
-        return dirs
+    if let Some(index) = tracked_index(
+        &repo.gitdir.join("index"),
+        repo.object_format,
+        repo.object_format_configured,
+        repo.ignorecase,
+    ) {
+        return index
+            .dirs
             .iter()
-            .all(|d| attributes_file_safe(&worktree.join(d).join(".gitattributes")));
+            .all(|d| attributes_file_safe(&worktree.join(d).join(".gitattributes")))
+            && index
+                .attributes
+                .iter()
+                .all(|(path, flags)| tracked_attributes_file_safe(&worktree.join(path), *flags));
     }
     let mut seen = 0usize;
     scan_attributes_dir(worktree, &mut seen)
@@ -890,22 +930,62 @@ fn attributes_safe(cwd: &Path, repo: &RepoSafety) -> bool {
 /// Upper bound on index size read for the tracked-directory fast path.
 const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Every directory (relative to the worktree root, `""` for the root) that
-/// is an ancestor of a tracked path in the index at `path`. `None` when the
-/// index is absent, unreadable, a split index, or doesn't parse exactly —
-/// the caller then falls back to the full directory walk.
-fn tracked_dirs(path: &Path) -> Option<BTreeSet<String>> {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct IndexEntryFlags {
+    skip_worktree: bool,
+    intent_to_add: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TrackedIndex {
+    dirs: BTreeSet<String>,
+    attributes: BTreeMap<String, IndexEntryFlags>,
+}
+
+fn checksum_end(b: &[u8], format: ObjectFormat, format_configured: bool) -> Option<usize> {
+    let hash_len = format.hash_len();
+    let end = b.len().checked_sub(hash_len)?;
+    let expected = b.get(end..)?;
+    if expected.iter().all(|&byte| byte == 0) {
+        return format_configured.then_some(end);
+    }
+    let matches = match format {
+        ObjectFormat::Sha1 => {
+            let digest = sha1::Sha1::digest(&b[..end]);
+            &digest[..] == expected
+        }
+        ObjectFormat::Sha256 => {
+            let digest = sha2::Sha256::digest(&b[..end]);
+            &digest[..] == expected
+        }
+    };
+    matches.then_some(end)
+}
+
+/// The tracked-directory and `.gitattributes` view of the index at `path`.
+/// `None` when the index is absent, unreadable, a split index, fails its
+/// trailing checksum, or doesn't parse exactly — the caller then falls back
+/// to the full directory walk.
+fn tracked_index(
+    path: &Path,
+    format: ObjectFormat,
+    format_configured: bool,
+    ignorecase: bool,
+) -> Option<TrackedIndex> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() || meta.len() > MAX_INDEX_BYTES {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
-    // The object format isn't recorded in the index header: accept only a
-    // hash length under which the whole file parses exactly.
-    parse_index_dirs(&bytes, 20).or_else(|| parse_index_dirs(&bytes, 32))
+    parse_index_dirs(&bytes, format, format_configured, ignorecase)
 }
 
-fn parse_index_dirs(b: &[u8], hash_len: usize) -> Option<BTreeSet<String>> {
+fn parse_index_dirs(
+    b: &[u8],
+    format: ObjectFormat,
+    format_configured: bool,
+    ignorecase: bool,
+) -> Option<TrackedIndex> {
     let be32 = |at: usize| -> Option<u32> {
         Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
     };
@@ -920,21 +1000,27 @@ fn parse_index_dirs(b: &[u8], hash_len: usize) -> Option<BTreeSet<String>> {
         return None;
     }
     let count = be32(8)? as usize;
-    let end = b.len().checked_sub(hash_len)?;
+    let hash_len = format.hash_len();
+    let end = checksum_end(b, format, format_configured)?;
     let mut pos = 12usize;
     let mut prev: Vec<u8> = Vec::new();
-    let mut dirs = BTreeSet::new();
-    dirs.insert(String::new());
+    let mut index = TrackedIndex {
+        dirs: BTreeSet::new(),
+        attributes: BTreeMap::new(),
+    };
+    index.dirs.insert(String::new());
     for _ in 0..count {
         let start = pos;
         // ctime, mtime, dev, ino, mode, uid, gid, size, then the object id
         pos = pos.checked_add(40 + hash_len)?;
         let flags = be16(pos)?;
         pos += 2;
+        let mut extended_flags = 0u16;
         if flags & 0x4000 != 0 {
             if version < 3 {
                 return None;
             }
+            extended_flags = be16(pos)?;
             pos += 2;
         }
         let name = if version == 4 {
@@ -986,6 +1072,28 @@ fn parse_index_dirs(b: &[u8], hash_len: usize) -> Option<BTreeSet<String>> {
         {
             return None;
         }
+        if !is_dir {
+            let basename = trimmed.rsplit('/').next().unwrap_or(trimmed);
+            let is_attributes = if ignorecase {
+                basename.eq_ignore_ascii_case(".gitattributes")
+            } else {
+                basename == ".gitattributes"
+            };
+            if is_attributes {
+                let entry_flags = IndexEntryFlags {
+                    skip_worktree: extended_flags & 0x4000 != 0,
+                    intent_to_add: extended_flags & 0x2000 != 0,
+                };
+                index
+                    .attributes
+                    .entry(text.to_string())
+                    .and_modify(|existing| {
+                        existing.skip_worktree |= entry_flags.skip_worktree;
+                        existing.intent_to_add |= entry_flags.intent_to_add;
+                    })
+                    .or_insert(entry_flags);
+            }
+        }
         let dir_parts = if is_dir { parts.len() } else { parts.len() - 1 };
         let mut acc = String::new();
         for part in &parts[..dir_parts] {
@@ -993,7 +1101,7 @@ fn parse_index_dirs(b: &[u8], hash_len: usize) -> Option<BTreeSet<String>> {
                 acc.push('/');
             }
             acc.push_str(part);
-            dirs.insert(acc.clone());
+            index.dirs.insert(acc.clone());
         }
         prev = name;
     }
@@ -1007,7 +1115,7 @@ fn parse_index_dirs(b: &[u8], hash_len: usize) -> Option<BTreeSet<String>> {
         }
         pos = pos.checked_add(8)?.checked_add(len)?;
     }
-    (pos == end).then_some(dirs)
+    (pos == end).then_some(index)
 }
 
 /// Repo-local config clean enough for unattended use of `sub`, without the
@@ -1062,6 +1170,18 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         .filter(|e| e.section == "alias")
         .map(|e| e.key.clone())
         .collect();
+    let object_format_entry = entries
+        .iter()
+        .rfind(|e| e.section == "extensions" && e.subsection.is_none() && e.key == "objectformat");
+    let object_format_configured = object_format_entry.is_some();
+    let object_format = match object_format_entry.and_then(|e| e.value.as_deref()) {
+        Some("sha256") => ObjectFormat::Sha256,
+        _ => ObjectFormat::Sha1,
+    };
+    let ignorecase = entries
+        .iter()
+        .rfind(|e| e.section == "core" && e.subsection.is_none() && e.key == "ignorecase")
+        .is_some_and(|e| config_bool(e.value.as_deref()));
     let risky = !entries_allowlisted(&entries, &remotes);
     Some(RepoSafety {
         remotes,
@@ -1071,6 +1191,9 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         gitdir: layout.gitdir,
         commondir: layout.commondir,
         worktree: layout.worktree,
+        object_format,
+        object_format_configured,
+        ignorecase,
     })
 }
 
@@ -1279,23 +1402,55 @@ mod tests {
     fn index_reader_lists_tracked_directories() {
         let repo = tracked_repo(&[]);
         let idx = repo.path().join(".git/index");
-        assert_eq!(tracked_dirs(&idx), Some(expected_dirs()));
+        assert_eq!(
+            tracked_index(&idx, ObjectFormat::Sha1, false, false).map(|index| index.dirs),
+            Some(expected_dirs())
+        );
         // index v4 (prefix-compressed names)
         run_git(repo.path(), &["update-index", "--index-version", "4"]);
-        assert_eq!(tracked_dirs(&idx), Some(expected_dirs()));
+        assert_eq!(
+            tracked_index(&idx, ObjectFormat::Sha1, false, false).map(|index| index.dirs),
+            Some(expected_dirs())
+        );
         // a truncated or corrupted index never parses
         let bytes = std::fs::read(&idx).unwrap();
-        assert_eq!(parse_index_dirs(&bytes[..bytes.len() - 3], 20), None);
+        assert!(
+            parse_index_dirs(&bytes[..bytes.len() - 3], ObjectFormat::Sha1, false, false).is_none()
+        );
         let mut bad = bytes.clone();
         bad[0] = b'X';
-        assert_eq!(parse_index_dirs(&bad, 20), None);
+        assert!(parse_index_dirs(&bad, ObjectFormat::Sha1, false, false).is_none());
+        let mut bad_sum = bytes.clone();
+        let last = bad_sum.len() - 1;
+        bad_sum[last] ^= 1;
+        assert!(parse_index_dirs(&bad_sum, ObjectFormat::Sha1, false, false).is_none());
     }
 
     #[test]
     fn index_reader_handles_sha256_repositories() {
         let repo = tracked_repo(&["--object-format=sha256"]);
         let idx = repo.path().join(".git/index");
-        assert_eq!(tracked_dirs(&idx), Some(expected_dirs()));
+        assert_eq!(
+            tracked_index(&idx, ObjectFormat::Sha256, true, false).map(|index| index.dirs),
+            Some(expected_dirs())
+        );
+        let safety = inspect(repo.path()).unwrap();
+        assert_eq!(safety.object_format, ObjectFormat::Sha256);
+        assert!(safety.object_format_configured);
+    }
+
+    #[test]
+    fn zero_index_checksum_requires_configured_object_format() {
+        let repo = tracked_repo(&[]);
+        let idx = repo.path().join(".git/index");
+        let mut bytes = std::fs::read(&idx).unwrap();
+        let len = bytes.len();
+        bytes[len - 20..].fill(0);
+        assert!(parse_index_dirs(&bytes, ObjectFormat::Sha1, false, false).is_none());
+        assert_eq!(
+            parse_index_dirs(&bytes, ObjectFormat::Sha1, true, false).map(|index| index.dirs),
+            Some(expected_dirs())
+        );
     }
 
     #[test]
@@ -1309,6 +1464,72 @@ mod tests {
         assert!(content_safe(root, "status").is_some());
         // ...but one on a tracked file's path is checked even if untracked
         std::fs::write(root.join("a/.gitattributes"), "* filter=evil\n").unwrap();
+        assert!(content_safe(root, "status").is_none());
+    }
+
+    #[test]
+    fn missing_tracked_gitattributes_fails_closed() {
+        let repo = tracked_repo(&[]);
+        let root = repo.path();
+        std::fs::write(root.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        run_git(root, &["add", ".gitattributes"]);
+        std::fs::remove_file(root.join(".gitattributes")).unwrap();
+        assert!(content_safe(root, "status").is_none());
+    }
+
+    #[test]
+    fn skip_worktree_tracked_gitattributes_fails_closed() {
+        let repo = tracked_repo(&[]);
+        let root = repo.path();
+        std::fs::write(root.join(".gitattributes"), "*.txt text\n").unwrap();
+        run_git(root, &["add", ".gitattributes"]);
+        run_git(root, &["update-index", "--skip-worktree", ".gitattributes"]);
+        assert!(content_safe(root, "status").is_none());
+    }
+
+    #[test]
+    fn intent_to_add_tracked_gitattributes_fails_closed() {
+        let repo = tracked_repo(&[]);
+        let root = repo.path();
+        std::fs::write(root.join(".gitattributes"), "*.txt text\n").unwrap();
+        run_git(root, &["add", "-N", ".gitattributes"]);
+        assert!(content_safe(root, "status").is_none());
+    }
+
+    #[test]
+    fn checksum_mismatch_falls_back_to_full_attribute_scan() {
+        let repo = tracked_repo(&[]);
+        let root = repo.path();
+        let untracked = root.join("node_modules/pkg");
+        std::fs::create_dir_all(&untracked).unwrap();
+        std::fs::write(untracked.join(".gitattributes"), "* filter=evil\n").unwrap();
+        assert!(content_safe(root, "status").is_some());
+
+        let idx = root.join(".git/index");
+        let mut bytes = std::fs::read(&idx).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(&idx, bytes).unwrap();
+        assert!(tracked_index(&idx, ObjectFormat::Sha1, false, false).is_none());
+        assert!(content_safe(root, "status").is_none());
+    }
+
+    #[test]
+    fn ignorecase_controls_tracked_attributes_matching() {
+        let repo = tracked_repo(&[]);
+        let root = repo.path();
+        std::fs::write(root.join(".GITATTRIBUTES"), "* filter=evil\n").unwrap();
+        run_git(root, &["add", ".GITATTRIBUTES"]);
+        let bytes = std::fs::read(root.join(".git/index")).unwrap();
+        assert!(parse_index_dirs(&bytes, ObjectFormat::Sha1, false, false)
+            .unwrap()
+            .attributes
+            .is_empty());
+        assert!(parse_index_dirs(&bytes, ObjectFormat::Sha1, false, true)
+            .unwrap()
+            .attributes
+            .contains_key(".GITATTRIBUTES"));
+        run_git(root, &["config", "core.ignorecase", "true"]);
         assert!(content_safe(root, "status").is_none());
     }
 
