@@ -491,6 +491,31 @@ fn labels_at(index: &Index, cwd: &Path, path: &str) -> BTreeSet<Label> {
         .unwrap_or_default()
 }
 
+/// Operands and attached values that may name copy outputs when the exact
+/// per-program option parser cannot model an invocation. Over-labeling these
+/// paths is conservative; silently dropping copied provenance is not.
+fn loose_copy_operands<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for arg in args {
+        if !arg.starts_with('-') {
+            out.push(*arg);
+        } else if let Some((_, value)) = arg.split_once('=') {
+            if !value.is_empty() && !value.starts_with('-') {
+                out.push(value);
+            }
+        }
+    }
+    out
+}
+
+fn parsed_copy_command<'a>(
+    base: &str,
+    args: &[&'a str],
+) -> Option<crate::fileutil::ParsedFileCommand<'a>> {
+    let spec = crate::fileutil::file_command_spec(base)?;
+    crate::fileutil::parse_file_command(args, spec)
+}
+
 /// Best-effort provenance propagation through byte-copy and archive
 /// extraction commands. Copying does not launder downloaded bytes into an
 /// unlabeled file; archive roots are labeled so files beneath them inherit.
@@ -507,8 +532,7 @@ fn propagated_write_labels(
     for i in 0..words.len() {
         match crate::agent::program_base(words[i]) {
             base @ ("cp" | "mv" | "install" | "ln" | "rsync") => {
-                let mut operands = Vec::new();
-                let mut target_dir: Option<&str> = None;
+                let mut args = Vec::new();
                 let mut j = i + 1;
                 while j < words.len()
                     && !matches!(
@@ -516,42 +540,71 @@ fn propagated_write_labels(
                         "cp" | "mv" | "install" | "ln" | "rsync" | "tar" | "unzip"
                     )
                 {
-                    let w = words[j];
-                    if matches!(w, "-t" | "--target-directory") {
-                        if let Some(value) = words.get(j + 1) {
-                            target_dir = Some(value);
-                            j += 1;
-                        }
-                    } else if let Some(value) = w
-                        .strip_prefix("--target-directory=")
-                        .or_else(|| w.strip_prefix("-t").filter(|value| !value.is_empty()))
-                    {
-                        target_dir = Some(value);
-                    } else if !w.starts_with('-') {
-                        operands.push(w);
-                    }
+                    args.push(words[j]);
                     j += 1;
                 }
-                if let Some(destroot) = target_dir {
-                    for src in &operands {
-                        let labels = labels_at(index, cwd, src);
-                        if labels.is_empty() {
-                            continue;
+                if let Some(parsed) = parsed_copy_command(base, &args) {
+                    let operands = parsed.operands();
+                    if let Some(destroot) = parsed.target_directory() {
+                        for src in operands {
+                            let labels = labels_at(index, cwd, src);
+                            if labels.is_empty() {
+                                continue;
+                            }
+                            if let Some(root) = crate::agent::lexical(cwd, destroot) {
+                                let trimmed = src.trim_end_matches('/');
+                                if let Some(name) = Path::new(trimmed)
+                                    .file_name()
+                                    .filter(|name| !name.is_empty())
+                                {
+                                    out.push((root.join(name), labels));
+                                } else {
+                                    // A root label is less precise but still covers every
+                                    // member copied beneath it.
+                                    out.push((root, labels));
+                                }
+                            }
                         }
-                        let name = Path::new(src).file_name().unwrap_or(src.as_ref());
-                        if let Some(root) = crate::agent::lexical(cwd, destroot) {
-                            out.push((root.join(name), labels));
+                    } else if base == "ln" && operands.len() == 1 {
+                        let src = operands[0];
+                        let labels = labels_at(index, cwd, src);
+                        if !labels.is_empty() {
+                            let trimmed = src.trim_end_matches('/');
+                            if let Some(name) =
+                                Path::new(trimmed).file_name().and_then(|n| n.to_str())
+                            {
+                                if let Some(full) = crate::agent::lexical(cwd, name) {
+                                    out.push((full, labels));
+                                }
+                            }
+                        }
+                    } else if operands.len() >= 2 {
+                        let (dest, sources) = operands.split_last().unwrap();
+                        let labels: BTreeSet<Label> = sources
+                            .iter()
+                            .flat_map(|src| labels_at(index, cwd, src))
+                            .collect();
+                        if !labels.is_empty() {
+                            if let Some(full) = crate::agent::lexical(cwd, dest) {
+                                out.push((full, labels));
+                            }
                         }
                     }
-                } else if operands.len() >= 2 {
-                    let (dest, sources) = operands.split_last().unwrap();
-                    let labels: BTreeSet<Label> = sources
+                } else {
+                    // Unknown or ambiguous option spellings can hide a target
+                    // directory or consume words in ways this small parser does
+                    // not model. Label every plausible operand root instead of
+                    // losing the copied bytes' provenance.
+                    let loose = loose_copy_operands(&args);
+                    let labels: BTreeSet<Label> = loose
                         .iter()
                         .flat_map(|src| labels_at(index, cwd, src))
                         .collect();
                     if !labels.is_empty() {
-                        if let Some(full) = crate::agent::lexical(cwd, dest) {
-                            out.push((full, labels));
+                        for dest in loose {
+                            if let Some(full) = crate::agent::lexical(cwd, dest) {
+                                out.push((full, labels.clone()));
+                            }
                         }
                     }
                 }
@@ -781,19 +834,27 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
             }
         }
         "tee" => out.extend(operands.iter().map(|a| dir.join(a))),
-        "cp" | "mv" | "install" | "ln" | "rsync" | "scp" => {
-            // The last operand is usually the destination. `-t` reverses
+        base @ ("cp" | "mv" | "install" | "ln" | "rsync") => {
+            // The last operand is usually the destination. GNU's `-t` (with
+            // clustered short options or a unique long abbreviation) reverses
             // that: its value is the destination directory, and the last
             // operand is just another source.
-            let target = value_after(&["-t", "--target-directory"]).or_else(|| {
-                args.iter().find_map(|a| {
-                    a.strip_prefix("--target-directory=")
-                        .or_else(|| a.strip_prefix("-t").filter(|v| !v.is_empty()))
-                })
-            });
-            if let Some(dest) = target {
-                out.push(dir.join(dest));
-            } else if let Some(dest) = operands.last().filter(|d| !d.contains(':')) {
+            if let Some(parsed) = parsed_copy_command(base, args) {
+                if let Some(dest) = parsed.target_directory() {
+                    out.push(dir.join(dest));
+                } else if let Some(dest) = parsed.operands().last().filter(|d| !d.contains(':')) {
+                    out.push(dir.join(dest));
+                }
+            } else {
+                for dest in loose_copy_operands(args) {
+                    if !dest.contains(':') {
+                        out.push(dir.join(dest));
+                    }
+                }
+            }
+        }
+        "scp" => {
+            if let Some(dest) = operands.last().filter(|d| !d.contains(':')) {
                 out.push(dir.join(dest));
             }
         }
@@ -2664,6 +2725,54 @@ mod tests {
                     .iter()
                     .any(|l| matches!(l, Label::Web(h) if h == "evil.example")),
                 "{program} attached={attached}"
+            );
+        }
+
+        for command in [
+            "cp --target-dir=out evil.txt",
+            "cp --target=out evil.txt",
+            "cp --ta=out evil.txt",
+            "cp -rt out evil.txt",
+            "cp -rtout evil.txt",
+            "cp -avt out evil.txt",
+            "mv -it out evil.txt",
+            "install -Dt out evil.txt",
+            // Not modelled exactly by the small option set: the fallback must
+            // still label the plausible output root rather than drop provenance.
+            "cp --reflink=always --target=out evil.txt",
+        ] {
+            let mut index = Index::default();
+            index.written.insert(
+                cwd.path().join("evil.txt"),
+                BTreeSet::from([Label::Web("evil.example".into())]),
+            );
+            index.note_writes(
+                "bash",
+                &json!({"command": command}),
+                "",
+                &BTreeSet::new(),
+                &[],
+                cwd.path(),
+                Trust::default(),
+            );
+            assert!(
+                index
+                    .labels_written_at(&cwd.path().join("out/evil.txt"))
+                    .iter()
+                    .any(|l| matches!(l, Label::Web(h) if h == "evil.example")),
+                "{command}"
+            );
+        }
+        for command in [
+            "cp --target-dir=out evil.txt",
+            "cp -rt out evil.txt",
+            "cp -rtout evil.txt",
+        ] {
+            assert!(
+                bash_write_targets(command, cwd.path())
+                    .iter()
+                    .any(|path| path == &cwd.path().join("out")),
+                "{command}"
             );
         }
 

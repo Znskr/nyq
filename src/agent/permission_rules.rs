@@ -2442,6 +2442,10 @@ mod tests {
                     "cp evil.txt -t .git",
                     "cp evil.txt --target-directory=.git",
                     "cp evil.txt --target-directory .git",
+                    "cp evil.txt --target-dir=.git",
+                    "cp evil.txt --target=.git",
+                    "cp evil.txt -rt .git",
+                    "cp evil.txt -rt.git",
                 ][..],
             ),
             (
@@ -2619,7 +2623,13 @@ mod tests {
         }
 
         std::fs::remove_file(cwd.join("out/evil.txt")).unwrap();
-        for cmd in ["cp evil.txt out", "cp evil.txt -t out"] {
+        for cmd in [
+            "cp evil.txt out",
+            "cp evil.txt -t out",
+            "cp evil.txt --target-dir=out",
+            "cp evil.txt --target=out",
+            "cp evil.txt -vt out",
+        ] {
             assert!(bash_matches_in("cp evil.txt", cmd, cwd, &[]), "{cmd}");
         }
     }
