@@ -276,6 +276,19 @@ pub fn bash_prefix(cmd: &str) -> Option<String> {
 /// control operators, and for programs whose options can write files or
 /// start programs no dangerous trailing flags (see [`tail_flags_ok`]).
 pub fn bash_matches(prefix: &str, cmd: &str) -> bool {
+    bash_matches_in(
+        prefix,
+        cmd,
+        &std::env::current_dir().unwrap_or_default(),
+        &[],
+    )
+}
+
+/// Workspace-aware form of [`bash_matches`]. Package/build runner path
+/// options must stay in the approved workspace roots even though running the
+/// granted command inside this workspace is already understood to execute
+/// repository-controlled build scripts and lifecycle scripts.
+pub fn bash_matches_in(prefix: &str, cmd: &str, cwd: &Path, extra: &[PathBuf]) -> bool {
     let want: Vec<&str> = prefix.split_whitespace().collect();
     if want.is_empty() || has_control(cmd) {
         return false;
@@ -297,7 +310,7 @@ pub fn bash_matches(prefix: &str, cmd: &str) -> bool {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     words.len() >= want.len()
         && words[..want.len()] == want[..]
-        && tail_flags_ok(&want, &words[want.len()..])
+        && tail_flags_ok_in(&want, &words[want.len()..], cwd, extra)
 }
 
 /// Every flag in `tail` admitted by `allowed` (consuming its value word),
@@ -1115,11 +1128,19 @@ fn interpreter_tail_ok(program: &str, want: &[&str], tail: &[&str]) -> bool {
             .any(|w| eval_flag(program, w))
 }
 
+fn path_in_roots(cwd: &Path, extra: &[PathBuf], value: &str) -> bool {
+    inside(cwd, value) || extra.iter().any(|root| inside(root, value))
+}
+
+fn scoped_path_value<'a>(w: &'a str, name: &str) -> Option<&'a str> {
+    w.strip_prefix(name).and_then(|rest| rest.strip_prefix('='))
+}
+
 /// Cargo tails use an allowlist because cargo config flags can replace the
 /// compiler, runner, build script environment, config includes or output
 /// root. `--` ends cargo option parsing; everything after it is the test or
 /// program's own arguments.
-fn cargo_tail_ok(want: &[&str], tail: &[&str]) -> bool {
+fn cargo_tail_ok(want: &[&str], tail: &[&str], cwd: &Path, extra: &[PathBuf]) -> bool {
     let mut all: Vec<&str> = want.to_vec();
     all.extend_from_slice(tail);
     const VALUES: &[&str] = &[
@@ -1170,6 +1191,23 @@ fn cargo_tail_ok(want: &[&str], tail: &[&str]) -> bool {
             i += 1;
             continue;
         }
+        if w == "--manifest-path" {
+            let Some(value) = all.get(i + 1) else {
+                return false;
+            };
+            if !path_in_roots(cwd, extra, value) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(value) = scoped_path_value(w, "--manifest-path") {
+            if !path_in_roots(cwd, extra, value) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
         if w == "--config"
             || w.starts_with("--config=")
             || w == "-Z"
@@ -1203,7 +1241,13 @@ fn cargo_tail_ok(want: &[&str], tail: &[&str]) -> bool {
 /// `--key=value` before the script separator can rewrite config, the shell a
 /// lifecycle script uses, or even node itself. Only a small set of behavior
 /// flags is therefore covered by a saved grant.
-fn package_runner_tail_ok(base: &str, want: &[&str], tail: &[&str]) -> bool {
+fn package_runner_tail_ok(
+    base: &str,
+    want: &[&str],
+    tail: &[&str],
+    cwd: &Path,
+    extra: &[PathBuf],
+) -> bool {
     let mut all: Vec<&str> = want.to_vec();
     all.extend_from_slice(tail);
     const BOOLS: &[&str] = &[
@@ -1240,13 +1284,27 @@ fn package_runner_tail_ok(base: &str, want: &[&str], tail: &[&str]) -> bool {
                 | "--userconfig"
                 | "--globalconfig"
                 | "--projectconfig"
-                | "--prefix"
                 | "--node-options"
                 | "--config"
                 | "--use-node"
                 | "--shell"
         ) {
             return false;
+        }
+        if matches!(name, "--prefix" | "--cwd") || w == "-C" {
+            let value = if w.contains('=') {
+                w.split_once('=').map(|(_, v)| v)
+            } else {
+                all.get(i + 1).copied()
+            };
+            let Some(value) = value else {
+                return false;
+            };
+            if !path_in_roots(cwd, extra, value) {
+                return false;
+            }
+            i += if w.contains('=') { 1 } else { 2 };
+            continue;
         }
         if BOOLS.contains(&name) && !w.contains('=') {
             i += 1;
@@ -1283,12 +1341,12 @@ fn package_runner_tail_ok(base: &str, want: &[&str], tail: &[&str]) -> bool {
 /// granted prefix suggests. Programs whose options or operands can write
 /// files or start programs use explicit per-program allowlists; unknown or
 /// unmodelled forms fall back to asking.
-fn tail_flags_ok(want: &[&str], tail: &[&str]) -> bool {
+fn tail_flags_ok_in(want: &[&str], tail: &[&str], cwd: &Path, extra: &[PathBuf]) -> bool {
     let mut all: Vec<&str> = want.to_vec();
     all.extend_from_slice(tail);
     match program_base(want[0]) {
         "git" => git_tail_ok(want, tail),
-        "cargo" => cargo_tail_ok(want, tail),
+        "cargo" => cargo_tail_ok(want, tail, cwd, extra),
         "grep" => flags_ok(tail, |f| crate::command_effect::search_flag(false, f)),
         "rg" => flags_ok(tail, |f| crate::command_effect::search_flag(true, f)),
         "find" => find_invocation_ok(&all),
@@ -1301,7 +1359,7 @@ fn tail_flags_ok(want: &[&str], tail: &[&str]) -> bool {
         // Wrapper programs execute their positional tail. No tail allowlist
         // can make a broad grant for one meaningful, so they always ask.
         "env" | "xargs" => false,
-        base if RUNNERS.contains(&base) => package_runner_tail_ok(base, want, tail),
+        base if RUNNERS.contains(&base) => package_runner_tail_ok(base, want, tail, cwd, extra),
         base if INTERPRETERS.contains(&base) => interpreter_tail_ok(base, want, tail),
         _ => true,
     }
@@ -1681,7 +1739,7 @@ pub fn is_allowed_in(
         return allowed
             .iter()
             .filter_map(|r| r.strip_prefix("bash:"))
-            .any(|p| bash_matches(p, cmd));
+            .any(|p| bash_matches_in(p, cmd, cwd, extra));
     }
     // Directory-tree grants for paths outside the workspace.
     let tree = || {
