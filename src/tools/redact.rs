@@ -126,24 +126,13 @@ static PEM_END: LazyLock<Regex> = LazyLock::new(|| {
 /// same patterns as complete text; private-key blocks are suppressed until
 /// their end marker. Nothing is emitted for a partial line, so a token split
 /// across reads cannot reach disk before it is recognized.
+#[derive(Default)]
 pub(crate) struct StreamScrub {
     pending: String,
     utf8_tail: Vec<u8>,
     pem: Option<String>,
     pem_scan_tail: String,
     overlong: bool,
-}
-
-impl Default for StreamScrub {
-    fn default() -> Self {
-        Self {
-            pending: String::new(),
-            utf8_tail: Vec::new(),
-            pem: None,
-            pem_scan_tail: String::new(),
-            overlong: false,
-        }
-    }
 }
 
 impl StreamScrub {
@@ -223,7 +212,7 @@ impl StreamScrub {
                 continue;
             }
             match self.pending.find('\n') {
-                Some(pos) if pos + 1 <= STREAM_LINE_MAX => {
+                Some(pos) if pos < STREAM_LINE_MAX => {
                     let line: String = self.pending.drain(..=pos).collect();
                     self.emit_line(&line, &mut out);
                 }
@@ -556,9 +545,9 @@ mod tests {
         let line = format!("before aws_secret_access_key = {secret} after\nnext line\n");
         let split = line.find(secret).unwrap() + 11;
         let mut stream = StreamScrub::default();
-        let mut stored = stream.push(line[..split].as_bytes());
+        let mut stored = stream.push(&line.as_bytes()[..split]);
         assert!(stored.is_empty(), "partial lines stay buffered");
-        stored.extend_from_slice(&stream.push(line[split..].as_bytes()));
+        stored.extend_from_slice(&stream.push(&line.as_bytes()[split..]));
         stored.extend_from_slice(&stream.finish());
         let stored = String::from_utf8(stored).unwrap();
         assert!(!stored.contains(secret), "{stored}");

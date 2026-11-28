@@ -464,7 +464,7 @@ fn validate_executable_format(bytes: &[u8], os: &str, arch: &str) -> Result<()> 
                 other => bail!("unsupported Windows architecture {other}"),
             };
             anyhow::ensure!(
-                bytes.get(..2) == Some(&[b'M', b'Z']),
+                bytes.get(..2) == Some(b"MZ"),
                 "the downloaded binary is not a PE executable"
             );
             let pe = u32_at(bytes, 0x3c, true).context("the PE header offset is missing")? as usize;
