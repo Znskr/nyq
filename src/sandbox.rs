@@ -1204,7 +1204,7 @@ fn seatbelt_profile_with_credentials(
                 s.push_str("(deny file-read*");
                 has = true;
             }
-            s.push_str(&format!(" (literal {}) (subpath {})", quote(&p), quote(&p)));
+            s.push_str(&format!(" (literal {}) (subpath {})", quote(p), quote(p)));
         }
         if has {
             s.push_str(")\n");
