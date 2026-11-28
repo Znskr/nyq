@@ -627,20 +627,37 @@ pub async fn run_with_transport(
     }
 }
 
-/// What git reports as changed in a workspace (tracked changes, staged or
-/// not, and untracked files), with a fingerprint of each file ([`stamp`]),
-/// plus `HEAD`. Taken before and after an external agent runs, it tells
-/// which files the agent changed ([`Snapshot::changed`]), committed ones
-/// included. Ignored files, files git is told to overlook, files outside the
-/// repository and a workspace that is no git repository are not seen.
+/// What changed in a workspace. Git reports tracked/untracked status and
+/// `HEAD`; a bounded filesystem walk underneath it also fingerprints every
+/// file, including ignored files and workspaces that are not repositories.
+/// `.git` metadata itself is not part of the filesystem map. When the walk
+/// is incomplete the caller is told that change detection is incomplete.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    /// The repository root, as git spells it.
+    /// The repository root, as git spells it, or the scanned directory.
     top: PathBuf,
     head: Option<String>,
     /// Status code and fingerprint of each listed path (repository-relative).
     files: BTreeMap<String, (String, Option<[u8; 32]>)>,
+    /// Fingerprint of each filesystem entry beneath the workspace. Presence
+    /// detects creation and deletion even for kinds [`stamp`] does not hash.
+    fs: BTreeMap<PathBuf, Option<[u8; 32]>>,
+    /// False when the walk hit its entry bound or an unreadable directory.
+    fs_complete: bool,
 }
+
+/// The result of comparing two snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangeDetection {
+    pub files: Vec<PathBuf>,
+    /// False when a filesystem scan was truncated or unreadable, so absence
+    /// from `files` is not proof that nothing changed.
+    pub complete: bool,
+}
+
+/// Bound on entries scanned for the filesystem fallback. Large generated
+/// trees stay bounded; exceeding this is reported as incomplete detection.
+const MAX_SNAPSHOT_FS_ENTRIES: usize = 50_000;
 
 impl Snapshot {
     /// The state of the repository holding `dir`; None when there is none
@@ -654,8 +671,15 @@ impl Snapshot {
     }
 
     fn take_now(dir: &Path) -> Option<Snapshot> {
-        let top = git_out(dir, &["rev-parse", "--show-toplevel"])?;
-        let top = PathBuf::from(String::from_utf8_lossy(&top).trim());
+        let root = if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            std::env::current_dir().ok()?.join(dir)
+        };
+        let (fs, fs_complete) = scan_filesystem(&root);
+        let top = git_out(dir, &["rev-parse", "--show-toplevel"])
+            .map(|t| PathBuf::from(String::from_utf8_lossy(&t).trim()))
+            .unwrap_or_else(|| root.clone());
         let head = git_out(&top, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
             .map(|h| String::from_utf8_lossy(&h).trim().to_string())
             .filter(|h| !h.is_empty());
@@ -670,45 +694,56 @@ impl Snapshot {
                 "--untracked-files=all",
                 "--ignore-submodules=all",
             ],
-        )?;
+        );
         let mut files = BTreeMap::new();
-        let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
-        while let Some(entry) = entries.next() {
-            if entry.len() < 4 {
-                continue;
-            }
-            let code = String::from_utf8_lossy(&entry[..2]).into_owned();
-            let path = String::from_utf8_lossy(&entry[3..]).into_owned();
-            // A rename or copy is followed by its source path.
-            if code.contains(['R', 'C']) {
-                if let Some(from) = entries.next() {
-                    let from = String::from_utf8_lossy(from).into_owned();
-                    let hash = stamp(&top.join(&from));
-                    files.insert(from, (code.clone(), hash));
+        if let Some(status) = status {
+            let mut entries = status.split(|b| *b == 0).filter(|e| !e.is_empty());
+            while let Some(entry) = entries.next() {
+                if entry.len() < 4 {
+                    continue;
                 }
+                let code = String::from_utf8_lossy(&entry[..2]).into_owned();
+                let path = String::from_utf8_lossy(&entry[3..]).into_owned();
+                // A rename or copy is followed by its source path.
+                if code.contains(['R', 'C']) {
+                    if let Some(from) = entries.next() {
+                        let from = String::from_utf8_lossy(from).into_owned();
+                        let hash = stamp(&top.join(&from));
+                        files.insert(from, (code.clone(), hash));
+                    }
+                }
+                let hash = stamp(&top.join(&path));
+                files.insert(path, (code, hash));
             }
-            let hash = stamp(&top.join(&path));
-            files.insert(path, (code, hash));
         }
-        Some(Snapshot { top, head, files })
+        Some(Snapshot {
+            top,
+            head,
+            files,
+            fs,
+            fs_complete,
+        })
     }
 
     /// The files that differ between this snapshot (taken before) and the
-    /// repository's state now: changed, created, deleted or restored, and
-    /// every file a commit made in between touched. Paths under `dir` are
-    /// spelled under `dir` (a symlinked workspace keeps its spelling), and
-    /// also as git spells them when that differs.
-    pub async fn changed(&self, dir: &Path) -> Vec<PathBuf> {
+    /// workspace's state now, plus whether detection was complete.
+    pub async fn detect(&self, dir: &Path) -> ChangeDetection {
         let before = self.clone();
         let dir = dir.to_path_buf();
-        tokio::task::spawn_blocking(move || before.changed_now(&dir))
+        tokio::task::spawn_blocking(move || before.detect_now(&dir))
             .await
             .unwrap_or_default()
     }
 
-    fn changed_now(&self, dir: &Path) -> Vec<PathBuf> {
+    /// Only the changed paths of [`Snapshot::detect`].
+    #[cfg(test)]
+    pub async fn changed(&self, dir: &Path) -> Vec<PathBuf> {
+        self.detect(dir).await.files
+    }
+
+    fn detect_now(&self, dir: &Path) -> ChangeDetection {
         let Some(after) = Snapshot::take_now(dir) else {
-            return Vec::new();
+            return ChangeDetection::default();
         };
         let mut rels: BTreeSet<String> = self
             .files
@@ -745,10 +780,71 @@ impl Snapshot {
                 );
             }
         }
-        rels.iter()
+        let mut out: BTreeSet<PathBuf> = rels
+            .iter()
             .flat_map(|rel| spellings(dir, &after.top.join(rel)))
-            .collect()
+            .collect();
+        // The filesystem map is what covers ignored files and non-git
+        // workspaces. Entries are absolute paths under the scanned root.
+        for path in self.fs.keys().chain(after.fs.keys()) {
+            if self.fs.get(path) != after.fs.get(path) {
+                out.extend(spellings(dir, path));
+            }
+        }
+        ChangeDetection {
+            files: out.into_iter().collect(),
+            complete: self.fs_complete && after.fs_complete,
+        }
     }
+
+}
+
+/// Fingerprint the workspace tree without following directory symlinks.
+/// `.git` directories are omitted (git itself reports repository state), but
+/// ignored/generated trees are included because external agents can write
+/// there too.
+fn scan_filesystem(root: &Path) -> (BTreeMap<PathBuf, Option<[u8; 32]>>, bool) {
+    let mut out = BTreeMap::new();
+    let mut complete = true;
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                complete = false;
+                continue;
+            };
+            seen += 1;
+            if seen > MAX_SNAPSHOT_FS_ENTRIES {
+                complete = false;
+                stack.clear();
+                break;
+            }
+            let path = entry.path();
+            if path.file_name().is_some_and(|n| n == ".git") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                complete = false;
+                out.insert(path, None);
+                continue;
+            };
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                stack.push(path);
+            } else {
+                let fingerprint = stamp(&path);
+                out.insert(path, fingerprint);
+            }
+        }
+    }
+    (out, complete)
 }
 
 /// `path` (as git spells it) and, when it lies under `dir` and `dir` is
@@ -1509,15 +1605,28 @@ pub(crate) mod tests {
             changed,
             ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "sub/new.rs"]
         );
+        // Ignored files are covered by the filesystem fallback even though
+        // git status omits them.
+        std::fs::write(root.join(".gitignore"), "ignored.bin\n").unwrap();
+        git(root, &["add", ".gitignore"]);
+        git(root, &["commit", "-q", "-m", "ignore"]);
+        let before_ignored = Snapshot::take(root).await.unwrap();
+        std::fs::write(root.join("ignored.bin"), "generated").unwrap();
+        let changed = before_ignored.changed(root).await;
+        assert!(changed.contains(&root.join("ignored.bin")), "{changed:?}");
+
         // Asked from a subdirectory, paths keep the caller's spelling.
         let from_sub = Snapshot::take(&sub).await.unwrap();
         std::fs::write(sub.join("new.rs"), "fn main() { todo!() }\n").unwrap();
         let changed = from_sub.changed(&sub).await;
         assert!(changed.contains(&sub.join("new.rs")), "{changed:?}");
 
-        // No repository, no snapshot.
+        // No repository still gets a filesystem snapshot.
         let plain = tempfile::tempdir().unwrap();
-        assert!(Snapshot::take(plain.path()).await.is_none());
+        let before = Snapshot::take(plain.path()).await.unwrap();
+        std::fs::write(plain.path().join("created.txt"), "outside git").unwrap();
+        let changed = before.changed(plain.path()).await;
+        assert!(changed.contains(&plain.path().join("created.txt")), "{changed:?}");
     }
 
     #[cfg(unix)]

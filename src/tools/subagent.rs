@@ -1274,10 +1274,17 @@ where
     })
     .await;
     // Finished or not, what it changed carries its labels when read later.
-    let changed = match &before {
-        Some(snapshot) => snapshot.changed(&cwd).await,
-        None => Vec::new(),
+    let detection = match &before {
+        Some(snapshot) => snapshot.detect(&cwd).await,
+        None => crate::external_agent::ChangeDetection::default(),
     };
+    if !detection.complete {
+        notes.push(
+            "[Filesystem change detection was incomplete (too many entries or unreadable directories); the external agent may have changed files nyq could not identify.]"
+                .into(),
+        );
+    }
+    let changed = detection.files;
     let display = match &result {
         Ok(o) => Some(display(&o.tool_calls)),
         Err(_) => None,

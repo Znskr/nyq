@@ -906,7 +906,10 @@ its permission requests sent to you; approvals are one-shot, and a request
 that offers only a persistent `allow_always` affirmative option is cancelled
 as protocol misuse; it inherits the same credential-scrubbed environment as a
 stdio MCP server, plus only the `env` entries you configured for that agent;
-a typed result is parsed from its final message). Git commands nyq runs itself for worktrees, external-agent snapshots,
+a typed result is parsed from its final message). Changed files are
+identified from git state plus a bounded filesystem fingerprint walk, so
+ignored files and non-git workspaces are covered too; if that walk is
+truncated or unreadable, nyq reports that change detection was incomplete. Git commands nyq runs itself for worktrees, external-agent snapshots,
 diagnostics and pull-request metadata start with user/system git configuration
 detached and hooks, fsmonitor, credential/program helpers, external diff/textconv
 and every enumerated repo-local filter/diff/merge driver blanked. A repo-local
