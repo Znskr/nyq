@@ -175,6 +175,21 @@ pub struct Outcome {
     pub tool_calls: Vec<(String, String)>,
 }
 
+/// Environment for an external agent: the same scrubbed inheritance stdio
+/// MCP servers get, plus the per-agent entries the user explicitly configured.
+fn launch_env(
+    inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    explicit: &BTreeMap<String, String>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut env = crate::mcp::scrub_inherited_env(inherited);
+    env.extend(
+        explicit
+            .iter()
+            .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v))),
+    );
+    env
+}
+
 /// Launch `cfg` and run one prompt.
 pub async fn run(cfg: &Config, run: Run) -> anyhow::Result<Outcome> {
     use tokio::io::AsyncBufReadExt;
@@ -182,7 +197,8 @@ pub async fn run(cfg: &Config, run: Run) -> anyhow::Result<Outcome> {
     let mut command = tokio::process::Command::new(&cfg.command);
     command
         .args(&cfg.args)
-        .envs(&cfg.env)
+        .env_clear()
+        .envs(launch_env(std::env::vars_os(), &cfg.env))
         .current_dir(&run.cwd)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -1132,6 +1148,38 @@ pub(crate) mod tests {
             timeout: Duration::from_secs(10),
             on_tool: None,
         }
+    }
+
+    #[test]
+    fn launched_agents_get_scrubbed_inherited_env_plus_explicit_entries() {
+        let inherited = vec![
+            (std::ffi::OsString::from("PATH"), std::ffi::OsString::from("/bin")),
+            (
+                std::ffi::OsString::from("OPENAI_API_KEY"),
+                std::ffi::OsString::from("dummy-secret"),
+            ),
+            (
+                std::ffi::OsString::from("GH_TOKEN"),
+                std::ffi::OsString::from("dummy-secret"),
+            ),
+        ];
+        let explicit = BTreeMap::from([
+            ("AGENT_SETTING".to_string(), "kept".to_string()),
+            ("OPENAI_API_KEY".to_string(), "intentional".to_string()),
+        ]);
+        let env = launch_env(inherited, &explicit);
+        let value = |name: &str| {
+            env.iter()
+                .filter(|(k, _)| k == std::ffi::OsStr::new(name))
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(value("PATH"), ["/bin"]);
+        // Inherited credentials are absent; an explicit per-agent entry with
+        // the same name is a deliberate user choice and does survive.
+        assert_eq!(value("OPENAI_API_KEY"), ["intentional"]);
+        assert!(value("GH_TOKEN").is_empty());
+        assert_eq!(value("AGENT_SETTING"), ["kept"]);
     }
 
     #[tokio::test]

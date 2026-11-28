@@ -110,7 +110,7 @@ fn sensitive_inherited_env(name: &std::ffi::OsStr) -> bool {
 /// The parent environment for a stdio server: everything except credentials
 /// nyq uses. Explicit server `env` entries are applied afterwards, so a user
 /// can intentionally pass one of the denied names to that one server.
-fn scrub_inherited_env(
+pub(crate) fn scrub_inherited_env(
     vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     vars.into_iter()
