@@ -2,9 +2,9 @@
 //!
 //! On Linux a workspace write walks one component at a time with `openat2`
 //! (`RESOLVE_BENEATH` and `RESOLVE_NO_SYMLINKS`). A symlink is resolved from
-//! its directory entry and followed only when the target stays inside the
-//! root, including a dangling link. A symlink that escapes the root is
-//! rejected. The walk does not use `/proc`.
+//! its directory entry and followed only when the target already exists and
+//! stays inside the root. A symlink that escapes the root, and creation
+//! through a dangling link, are rejected. The walk does not use `/proc`.
 //! `RESOLVE_BENEATH` has no equivalent on macOS or other Unix, so those
 //! platforms keep `openat` + `O_NOFOLLOW` and refuse every symlink. Windows
 //! refuses symlinks/reparse points, pins traversed directories without delete
@@ -158,7 +158,8 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Replace `path`, following a final symlink (unsandboxed edits). The previous
+/// Replace `path`, following a final symlink that already resolves (unsandboxed
+/// edits). Creation through a dangling symlink is refused. The previous
 /// contents stay intact until the new bytes are durable.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -202,6 +203,13 @@ fn follow_final_depth(path: &Path, depth: usize) -> io::Result<PathBuf> {
             } else {
                 path.parent().unwrap_or(Path::new(".")).join(link)
             };
+            if matches!(fs::symlink_metadata(&target), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to create through a dangling symlink",
+                ));
+            }
             follow_final_depth(&target, depth + 1)
         }
         Ok(_) => Ok(path.to_path_buf()),
@@ -227,6 +235,46 @@ fn tmp_name() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!(".nyq-{}-{tick}-{n}.tmp", std::process::id())
+}
+
+/// Create `rel` underneath `root`, refusing every symlink in the path and
+/// failing if the final directory entry already exists. On Unix the new file
+/// is linked into place only after its bytes are synced, so a crash cannot
+/// leave a partial final file behind.
+pub fn create_beneath(root: &Path, rel: &Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let (dir, name) = descend(root, rel, true)?;
+        create_at(&dir, &name, bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        let (parent, name, pins) = walk_beneath_pinned(root, rel, true)?;
+        let out = create_in_dir(&parent, &name, bytes);
+        drop(pins);
+        out
+    }
+}
+
+/// Create `path` without following a final symlink, for an unsandboxed write
+/// whose spelling is allowed to be anywhere. Missing parents are created.
+pub fn create_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Some(name) = path.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing file name",
+        ));
+    };
+    create_in_dir(parent, name, bytes)
 }
 
 /// Write `rel` underneath `root`.
@@ -638,6 +686,82 @@ fn descend(root: &Path, rel: &Path, create: bool) -> io::Result<(File, OsString)
         }
     }
     Ok((current, file_name))
+}
+
+#[cfg(unix)]
+fn create_at(dir: &File, name: &std::ffi::OsStr, bytes: &[u8]) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let tmp = tmp_name();
+    let tmp_c = CString::new(tmp.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), tmp_c.as_ptr(), flags, 0o666) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `openat` succeeded and returned a fresh descriptor we own.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        let _ = unlink_at(dir, &tmp_c);
+        return Err(e);
+    }
+    drop(file);
+    let dest = CString::new(name.as_bytes()).map_err(|_| {
+        let _ = unlink_at(dir, &tmp_c);
+        io::Error::new(io::ErrorKind::InvalidInput, "NUL in path")
+    })?;
+    // `linkat` atomically fails when the destination directory entry exists,
+    // including a dangling symlink; unlike a direct create it cannot leave a
+    // partial destination after a write error or crash.
+    let rc = unsafe {
+        libc::linkat(
+            dir.as_raw_fd(),
+            tmp_c.as_ptr(),
+            dir.as_raw_fd(),
+            dest.as_ptr(),
+            0,
+        )
+    };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        let _ = unlink_at(dir, &tmp_c);
+        return Err(err);
+    }
+    let _ = unlink_at(dir, &tmp_c);
+    let _ = dir.sync_all();
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_in_dir(dir: &Path, name: &std::ffi::OsStr, bytes: &[u8]) -> io::Result<()> {
+    let parent = open_directory(dir)?;
+    create_at(&parent, name, bytes)
+}
+
+#[cfg(not(unix))]
+fn create_in_dir(dir: &Path, name: &std::ffi::OsStr, bytes: &[u8]) -> io::Result<()> {
+    let dest = dir.join(name);
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to follow a symlink",
+            ));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "destination already exists",
+        ));
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 #[cfg(unix)]
@@ -1151,7 +1275,14 @@ fn write_parts(
             }
             Entry::File => return replace_at(&current, name, bytes),
             Entry::Link(target) => {
-                let next = retarget(root, &walked, &target, &parts[i + 1..])?;
+                let rest = &parts[i + 1..];
+                let next = retarget(root, &walked, &target, rest)?;
+                if rest.is_empty() && resolved_missing(root, &next) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing to create through a dangling symlink",
+                    ));
+                }
                 return write_parts(root_fd, root, &next, bytes, depth + 1);
             }
         }
@@ -1197,6 +1328,12 @@ fn remove_parts(root_fd: &File, root: &Path, parts: &[OsString], depth: u32) -> 
         io::ErrorKind::InvalidInput,
         "missing file name",
     ))
+}
+
+#[cfg(target_os = "linux")]
+fn resolved_missing(root: &Path, parts: &[OsString]) -> bool {
+    let path: PathBuf = parts.iter().collect();
+    matches!(fs::symlink_metadata(root.join(path)), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
 #[cfg(target_os = "linux")]
@@ -1428,19 +1565,53 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn atomic_write_follows_dangling_symlink_chains() {
+    fn atomic_write_refuses_dangling_symlink_chains() {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         symlink("second", dir.path().join("first")).unwrap();
         symlink("new/target", dir.path().join("second")).unwrap();
-        write_atomic(&dir.path().join("first"), b"created").unwrap();
-        assert_eq!(fs::read(dir.path().join("new/target")).unwrap(), b"created");
+        let err = write_atomic(&dir.path().join("first"), b"created").unwrap_err();
+        assert!(err.to_string().contains("dangling symlink"), "{err}");
+        assert!(!dir.path().join("new/target").exists());
         assert!(fs::symlink_metadata(dir.path().join("first"))
             .unwrap()
             .file_type()
             .is_symlink());
         symlink("cycle", dir.path().join("cycle")).unwrap();
         assert!(write_atomic(&dir.path().join("cycle"), b"no").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_paths_are_exclusive_and_never_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ws");
+        fs::create_dir(&root).unwrap();
+
+        create_beneath(&root, Path::new("new/child.txt"), b"created").unwrap();
+        assert_eq!(fs::read(root.join("new/child.txt")).unwrap(), b"created");
+        let err = create_beneath(&root, Path::new("new/child.txt"), b"again").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+
+        symlink("missing-target", root.join("alias")).unwrap();
+        let err = create_beneath(&root, Path::new("alias"), b"nope").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(!root.join("missing-target").exists());
+        assert!(fs::symlink_metadata(root.join("alias"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        symlink("new", root.join("parent-alias")).unwrap();
+        let err = create_beneath(&root, Path::new("parent-alias/via.txt"), b"nope").unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        let outside = dir.path().join("outside.txt");
+        create_atomic(&outside, b"outside").unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        let err = create_atomic(&outside, b"again").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
     }
 
     #[test]
@@ -1575,26 +1746,18 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn write_beneath_creates_the_target_of_a_dangling_symlink() {
+    fn write_beneath_refuses_the_target_of_a_dangling_symlink() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("ws");
         std::fs::create_dir(&root).unwrap();
         std::os::unix::fs::symlink("generated/config", root.join("alias")).unwrap();
-        write_beneath(&root, Path::new("alias"), b"value").unwrap();
+        let err = write_beneath(&root, Path::new("alias"), b"value").unwrap_err();
+        assert!(err.to_string().contains("dangling symlink"), "{err}");
         assert!(std::fs::symlink_metadata(root.join("alias"))
             .unwrap()
             .file_type()
             .is_symlink());
-        assert_eq!(
-            std::fs::read_to_string(root.join("generated/config")).unwrap(),
-            "value"
-        );
-        assert!(!root
-            .join("alias")
-            .metadata()
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(!root.join("generated/config").exists());
     }
 
     #[cfg(unix)]

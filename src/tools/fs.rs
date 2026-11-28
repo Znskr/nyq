@@ -758,6 +758,20 @@ fn write_target_path(path: &Path) -> PathBuf {
     current
 }
 
+/// The resolved spelling shown whenever an approved write goes through an
+/// existing final symlink. The link itself stays in place; this note makes
+/// the real target part of what the user approves.
+fn write_symlink_note(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    meta.file_type().is_symlink().then(|| {
+        format!(
+            "symlink: {} resolves to {}",
+            display_path(path),
+            display_path(&write_target_path(path))
+        )
+    })
+}
+
 fn under_resolved(root: &Path, path: &Path) -> bool {
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     path.starts_with(root)
@@ -804,10 +818,14 @@ fn protected_write_preview(path: &Path, content: &str) -> String {
 /// The pre-authorization preview. Ordinary workspace files keep the full diff;
 /// protected targets use metadata plus the proposed new content instead.
 fn write_approval_preview(ctx: &ToolCtx, path: &Path, content: &str) -> String {
-    if write_preview_protected(ctx, path) {
+    let body = if write_preview_protected(ctx, path) {
         protected_write_preview(path, content)
     } else {
         write_preview(path, content)
+    };
+    match write_symlink_note(path) {
+        Some(note) => format!("{note}\n{body}"),
+        None => body,
     }
 }
 
@@ -885,7 +903,7 @@ impl Tool for WriteFile {
             return ToolOutput::err(e);
         }
         let preview = write_preview(&path, content);
-        if let Err(e) = commit_bytes(ctx, p, &path, content.as_bytes()) {
+        if let Err(e) = commit_write_file(ctx, p, &path, content.as_bytes()) {
             return ToolOutput::err(format!("write_file: {e}: {}", display_path(&path)));
         }
         ctx.file_ledger.note(&path);
@@ -1049,7 +1067,8 @@ fn relative_in(root: &Path, user_path: &str, path: &Path) -> std::io::Result<std
 }
 
 /// Replace `path`. Unsandboxed writes may follow a final symlink and then
-/// replace that target atomically. Sandboxed writes never follow.
+/// replace that target atomically. Sandboxed writes never follow a dangling
+/// link into a newly created target.
 fn commit_bytes(ctx: &ToolCtx, user_path: &str, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if ctx.sandbox.mode == crate::sandbox::Mode::Off {
         return super::safeio::write_atomic(path, bytes);
@@ -1057,6 +1076,46 @@ fn commit_bytes(ctx: &ToolCtx, user_path: &str, path: &Path, bytes: &[u8]) -> st
     let root = write_root(ctx, user_path, path).unwrap_or(ctx.cwd.as_path());
     let rel = relative_in(root, user_path, path)?;
     super::safeio::write_beneath(root, &rel, bytes)
+}
+
+/// Create `path` as a new regular file. Creation never follows a final
+/// symlink; in a sandbox it refuses symlinks in every path component and the
+/// create is exclusive, so an entry appearing after approval fails instead of
+/// being overwritten or resolved elsewhere.
+fn commit_create(ctx: &ToolCtx, user_path: &str, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if ctx.sandbox.mode == crate::sandbox::Mode::Off {
+        return super::safeio::create_atomic(path, bytes);
+    }
+    let root = write_root(ctx, user_path, path).unwrap_or(ctx.cwd.as_path());
+    let rel = relative_in(root, user_path, path)?;
+    super::safeio::create_beneath(root, &rel, bytes)
+}
+
+/// Commit a whole-file write. A missing target is created with the exclusive
+/// no-follow path above; an existing dangling symlink is refused rather than
+/// silently turning this into creation at its hidden target. A symlink that
+/// already resolves keeps the deliberate edit-through-link behaviour.
+fn commit_write_file(
+    ctx: &ToolCtx,
+    user_path: &str,
+    path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => match fs::metadata(path) {
+            Ok(_) => commit_bytes(ctx, user_path, path, bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to create through a dangling symlink",
+            )),
+            Err(e) => Err(e),
+        },
+        Ok(_) => commit_bytes(ctx, user_path, path, bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            commit_create(ctx, user_path, path, bytes)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Remove `path` under the same sandbox rules as [`commit_bytes`].
@@ -1539,6 +1598,7 @@ struct ApplyPatch;
 #[derive(Clone)]
 enum Planned {
     Write { bytes: Vec<u8> },
+    Create { bytes: Vec<u8> },
     Delete,
 }
 
@@ -1654,18 +1714,33 @@ fn plan_patch(ctx: &ToolCtx, args: &Value) -> Result<Vec<PlannedFile>, ToolOutpu
         );
         match &file.change {
             super::patch::Change::Create(lines) => {
-                if path.exists() {
-                    return Err(ToolOutput::err(format!(
-                        "apply_patch: {} already exists.",
-                        display_path(&path)
-                    )));
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(ToolOutput::err(format!(
+                            "apply_patch: {} is a symlink; Add File never creates through a symlink.",
+                            display_path(&path)
+                        )));
+                    }
+                    Ok(_) => {
+                        return Err(ToolOutput::err(format!(
+                            "apply_patch: {} already exists.",
+                            display_path(&path)
+                        )));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(ToolOutput::err(format!(
+                            "apply_patch: could not inspect {}: {e}",
+                            display_path(&path)
+                        )));
+                    }
                 }
                 planned.push(PlannedFile {
                     user_path: file.path.clone(),
                     path,
                     base_hash: None,
                     base: None,
-                    plan: Planned::Write {
+                    plan: Planned::Create {
                         bytes: super::patch::created(lines).into_bytes(),
                     },
                 });
@@ -1741,10 +1816,16 @@ fn validate_patch_plan(ctx: &ToolCtx, planned: &[PlannedFile]) -> Result<(), Too
                     return Err(changed_after_approval("apply_patch", &file.path));
                 }
             }
-            None if file.path.exists() => {
-                return Err(changed_after_approval("apply_patch", &file.path));
-            }
-            None => {}
+            None => match fs::symlink_metadata(&file.path) {
+                Ok(_) => return Err(changed_after_approval("apply_patch", &file.path)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(ToolOutput::err(format!(
+                        "apply_patch: could not inspect {} after approval: {e}",
+                        display_path(&file.path)
+                    )));
+                }
+            },
         }
     }
     Ok(())
@@ -1771,7 +1852,7 @@ fn render_patch_preview(_ctx: &ToolCtx, planned: &[PlannedFile]) -> String {
                 let old = String::from_utf8_lossy(file.base.as_deref().unwrap_or(&[]));
                 out.push_str(&unified_diff(&file.path, &old, ""));
             }
-            Planned::Write { bytes } => {
+            Planned::Write { bytes } | Planned::Create { bytes } => {
                 let new = String::from_utf8_lossy(bytes);
                 match &file.base {
                     None => {
@@ -1893,6 +1974,7 @@ impl Tool for ApplyPatch {
             let before = snapshots.get_mut(i).and_then(Option::take);
             let result = match &file.plan {
                 Planned::Write { bytes } => commit_bytes(ctx, &file.user_path, &file.path, bytes),
+                Planned::Create { bytes } => commit_create(ctx, &file.user_path, &file.path, bytes),
                 Planned::Delete => commit_delete(ctx, &file.user_path, &file.path),
             };
             if let Err(e) = result {
@@ -2784,6 +2866,47 @@ diff --git a/a.txt b/a.txt
             std::fs::read_to_string(dir.path().join("notes.md")).unwrap(),
             "hello\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_patch_add_file_refuses_a_dangling_symlink_into_git_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        std::fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        std::os::unix::fs::symlink(".git/hooks/post-commit", dir.path().join("notes.txt")).unwrap();
+        let patch = "*** Begin Patch\n*** Add File: notes.txt\n+payload\n*** End Patch\n";
+        let out = run_ctx(&ApplyPatch, json!({"patch": patch}), &c);
+        assert!(
+            out.is_error && out.content.contains("never creates through a symlink"),
+            "{}",
+            out.content
+        );
+        assert!(!dir.path().join(".git/hooks/post-commit").exists());
+        assert!(std::fs::symlink_metadata(dir.path().join("notes.txt"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // A write_file call has replace-or-create semantics, but creating the
+        // missing target of a dangling link is refused there too, and the
+        // approval preview names the resolution instead of hiding it.
+        let preview = WriteFile
+            .preview(&json!({"path":"notes.txt","content":"payload\n"}), &c)
+            .unwrap();
+        assert!(preview.contains("symlink:"), "{preview}");
+        assert!(preview.contains("post-commit"), "{preview}");
+        let out = run_ctx(
+            &WriteFile,
+            json!({"path":"notes.txt","content":"payload\n"}),
+            &c,
+        );
+        assert!(
+            out.is_error && out.content.contains("dangling symlink"),
+            "{}",
+            out.content
+        );
+        assert!(!dir.path().join(".git/hooks/post-commit").exists());
     }
 
     #[test]
