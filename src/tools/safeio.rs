@@ -101,49 +101,189 @@ fn split_rel(rel: &Path) -> io::Result<(Vec<OsString>, OsString)> {
 /// Unix). The temporary sibling has a random unique name and is opened with
 /// `create_new`, so a pre-created or swapped temp file cannot be reused.
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        use std::os::unix::io::AsRawFd;
+        let (dir, name) = private_dir_and_name(path, true)?;
+        if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        write_private_at(&dir, &name, bytes)
     }
-    builder.create(parent)?;
-    #[cfg(unix)]
+    #[cfg(not(unix))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        builder.create(parent)?;
 
-    let tmp = parent.join(format!(".nyq-private-{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+        let tmp = parent.join(format!(".nyq-private-{}.tmp", uuid::Uuid::new_v4()));
+        let result = (|| {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            let mut file = opts.open(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            rename_over(&tmp, path)?;
+            sync_dir(parent)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        let mut file = opts.open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        }
-        drop(file);
-        rename_over(&tmp, path)?;
-        sync_dir(parent)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        result
     }
-    result
+}
+
+#[cfg(unix)]
+fn open_anchor(absolute: bool) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    opts.open(if absolute {
+        Path::new("/")
+    } else {
+        Path::new(".")
+    })
+}
+
+#[cfg(unix)]
+fn mkdir_private_at(parent: &File, name: &std::ffi::OsStr) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+    let c = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o700) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.kind() == io::ErrorKind::AlreadyExists {
+        open_subdir(parent, name).map(|_| ())
+    } else {
+        Err(err)
+    }
+}
+
+/// Split `path` into a pinned parent directory and final name, walking every
+/// parent component with `O_NOFOLLOW|O_DIRECTORY` (or `openat2` on Linux).
+#[cfg(unix)]
+fn private_dir_and_name(path: &Path, create: bool) -> io::Result<(File, OsString)> {
+    let path = if path.is_absolute() {
+        normalize(path)
+    } else {
+        normalize(&std::env::current_dir()?.join(path))
+    };
+    let mut names = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(_) => names.push(c.as_os_str()),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unsupported path prefix",
+                ))
+            }
+        }
+    }
+    let Some(file_name) = names.pop() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing file name",
+        ));
+    };
+    let mut current = open_anchor(path.is_absolute())?;
+    for name in names {
+        match open_subdir(&current, name) {
+            Ok(dir) => current = dir,
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                mkdir_private_at(&current, name)?;
+                current = open_subdir(&current, name)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((current, file_name.to_os_string()))
+}
+
+#[cfg(unix)]
+fn open_append_at(dir: &File, name: &std::ffi::OsStr, read: bool) -> io::Result<File> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let c = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let access = if read { libc::O_RDWR } else { libc::O_WRONLY };
+    let flags = access | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    #[cfg(target_os = "linux")]
+    {
+        match openat2(
+            dir.as_raw_fd(),
+            &c,
+            flags,
+            0o600,
+            RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH,
+        ) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {}
+            other => return map_loop(other),
+        }
+    }
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags, 0o600) };
+    if fd < 0 {
+        map_loop(Err(io::Error::last_os_error()))
+    } else {
+        // SAFETY: `openat` succeeded and returned a fresh descriptor we own.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(unix)]
+fn write_private_at(dir: &File, name: &std::ffi::OsStr, bytes: &[u8]) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let tmp = tmp_name();
+    let tmp_c = CString::new(tmp.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), tmp_c.as_ptr(), flags, 0o600) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `openat` succeeded and returned a fresh descriptor we own.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    if let Err(e) = result {
+        let _ = unlink_at(dir, &tmp_c);
+        return Err(e);
+    }
+    let dest = CString::new(name.as_bytes()).map_err(|_| {
+        let _ = unlink_at(dir, &tmp_c);
+        io::Error::new(io::ErrorKind::InvalidInput, "NUL in path")
+    })?;
+    drop(file);
+    let rc = unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            tmp_c.as_ptr(),
+            dir.as_raw_fd(),
+            dest.as_ptr(),
+        )
+    };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        let _ = unlink_at(dir, &tmp_c);
+        return Err(err);
+    }
+    let _ = dir.sync_all();
+    Ok(())
 }
 
 /// Open `path` for appending. On Unix the file ends up mode 0600 even when it
@@ -151,44 +291,35 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// missing parent directories are created mode 0700, and a final symlink is
 /// refused so the mode cannot be applied to a different file.
 pub fn open_append_private(path: &Path, read: bool) -> io::Result<File> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        create_missing_private_dir(parent)?;
-    }
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    if read {
-        opts.read(true);
-    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = match opts.open(path) {
-        Ok(file) => file,
-        #[cfg(unix)]
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("refusing to append through a symlink: {}", path.display()),
-            ));
-        }
-        Err(err) => return Err(err),
-    };
-    #[cfg(unix)]
-    {
+        let (dir, name) = private_dir_and_name(path, true)?;
+        let file = open_append_at(&dir, &name, read)?;
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(file)
     }
-    Ok(file)
+    #[cfg(not(unix))]
+    {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            create_missing_private_dir(parent)?;
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        if read {
+            opts.read(true);
+        }
+        let file = opts.open(path)?;
+        Ok(file)
+    }
 }
 
 /// Create `dir` and any missing ancestors at mode 0700. An existing directory
 /// is left alone, so a log under `/tmp` does not tighten `/tmp` itself.
+#[cfg(not(unix))]
 fn create_missing_private_dir(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() || dir.exists() {
         return Ok(());
@@ -1624,6 +1755,25 @@ mod tests {
                 0o700
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_appends_and_writes_refuse_a_symlinked_parent() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        symlink(&real, dir.path().join("logs")).unwrap();
+
+        let append = dir.path().join("logs/trace.log");
+        let err = open_append_private(&append, false).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        let write = dir.path().join("logs/auth.json");
+        let err = write_private_atomic(&write, b"secret").unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!real.join("trace.log").exists());
+        assert!(!real.join("auth.json").exists());
     }
 
     #[cfg(unix)]
