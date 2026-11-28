@@ -274,6 +274,69 @@ pub fn acknowledge(dir: &Path, id: &str) -> Result<()> {
     }
     s.commit(next)
 }
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum WriteIdentity {
+    #[cfg(unix)]
+    Unix {
+        dev: u64,
+        ino: u64,
+    },
+    #[cfg(windows)]
+    Windows {
+        volume: u64,
+        index: u64,
+    },
+    Path(PathBuf),
+}
+
+/// Canonicalize as much of `path` as exists and reattach the missing tail.
+fn canonical_existing(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&existing) {
+            let mut out = real;
+            for part in missing.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(part) = existing.file_name().map(std::ffi::OsStr::to_os_string) else {
+            return path.to_path_buf();
+        };
+        missing.push(part);
+        if !existing.pop() {
+            return path.to_path_buf();
+        }
+    }
+}
+
+/// The identity mutually exclusive writes share. Device+inode (or the Windows
+/// volume/file index) makes hardlinks and symlink aliases the same file; a
+/// canonical path is the fallback for files that do not exist yet.
+fn write_identity(path: &Path) -> WriteIdentity {
+    let canonical = canonical_existing(path);
+    if let Ok(meta) = std::fs::metadata(&canonical) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            return WriteIdentity::Unix {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            };
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            return WriteIdentity::Windows {
+                volume: meta.volume_serial_number(),
+                index: meta.file_index(),
+            };
+        }
+    }
+    WriteIdentity::Path(canonical)
+}
+
 /// Per-workspace write exclusion. Every mutating call holds this while it
 /// runs. Writers that declare their paths share a gate through per-path
 /// mutexes, so disjoint writes (checked by the dispatch wave scheduler)
@@ -282,8 +345,8 @@ pub fn acknowledge(dir: &Path, id: &str) -> Result<()> {
 pub struct Writer {
     /// Shared by declared-path writers; exclusive for unknown writers.
     gate: Arc<tokio::sync::RwLock<()>>,
-    /// One mutex per declared write path.
-    paths: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// One mutex per canonical declared write identity.
+    paths: Mutex<HashMap<WriteIdentity, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// A held writer lock: the gate plus any per-path mutexes.
@@ -298,7 +361,7 @@ impl Writer {
     /// taken in sorted order so concurrent writers cannot deadlock.
     pub async fn lock_paths(self: &Arc<Self>, paths: &[PathBuf]) -> WriterGuard {
         let gate = self.gate.clone().read_owned().await;
-        let mut sorted: Vec<PathBuf> = paths.to_vec();
+        let mut sorted: Vec<WriteIdentity> = paths.iter().map(|p| write_identity(p)).collect();
         sorted.sort();
         sorted.dedup();
         let mut held = Vec::with_capacity(sorted.len());
@@ -402,6 +465,38 @@ pub fn enabled(session_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn writer_aliases_share_one_file_identity() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real.txt");
+        std::fs::write(&real, b"x").unwrap();
+        let hard = d.path().join("hard.txt");
+        std::fs::hard_link(&real, &hard).unwrap();
+        let w = writer(d.path());
+        let guard = w.lock_paths(std::slice::from_ref(&real)).await;
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(40),
+            w.lock_paths(std::slice::from_ref(&hard))
+        )
+        .await
+        .is_err());
+        drop(guard);
+        w.lock_paths(&[hard]).await;
+        #[cfg(unix)]
+        {
+            let link = d.path().join("link.txt");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let guard = w.lock_paths(&[real]).await;
+            assert!(tokio::time::timeout(
+                std::time::Duration::from_millis(40),
+                w.lock_paths(&[link])
+            )
+            .await
+            .is_err());
+            drop(guard);
+        }
+    }
+
     #[test]
     fn durable_queue_and_retry() {
         let d = tempfile::tempdir().unwrap();
