@@ -30,7 +30,7 @@
 //!   item, restoring the pre-compaction items that are still in the file.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -162,7 +162,7 @@ fn ensure_identifier(which: &str) -> Result<()> {
 /// Salvage readable records, leaving all source bytes unchanged.
 pub fn recover(dir: &Path, which: &str, cwd: &Path) -> Result<(String, usize, usize)> {
     let path = source_path(dir, which, cwd)?;
-    let data = fs::read(&path)?;
+    let data = read_private_bytes(&path)?;
     let header = data
         .split(|b| *b == b'\n')
         .next()
@@ -215,7 +215,7 @@ pub fn recover(dir: &Path, which: &str, cwd: &Path) -> Result<(String, usize, us
 /// Upgrade the header atomically; refuse malformed bodies rather than losing data.
 pub fn migrate(dir: &Path, which: &str, cwd: &Path) -> Result<bool> {
     let path = source_path(dir, which, cwd)?;
-    let data = fs::read(&path)?;
+    let data = read_private_bytes(&path)?;
     let first_end = data
         .iter()
         .position(|b| *b == b'\n')
@@ -814,33 +814,11 @@ impl Session {
         if self.file.is_some() {
             return Ok(());
         }
-        if let Some(dir) = self.path.parent() {
-            if !dir.as_os_str().is_empty() {
-                fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-                        .with_context(|| format!("securing {}", dir.display()))?;
-                }
-            }
-        }
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts
-            .open(&self.path)
+        // Every component is opened with O_NOFOLLOW. A symlinked sessions
+        // directory or a symlinked transcript is refused instead of created
+        // through the link.
+        let file = crate::tools::safeio::open_append_private(&self.path, true)
             .with_context(|| format!("opening {}", self.path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("securing {}", self.path.display()))?;
-        }
         if self.lock.is_none() {
             self.lock = Some(lock_session(&self.path)?);
         }
@@ -988,8 +966,8 @@ impl Session {
         if let Some(header) = &self.pending_header {
             return Ok(header.clone());
         }
-        let file =
-            File::open(&self.path).with_context(|| format!("reading {}", self.path.display()))?;
+        let file = crate::tools::safeio::open_read_private(&self.path, false)
+            .with_context(|| format!("reading {}", self.path.display()))?;
         let mut line = String::new();
         BufReader::new(file)
             .read_line(&mut line)
@@ -1016,24 +994,11 @@ impl Session {
 /// dropped the lock yet), so a busy lock is retried briefly. A session that
 /// is actually still open stays locked for much longer than this.
 fn lock_session(path: &Path) -> Result<File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("securing {}", path.display()))?;
-    }
     // Lock a sidecar file, not the transcript: Windows locks are mandatory
     // and would stop every other reader (listing, resume, copy) of the log.
+    // The sidecar uses the same no-symlink walk as the transcript.
     let lock_path = lock_path(path);
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts
-        .open(&lock_path)
+    let file = crate::tools::safeio::open_append_private(&lock_path, true)
         .with_context(|| format!("opening {}", lock_path.display()))?;
     let mut tries = 0u32;
     loop {
@@ -1174,7 +1139,8 @@ fn cached_meta(path: &Path) -> Option<Meta> {
 /// Header, title, first prompt, turn count and latest prefs; `None` if the
 /// file is unreadable. `updated` is the creation time until the caller sets it.
 fn read_meta(path: &Path) -> Option<Meta> {
-    let mut lines = BufReader::new(File::open(path).ok()?).lines();
+    let mut lines =
+        BufReader::new(crate::tools::safeio::open_read_private(path, false).ok()?).lines();
     let header: Header = serde_json::from_str(&lines.next()?.ok()?).ok()?;
     let mut custom = None;
     let mut first: Option<(String, String)> = None;
@@ -1540,12 +1506,21 @@ fn preview_line(text: &str) -> String {
 /// Every readable item of a transcript, before and after compactions, read
 /// leniently (damaged lines skipped). For `session_search`.
 pub(crate) fn transcript_items(path: &Path) -> Result<Vec<Item>> {
-    let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let data = read_private_bytes(path)?;
     Ok(parse_items(&data).items)
 }
 
+fn read_private_bytes(path: &Path) -> Result<Vec<u8>> {
+    let mut file = crate::tools::safeio::open_read_private(path, false)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(data)
+}
+
 fn read_stored_items(path: &Path) -> Result<Vec<Item>> {
-    let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let data = read_private_bytes(path)?;
     Ok(read_items(&data, path)?.0)
 }
 
@@ -1560,10 +1535,7 @@ fn read_stored_items(path: &Path) -> Result<Vec<Item>> {
 pub fn load(dir: &Path, which: &str, cwd: &Path) -> Result<(Session, Meta, Vec<Item>)> {
     let meta = find(dir, which, cwd)?;
 
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&meta.path)
+    let mut file = crate::tools::safeio::open_read_private(&meta.path, true)
         .with_context(|| format!("opening {}", meta.path.display()))?;
     let lock = lock_session(&meta.path)?;
     let mut data = Vec::new();
@@ -1916,6 +1888,8 @@ pub(crate) fn repairs_with(
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
+
     use super::*;
 
     fn user(t: &str) -> Item {
@@ -1927,6 +1901,44 @@ mod tests {
             name: "bash".into(),
             arguments: "{}".into(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transcript_and_lock_refuse_a_symlinked_directory() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let sessions = tmp.path().join("sessions");
+        symlink(&real, &sessions).unwrap();
+        let mut s = Session::create(&sessions, Path::new("/w"), "m").unwrap();
+        let err = s.append(&user("hello")).expect_err("symlink dir");
+        let shown = format!("{err:#}");
+        assert!(shown.contains("symlink"), "{shown}");
+        assert!(real.read_dir().unwrap().next().is_none());
+
+        fs::create_dir(tmp.path().join("plain")).unwrap();
+        let mut s = Session::create(&tmp.path().join("plain"), Path::new("/w"), "m").unwrap();
+        s.append(&user("hello")).unwrap();
+        let path = s.path.clone();
+        drop(s);
+        let link = path.with_file_name("linked.jsonl");
+        symlink(&path, &link).unwrap();
+        let err = crate::tools::safeio::open_read_private(&link, true).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        let lock = {
+            let mut name = path.into_os_string();
+            name.push(".lock");
+            std::path::PathBuf::from(name)
+        };
+        symlink(&lock, tmp.path().join("plain").join("alias.jsonl.lock")).unwrap();
+        // A lock whose final component is a symlink is not the file we flock.
+        assert!(crate::tools::safeio::open_append_private(
+            &tmp.path().join("plain").join("alias.jsonl.lock"),
+            true
+        )
+        .is_err());
     }
 
     #[test]

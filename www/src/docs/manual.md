@@ -1464,6 +1464,8 @@ available in this mode.
 ## Sessions
 
 Conversations are saved as JSONL under `~/.nyq/sessions/`, one item per line.
+The transcript and its lock are created without following a symlink in any path
+component (a symlinked `sessions` directory or a symlinked transcript is refused).
 Each session also records its provider, model, reasoning effort and fast mode
 (again whenever you switch), and `-r`, `-c` and `/resume` restore them; `-m` or
 `--provider` on the command line takes precedence. Listings, the picker and

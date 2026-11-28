@@ -286,6 +286,56 @@ fn write_private_at(dir: &File, name: &std::ffi::OsStr, bytes: &[u8]) -> io::Res
     Ok(())
 }
 
+/// Open an existing file without creating it and without following a symlink
+/// in any path component. `write` selects read-write; otherwise the file is
+/// read-only.
+pub fn open_read_private(path: &Path, write: bool) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        let (dir, name) = private_dir_and_name(path, false)?;
+        open_existing_at(&dir, &name, write)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if write {
+            opts.write(true);
+        }
+        opts.open(path)
+    }
+}
+
+#[cfg(unix)]
+fn open_existing_at(dir: &File, name: &std::ffi::OsStr, write: bool) -> io::Result<File> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let c = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let access = if write { libc::O_RDWR } else { libc::O_RDONLY };
+    let flags = access | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    #[cfg(target_os = "linux")]
+    {
+        match openat2(
+            dir.as_raw_fd(),
+            &c,
+            flags,
+            0,
+            RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH,
+        ) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {}
+            other => return map_loop(other),
+        }
+    }
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags, 0) };
+    if fd < 0 {
+        map_loop(Err(io::Error::last_os_error()))
+    } else {
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
 /// Open `path` for appending. On Unix the file ends up mode 0600 even when it
 /// already existed (creation mode alone does not change an existing file),
 /// missing parent directories are created mode 0700, and a final symlink is
