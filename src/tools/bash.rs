@@ -1,5 +1,5 @@
-//! Run shell commands via `bash -c` (falling back to `sh`) in their own process
-//! group, with a timeout, cancellation, and merged output.
+//! Run shell commands via `bash -c` (falling back to `sh`) in a new session
+//! without a controlling terminal, with a timeout, cancellation, and merged output.
 
 use std::io;
 use std::process::Stdio;
@@ -469,7 +469,20 @@ pub(super) fn spawn(
         .kill_on_drop(true);
     #[cfg(unix)]
     {
-        cmd.process_group(0); // its own group, so we can kill the whole tree
+        // Start a new session rather than only a new process group: setsid
+        // also drops the controlling terminal, so a command cannot write to
+        // or inject input into the user's tty through /dev/tty. The new
+        // session leader is still the process-group leader, so the existing
+        // kill(-pid) process-tree termination keeps working.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
         Ok((cmd.spawn()?, None))
     }
     #[cfg(windows)]
@@ -847,6 +860,28 @@ mod tests {
         assert_eq!(out.content, "(no output)");
         assert!(run(json!({})).await.is_error);
         assert!(run(json!({"command": ""})).await.is_error);
+    }
+
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn commands_start_in_a_new_session_without_a_controlling_terminal() {
+        let out = run(json!({"command": "cut -d' ' -f6 /proc/self/stat"})).await;
+        assert!(!out.is_error, "{}", out.content);
+        let child_sid: i32 = out
+            .content
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse().ok())
+            .expect("session id");
+        // SAFETY: zero queries the current process's session.
+        let parent_sid = unsafe { libc::getsid(0) };
+        assert_ne!(child_sid, parent_sid);
+
+        // With no controlling terminal, even an unsandboxed command cannot use
+        // /dev/tty as a channel back to the user's terminal.
+        let out = run(json!({"command": "echo terminal-write > /dev/tty"})).await;
+        assert!(out.is_error, "{}", out.content);
     }
 
     #[tokio::test]

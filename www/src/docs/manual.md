@@ -1114,6 +1114,9 @@ decisions.
 
 Shell commands the model runs are sandboxed by default (`--sandbox workspace-write`):
 they can read everything but write only inside the workspace and temp dirs.
+On Unix they also start in a new session without a controlling terminal, and the
+terminal devices are not writable scratch paths, so a command cannot write to or
+inject input into your tty through `/dev/tty` or `/dev/pts`.
 `--allow-network` lifts the network block, `--sandbox read-only` also protects the
 workspace, and `--sandbox off` runs commands with your full permissions. Linux uses
 Landlock (kernel 5.13+, TCP rules need 6.7+) plus a seccomp filter that fails

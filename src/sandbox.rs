@@ -152,6 +152,9 @@ fn warn_tmpdir(path: &Path) {
 }
 
 /// Paths every sandboxed command may write: temp dirs and harmless devices.
+/// Terminal devices are deliberately absent: commands run in a new session
+/// without a controlling terminal and must not be able to write back to the
+/// user's tty.
 fn scratch_paths() -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = [
         "/tmp",
@@ -159,8 +162,6 @@ fn scratch_paths() -> Vec<PathBuf> {
         "/dev/null",
         "/dev/zero",
         "/dev/full",
-        "/dev/tty",
-        "/dev/pts",
         "/dev/shm",
     ]
     .iter()
