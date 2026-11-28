@@ -2514,6 +2514,77 @@ diff --git a/p.txt b/p.txt
         );
     }
 
+    #[test]
+    fn approved_patch_refuses_a_file_created_after_the_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let patch = "\
+diff --git a/made.txt b/made.txt
+--- /dev/null
++++ b/made.txt
+@@ -0,0 +1 @@
++made
+";
+        let args = json!({"patch": patch});
+        assert!(ApplyPatch.preview(&args, &c).is_some());
+        std::fs::write(dir.path().join("made.txt"), "attacker\n").unwrap();
+        prime(&c, "made.txt");
+        let out = run_ctx(&ApplyPatch, args, &c);
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("changed after the approval preview"),
+            "{}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("made.txt")).unwrap(),
+            "attacker\n"
+        );
+    }
+
+    #[test]
+    fn approved_multi_file_patch_validates_everything_before_the_first_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        std::fs::write(dir.path().join("one.txt"), "one\n").unwrap();
+        std::fs::write(dir.path().join("two.txt"), "two\n").unwrap();
+        prime(&c, "one.txt");
+        prime(&c, "two.txt");
+        let patch = "\
+diff --git a/one.txt b/one.txt
+--- a/one.txt
++++ b/one.txt
+@@ -1 +1 @@
+-one
++ONE
+diff --git a/two.txt b/two.txt
+--- a/two.txt
++++ b/two.txt
+@@ -1 +1 @@
+-two
++TWO
+";
+        let args = json!({"patch": patch});
+        assert!(ApplyPatch.preview(&args, &c).is_some());
+        std::fs::write(dir.path().join("two.txt"), "two changed\n").unwrap();
+        prime(&c, "two.txt");
+        let out = run_ctx(&ApplyPatch, args, &c);
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("changed after the approval preview"),
+            "{}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("one.txt")).unwrap(),
+            "one\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("two.txt")).unwrap(),
+            "two changed\n"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn file_ledger_hash_catches_same_length_same_mtime_writes() {
