@@ -41,6 +41,11 @@ pub fn sanitize_text(s: &str) -> String {
             }
             '\u{1b}' => consume_escape(&mut chars),
             c if c.is_control() => {}
+            c if crate::textsafe::is_unicode_format(c) => {
+                let marker = format!("<U+{:04X}>", c as u32);
+                col += marker.len();
+                out.push_str(&marker);
+            }
             c => {
                 out.push(c);
                 col += c.width().unwrap_or(0);
@@ -1082,6 +1087,10 @@ mod tests {
         assert_eq!(sanitize_text("\u{1b}]0;title\u{7}ok"), "ok");
         assert_eq!(sanitize_text("\u{1b}]52;c;eA==\u{1b}\\z"), "z");
         assert_eq!(sanitize_text("a\u{8}b\r"), "ab");
+        assert_eq!(
+            sanitize_text("a\u{202e}b\u{200b}\u{feff}"),
+            "a<U+202E>b<U+200B><U+FEFF>"
+        );
         let once = sanitize_text("a\tb\u{1b}[0m");
         assert_eq!(sanitize_text(&once), once);
     }

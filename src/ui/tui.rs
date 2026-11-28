@@ -4374,6 +4374,31 @@ mod tests {
     }
 
     #[test]
+    fn approval_preview_shows_unicode_format_characters() {
+        let prepared = prepare_approval_preview("cat safe\u{202e}txt\u{200b}", 80);
+        assert_eq!(prepared.lines[0], CONTROL_WARNING);
+        assert!(
+            prepared
+                .lines
+                .iter()
+                .any(|line| line == "cat safe<U+202E>txt<U+200B>"),
+            "{:?}",
+            prepared.lines
+        );
+
+        let diff = "--- a/x\u{202e}\n+++ b/x\u{200b}\n@@ -1 +1 @@\n-a\n+b";
+        let prepared = prepare_approval_preview(diff, 100);
+        let plain = prepared
+            .lines
+            .iter()
+            .map(|line| super::super::render::strip_ansi(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(plain.contains("--- a/x<U+202E>"), "{plain}");
+        assert!(plain.contains("+++ b/x<U+200B>"), "{plain}");
+    }
+
+    #[test]
     fn approval_diff_preview_keeps_headers_hunks_and_markers() {
         let diff = "--- a/x\n+++ b/x\n@@ -1 +1 @@ fn\n-old\n+new\n\\ No newline at end of file";
         let prepared = prepare_approval_preview(diff, 100);

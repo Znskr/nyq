@@ -419,6 +419,7 @@ mod tests {
             "echo hi\\x1b]rm -rf x"
         );
         assert_eq!(approval_line("a\tb", 120), "a\\x09b");
+        assert_eq!(approval_line("safe\u{202e}txt", 120), "safe<U+202E>txt");
     }
 
     #[test]
