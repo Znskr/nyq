@@ -7,7 +7,10 @@
 //! rejected. The walk does not use `/proc`.
 //! `RESOLVE_BENEATH` has no equivalent on macOS or other Unix, so those
 //! platforms keep `openat` + `O_NOFOLLOW` and refuse every symlink. Windows
-//! refuses symlinks via `symlink_metadata`. Bytes land in a temporary file in
+//! refuses symlinks/reparse points, pins traversed directories without delete
+//! sharing, and verifies their final paths beneath the workspace root. A small
+//! residual race remains for sibling reparse swaps that do not require deleting
+//! a pinned directory; Windows has no exact `openat2` equivalent. Bytes land in a temporary file in
 //! the destination directory and replace the target only after they are synced.
 //! An existing target keeps its permission bits and owner.
 
@@ -258,7 +261,7 @@ pub fn write_beneath(root: &Path, rel: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let (parent, name) = walk_beneath(root, rel, true)?;
+        let (parent, name, pins) = walk_beneath_pinned(root, rel, true)?;
         if let Ok(meta) = fs::symlink_metadata(parent.join(&name)) {
             if meta.file_type().is_symlink() {
                 return Err(io::Error::new(
@@ -273,7 +276,9 @@ pub fn write_beneath(root: &Path, rel: &Path, bytes: &[u8]) -> io::Result<()> {
                 ));
             }
         }
-        replace_in_dir(&parent, &name, bytes)
+        let out = replace_in_dir(&parent, &name, bytes);
+        drop(pins);
+        out
     }
 }
 
@@ -356,6 +361,148 @@ pub fn read_beneath(root: &Path, rel: &Path, max: u64) -> io::Result<Vec<u8>> {
         }
         read_capped(&path, max)
     }
+}
+
+#[cfg(any(windows, test))]
+fn windows_path_key(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
+        s = format!("\\\\{rest}");
+    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        s = rest.to_string();
+    }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s.to_lowercase()
+}
+
+#[cfg(any(windows, test))]
+fn windows_inside(root_key: &str, path_key: &str) -> bool {
+    path_key == root_key
+        || path_key
+            .strip_prefix(root_key)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+#[cfg(windows)]
+fn final_path_by_handle(file: &File) -> io::Result<PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut len = 512u32;
+    loop {
+        let mut buf = vec![0u16; len as usize];
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle() as _, buf.as_mut_ptr(), len, 0)
+        };
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n < len {
+            buf.truncate(n as usize);
+            return Ok(PathBuf::from(String::from_utf16_lossy(&buf)));
+        }
+        len = n.saturating_add(1);
+    }
+}
+
+/// Open a directory and pin the object against rename/delete for the write.
+/// `FILE_SHARE_DELETE` is intentionally absent. The handle is opened as a
+/// reparse point and then rejected if it is one, so a directory swapped for a
+/// junction cannot silently redirect the walk. Its final path must remain
+/// beneath the canonical workspace root.
+#[cfg(windows)]
+fn open_windows_dir(path: &Path, root_key: &str) -> io::Result<File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW returned a fresh handle we own.
+    let file = unsafe { File::from_raw_handle(raw as _) };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a directory",
+        ));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to follow a symlink",
+        ));
+    }
+    let final_path = final_path_by_handle(&file)?;
+    if !windows_inside(root_key, &windows_path_key(&final_path)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory moved outside the sandbox root",
+        ));
+    }
+    Ok(file)
+}
+
+/// Windows directory walk with every traversed directory held open. Keeping
+/// the handles across temp-file creation and replacement closes the practical
+/// rename/delete swap window; the residual filesystem race is documented in
+/// the module docs and manual.
+#[cfg(windows)]
+fn walk_beneath_pinned(
+    root: &Path,
+    rel: &Path,
+    create: bool,
+) -> io::Result<(PathBuf, OsString, Vec<File>)> {
+    let mut cur = fs::canonicalize(root)?;
+    let root_key = windows_path_key(&cur);
+    let mut pins = vec![open_windows_dir(&cur, &root_key)?];
+    let (dirs, file_name) = split_rel(rel)?;
+    for name in dirs {
+        let next = cur.join(&name);
+        match fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to follow a symlink",
+                ));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "not a directory",
+                ))
+            }
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&next)?;
+            }
+            Err(e) => return Err(e),
+        }
+        pins.push(open_windows_dir(&next, &root_key)?);
+        cur = next;
+    }
+    Ok((cur, file_name, pins))
 }
 
 #[cfg(not(unix))]
@@ -1331,6 +1478,13 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn windows_path_keys_compare_canonical_device_spellings() {
+        assert_eq!(windows_path_key(Path::new(r"\\?\C:\Work")), r"c:\work");
+        assert!(windows_inside(r"c:\work", r"c:\work\src"));
+        assert!(!windows_inside(r"c:\work", r"c:\work2\src"));
+    }
+
     #[test]
     fn write_beneath_does_not_follow_symlinks() {
         let dir = tempfile::tempdir().unwrap();

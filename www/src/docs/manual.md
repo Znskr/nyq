@@ -1191,7 +1191,12 @@ even with an "always" grant. Other files that tools may run later
 your own action (allowing direnv, running the task, `/mcp connect`) to execute. Where no sandbox is available (e.g. Windows) nyq warns and runs
 commands unconfined. `!cmd` commands you type yourself are not sandboxed.
 `write_file` and `edit_file` follow the same writable roots (read-only refuses
-them).
+them). Windows workspace writes pin every traversed directory with an open
+handle, refuse reparse points, and verify the handle's final path beneath the
+workspace before replacement. This closes the practical rename/delete swap
+window, but Windows has no exact `openat2` equivalent: a small residual race
+remains for sibling reparse-point swaps that do not require deleting a pinned
+directory.
 
 `--add-dir PATH` (repeatable) adds another directory for this run. It is a
 writable sandbox root and counts as inside the workspace for file tools, so
