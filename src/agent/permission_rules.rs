@@ -173,8 +173,8 @@ fn action_path_len(positionals: &[&str]) -> usize {
     if action_kind(first) != ActionKind::Unknown {
         return 1;
     }
-    for i in 1..positionals.len() {
-        if action_kind(positionals[i]) != ActionKind::Unknown {
+    for (i, word) in positionals.iter().enumerate().skip(1) {
+        if action_kind(word) != ActionKind::Unknown {
             return i + 1;
         }
     }
