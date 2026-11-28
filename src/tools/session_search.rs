@@ -1,7 +1,8 @@
 //! `session_search`: find text in this conversation's saved transcript,
-//! including what compaction summarized away, and optionally in the other
-//! sessions of the same workspace and in stored large tool results. Read-only
-//! and safe to run in parallel with other reads.
+//! including what compaction summarized away. Other sessions and stored large
+//! tool results can hold anything earlier work saw, so reaching them needs
+//! approval; searches across workspaces need it too. Read-only and safe to run
+//! in parallel with other reads.
 
 use std::path::{Path, PathBuf};
 
@@ -176,10 +177,11 @@ impl Tool for SessionSearch {
             name: TOOL.into(),
             description: "Search this conversation's saved transcript, including parts that were compacted into a \
                 summary: user and assistant messages, tool calls (arguments) and tool results. Matches are \
-                literal and case-insensitive unless `regex` or `case_sensitive` is set. With `all_sessions`, \
-                also searches other saved sessions in this workspace; with `stored_results`, large tool \
-                results that were stored in full (read them with read_tool_result). Each hit is \
-                `<session>#<item> <kind>:<line>: text`."
+                literal and case-insensitive unless `regex` or `case_sensitive` is set. `all_sessions` also \
+                searches other saved sessions in this workspace, `all_workspaces` extends that to every \
+                saved session, and `stored_results` includes large tool results stored in full; each of these \
+                reaches prior or external content and needs approval. Each hit is `<session>#<item> \
+                <kind>:<line>: text`."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -187,8 +189,9 @@ impl Tool for SessionSearch {
                     "pattern": {"type": "string", "description": "Text to find (a regular expression with `regex`)."},
                     "regex": {"type": "boolean", "description": "Treat `pattern` as a regular expression (default false)."},
                     "case_sensitive": {"type": "boolean", "description": "Match case exactly (default false)."},
-                    "all_sessions": {"type": "boolean", "description": "Also search other saved sessions in this workspace (default false)."},
-                    "stored_results": {"type": "boolean", "description": "Also search stored large tool results (default true)."},
+                    "all_sessions": {"type": "boolean", "description": "Also search other saved sessions in this workspace; needs approval (default false)."},
+                    "all_workspaces": {"type": "boolean", "description": "With or without `all_sessions`, search saved sessions from every workspace; needs approval (default false)."},
+                    "stored_results": {"type": "boolean", "description": "Also search stored large tool results; needs approval (default false)."},
                     "max_results": {"type": "integer", "description": "Most matching lines to return (default 50, max 200)."}
                 },
                 "required": ["pattern"]
@@ -196,10 +199,35 @@ impl Tool for SessionSearch {
         }
     }
 
+    fn needs_approval(&self, args: &Value) -> bool {
+        ["all_sessions", "all_workspaces", "stored_results"]
+            .iter()
+            .any(|key| args.get(*key).and_then(Value::as_bool) == Some(true))
+    }
+
     fn summary(&self, args: &Value) -> String {
         let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
-        let all = args.get("all_sessions").and_then(Value::as_bool) == Some(true);
-        format!("\"{pattern}\"{}", if all { " (all sessions)" } else { "" })
+        let all_workspaces = args.get("all_workspaces").and_then(Value::as_bool) == Some(true);
+        let all_sessions =
+            all_workspaces || args.get("all_sessions").and_then(Value::as_bool) == Some(true);
+        let stored = args.get("stored_results").and_then(Value::as_bool) == Some(true);
+        let mut scope = Vec::new();
+        if all_sessions {
+            scope.push(if all_workspaces {
+                "sessions in all workspaces"
+            } else {
+                "workspace sessions"
+            });
+        }
+        if stored {
+            scope.push("stored results");
+        }
+        let scope = if scope.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", scope.join(" + "))
+        };
+        format!("\"{pattern}\"{scope}")
     }
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -225,8 +253,9 @@ impl Tool for SessionSearch {
             .get("max_results")
             .and_then(Value::as_u64)
             .map_or(DEFAULT_MATCHES, |n| (n as usize).clamp(1, MAX_MATCHES));
-        let stored = flag("stored_results", true);
-        let all = flag("all_sessions", false);
+        let stored = flag("stored_results", false);
+        let all = flag("all_sessions", false) || flag("all_workspaces", false);
+        let all_workspaces = flag("all_workspaces", false);
         let cwd = ctx.cwd.clone();
         let task = tokio::task::spawn_blocking(move || {
             let mut hits = Hits {
@@ -241,7 +270,8 @@ impl Tool for SessionSearch {
                     ids.extend(
                         list.into_iter()
                             .filter(|m| {
-                                m.id != scope.current && crate::session::same_cwd(&m.cwd, &cwd)
+                                m.id != scope.current
+                                    && (all_workspaces || crate::session::same_cwd(&m.cwd, &cwd))
                             })
                             .take(MAX_SESSIONS)
                             .map(|m| m.id),
@@ -424,7 +454,9 @@ mod tests {
 
         let tool = SessionSearch;
         let ctx = ctx_for(&sessions, &id, &cwd);
-        let out = tool.run(json!({"pattern": "needle"}), &ctx).await;
+        let out = tool
+            .run(json!({"pattern": "needle", "stored_results": true}), &ctx)
+            .await;
         assert!(
             out.content.contains("this stored bash-abc:2: the needle"),
             "{}",
@@ -453,6 +485,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn broad_history_and_stored_results_need_approval() {
+        let tool = SessionSearch;
+        let cwd = Path::new("/workspace");
+        assert!(!tool.needs_approval_for(&json!({"pattern": "x"}), cwd));
+        assert!(tool.needs_approval_for(&json!({"pattern": "x", "stored_results": true}), cwd));
+        assert!(tool.needs_approval_for(&json!({"pattern": "x", "all_sessions": true}), cwd));
+        assert!(tool.needs_approval_for(&json!({"pattern": "x", "all_workspaces": true}), cwd));
+        assert_eq!(tool.summary(&json!({"pattern":"x"})), "\"x\"");
+        assert_eq!(
+            tool.summary(&json!({"pattern":"x", "all_workspaces": true, "stored_results": true})),
+            "\"x\" (sessions in all workspaces + stored results)"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_workspace_sessions_only_searched_with_explicit_scope() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        let cwd = home.path().join("w");
+        let elsewhere = saved(
+            &sessions,
+            &home.path().join("x"),
+            &[Item::user("needle in another workspace")],
+        );
+        let id = saved(&sessions, &cwd, &[Item::user("nothing here")]);
+        let tool = SessionSearch;
+        let ctx = ctx_for(&sessions, &id, &cwd);
+
+        let same_workspace = tool
+            .run(json!({"pattern": "needle", "all_sessions": true}), &ctx)
+            .await;
+        assert!(!same_workspace.content.contains(&elsewhere[..8]));
+
+        let every_workspace = tool
+            .run(json!({"pattern": "needle", "all_workspaces": true}), &ctx)
+            .await;
+        assert!(
+            every_workspace.content.contains(&format!(
+                "{}#1 user:1: needle in another workspace",
+                &elsewhere[..8]
+            )),
+            "{}",
+            every_workspace.content
+        );
+    }
+
+    #[tokio::test]
     async fn secrets_are_redacted_before_matching() {
         let home = tempfile::tempdir().unwrap();
         let sessions = home.path().join("sessions");
@@ -476,7 +555,9 @@ mod tests {
         let tool = SessionSearch;
         let ctx = ctx_for(&sessions, &id, &cwd);
         for prefix in ["api_key=abcde", "api_key=aaaaa"] {
-            let out = tool.run(json!({"pattern": prefix}), &ctx).await;
+            let out = tool
+                .run(json!({"pattern": prefix, "stored_results": true}), &ctx)
+                .await;
             assert!(
                 out.content.starts_with("No matches"),
                 "{prefix}: {}",
@@ -484,7 +565,9 @@ mod tests {
             );
         }
 
-        let out = tool.run(json!({"pattern": "api_key"}), &ctx).await;
+        let out = tool
+            .run(json!({"pattern": "api_key", "stored_results": true}), &ctx)
+            .await;
         assert!(
             out.content.contains("transcript api_key=[redacted] suffix"),
             "{}",

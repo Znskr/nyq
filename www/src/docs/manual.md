@@ -658,9 +658,10 @@ responses up to 50 MB are saved under `~/.nyq/artifacts/<session>/` and the mode
 the path, plus the image itself for PNG/JPEG/GIF/WebP), `web_search` (Codex's native search,
 DuckDuckGo otherwise, with optional allowed/blocked domains), `subagent` (delegates a
 self-contained task to a fresh agent: read-only `explore`, or `general` after approval),
-`skill`, `install_skill`, `session_search` (searches the whole saved conversation,
-including parts compacted into a summary; transcript and stored-result lines are
-redacted before matching), `run_code` (a JavaScript program, in an
+`skill`, `install_skill`, `session_search` (searches the current saved conversation,
+including parts compacted into a summary; other sessions, stored large results and
+other workspaces are opt-in and need approval, and transcript and stored-result
+lines are redacted before matching), `run_code` (a JavaScript program, in an
 embedded QuickJS without file, network or process access, that calls your tools as
 `await tools.grep({…})`; each call goes through the normal checks), and
 `ask_user_question` (up to four multiple-choice questions, each option with a short
