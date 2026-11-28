@@ -1096,7 +1096,15 @@ impl Agent {
         // not by a mode the follow-up repeated or omitted. The tool still
         // receives the original arguments; this copy is only policy input.
         let policy_args = if name == crate::tools::subagent::NAME {
-            crate::tools::subagent::policy_args(&args, ctx.subagent_dir.as_deref())
+            crate::tools::subagent::policy_args(
+                &args,
+                ctx.subagent_dir.as_deref(),
+                if ctx.yolo {
+                    crate::permissions::Mode::Yolo
+                } else {
+                    ctx.permission_mode
+                },
+            )
         } else {
             args.clone()
         };

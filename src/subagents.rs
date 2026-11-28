@@ -124,6 +124,28 @@ pub fn store_dir(session_path: &Path) -> PathBuf {
 }
 
 /// Letters, digits, `-` and `_`; it is also the file name.
+/// A saved child mode cannot be more permissive than the parent. `general`
+/// and `external:` stay only when the parent is yolo; anything else is explore.
+pub fn clamp_mode(saved: &str, parent: crate::permissions::Mode) -> String {
+    let open = parent.is_yolo();
+    if let Some(name) = saved.strip_prefix("external:") {
+        if open
+            && !name.is_empty()
+            && !name.contains('/')
+            && !name.contains(' ')
+            && !name.contains('\0')
+        {
+            return saved.to_string();
+        }
+        return "explore".into();
+    }
+    if saved == "general" && open {
+        "general".into()
+    } else {
+        "explore".into()
+    }
+}
+
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME

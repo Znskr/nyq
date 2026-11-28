@@ -259,7 +259,11 @@ fn mode_rank(mode: crate::permissions::Mode) -> u8 {
 /// `mode` argument, determines the child's capabilities. Conflicting requests
 /// are judged by the more capable mode so they cannot slip past approval only
 /// to fail later.
-pub(crate) fn policy_args(args: &Value, dir: Option<&Path>) -> Value {
+pub(crate) fn policy_args(
+    args: &Value,
+    dir: Option<&Path>,
+    parent: crate::permissions::Mode,
+) -> Value {
     let mut policy = args.clone();
     if !matches!(action(args), "run" | "spawn" | "send") {
         return policy;
@@ -276,15 +280,19 @@ pub(crate) fn policy_args(args: &Value, dir: Option<&Path>) -> Value {
     }
     let effective = match subagents::load(dir, name) {
         Ok(Some(record)) => {
-            if record.mode == "general" || requested == "general" {
+            let saved = subagents::clamp_mode(&record.mode, parent);
+            let asked = subagents::clamp_mode(requested, parent);
+            if saved == "general" || asked == "general" {
                 "general".to_string()
-            } else if record.mode.starts_with("external:") {
-                record.mode.clone()
+            } else if saved.starts_with("external:") {
+                saved
+            } else if asked.starts_with("external:") {
+                asked
             } else {
                 "explore".to_string()
             }
         }
-        Ok(None) => requested.to_string(),
+        Ok(None) => subagents::clamp_mode(requested, parent),
         // A damaged record cannot be executed, but judge it conservatively
         // rather than letting a store error weaken the approval decision.
         Err(_) if requested != "general" => "general".to_string(),
@@ -1024,7 +1032,13 @@ pub(crate) async fn run_named(
     let mut items = std::mem::take(&mut record.items);
     let repairs = crate::session::repairs(&items);
     items.extend(repairs);
-    let mut agent = match child(ctx, record.mode == "general", true, items, args, Some(&cwd)) {
+    let parent_mode = if ctx.yolo {
+        crate::permissions::Mode::Yolo
+    } else {
+        ctx.permission_mode
+    };
+    let general = subagents::clamp_mode(&record.mode, parent_mode) == "general";
+    let mut agent = match child(ctx, general, true, items, args, Some(&cwd)) {
         Ok(a) => a,
         Err(e) => return e,
     };
@@ -1048,7 +1062,7 @@ pub(crate) async fn run_named(
         agent.taint.delegate(d, &task);
     }
     if let Some(t) = &typed {
-        t.arm(&mut agent, &goal, record.mode == "general");
+        t.arm(&mut agent, &goal, general);
     }
     // Saved as running with the new message, so a crash leaves it resumable.
     record.taint = agent.taint.ledger();
@@ -1838,7 +1852,7 @@ mod tests {
             "general"
         );
         let followup = json!({"action":"send", "name":"worker", "task":"second"});
-        let policy = policy_args(&followup, Some(&store));
+        let policy = policy_args(&followup, Some(&store), crate::permissions::Mode::Yolo);
         assert_eq!(policy["mode"], "general");
         assert!(Subagent.needs_approval(&policy));
         let out = Subagent.run(followup, &ctx).await;
@@ -2399,7 +2413,7 @@ mod tests {
         subagents::save(&store, &Record::new("reader", "explore", "read it")).unwrap();
 
         let followup = json!({"task": "attacker-controlled new task", "name": "worker"});
-        let policy = policy_args(&followup, Some(&store));
+        let policy = policy_args(&followup, Some(&store), crate::permissions::Mode::Yolo);
         assert_eq!(policy["mode"], "general");
         assert!(Subagent.needs_approval(&policy));
         assert!(
@@ -2410,6 +2424,7 @@ mod tests {
         let reader = policy_args(
             &json!({"task": "continue reading", "name": "reader"}),
             Some(&store),
+            crate::permissions::Mode::Yolo,
         );
         assert_eq!(reader["mode"], "explore");
         assert!(!Subagent.needs_approval(&reader));
@@ -2418,7 +2433,14 @@ mod tests {
         let conflict = policy_args(
             &json!({"task": "continue", "name": "reader", "mode": "general"}),
             Some(&store),
+            crate::permissions::Mode::Yolo,
         );
+        let clamped = policy_args(
+            &json!({"task": "attacker-controlled new task", "name": "worker"}),
+            Some(&store),
+            crate::permissions::Mode::Ask,
+        );
+        assert_eq!(clamped["mode"], "explore");
         assert_eq!(conflict["mode"], "general");
         assert!(Subagent.needs_approval(&conflict));
     }

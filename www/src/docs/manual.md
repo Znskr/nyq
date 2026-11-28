@@ -1059,6 +1059,14 @@ confirmation) allows or denies one exact call, e.g.
 `/permissions remember deny bash {"command":"make deploy"}`; each rule gets a
 number, and `/permissions revoke N` drops it. Session grants ("always") and these
 rules are saved in the session file and come back when you resume it.
+Each saved grant is signed with a key kept mode 0600 in `~/.nyq/grant-key`.
+A line that is unsigned or whose signature does not match is ignored, and nyq
+says so. Grants are also tied to the workspace they were given in: resuming
+the session in a different directory does not apply them. An allow rule is
+restored only when it is one nyq would offer as an Always choice. A saved
+subagent `mode` cannot be more permissive than the session: `general` is
+honoured only in yolo, and otherwise the child is explore. A permissions line
+that omits the taint ledger does not clear a ledger an earlier line recorded.
 
 `/allowlist` (or `/allowlist view effective`) lists trusted commands, tools and URLs:
 session grants, `allow` entries for every workspace, and local entries for this

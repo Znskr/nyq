@@ -865,7 +865,9 @@ impl Session {
             _ => serde_json::Map::new(),
         };
         if ledger.is_empty() {
-            state.remove(TAINT_FIELD);
+            // Explicit null, not a missing field: a line that simply omits
+            // `taint` must not wipe a ledger an earlier line recorded.
+            state.insert(TAINT_FIELD.into(), serde_json::Value::Null);
         } else {
             state.insert(TAINT_FIELD.into(), value);
         }
@@ -1258,12 +1260,31 @@ fn is_meta_line(line: &[u8]) -> bool {
         })
 }
 
-/// The state of the last `permissions` line.
+/// The state of the last `permissions` line. A last line that omits `taint`
+/// keeps the most recent earlier ledger instead of clearing it.
 fn latest_permissions(data: &[u8]) -> Option<serde_json::Value> {
-    data.rsplit(|b| *b == b'\n')
-        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
-        .find(|v| v["type"] == "permissions")
-        .map(|mut v| v["state"].take())
+    let mut last: Option<serde_json::Value> = None;
+    let mut carried: Option<serde_json::Value> = None;
+    for line in data.split(|b| *b == b'\n') {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(|t| t.as_str()) != Some("permissions") {
+            continue;
+        }
+        let state = value.get("state").cloned().unwrap_or(serde_json::Value::Null);
+        if let Some(taint) = state.get(TAINT_FIELD) {
+            carried = Some(taint.clone());
+        }
+        last = Some(state);
+    }
+    let mut state = last?;
+    if state.get(TAINT_FIELD).is_none() {
+        if let (Some(obj), Some(taint)) = (state.as_object_mut(), carried) {
+            obj.insert(TAINT_FIELD.to_string(), taint);
+        }
+    }
+    Some(state)
 }
 
 /// The state of the last `workset` line.
