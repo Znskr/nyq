@@ -1083,9 +1083,24 @@ fn apply_model_options(
     }
 }
 
+/// The cross-provider privacy notice for a model switch, when one is needed.
+fn cross_provider_notice(
+    previous: &str,
+    next: &str,
+    retained_context: bool,
+) -> Option<String> {
+    (retained_context && previous != next).then(|| {
+        format!(
+            "  Note: the existing conversation context will be sent to {next} on the next request. Use /new before prompting if it must not leave {previous}."
+        )
+    })
+}
+
 /// Switch provider and model, keeping the conversation. False on failure
 /// (already reported).
 fn switch_model(home: &std::path::Path, agent: &mut Agent, choice: &models::ModelChoice) -> bool {
+    let previous_provider = agent.provider.name().to_string();
+    let retained_context = !agent.items.is_empty();
     let effort = agent
         .provider
         .effort()
@@ -1106,6 +1121,11 @@ fn switch_model(home: &std::path::Path, agent: &mut Agent, choice: &models::Mode
                 "  Switched to {} · {}",
                 choice.provider, choice.model
             ));
+            if let Some(note) =
+                cross_provider_notice(&previous_provider, &choice.provider, retained_context)
+            {
+                ui::info(&note);
+            }
             true
         }
         Err(e) => {
@@ -1758,6 +1778,16 @@ mod tests {
             .as_deref(),
             Some("hello\nworld")
         );
+    }
+
+    #[test]
+    fn cross_provider_notice_only_for_retained_context_across_providers() {
+        let note = cross_provider_notice("openai", "anthropic", true).unwrap();
+        assert!(note.contains("existing conversation context"));
+        assert!(note.contains("anthropic"));
+        assert!(note.contains("/new"));
+        assert!(cross_provider_notice("openai", "openai", true).is_none());
+        assert!(cross_provider_notice("openai", "anthropic", false).is_none());
     }
 
     #[test]

@@ -161,7 +161,10 @@ models.dev, refreshed at most daily into `~/.nyq/models.json` (falling back to t
 OpenCode CLI's cache). Every provider with a key gets its own tab in the model switcher.
 
 `--provider codex|grok|zalthar|anthropic|openai|ollama|opencode-go|opencode|xai` and `--model NAME`
-override the choice. `NYQ_HOME` relocates `~/.nyq`.
+override the choice. `NYQ_HOME` relocates `~/.nyq`. Switching with `/model` keeps the
+conversation; when the new model belongs to a different provider and context exists,
+nyq prints a visible notice that the retained context will be sent to that provider on
+the next request. Use `/new` first if it must not leave the original provider.
 
 A request that fails before anything was streamed (HTTP 429, 500, 502, 503, 504,
 Anthropic's 529 overload, the same errors reported inside the stream, or a
