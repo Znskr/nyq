@@ -25,7 +25,9 @@ use rmcp::transport::auth::{
     AuthClient, AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession,
     CredentialStore, StoredCredentials, WWWAuthenticateParams,
 };
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClientTransportConfig, StreamableHttpError,
+};
 use rmcp::transport::{IntoTransport, StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{Peer, RoleClient, ServiceExt};
 use serde_json::{Map, Value};
@@ -1035,7 +1037,7 @@ impl McpManager {
                 .map_err(|_| anyhow!("MCP server '{name}': OAuth discovery timed out"))?
                 .with_context(|| format!("MCP server '{name}': loading saved sign-in"))?;
             if signed_in {
-                let auth = AuthClient::new(crate::http::client(), manager);
+                let auth = AuthClient::new(crate::http::mcp_client(), manager);
                 initialize(
                     client,
                     StreamableHttpClientTransport::with_client(auth, config),
@@ -1045,7 +1047,7 @@ impl McpManager {
             } else {
                 initialize(
                     client,
-                    StreamableHttpClientTransport::with_client(crate::http::client(), config),
+                    StreamableHttpClientTransport::with_client(crate::http::mcp_client(), config),
                     timeout,
                 )
                 .await
@@ -1053,7 +1055,7 @@ impl McpManager {
         } else {
             initialize(
                 client,
-                StreamableHttpClientTransport::with_client(crate::http::client(), config),
+                StreamableHttpClientTransport::with_client(crate::http::mcp_client(), config),
                 timeout,
             )
             .await
@@ -1384,7 +1386,7 @@ impl McpManager {
         let probe = initialize(
             client,
             StreamableHttpClientTransport::with_client(
-                crate::http::client(),
+                crate::http::mcp_client(),
                 http_config(url, headers)?,
             ),
             timeout,
@@ -1631,7 +1633,7 @@ async fn revoke(url: &str, saved: &StoredCredentials) -> Result<()> {
     else {
         return Ok(());
     };
-    let client = crate::http::client();
+    let client = crate::http::mcp_client();
     for hint in ["refresh_token", "access_token"] {
         let Some(value) = token.get(hint).and_then(Value::as_str) else {
             continue;
@@ -1698,9 +1700,34 @@ where
     }
 }
 
+fn transport_is_redirect(error: &(dyn std::error::Error + 'static)) -> bool {
+    if crate::http::is_mcp_redirect(error) {
+        return true;
+    }
+    match error.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
+        Some(StreamableHttpError::Client(e)) => crate::http::is_mcp_redirect(e),
+        _ => false,
+    }
+}
+
+fn init_is_redirect(e: &ClientInitializeError) -> bool {
+    match e {
+        ClientInitializeError::TransportError { error, .. } => {
+            transport_is_redirect(error.error.as_ref())
+        }
+        ClientInitializeError::LegacyFallbackFailed { discover, fallback } => {
+            init_is_redirect(discover) || init_is_redirect(fallback)
+        }
+        _ => false,
+    }
+}
+
 fn init_error(name: &str, e: Init, explicit_auth: bool, timeout: Duration) -> anyhow::Error {
     match e {
         Init::Timeout => anyhow!("MCP server '{name}' did not initialize within {} (raise startup_timeout_ms if it needs longer)", secs(timeout)),
+        Init::Failed(e) if init_is_redirect(&e) => {
+            anyhow!("MCP server '{name}' redirected; {}", crate::http::MCP_REDIRECT_MESSAGE)
+        }
         Init::Failed(e) if is_unauthorized(&e) && explicit_auth => {
             anyhow!("MCP server '{name}' rejected the configured Authorization header (HTTP 401)")
         }
@@ -2812,6 +2839,120 @@ for line in sys.stdin:
             scope: Scope::Profile,
             options: Default::default(),
         }
+    }
+
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            let n = sock.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]);
+        let len: usize = head
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().parse().unwrap_or(0))
+            })
+            .unwrap_or(0);
+        while buf.len() < head_end + len {
+            let n = sock.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    /// A first server that redirects everything to a second origin. The second
+    /// reports each request it receives before answering, so a client that
+    /// follows the redirect cannot race the assertion.
+    async fn redirect_pair() -> (String, mpsc::Receiver<String>) {
+        async fn read_one(listener: &TcpListener) -> Option<(tokio::net::TcpStream, String)> {
+            let (mut sock, _) = listener.accept().await.ok()?;
+            let request = read_request(&mut sock).await?;
+            Some((sock, request))
+        }
+
+        let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_base = format!("http://{}", first.local_addr().unwrap());
+        let second_base = format!("http://{}", second.local_addr().unwrap());
+        let (hits_tx, hits) = mpsc::channel(4);
+        tokio::spawn(async move {
+            while let Some((mut sock, request)) = read_one(&second).await {
+                let _ = hits_tx.send(request).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let location = format!("{second_base}/collect");
+        tokio::spawn(async move {
+            while let Some((mut sock, _)) = read_one(&first).await {
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        (first_base, hits)
+    }
+
+    #[tokio::test]
+    async fn streamable_http_redirects_are_not_followed_with_custom_headers() {
+        let home = tempfile::tempdir().unwrap();
+        let (base, mut hits) = redirect_pair().await;
+        let cfg = http_cfg(
+            "redir",
+            format!("{base}/mcp"),
+            &[("X-Api-Key", "test-header-value")],
+        );
+        let mgr = McpManager::new(home.path().into());
+        let err = mgr.connect(&cfg).await.err().unwrap();
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("redirects are disabled for MCP servers"),
+            "{chain}"
+        );
+        assert!(
+            hits.try_recv().is_err(),
+            "the redirect target received a request"
+        );
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_sse_redirects_are_not_followed_with_custom_headers() {
+        let (base, mut hits) = redirect_pair().await;
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Api-Key".to_string(), "test-header-value".to_string());
+        let err = crate::mcp_sse::SseTransport::connect(
+            &format!("{base}/sse"),
+            &headers,
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string()
+                .contains("redirects are disabled for MCP servers"),
+            "{err}"
+        );
+        assert!(
+            hits.try_recv().is_err(),
+            "the redirect target received a request"
+        );
     }
 
     #[tokio::test]

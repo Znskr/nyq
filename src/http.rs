@@ -45,6 +45,36 @@ pub fn authed_client() -> reqwest::Client {
         .expect("failed to build the HTTP client")
 }
 
+pub(crate) const MCP_REDIRECT_MESSAGE: &str =
+    "redirects are disabled for MCP servers so credential headers cannot be replayed";
+
+/// Whether `err` is the MCP redirect policy's rejection, however deeply it
+/// was wrapped by the transport stack.
+pub(crate) fn is_mcp_redirect(mut err: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if err.to_string().contains(MCP_REDIRECT_MESSAGE) {
+            return true;
+        }
+        match err.source() {
+            Some(source) => err = source,
+            None => return false,
+        }
+    }
+}
+
+/// The client MCP HTTP transports use. It keeps rmcp's idle-pool workaround,
+/// and turns every redirect into an error rather than merely returning it:
+/// custom credential headers must never be replayed to a redirect target.
+pub fn mcp_client() -> reqwest::Client {
+    builder()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            attempt.error(MCP_REDIRECT_MESSAGE)
+        }))
+        .build()
+        .expect("failed to build the MCP HTTP client")
+}
+
 /// Whether `url` may carry credentials: `https://`, or plain `http://` only
 /// to a loopback host (local development). Anything else would send
 /// credentials in cleartext or to a non-URL.

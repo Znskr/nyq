@@ -1206,7 +1206,9 @@ default 600000); `restart_limit` (default 1) restarts a server that exited on th
 next call; `header_env` (`{"X-Api-Key": "VAR"}`) sends headers from environment
 variables; `"oauth": {"client_id": …, "client_secret_env": …, "scopes": [...]}`
 uses a pre-registered OAuth client and scopes. `${VAR}` and `${VAR:-default}` are
-expanded in commands, arguments, env values, URLs and headers. For compatibility,
+expanded in commands, arguments, env values, URLs and headers. Streamable HTTP and
+SSE transports do not follow redirects; a redirect is an error, so configured
+credential headers cannot be replayed to another origin. For compatibility,
 `"mcp"` works as the root key, `"type": "local"`/`"remote"` as stdio/http,
 `command` may be an array and `environment` an alias for `env`; near-miss root
 keys such as `servers` are reported. `docker run` servers get a `--cidfile`, and

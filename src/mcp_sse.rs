@@ -24,6 +24,14 @@ fn io_err(msg: impl Into<String>) -> std::io::Error {
     std::io::Error::other(msg.into())
 }
 
+fn http_err(e: reqwest::Error) -> std::io::Error {
+    if crate::http::is_mcp_redirect(&e) {
+        io_err(crate::http::MCP_REDIRECT_MESSAGE)
+    } else {
+        io_err(e.to_string())
+    }
+}
+
 impl SseTransport {
     /// Open the event stream and wait (up to `timeout`) for the endpoint.
     pub async fn connect(
@@ -41,7 +49,7 @@ impl SseTransport {
             value.set_sensitive(true);
             map.insert(name, value);
         }
-        let client = crate::http::client();
+        let client = crate::http::mcp_client();
         let response = tokio::time::timeout(
             timeout,
             client
@@ -52,7 +60,7 @@ impl SseTransport {
         )
         .await
         .map_err(|_| io_err("the event stream did not open in time"))?
-        .map_err(|e| io_err(e.to_string()))?;
+        .map_err(http_err)?;
         let status = response.status();
         if !status.is_success() {
             return Err(io_err(format!("the event stream returned HTTP {status}")));
@@ -114,7 +122,7 @@ impl Transport<RoleClient> for SseTransport {
             .headers(self.headers.clone())
             .json(&item);
         async move {
-            let response = request.send().await.map_err(|e| io_err(e.to_string()))?;
+            let response = request.send().await.map_err(http_err)?;
             match response.status() {
                 s if s.is_success() => Ok(()),
                 s => Err(io_err(format!("posting a message returned HTTP {s}"))),
