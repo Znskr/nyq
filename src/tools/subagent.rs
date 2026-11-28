@@ -186,6 +186,48 @@ fn mode_rank(mode: crate::permissions::Mode) -> u8 {
     }
 }
 
+/// Arguments as permission decisions must see them. For a follow-up to an
+/// existing named child the stored record, not the repeated (or omitted)
+/// `mode` argument, determines the child's capabilities. Conflicting requests
+/// are judged by the more capable mode so they cannot slip past approval only
+/// to fail later.
+pub(crate) fn policy_args(args: &Value, dir: Option<&Path>) -> Value {
+    let mut policy = args.clone();
+    if !matches!(action(args), "run" | "spawn" | "send") {
+        return policy;
+    }
+    let (Some(name), Some(dir)) = (name_arg(args), dir) else {
+        return policy;
+    };
+    if !subagents::valid_name(name) {
+        return policy;
+    }
+    let requested = mode_of(args);
+    if requested.starts_with("external:") {
+        return policy;
+    }
+    let effective = match subagents::load(dir, name) {
+        Ok(Some(record)) => {
+            if record.mode == "general" || requested == "general" {
+                "general".to_string()
+            } else if record.mode.starts_with("external:") {
+                record.mode.clone()
+            } else {
+                "explore".to_string()
+            }
+        }
+        Ok(None) => requested.to_string(),
+        // A damaged record cannot be executed, but judge it conservatively
+        // rather than letting a store error weaken the approval decision.
+        Err(_) if requested != "general" => "general".to_string(),
+        Err(_) => requested.to_string(),
+    };
+    if let Some(obj) = policy.as_object_mut() {
+        obj.insert("mode".into(), Value::String(effective));
+    }
+    policy
+}
+
 #[async_trait::async_trait]
 impl Tool for Subagent {
     fn spec(&self) -> ToolSpec {
@@ -262,12 +304,27 @@ impl Tool for Subagent {
             .get("task")
             .and_then(Value::as_str)
             .filter(|t| !t.trim().is_empty())?;
-        let mode = mode_of(args);
+        let stored = str_arg(args, "name").and_then(|n| {
+            ctx.subagent_dir
+                .as_deref()
+                .and_then(|dir| subagents::load(dir, n).ok().flatten())
+        });
+        let mode = stored
+            .as_ref()
+            .map(|r| r.mode.as_str())
+            .unwrap_or_else(|| mode_of(args));
         let name = str_arg(args, "name")
             .map(|n| format!(" · name: {n}"))
             .unwrap_or_default();
         let mut head = format!("mode: {mode}{name}");
-        if wants_worktree(args) {
+        if stored.is_some() {
+            head.push_str(" · fixed at creation");
+        }
+        if wants_worktree(args)
+            || stored
+                .as_ref()
+                .is_some_and(|r| r.isolation.as_deref() == Some("worktree"))
+        {
             head.push_str(" · isolation: worktree");
         }
         if let Some(ext) = external_name(args) {
@@ -759,12 +816,30 @@ async fn named_run(args: &Value, name: &str, dir: &Path, ctx: &ToolCtx) -> ToolO
                 "Subagent `{name}` is stopped; call subagent with action \"resume\" and name \"{name}\" to reopen it."
             ));
         }
-        Ok(Some(r)) if wants_worktree(args) && r.isolation.is_none() => {
-            return ToolOutput::err(format!(
-                "Subagent `{name}` shares your workspace; isolation is fixed when a child is created. Use a new name for an isolated child."
-            ));
+        Ok(Some(r)) => {
+            if let Some(mode) = str_arg(args, "mode") {
+                if mode != r.mode {
+                    return ToolOutput::err(format!(
+                        "Subagent `{name}` was created with mode `{}`; mode is fixed when a child is created. Use a new name for a different mode.",
+                        r.mode
+                    ));
+                }
+            }
+            match str_arg(args, "isolation") {
+                Some("worktree") if r.isolation.as_deref() != Some("worktree") => {
+                    return ToolOutput::err(format!(
+                        "Subagent `{name}` shares your workspace; isolation is fixed when a child is created. Use a new name for an isolated child."
+                    ));
+                }
+                Some("shared") if r.isolation.is_some() => {
+                    return ToolOutput::err(format!(
+                        "Subagent `{name}` is isolated in a worktree; isolation is fixed when a child is created. Omit `isolation` for follow-ups or use a new name."
+                    ));
+                }
+                _ => {}
+            }
+            r
         }
-        Ok(Some(r)) => r,
         Ok(None) => {
             let mut r = Record::new(
                 name,
@@ -2205,6 +2280,61 @@ mod tests {
             !Subagent.needs_approval(&json!({"action": "stop", "name": "w", "mode": "general"}))
         );
         assert!(Subagent.needs_approval(&json!({"task": "x", "name": "w", "mode": "general"})));
+    }
+
+    #[test]
+    fn followup_policy_uses_the_stored_child_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("s.agents");
+        subagents::save(&store, &Record::new("worker", "general", "build it")).unwrap();
+        subagents::save(&store, &Record::new("reader", "explore", "read it")).unwrap();
+
+        let followup = json!({"task": "attacker-controlled new task", "name": "worker"});
+        let policy = policy_args(&followup, Some(&store));
+        assert_eq!(policy["mode"], "general");
+        assert!(Subagent.needs_approval(&policy));
+        assert!(
+            !Subagent.needs_approval(&followup),
+            "the raw arguments reproduce the confused approval decision the policy view prevents"
+        );
+
+        let reader = policy_args(
+            &json!({"task": "continue reading", "name": "reader"}),
+            Some(&store),
+        );
+        assert_eq!(reader["mode"], "explore");
+        assert!(!Subagent.needs_approval(&reader));
+
+        // A conflicting mode cannot make the decision less conservative.
+        let conflict = policy_args(
+            &json!({"task": "continue", "name": "reader", "mode": "general"}),
+            Some(&store),
+        );
+        assert_eq!(conflict["mode"], "general");
+        assert!(Subagent.needs_approval(&conflict));
+    }
+
+    #[tokio::test]
+    async fn existing_named_child_rejects_conflicting_mode_or_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("s.agents");
+        subagents::save(&store, &Record::new("reader", "explore", "read it")).unwrap();
+        let fake = Fake::default();
+        let ctx = named_ctx(&fake, dir.path(), &store);
+
+        for args in [
+            json!({"task": "write files", "name": "reader", "mode": "general"}),
+            json!({"task": "write files", "name": "reader", "isolation": "worktree"}),
+        ] {
+            let out = Subagent.run(args, &ctx).await;
+            assert!(out.is_error, "{}", out.content);
+            assert!(
+                out.content.contains("fixed when a child is created"),
+                "{}",
+                out.content
+            );
+        }
+        assert!(fake.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

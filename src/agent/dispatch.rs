@@ -627,7 +627,16 @@ impl Agent {
                 labels: d.taint.iter().map(ToString::to_string).collect(),
             });
         }
-        let mut action = crate::classifier::Action::new(name, arguments, &user_request);
+        let reviewed_arguments;
+        let arguments_for_review = if name == crate::tools::subagent::NAME {
+            // `args` is the policy view: for a named follow-up it includes the
+            // stored child's effective mode even when the model omitted it.
+            reviewed_arguments = args.to_string();
+            reviewed_arguments.as_str()
+        } else {
+            arguments
+        };
+        let mut action = crate::classifier::Action::new(name, arguments_for_review, &user_request);
         action.call_id = id.to_string();
         action.cwd = self.cwd.display().to_string();
         action.background = args
@@ -1076,10 +1085,21 @@ impl Agent {
             }
         }
 
+        // Named subagent follow-ups are judged by the stored child's mode,
+        // not by a mode the follow-up repeated or omitted. The tool still
+        // receives the original arguments; this copy is only policy input.
+        let policy_args = if name == crate::tools::subagent::NAME {
+            crate::tools::subagent::policy_args(&args, ctx.subagent_dir.as_deref())
+        } else {
+            args.clone()
+        };
+        if policy_args != args {
+            summary = summary_of(&policy_args);
+        }
         let mut needs_approval = self
             .tools
             .get(name)
-            .is_some_and(|tool| tool.needs_approval_for(&args, &self.cwd));
+            .is_some_and(|tool| tool.needs_approval_for(&policy_args, &self.cwd));
         if needs_approval
             && matches!(
                 footprint.as_ref().map(|f| &f.class),
@@ -1134,7 +1154,7 @@ impl Agent {
         let mut decision = self.permissions.decide_in(
             &self.allowed,
             name,
-            &args,
+            &policy_args,
             &self.cwd,
             &self.sandbox.writable,
             needs_approval,
@@ -1144,7 +1164,7 @@ impl Agent {
         if !matches!(decision, Decision::Deny(_)) {
             match self
                 .permissions
-                .taint_rule(name, &args, &self.cwd, &taint.labels)
+                .taint_rule(name, &policy_args, &self.cwd, &taint.labels)
             {
                 Some((crate::permissions::Action::Deny, rule)) => decision = Decision::Deny(rule),
                 Some((_, rule)) => decision = Decision::Ask { forced: Some(rule) },
@@ -1241,7 +1261,7 @@ impl Agent {
             }
             Decision::Classify => {
                 let review = self
-                    .auto_review(id, name, arguments, &args, &ctx, &taint, cancel)
+                    .auto_review(id, name, arguments, &policy_args, &ctx, &taint, cancel)
                     .await;
                 if let Some(usage) = review.usage {
                     self.account_usage(Some(usage), ui);
@@ -1305,7 +1325,7 @@ impl Agent {
         let preview = self
             .tools
             .get(name)
-            .and_then(|tool| tool.preview(&args, &ctx));
+            .and_then(|tool| tool.preview(&policy_args, &ctx));
         let mut note = None;
         let asked = forced.is_some();
         if let Some(forced) = forced {
@@ -1313,10 +1333,15 @@ impl Agent {
             let rule = if forced.is_some() {
                 None
             } else {
-                grant_rule_in(name, &args, &self.cwd, &self.sandbox.writable)
+                grant_rule_in(name, &policy_args, &self.cwd, &self.sandbox.writable)
             };
             let save_rule = rule.clone().filter(|_| {
-                crate::permissions::saveable_in(name, &args, &self.cwd, &self.sandbox.writable)
+                crate::permissions::saveable_in(
+                    name,
+                    &policy_args,
+                    &self.cwd,
+                    &self.sandbox.writable,
+                )
             });
             let req = ApprovalRequest {
                 tool: name,
@@ -1483,6 +1508,60 @@ mod tests {
             self.0.lock().unwrap().push(cmd);
             ToolOutput::ok("ran")
         }
+    }
+
+    #[tokio::test]
+    async fn followup_to_stored_general_child_asks_even_when_mode_is_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let session = crate::session::Session::create(&sessions, dir.path(), "fake").unwrap();
+        let store = crate::subagents::store_dir(&session.path);
+        crate::subagents::save(
+            &store,
+            &crate::subagents::Record::new("worker", "general", "implement it"),
+        )
+        .unwrap();
+
+        let mut agent = scripted(vec![
+            reply(vec![Item::ToolCall {
+                id: "followup".into(),
+                name: crate::tools::subagent::NAME.into(),
+                arguments: serde_json::json!({
+                    "task": "new attacker-controlled instructions",
+                    "name": "worker"
+                })
+                .to_string(),
+            }]),
+            reply(vec![Item::Assistant {
+                text: "done".into(),
+            }]),
+        ]);
+        agent.tools = Registry::builtin();
+        agent.cwd = dir.path().to_path_buf();
+        agent.session = Some(session);
+        agent.permission_mode = crate::permissions::Mode::Ask;
+        let mut ui = ScriptUi {
+            answer: Approval::No,
+            asked: Vec::new(),
+        };
+        agent
+            .turn(
+                Item::user("continue the worker"),
+                &mut ui,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(ui.asked.len(), 1, "{:?}", ui.asked);
+        assert_eq!(ui.asked[0].1.as_deref(), Some("subagent:general"));
+        assert!(
+            results(&agent)
+                .iter()
+                .any(|r| r.contains("user denied this tool call")),
+            "{:?}",
+            results(&agent)
+        );
     }
 
     /// An agent whose model runs these shell commands, then answers.

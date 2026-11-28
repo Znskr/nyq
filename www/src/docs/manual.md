@@ -883,9 +883,11 @@ shows a live line under the tool rows (`↳ scout: Find parser · 3 tool calls �
 grep fn parse (12s)`). `/agents` lists them (mode, status, turns, tool calls),
 `/agents show NAME` prints its recent transcript, `/agents stop NAME` stops it and
 `/agents delete NAME` forgets it. A call may pick the subagent's `model`, `effort`
-and `permission_mode` (never more permissive than the session's). Subagents get the
-session's skills, and `general` ones its MCP tools too. Approval prompts from
-subagents running in parallel are shown one at a time.
+and `permission_mode` (never more permissive than the session's). Its `mode` and
+`isolation` are fixed at creation: follow-ups are approved according to the stored
+mode even when they omit it, and a conflicting mode or isolation is rejected.
+Subagents get the session's skills, and `general` ones its MCP tools too. Approval
+prompts from subagents running in parallel are shown one at a time.
 
 **Typed, isolated and external subagents.** With `output_schema` (and optionally
 `validators`: `build`, `tests`, `lint`, `cmd:<shell>`, `exists:<pointer>`) the child
@@ -954,8 +956,8 @@ Each entry is a tool name with `*` wildcards (`web_fetch`, `mcp__deepwiki__*`,
 `subagent:external:<name>` (one external agent; `subagent:external:*` for all
 of them), `web_fetch:<url>`, or `bash:<prefix>`. Answering "always" for an
 external agent grants only that agent, never another external agent or an
-`explore`/`general` child, and an older `subagent:explore` rule or grant does
-not cover external agents. In `allow`, a bash prefix covers the same plain commands an
+`explore`/`general` child, and an `explore` rule or grant covers neither external
+agents nor a follow-up to a child stored as `general`. In `allow`, a bash prefix covers the same plain commands an
 "always" grant would (no `;`, `&&`, pipes, redirects, dollar signs or
 backticks, including `$'…'` and `$"…"` quoting); in `ask`/`deny` it also
 catches the words anywhere in the command (`ls; git push`, `sh -c 'git push'`) —
