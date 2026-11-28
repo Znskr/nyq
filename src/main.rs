@@ -395,6 +395,13 @@ async fn run() -> Result<()> {
     for w in &hook_warnings {
         ui::error(w);
     }
+    let (prompt_warnings, prompt_notices) = prompt::startup_messages(&cwd, &home);
+    for w in &prompt_warnings {
+        ui::error(w);
+    }
+    for n in &prompt_notices {
+        ui::info(n);
+    }
     let terminal = !print
         && std::io::IsTerminal::is_terminal(&std::io::stdin())
         && std::io::IsTerminal::is_terminal(&std::io::stdout());
@@ -1644,7 +1651,12 @@ async fn slash(
         "/mcp" => mcp_slash::command(agent, mcp, servers, tui, &arg).await?,
         "/permissions" => commands::permissions(agent, tui, &config::home(), &arg).await,
         "/allowlist" => commands::allowlist(agent, &arg),
-        "/hooks" => hooks::command(agent, arg.first().copied()),
+        "/hooks" => {
+            hooks::command(agent, arg.first().copied());
+            if arg.first().copied() == Some("trust") {
+                commands::sync_prompt(agent, &skills);
+            }
+        }
         "/extensions" => {
             if let Some(ext) = agent.hooks.extensions().cloned() {
                 extensions::slash(&ext, &arg).await;

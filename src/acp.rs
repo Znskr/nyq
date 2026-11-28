@@ -561,6 +561,13 @@ async fn open(
     for w in warnings {
         warn(w);
     }
+    let (prompt_warnings, prompt_notices) = crate::prompt::startup_messages(&cwd, &state.home);
+    for w in prompt_warnings {
+        warn(w);
+    }
+    for n in prompt_notices {
+        warn(n);
+    }
     let (ext, warnings) =
         crate::extensions::Extensions::load(&state.home, &cwd, crate::extensions::Mode::Acp);
     for w in warnings {

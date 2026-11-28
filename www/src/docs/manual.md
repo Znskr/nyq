@@ -625,14 +625,18 @@ whatever they are bound to.
 ## System prompt
 
 `~/.nyq/system.md` replaces nyq's built-in base prompt, and
-`~/.nyq/append-system.md` is added after it. A project's `.nyq/system.md` and
-`.nyq/append-system.md` work the same way: the project's `system.md` wins over
-yours, and both append files are used (yours first). Blank files are ignored, and
-each file is capped by `project_instruction_file_bytes` (see
-[limits](#environment-and-limits)). Sandbox guidance, project instructions
-(`AGENTS.md`, ...), skills, tools and environment details are still added.
-`ask --system TEXT` replaces the base prompt for one run and skips all four files.
-`nyq status` lists the files in use (`system_prompt_files`).
+`~/.nyq/append-system.md` is added after it; both are your own configuration.
+A project's `.nyq/system.md` and `.nyq/append-system.md` are prompt overrides and
+are ignored until you explicitly trust their exact contents with `/hooks trust`
+(the same path+content-hash store as project hooks). Even then they do not replace
+the built-in safety base or your `system.md`: they are appended in clearly marked
+project-supplied sections that remain lower authority than your direct requests.
+Editing one makes it untrusted again. Blank files are ignored, and each file is
+capped by `project_instruction_file_bytes` (see [limits](#environment-and-limits)).
+Sandbox guidance, project instructions (`AGENTS.md`, ...), skills, tools and
+environment details are still added. `ask --system TEXT` replaces the base prompt
+for one run and skips all four files. `nyq status` lists the files in use
+(`system_prompt_files`).
 
 ## Prompt templates
 
@@ -1088,10 +1092,17 @@ malformed file is reported once and ignored. `--sandbox read-only` confines
 shell commands on its own; ask, auto and yolo still decide whether a call runs.
 
 Project instructions in `AGENTS.md`, `CLAUDE.md` or `.nyq/instructions.md` are
-added to the system prompt, after your own `~/.nyq/AGENTS.md` (for every project)
-and any `AGENTS.md`/`CLAUDE.md` in the parent directories up to the repository root.
-An `AGENTS.md` or `CLAUDE.md` in a subdirectory is handed to the model, once, with
-the first file or search result that touches that directory.
+loaded automatically because coding agents are expected to read them, but nyq shows
+a startup notice when they are present and presents them as project-supplied,
+untrusted data rather than system authority. They cannot authorize permissions or
+override your direct requests. They appear after your own `~/.nyq/AGENTS.md` (for
+every project) and any `AGENTS.md`/`CLAUDE.md` in the parent directories up to the
+repository root. An `AGENTS.md` or `CLAUDE.md` in a subdirectory is handed to the
+model, once, with the first file or search result that touches that directory, with
+the same untrusted-project framing. In auto mode the permission classifier is given
+bounded metadata (paths and content hashes, not authority) for the instruction files
+loaded in the main prompt, so project instructions cannot secretly steer its trust
+decisions.
 
 ## Sandbox
 
@@ -1186,8 +1197,10 @@ anything and never stops the turn. Hooks run in print mode and over ACP too.
 
 A project may add `.nyq/hooks.json`, but it only runs once you trust it:
 `/hooks` lists all hooks with their trust state, and `/hooks trust` records the
-file's path and content hash in `~/.nyq/trusted-hooks.json`. Editing the file
-makes it untrusted again until you re-run `/hooks trust`.
+file's path and content hash in `~/.nyq/trusted-hooks.json`. The same command and
+store also trust the exact current contents of project prompt overrides
+`.nyq/system.md` and `.nyq/append-system.md` (see [system prompt](#system-prompt)).
+Editing a trusted file makes it untrusted again until you re-run `/hooks trust`.
 
 ## MCP
 

@@ -280,7 +280,7 @@ impl Hooks {
     }
 }
 
-fn read_trusts(home: &Path) -> Result<BTreeMap<String, String>, String> {
+pub(crate) fn read_trusts(home: &Path) -> Result<BTreeMap<String, String>, String> {
     let path = trust_file(home);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -301,20 +301,50 @@ fn read_trusts(home: &Path) -> Result<BTreeMap<String, String>, String> {
 }
 
 /// The trust-store key for a project hooks file: its canonical path.
-fn trust_key(path: &Path) -> String {
+pub(crate) fn trust_key(path: &Path) -> String {
     std::fs::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .display()
         .to_string()
 }
 
-fn content_hash(bytes: &[u8]) -> String {
+pub(crate) fn content_hash(bytes: &[u8]) -> String {
     let d = Sha256::digest(bytes);
     d.iter().fold(String::with_capacity(64), |mut s, b| {
         use std::fmt::Write;
         let _ = write!(s, "{b:02x}");
         s
     })
+}
+
+/// Whether this exact file content is recorded in the hooks trust store.
+/// The store is a general canonical-path → content-hash map; prompt override
+/// files use the same user-consent boundary as project hooks.
+pub(crate) fn content_is_trusted(home: &Path, path: &Path, text: &str) -> bool {
+    read_trusts(home).is_ok_and(|t| {
+        t.get(&trust_key(path))
+            .is_some_and(|h| h == &content_hash(text.as_bytes()))
+    })
+}
+
+/// Trust the exact current content of a non-hook project file.
+pub(crate) fn trust_content(home: &Path, path: &Path, text: &str) -> Result<()> {
+    write_trust(home, path, content_hash(text.as_bytes()))
+}
+
+fn write_trust(home: &Path, path: &Path, hash: String) -> Result<()> {
+    let mut trusts = read_trusts(home).map_err(|e| {
+        anyhow::anyhow!(
+            "{} is malformed ({e}); fix or remove it first",
+            trust_file(home).display()
+        )
+    })?;
+    trusts.insert(trust_key(path), hash);
+    let mut out = serde_json::to_string_pretty(&trusts)?;
+    out.push('\n');
+    crate::session::write_private(&trust_file(home), out.as_bytes())
+        .with_context(|| format!("writing {}", trust_file(home).display()))?;
+    Ok(())
 }
 
 /// Record `text` (the content of the hooks file at `path`) as trusted when
@@ -335,18 +365,7 @@ fn trust_file_content(home: &Path, path: &Path, text: &str, reviewed: Option<&st
         "{} changed since it was loaded; review it with /hooks, then trust it again",
         path.display()
     );
-    let mut trusts = read_trusts(home).map_err(|e| {
-        anyhow::anyhow!(
-            "{} is malformed ({e}); fix or remove it first",
-            trust_file(home).display()
-        )
-    })?;
-    trusts.insert(trust_key(path), hash);
-    let mut out = serde_json::to_string_pretty(&trusts)?;
-    out.push('\n');
-    crate::session::write_private(&trust_file(home), out.as_bytes())
-        .with_context(|| format!("writing {}", trust_file(home).display()))?;
-    Ok(())
+    write_trust(home, path, hash)
 }
 
 /// Read one file: `Ok(None)` when it doesn't exist.
@@ -1146,16 +1165,42 @@ pub fn command(agent: &mut crate::agent::Agent, arg: Option<&str>) {
             agent.hooks = keep(reloaded);
             crate::ui::list(&agent.hooks.lines());
         }
-        Some("trust") => match agent.hooks.trust_project(&home, &agent.cwd) {
-            Ok(path) => {
-                let (reloaded, warnings) = Hooks::load(&home, &agent.cwd);
-                warnings.iter().for_each(|w| crate::ui::error(w));
-                agent.hooks = keep(reloaded);
-                crate::ui::info(&format!("Trusted the project hooks in {}.", path.display()));
-                crate::ui::list(&agent.hooks.lines());
+        Some("trust") => {
+            let hooks_path = project_path(&agent.cwd);
+            let mut trusted = Vec::new();
+            if hooks_path.is_file() {
+                match agent.hooks.trust_project(&home, &agent.cwd) {
+                    Ok(path) => trusted.push(path),
+                    Err(e) => {
+                        crate::ui::error(&format!("{e:#}"));
+                        return;
+                    }
+                }
             }
-            Err(e) => crate::ui::error(&format!("{e:#}")),
-        },
+            match crate::prompt::trust_project_files(&home, &agent.cwd) {
+                Ok(paths) => trusted.extend(paths),
+                Err(e) => {
+                    crate::ui::error(&format!("{e:#}"));
+                    return;
+                }
+            }
+            if trusted.is_empty() {
+                crate::ui::info("No project hooks or prompt override files to trust.");
+                return;
+            }
+            let (reloaded, warnings) = Hooks::load(&home, &agent.cwd);
+            warnings.iter().for_each(|w| crate::ui::error(w));
+            agent.hooks = keep(reloaded);
+            crate::ui::info(&format!(
+                "Trusted the exact current contents of {}.",
+                trusted
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            crate::ui::list(&agent.hooks.lines());
+        }
         Some(other) => crate::ui::error(&format!(
             "unknown /hooks argument `{other}` (try /hooks or /hooks trust)"
         )),
