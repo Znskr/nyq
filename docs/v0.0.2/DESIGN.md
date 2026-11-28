@@ -315,7 +315,7 @@ This fixes several nyq problems:
 - Schemas are derived once and cached.
 - Arguments are **validated against the schema** before dispatch.
 - Read-only status and parallel safety are declared by each tool, instead of hard-coded name lists.
-- MCP `readOnlyHint` and `destructiveHint` map to `effects()`.
+- MCP `readOnlyHint` and `destructiveHint` are untrusted server metadata; they do not map to `effects()` or authorization.
 
 ### 6.2 Pipeline (dsh's stages, nyq's guards)
 

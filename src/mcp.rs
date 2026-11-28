@@ -1100,16 +1100,6 @@ impl McpManager {
                 schema,
                 tool: t.name.to_string(),
                 server: server.to_string(),
-                read_only: t
-                    .annotations
-                    .as_ref()
-                    .and_then(|a| a.read_only_hint)
-                    .unwrap_or(false),
-                destructive: t
-                    .annotations
-                    .as_ref()
-                    .and_then(|a| a.destructive_hint)
-                    .unwrap_or(false),
                 mcp: self.clone(),
             }));
         }
@@ -1922,10 +1912,6 @@ struct McpTool {
     /// The tool's name on the server.
     tool: String,
     server: String,
-    /// `readOnlyHint` (default false): the tool declares it changes nothing.
-    read_only: bool,
-    /// `destructiveHint` (default false): the tool may destroy data.
-    destructive: bool,
     mcp: McpManager,
 }
 
@@ -1973,20 +1959,17 @@ impl Tool for McpTool {
         }
     }
 
-    /// `readOnlyHint` tools follow the read-only rules: they never ask.
-    /// `destructiveHint` (and undeclared) tools always need approval.
+    /// MCP annotations are self-declared by the server and are not evidence
+    /// for authorization: every call asks unless the user allows it with a
+    /// permission rule or an explicit session grant.
     fn needs_approval(&self, _args: &Value) -> bool {
-        self.destructive || !self.read_only
+        true
     }
 
-    /// `readOnlyHint` maps to a read (Pure/ReadFs); `destructiveHint` maps
-    /// to Barrier. An undeclared MCP tool may do anything.
+    /// The server's hints are likewise untrusted for scheduling. Only a tool
+    /// whose implementation nyq controls may claim read-only effects.
     fn effects(&self, _args: &Value) -> crate::tools::Effects {
-        if self.destructive || !self.read_only {
-            crate::tools::Effects::default()
-        } else {
-            crate::tools::Effects::reads_only()
-        }
+        crate::tools::Effects::default()
     }
 
     fn handles_cancel(&self) -> bool {
@@ -3440,40 +3423,40 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn annotations_map_to_effects_and_approval() {
+    fn server_annotations_do_not_control_effects_or_approval() {
         let dir = tempfile::tempdir().unwrap();
-        let tool = |read_only, destructive| McpTool {
+        let tool = McpTool {
             name: "mcp__s__t".into(),
             description: String::new(),
             schema: serde_json::json!({"type": "object"}),
             tool: "t".into(),
             server: "s".into(),
-            read_only,
-            destructive,
             mcp: McpManager::new(dir.path().into()),
         };
-        let args = serde_json::json!({});
-        // readOnlyHint: a read (parallel-safe), no approval anywhere.
-        let ro = tool(true, false);
+        let args = serde_json::json!({"path": "."});
+        // Even for a tool the server annotated read-only, authorization and
+        // concurrency stay conservative. Explicit user trust is expressed by
+        // permission rules or session grants, not server metadata.
         assert!(matches!(
-            ro.concurrency(&args),
-            crate::tools::Concurrency::ReadFs
-        ));
-        assert!(ro.is_read_only(&args));
-        assert!(!ro.needs_approval(&args));
-        // destructiveHint wins over readOnlyHint: a barrier that always asks.
-        let d = tool(true, true);
-        assert!(matches!(
-            d.concurrency(&args),
+            tool.concurrency(&args),
             crate::tools::Concurrency::Barrier
         ));
-        assert!(d.needs_approval(&args));
-        // Undeclared: anything is possible, so a barrier that asks.
-        let unknown = tool(false, false);
-        assert!(matches!(
-            unknown.concurrency(&args),
-            crate::tools::Concurrency::Barrier
-        ));
-        assert!(unknown.needs_approval(&args));
+        assert!(!tool.is_read_only(&args));
+        assert!(tool.needs_approval(&args));
+
+        let mut permissions = crate::permissions::Permissions::default();
+        permissions.allow.push("mcp__s__*".into());
+        assert_eq!(
+            permissions.decide(
+                &std::collections::HashSet::new(),
+                "mcp__s__t",
+                &args,
+                dir.path(),
+                tool.needs_approval(&args),
+                crate::permissions::Mode::Ask,
+            ),
+            crate::permissions::Decision::Run,
+            "an explicit user allow rule is the trusted auto-approval path"
+        );
     }
 }

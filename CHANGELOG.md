@@ -65,7 +65,9 @@ graph, scripts). Old sessions, settings and permission files keep loading.
 - **Parallel waves and argument validation**: each tool declares its effects.
   Reads run in parallel, writes to disjoint paths run together, commands run
   alone. Arguments are checked against the tool's schema before anything runs
-  or asks. MCP `readOnlyHint`/`destructiveHint` annotations are honoured.
+  or asks. MCP `readOnlyHint`/`destructiveHint` annotations are server-supplied
+  metadata only: they never skip approval or relax scheduling. Auto-approval of
+  an MCP tool requires an explicit allow rule or session grant.
 
 ### Typed tasks
 
