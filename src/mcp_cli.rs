@@ -338,54 +338,82 @@ pub fn trust(home: &Path, cwd: &Path, action: TrustAction) -> Result<Vec<String>
             .get(name)
             .ok_or_else(|| anyhow!("no server `{name}` in {}", cwd.join(".mcp.json").display()))
     };
-    let msg = match &action {
-        TrustAction::List => {
-            if entries.is_empty() {
-                return Ok(vec![format!(
-                    "No project MCP servers ({} has none).",
-                    cwd.join(".mcp.json").display()
-                )]);
+    let msg =
+        match &action {
+            TrustAction::List => {
+                let acp_entries = store.get(&acp_trust_scope(cwd));
+                if entries.is_empty() && acp_entries.is_none_or(|acp| acp.is_empty()) {
+                    return Ok(vec![format!(
+                        "No project MCP servers ({} has none).",
+                        cwd.join(".mcp.json").display()
+                    )]);
+                }
+                let trusted = trusted_project(home, cwd);
+                let mut lines: Vec<String> = entries
+                    .keys()
+                    .map(|n| {
+                        let state = match project.get(n) {
+                            _ if trusted.contains(n) => "trusted",
+                            Some(_) => "changed since trusted",
+                            None => "not trusted",
+                        };
+                        format!("  {n:<20} {state}")
+                    })
+                    .collect();
+                if let Some(acp) = store.get(&acp_trust_scope(cwd)) {
+                    lines.extend(acp.keys().map(|n| {
+                        format!("  {n:<20} trusted (editor-supplied, exact configuration)")
+                    }));
+                }
+                return Ok(lines);
             }
-            let trusted = trusted_project(home, cwd);
-            return Ok(entries
-                .keys()
-                .map(|n| {
-                    let state = match project.get(n) {
-                        _ if trusted.contains(n) => "trusted",
-                        Some(_) => "changed since trusted",
-                        None => "not trusted",
+            TrustAction::Approve { name } => {
+                project.insert(name.clone(), entry_hash(find(name)?));
+                format!("Trusted project MCP server `{name}`; it connects when nyq starts here.")
+            }
+            TrustAction::Reject { name } => {
+                if entries.contains_key(name) {
+                    project.remove(name);
+                    format!("Project MCP server `{name}` is no longer trusted.")
+                } else {
+                    let scope = acp_trust_scope(cwd);
+                    let mut remove_scope = false;
+                    let removed = if let Some(acp) = store.get_mut(&scope) {
+                        let removed = acp.remove(name).is_some();
+                        remove_scope = acp.is_empty();
+                        removed
+                    } else {
+                        false
                     };
-                    format!("  {n:<20} {state}")
-                })
-                .collect());
-        }
-        TrustAction::Approve { name } => {
-            project.insert(name.clone(), entry_hash(find(name)?));
-            format!("Trusted project MCP server `{name}`; it connects when nyq starts here.")
-        }
-        TrustAction::Reject { name } => {
-            find(name)?;
-            project.remove(name);
-            format!("Project MCP server `{name}` is no longer trusted.")
-        }
-        TrustAction::ApproveAll => {
-            anyhow::ensure!(!entries.is_empty(), "no project MCP servers to trust");
-            project = entries
-                .iter()
-                .map(|(n, e)| (n.clone(), entry_hash(e)))
-                .collect();
-            format!(
-                "Trusted {} project MCP server(s): {}.",
-                entries.len(),
-                entries.keys().cloned().collect::<Vec<_>>().join(", ")
-            )
-        }
-        TrustAction::Reset => {
-            project.clear();
-            store.remove(&acp_trust_scope(cwd));
-            "Forgot MCP trust for this project, including editor-supplied servers.".to_string()
-        }
-    };
+                    if remove_scope {
+                        store.remove(&scope);
+                    }
+                    anyhow::ensure!(
+                        removed,
+                        "no server `{name}` in {} or in this workspace's editor-supplied MCP trust",
+                        cwd.join(".mcp.json").display()
+                    );
+                    format!("Editor-supplied MCP server `{name}` is no longer trusted here.")
+                }
+            }
+            TrustAction::ApproveAll => {
+                anyhow::ensure!(!entries.is_empty(), "no project MCP servers to trust");
+                project = entries
+                    .iter()
+                    .map(|(n, e)| (n.clone(), entry_hash(e)))
+                    .collect();
+                format!(
+                    "Trusted {} project MCP server(s): {}.",
+                    entries.len(),
+                    entries.keys().cloned().collect::<Vec<_>>().join(", ")
+                )
+            }
+            TrustAction::Reset => {
+                project.clear();
+                store.remove(&acp_trust_scope(cwd));
+                "Forgot MCP trust for this project, including editor-supplied servers.".to_string()
+            }
+        };
     if !project.is_empty() {
         store.insert(key, project);
     }
@@ -756,6 +784,23 @@ mod tests {
             "cwd": "/work"
         }));
         assert!(!trusted_entry(h, "acp:/work", "srv", &changed));
+
+        // The CLI trust action can list and revoke editor-supplied grants too.
+        let project = tempfile::tempdir().unwrap();
+        let scope = acp_trust_scope(project.path());
+        trust_entry(h, &scope, "srv", &hash).unwrap();
+        let listed = trust(h, project.path(), TrustAction::List).unwrap();
+        assert!(
+            listed.iter().any(|line| line.contains("editor-supplied")),
+            "{listed:?}"
+        );
+        trust(
+            h,
+            project.path(),
+            TrustAction::Reject { name: "srv".into() },
+        )
+        .unwrap();
+        assert!(!trusted_entry(h, &scope, "srv", &hash));
     }
 
     #[test]

@@ -559,6 +559,35 @@ mod tests {
     }
 
     #[test]
+    fn stream_matches_batch_scrub_for_line_oriented_secrets() {
+        let cases = [
+            "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\nnext\n",
+            "before sk-abcdefghijklmnopqrstuvwxyz012345 after\n",
+            "password = hunter2xyz\nplain\n",
+            "see https://user:password123@example.com/path now\n",
+            "Authorization: Bearer abcdefghijklmnop123456\n",
+            "machine mail.example login bob password s3cretpw\n",
+            "partial final api_key=abcdef123456",
+        ];
+        for text in cases {
+            let want = scrub(text).into_owned();
+            for width in [1, 3, 7, 8192] {
+                let mut stream = StreamScrub::default();
+                let mut stored = Vec::new();
+                for chunk in text.as_bytes().chunks(width) {
+                    stored.extend_from_slice(&stream.push(chunk));
+                }
+                stored.extend_from_slice(&stream.finish());
+                assert_eq!(
+                    String::from_utf8(stored).unwrap(),
+                    want,
+                    "width {width}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn stream_suppresses_multiline_private_keys() {
         let text = concat!(
             "pre\n",
