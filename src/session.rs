@@ -384,23 +384,12 @@ pub(crate) fn meta_records(path: &Path) -> Vec<serde_json::Value> {
 /// before returning (compaction markers order against transcript writes).
 fn append_meta(path: &Path, record: &serde_json::Value, sync: bool) -> Result<()> {
     let path = meta_path(path);
-    let mut opts = OpenOptions::new();
-    opts.append(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
     let mut line = serde_json::to_string(record)?;
     line.push('\n');
-    opts.open(&path)
-        .and_then(|mut f| {
-            f.write_all(line.as_bytes())?;
-            if sync {
-                f.sync_data()?;
-            }
-            Ok(())
-        })
+    let mut file = crate::tools::safeio::open_append_private(&path, false)
+        .with_context(|| format!("saving {}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .and_then(|_| if sync { file.sync_data() } else { Ok(()) })
         .with_context(|| format!("saving {}", path.display()))
 }
 

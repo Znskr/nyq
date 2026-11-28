@@ -146,6 +146,69 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+/// Open `path` for appending. On Unix the file ends up mode 0600 even when it
+/// already existed (creation mode alone does not change an existing file),
+/// missing parent directories are created mode 0700, and a final symlink is
+/// refused so the mode cannot be applied to a different file.
+pub fn open_append_private(path: &Path, read: bool) -> io::Result<File> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        create_missing_private_dir(parent)?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    if read {
+        opts.read(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("refusing to append through a symlink: {}", path.display()),
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// Create `dir` and any missing ancestors at mode 0700. An existing directory
+/// is left alone, so a log under `/tmp` does not tighten `/tmp` itself.
+fn create_missing_private_dir(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() || dir.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        create_missing_private_dir(parent)?;
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Make a rename in `dir` durable: without it, a power loss can leave the
 /// directory pointing at the old file (or none) although the data was synced.
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {

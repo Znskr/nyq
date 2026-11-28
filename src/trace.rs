@@ -54,17 +54,7 @@ pub fn init_from_env() {
 
 /// Append the trace (for `scopes`, None = all) to `path`.
 pub fn to_file(path: &Path, scopes: Option<Vec<String>>) -> std::io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(path)?;
+    let file = crate::tools::safeio::open_append_private(path, false)?;
     install(Tracer {
         scopes,
         file: Some((path.to_path_buf(), file)),
@@ -154,5 +144,40 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("[mcp] connected\\nok"), "{text}");
         assert!(!text.contains("hidden"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_trace_log_is_tightened_and_a_symlink_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/trace.log");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"earlier\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        to_file(&path, None).unwrap();
+        *TRACER.lock().unwrap() = None;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("earlier"));
+
+        let fresh = dir.path().join("newdir/trace.log");
+        to_file(&fresh, None).unwrap();
+        *TRACER.lock().unwrap() = None;
+        let dir_mode = std::fs::metadata(fresh.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let link = dir.path().join("link.log");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let err = to_file(&link, None).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 }

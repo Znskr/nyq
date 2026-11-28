@@ -93,20 +93,7 @@ fn since_path(home: &Path) -> PathBuf {
 }
 
 fn open_append(path: &Path) -> std::io::Result<File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true).read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(file)
+    crate::tools::safeio::open_append_private(path, true)
 }
 
 /// Append one line under an exclusive lock, rolling back a partial write.

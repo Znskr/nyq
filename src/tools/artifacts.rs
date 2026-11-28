@@ -178,7 +178,7 @@ pub(crate) fn store_open(home: &Path, key: &str, tool: &str) -> std::io::Result<
     );
     let path = dir(home, key).join(format!("{id}.txt"));
     crate::session::write_private(&path, b"")?;
-    let file = std::fs::OpenOptions::new().append(true).open(&path)?;
+    let file = crate::tools::safeio::open_append_private(&path, false)?;
     Ok(OpenResult {
         id,
         file,

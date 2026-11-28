@@ -71,12 +71,7 @@ fn trust_file(home: &Path) -> PathBuf {
 fn log(home: &Path, name: &str, text: &str) {
     use std::io::Write;
     let path = log_path(home, name);
-    let _ = std::fs::create_dir_all(path.parent().unwrap_or(home));
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
+    if let Ok(mut f) = crate::tools::safeio::open_append_private(&path, false) {
         let _ = writeln!(
             f,
             "[nyq {}] {text}",

@@ -65,17 +65,7 @@ pub fn append(path: &Path, text: &str, cwd: &str) -> std::io::Result<()> {
         cwd: cwd.into(),
     })?;
     line.push('\n');
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true).read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut file = options.open(path)?;
+    let mut file = crate::tools::safeio::open_append_private(path, true)?;
     file.lock()?;
     let result = write_locked(&mut file, &line);
     let _ = file.unlock();

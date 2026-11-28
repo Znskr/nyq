@@ -1662,7 +1662,7 @@ compares two result files.
 | `NYQ_NO_OPEN_BROWSER=1` | sign-in flows print the URL instead of opening a browser (also when stdin is not a terminal) |
 | `NYQ_SOUND=off\|on\|max` | overrides the sound setting |
 | `NYQ_RECORD=PATH` | record interactive sessions to this tape, even without `--record`; `NYQ_RECORD_INPUT=1` also records keystrokes (never typed API keys) |
-| `NYQ_TRACE=1` or `NYQ_TRACE=provider,tool,mcp,acp` | live debug trace (all or some scopes) to stderr, or appended to `NYQ_TRACE_LOG=PATH`; `nyq status` shows it |
+| `NYQ_TRACE=1` or `NYQ_TRACE=provider,tool,mcp,acp` | live debug trace (all or some scopes) to stderr, or appended to `NYQ_TRACE_LOG=PATH` (and `nyq acp --log-file`). The file is created mode 0600, or tightened to 0600 if it already exists; a new parent directory is mode 0700; a symlink is refused. `nyq status` shows it |
 
 `--context-limit NAME=BYTES|off` (repeatable) overrides a prompt budget for one run;
 `NAME = BYTES` or `NAME = "off"` under `[context_limits]` in settings.toml sets it permanently, and

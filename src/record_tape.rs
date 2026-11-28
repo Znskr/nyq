@@ -1,5 +1,7 @@
 //! Asciicast v2 terminal output capture and timed playback.
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(test)]
+use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::Mutex;
@@ -112,7 +114,7 @@ impl Capture {
         let header = json!({"version":2,"width":size.0,"height":size.1,
             "timestamp":chrono::Utc::now().timestamp(),"title":format!("nyq session {session}")});
         crate::session::write_private(&path, format!("{header}\n").as_bytes())?;
-        let file = OpenOptions::new().append(true).open(&path)?;
+        let file = crate::tools::safeio::open_append_private(&path, false)?;
         *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Tape {
             file,
             start: Instant::now(),

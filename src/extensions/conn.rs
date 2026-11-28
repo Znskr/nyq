@@ -64,13 +64,7 @@ impl Conn {
         handler: Handler,
         on_exit: Box<dyn FnOnce(String) + Send>,
     ) -> anyhow::Result<Arc<Conn>> {
-        if let Some(parent) = log.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let stderr = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log)?;
+        let stderr = crate::tools::safeio::open_append_private(log, false)?;
         let mut cmd = tokio::process::Command::new(program(dir, &manifest.command[0]));
         cmd.args(&manifest.command[1..])
             .current_dir(dir)
