@@ -115,19 +115,40 @@ impl BoundedHttp {
 }
 
 #[derive(Debug)]
-pub struct BoundError(String);
+pub struct BoundError {
+    message: String,
+    source: Option<reqwest::Error>,
+}
 
 impl std::fmt::Display for BoundError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for BoundError {}
+impl std::error::Error for BoundError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_ref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    }
+}
 
 impl From<reqwest::Error> for BoundError {
     fn from(error: reqwest::Error) -> Self {
-        Self(error.to_string())
+        // Keep the cause chain in the message. rmcp's client-error wrapper
+        // displays this string and does not always expose `source()`.
+        let mut message = error.to_string();
+        let mut next = std::error::Error::source(&error);
+        while let Some(cause) = next {
+            message.push_str(": ");
+            message.push_str(&cause.to_string());
+            next = cause.source();
+        }
+        Self {
+            message,
+            source: Some(error),
+        }
     }
 }
 

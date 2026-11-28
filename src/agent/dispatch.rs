@@ -1544,7 +1544,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn followup_to_stored_general_child_asks_even_when_mode_is_omitted() {
+    async fn followup_to_stored_general_child_is_clamped_when_the_parent_is_ask() {
         let dir = tempfile::tempdir().unwrap();
         let sessions = dir.path().join("sessions");
         let session = crate::session::Session::create(&sessions, dir.path(), "fake").unwrap();
@@ -1564,6 +1564,10 @@ mod tests {
                     "name": "worker"
                 })
                 .to_string(),
+            }]),
+            // The clamped explore child still takes a model turn.
+            reply(vec![Item::Assistant {
+                text: "read only".into(),
             }]),
             reply(vec![Item::Assistant {
                 text: "done".into(),
@@ -1586,14 +1590,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(ui.asked.len(), 1, "{:?}", ui.asked);
-        assert_eq!(ui.asked[0].1.as_deref(), Some("subagent:general"));
+        // A saved `general` is wider than an ask parent, so the follow-up is
+        // explore: it is not approved as `subagent:general` and it does not run.
         assert!(
-            results(&agent)
-                .iter()
-                .any(|r| r.contains("user denied this tool call")),
+            ui.asked.iter().all(|a| a.1.as_deref() != Some("subagent:general")),
             "{:?}",
-            results(&agent)
+            ui.asked
         );
     }
 

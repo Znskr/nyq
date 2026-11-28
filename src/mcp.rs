@@ -1710,6 +1710,11 @@ fn transport_is_redirect(error: &(dyn std::error::Error + 'static)) -> bool {
     if crate::http::is_mcp_redirect(error) {
         return true;
     }
+    if let Some(StreamableHttpError::Client(e)) =
+        error.downcast_ref::<StreamableHttpError<crate::mcp_limit::BoundError>>()
+    {
+        return crate::http::is_mcp_redirect(e);
+    }
     match error.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
         Some(StreamableHttpError::Client(e)) => crate::http::is_mcp_redirect(e),
         _ => false,

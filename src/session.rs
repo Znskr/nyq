@@ -3188,23 +3188,35 @@ mod tests {
         assert_eq!(text.matches("\"type\":\"permissions\"").count(), 2);
         drop(s);
 
-        // An older session (no field) and an unreadable field both load.
-        for state in [
-            serde_json::json!({"grants": ["bash:ls"]}),
-            serde_json::json!({"grants": ["bash:ls"], "taint": {"files": "not a list"}}),
-        ] {
-            let mut text = std::fs::read_to_string(&path).unwrap();
-            text.push_str(&serde_json::json!({"type": "permissions", "state": state}).to_string());
-            text.push('\n');
-            std::fs::write(&path, text).unwrap();
-            let (s, _, items) = load(dir, &id, Path::new("/w")).unwrap();
-            assert_eq!(items, vec![user("hi")]);
-            assert!(s.saved_taint().is_empty(), "{state}");
-            assert_eq!(
-                s.saved_permissions().unwrap()["grants"],
-                serde_json::json!(["bash:ls"])
-            );
-        }
+        // A later line that simply omits `taint` keeps the ledger. A line
+        // that carries an unreadable `taint` does not invent one.
+        let omitted = serde_json::json!({"grants": ["bash:ls"]});
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&serde_json::json!({"type": "permissions", "state": omitted}).to_string());
+        text.push('\n');
+        std::fs::write(&path, &text).unwrap();
+        let (s, _, items) = load(dir, &id, Path::new("/w")).unwrap();
+        assert_eq!(items, vec![user("hi")]);
+        assert_eq!(s.saved_taint(), ledger);
+        assert_eq!(
+            s.saved_permissions().unwrap()["grants"],
+            serde_json::json!(["bash:ls"])
+        );
+        drop(s);
+        let unreadable =
+            serde_json::json!({"grants": ["bash:ls"], "taint": {"files": "not a list"}});
+        text.push_str(
+            &serde_json::json!({"type": "permissions", "state": unreadable}).to_string(),
+        );
+        text.push('\n');
+        std::fs::write(&path, text).unwrap();
+        let (s, _, items) = load(dir, &id, Path::new("/w")).unwrap();
+        assert_eq!(items, vec![user("hi")]);
+        assert!(s.saved_taint().is_empty());
+        assert_eq!(
+            s.saved_permissions().unwrap()["grants"],
+            serde_json::json!(["bash:ls"])
+        );
     }
 
     #[test]
