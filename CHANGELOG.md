@@ -58,6 +58,11 @@ graph, scripts). Old sessions, settings and permission files keep loading.
   worktree when it can. The main agent's taint (files written from untrusted
   content) is saved with the session and still applies after `--resume` or
   `--continue`.
+- **ACP MCP server trust**: a stdio MCP server supplied by an editor no longer
+  starts automatically when a session opens. nyq first shows the exact command,
+  arguments, environment and working directory and asks whether to run it once
+  or trust that exact configuration in the workspace; edits require a new trust
+  decision.
 - **Per-agent external grants**: an external agent's call has its own
   permission key, `subagent:external:<name>`, so "always" covers only that
   agent, never another external agent or an `explore`/`general` child. An

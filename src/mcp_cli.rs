@@ -85,7 +85,7 @@ pub enum TrustAction {
     Reject { name: String },
     /// Trust every server in the project's .mcp.json.
     ApproveAll,
-    /// Forget all trust for this project.
+    /// Forget all project and editor-supplied MCP trust for this workspace.
     Reset,
 }
 
@@ -260,6 +260,11 @@ fn entry_hash(entry: &Value) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Hash the exact server configuration a trust decision covers.
+pub(crate) fn config_hash(entry: &Value) -> String {
+    entry_hash(entry)
+}
+
 type TrustStore = BTreeMap<String, BTreeMap<String, String>>;
 
 fn read_trust(home: &Path) -> Result<TrustStore> {
@@ -271,6 +276,41 @@ fn read_trust(home: &Path) -> Result<TrustStore> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TrustStore::new()),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+/// Trust-store scope for stdio servers an editor supplies over ACP in this
+/// workspace. The prefix cannot collide with a `.mcp.json` path key.
+pub(crate) fn acp_trust_scope(cwd: &Path) -> String {
+    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    format!("acp:{}", cwd.to_string_lossy())
+}
+
+/// Whether this exact `{name: hash}` entry is trusted under an arbitrary
+/// trust-store scope. Project scopes are canonical `.mcp.json` paths; other
+/// callers use their own prefixed keys, so the same file serves every kind of
+/// externally supplied server configuration.
+pub(crate) fn trusted_entry(home: &Path, scope: &str, name: &str, hash: &str) -> bool {
+    read_trust(home)
+        .ok()
+        .and_then(|store| {
+            store
+                .get(scope)
+                .and_then(|entries| entries.get(name))
+                .cloned()
+        })
+        .is_some_and(|trusted| trusted == hash)
+}
+
+/// Record trust for one exact server configuration under `scope`.
+pub(crate) fn trust_entry(home: &Path, scope: &str, name: &str, hash: &str) -> Result<()> {
+    let mut store = read_trust(home)?;
+    store
+        .entry(scope.to_string())
+        .or_default()
+        .insert(name.to_string(), hash.to_string());
+    let mut text = serde_json::to_string_pretty(&store)?;
+    text.push('\n');
+    crate::config::write_private(&trust_path(home), text.as_bytes())
 }
 
 /// Names of this project's servers whose current configuration is trusted.
@@ -342,7 +382,8 @@ pub fn trust(home: &Path, cwd: &Path, action: TrustAction) -> Result<Vec<String>
         }
         TrustAction::Reset => {
             project.clear();
-            "Forgot MCP trust for this project.".to_string()
+            store.remove(&acp_trust_scope(cwd));
+            "Forgot MCP trust for this project, including editor-supplied servers.".to_string()
         }
     };
     if !project.is_empty() {
@@ -688,6 +729,33 @@ mod tests {
             std::fs::read_to_string(config_path(dir.path())).unwrap(),
             "not json"
         );
+    }
+
+    #[test]
+    fn scoped_trust_covers_the_exact_entry_hash() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let entry = json!({
+            "type": "stdio",
+            "command": "/bin/server",
+            "args": ["--flag"],
+            "env": {"A": "1"},
+            "cwd": "/work"
+        });
+        let hash = config_hash(&entry);
+        assert!(!trusted_entry(h, "acp:/work", "srv", &hash));
+        trust_entry(h, "acp:/work", "srv", &hash).unwrap();
+        assert!(trusted_entry(h, "acp:/work", "srv", &hash));
+        assert!(!trusted_entry(h, "acp:/other", "srv", &hash));
+        assert!(!trusted_entry(h, "acp:/work", "other", &hash));
+        let changed = config_hash(&json!({
+            "type": "stdio",
+            "command": "/bin/server",
+            "args": ["--flag", "--changed"],
+            "env": {"A": "1"},
+            "cwd": "/work"
+        }));
+        assert!(!trusted_entry(h, "acp:/work", "srv", &changed));
     }
 
     #[test]

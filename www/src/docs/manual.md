@@ -1229,7 +1229,8 @@ nyq mcp trust [list|approve NAME|reject NAME|approve-all|reset]
 are available too. A project's `.mcp.json` server that you trust (`nyq mcp trust
 approve NAME`, or `/mcp trust …`) connects at startup like a profile server; its
 configuration hash is recorded in `~/.nyq/trusted-mcp.json`, so editing the entry
-makes it untrusted again. Until then a project server may not read environment
+makes it untrusted again. `nyq mcp trust reset` also forgets editor-supplied
+stdio servers trusted for this workspace. Until then a project server may not read environment
 variables (`${VAR}`) or send credentials (`Authorization` headers,
 `bearer_token_env`, `header_env`); such entries are skipped with a hint to trust them.
 
@@ -1333,12 +1334,19 @@ stdin/stdout, so editors such as Zed can drive it. In Zed's `settings.json`:
 ```
 
 Each editor session is a regular nyq session (same model choice, tools, skills,
-profile MCP servers, sandbox and saved conversation; MCP servers the editor passes
-are connected too, stdio, streamable HTTP and SSE). Answers, reasoning and tool calls
-stream into the editor, file edits show as diffs, and approvals appear as the
-editor's permission prompts (allow once, always for this session, reject). The
-session mode is **Ask**, **Auto** or **Yolo** (a classifier in Auto; Yolo never
-asks). A saved Yolo mode starts as Ask here. Start it with `"args": ["acp", "--yolo"]` or `"args": ["acp", "--permission-mode", "auto"]` to set the mode;
+profile MCP servers, sandbox and saved conversation). Streamable HTTP and SSE MCP
+servers the editor passes are connected too. A stdio server is not treated as
+trusted merely because the editor supplied it: before it can spawn, nyq shows
+its exact command, arguments, environment and working directory and asks whether
+to run it once or trust that exact configuration in this workspace. The trusted
+hash is stored in `~/.nyq/trusted-mcp.json`; changing any of those fields
+requires a new decision. This startup trust prompt also appears in Yolo mode,
+because it is a configuration-trust decision rather than a tool approval.
+Answers, reasoning and tool calls stream into the editor, file edits show as
+diffs, and approvals appear as the editor's permission prompts (allow once,
+always for this session, reject). The session mode is **Ask**, **Auto** or
+**Yolo** (a classifier in Auto; Yolo never asks after startup trust is settled).
+A saved Yolo mode starts as Ask here. Start it with `"args": ["acp", "--yolo"]` or `"args": ["acp", "--permission-mode", "auto"]` to set the mode;
 flags such as `--sandbox` and `--model` work before or after `acp`. The model picker
 lists the same models as `/model`. Saved sessions can be listed and reopened from
 the editor, and `session/resume` reconnects without replaying history.

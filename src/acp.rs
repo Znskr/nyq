@@ -655,6 +655,19 @@ async fn open(
         for server in client_servers {
             match server_config(server, &cwd) {
                 Ok(cfg) => {
+                    if matches!(&cfg.transport, Transport::Stdio { .. })
+                        && !editor_stdio_allowed(cx, &session_id, &state.home, &cwd, &cfg).await
+                    {
+                        notice(
+                            cx,
+                            &session_id,
+                            &format!(
+                                "MCP server `{}` was not trusted, so it was not started.",
+                                cfg.name
+                            ),
+                        );
+                        continue;
+                    }
                     // The editor's server replaces a profile server of the same name.
                     wanted.retain(|s| s.name != cfg.name);
                     wanted.push(cfg);
@@ -682,6 +695,153 @@ async fn open(
     });
     lock(&state.sessions).insert(live.id.0.to_string(), live.clone());
     live
+}
+
+/// Send a session note before the agent itself exists (startup trust decisions).
+fn notice(cx: &ConnectionTo<Client>, session: &acp::SessionId, msg: &str) {
+    let _ = cx.send_notification(acp::SessionNotification::new(
+        session.clone(),
+        acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(format!("{msg}\n").into())),
+    ));
+}
+
+/// The exact stdio invocation covered by an ACP trust decision. It is shaped
+/// like a `.mcp.json` entry so it uses the same hash-based trust store.
+fn editor_server_entry(cfg: &ServerConfig) -> Option<serde_json::Value> {
+    let Transport::Stdio {
+        command,
+        args,
+        env,
+        cwd,
+    } = &cfg.transport
+    else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "type": "stdio",
+        "command": command,
+        "args": args,
+        "env": env,
+        "cwd": cwd.as_ref().map(|p| p.to_string_lossy()).unwrap_or_default(),
+    }))
+}
+
+enum EditorTrust {
+    Once,
+    Always,
+    No,
+}
+
+/// Ask the editor user whether an ACP-supplied stdio server may spawn. This
+/// deliberately ignores yolo mode: process startup is a trust decision about
+/// configuration, not approval of one tool call.
+async fn ask_editor_trust(
+    cx: &ConnectionTo<Client>,
+    session: &acp::SessionId,
+    cwd: &Path,
+    cfg: &ServerConfig,
+    entry: &serde_json::Value,
+) -> EditorTrust {
+    let id = uuid::Uuid::new_v4().to_string();
+    let title = format!("Trust MCP server `{}`?", cfg.name);
+    let preview = serde_json::to_string_pretty(entry).unwrap_or_default();
+    let call = acp::ToolCall::new(id.clone(), title.clone())
+        .kind(acp::ToolKind::Execute)
+        .status(acp::ToolCallStatus::Pending)
+        .content(vec![text_content(&fenced(&shorten(&preview), "json"))])
+        .locations(vec![acp::ToolCallLocation::new(cwd.to_path_buf())]);
+    let _ = cx.send_notification(acp::SessionNotification::new(
+        session.clone(),
+        acp::SessionUpdate::ToolCall(call),
+    ));
+    let options = vec![
+        acp::PermissionOption::new(
+            "allow_once",
+            "Run once (this session)",
+            acp::PermissionOptionKind::AllowOnce,
+        ),
+        acp::PermissionOption::new(
+            "trust_always",
+            "Trust this exact server in this workspace",
+            acp::PermissionOptionKind::AllowAlways,
+        ),
+        acp::PermissionOption::new(
+            "reject_once",
+            "Do not run",
+            acp::PermissionOptionKind::RejectOnce,
+        ),
+    ];
+    let request = acp::RequestPermissionRequest::new(
+        session.clone(),
+        acp::ToolCallUpdate::new(
+            id.clone(),
+            acp::ToolCallUpdateFields::new()
+                .title(title)
+                .kind(acp::ToolKind::Execute),
+        ),
+        options,
+    );
+    let answer = match cx.send_request(request).block_task().await {
+        Ok(response) => match response.outcome {
+            acp::RequestPermissionOutcome::Selected(selected) => match &*selected.option_id.0 {
+                "allow_once" => EditorTrust::Once,
+                "trust_always" => EditorTrust::Always,
+                _ => EditorTrust::No,
+            },
+            _ => EditorTrust::No,
+        },
+        Err(e) => {
+            warn(format!("MCP trust request failed: {e}"));
+            EditorTrust::No
+        }
+    };
+    let status = if matches!(answer, EditorTrust::No) {
+        acp::ToolCallStatus::Failed
+    } else {
+        acp::ToolCallStatus::Completed
+    };
+    let _ = cx.send_notification(acp::SessionNotification::new(
+        session.clone(),
+        acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+            id,
+            acp::ToolCallUpdateFields::new().status(status),
+        )),
+    ));
+    answer
+}
+
+/// Whether an editor-supplied stdio server may spawn. Persistent trust covers
+/// the exact command, args, environment and cwd; otherwise the user must make
+/// an explicit decision. HTTP/SSE servers do not execute a local command and
+/// are not gated here.
+async fn editor_stdio_allowed(
+    cx: &ConnectionTo<Client>,
+    session: &acp::SessionId,
+    home: &Path,
+    cwd: &Path,
+    cfg: &ServerConfig,
+) -> bool {
+    let Some(entry) = editor_server_entry(cfg) else {
+        return true;
+    };
+    let hash = crate::mcp_cli::config_hash(&entry);
+    let scope = crate::mcp_cli::acp_trust_scope(cwd);
+    if crate::mcp_cli::trusted_entry(home, &scope, &cfg.name, &hash) {
+        return true;
+    }
+    match ask_editor_trust(cx, session, cwd, cfg, &entry).await {
+        EditorTrust::Once => true,
+        EditorTrust::Always => {
+            if let Err(e) = crate::mcp_cli::trust_entry(home, &scope, &cfg.name, &hash) {
+                warn(format!(
+                    "MCP server `{}` runs this session, but its trust could not be saved: {e:#}",
+                    cfg.name
+                ));
+            }
+            true
+        }
+        EditorTrust::No => false,
+    }
 }
 
 /// An MCP server the editor passed in `session/new`.
@@ -1764,6 +1924,16 @@ mod tests {
         seen: Arc<Mutex<Seen>>,
         body: impl AsyncFnOnce(ConnectionTo<sdk::Agent>) -> Result<R, sdk::Error>,
     ) -> R {
+        as_client_answer(client, seen, "allow_once", body).await
+    }
+
+    /// Like [`as_client`], choosing the permission option every request gets.
+    async fn as_client_answer<R: Send + 'static>(
+        client: tokio::io::DuplexStream,
+        seen: Arc<Mutex<Seen>>,
+        answer: &'static str,
+        body: impl AsyncFnOnce(ConnectionTo<sdk::Agent>) -> Result<R, sdk::Error>,
+    ) -> R {
         use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
         let (read, write) = tokio::io::split(client);
         let (s1, s2) = (seen.clone(), seen);
@@ -1787,7 +1957,7 @@ mod tests {
                         .push(serde_json::to_value(&r).unwrap());
                     responder.respond(acp::RequestPermissionResponse::new(
                         acp::RequestPermissionOutcome::Selected(
-                            acp::SelectedPermissionOutcome::new("allow_once"),
+                            acp::SelectedPermissionOutcome::new(answer),
                         ),
                     ))
                 },
@@ -1992,6 +2162,103 @@ mod tests {
         );
         // The conversation was saved like any other nyq session.
         assert_eq!(session::list(&h.state.sessions_dir()).unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    fn touch_server() -> acp::McpServer {
+        acp::McpServer::Stdio(
+            acp::McpServerStdio::new("editor-server", "/bin/sh")
+                .args(vec!["-c".into(), "touch acp-mcp-ran".into()])
+                .env(vec![acp::EnvVariable::new("ACP_TEST_ENV", "exact-value")]),
+        )
+    }
+
+    #[cfg(unix)]
+    fn touch_request(cwd: PathBuf) -> acp::NewSessionRequest {
+        acp::NewSessionRequest::new(cwd).mcp_servers(vec![touch_server()])
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_stdio_server_does_not_spawn_when_trust_is_rejected() {
+        let h = harness(Vec::new());
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path().to_path_buf();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        as_client_answer(
+            h.client,
+            seen.clone(),
+            "reject_once",
+            async move |cx: ConnectionTo<sdk::Agent>| {
+                cx.send_request(acp::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                cx.send_request(touch_request(cwd)).block_task().await?;
+                Ok(())
+            },
+        )
+        .await;
+        assert!(!work.path().join("acp-mcp-ran").exists());
+        let seen = lock(&seen);
+        assert_eq!(seen.permissions.len(), 1, "{:?}", seen.permissions);
+        let options: Vec<&str> = seen.permissions[0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["optionId"].as_str().unwrap())
+            .collect();
+        assert!(options.contains(&"trust_always"), "{options:?}");
+        let card = seen
+            .updates
+            .iter()
+            .find(|u| u["sessionUpdate"] == "tool_call")
+            .expect("trust tool call");
+        let text = card["content"][0]["content"]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("\"/bin/sh\""), "{text}");
+        assert!(text.contains("\"touch acp-mcp-ran\""), "{text}");
+        assert!(text.contains("\"ACP_TEST_ENV\": \"exact-value\""), "{text}");
+        assert!(text.contains(&work.path().display().to_string()), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trusted_editor_stdio_server_respawns_without_another_prompt() {
+        let h = harness(Vec::new());
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path().to_path_buf();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        as_client_answer(
+            h.client,
+            seen.clone(),
+            "trust_always",
+            async move |cx: ConnectionTo<sdk::Agent>| {
+                cx.send_request(acp::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                cx.send_request(touch_request(cwd.clone()))
+                    .block_task()
+                    .await?;
+                // The exact trusted configuration starts in later sessions
+                // without asking again.
+                let marker = cwd.join("acp-mcp-ran");
+                let _ = std::fs::remove_file(&marker);
+                cx.send_request(touch_request(cwd)).block_task().await?;
+                Ok(())
+            },
+        )
+        .await;
+        assert!(work.path().join("acp-mcp-ran").exists());
+        let trust = std::fs::read_to_string(h.state.home.join("trusted-mcp.json")).unwrap();
+        assert!(trust.contains("editor-server"), "{trust}");
+        assert!(trust.contains("acp:"), "{trust}");
+        assert_eq!(
+            lock(&seen).permissions.len(),
+            1,
+            "{:?}",
+            lock(&seen).permissions
+        );
     }
 
     #[tokio::test]
