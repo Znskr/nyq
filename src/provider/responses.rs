@@ -2,10 +2,9 @@
 //! base URL with bearer-key auth (xAI, OpenCode). Codex reuses the body and
 //! stream code with its own ChatGPT auth and headers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result};
-use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use serde_json::{json, Value};
 
@@ -106,11 +105,13 @@ pub async fn read_stream(
     label: &str,
     on_event: EventSink<'_>,
 ) -> Result<Response> {
-    let mut events = sse::checked(http).await?.bytes_stream().eventsource();
+    let mut events = sse::events(sse::checked(http).await?);
+    let mut budget = sse::Budget::new(sse::stream_limits());
     let mut items = BTreeMap::new();
+    let mut seen: HashSet<u64> = HashSet::new();
     let mut response = Response::default();
     let mut completed = false;
-    let mut searches = std::collections::HashSet::new();
+    let mut searches = HashSet::new();
     while let Some(event) = events.next().await {
         let event = event?;
         if event.data.trim() == "[DONE]" {
@@ -120,12 +121,17 @@ pub async fn read_stream(
         let kind = data["type"].as_str().unwrap_or(&event.event);
         match kind {
             "response.output_text.delta" | "response.refusal.delta" => {
-                on_event(StreamEvent::Text(sse::string(&data, "delta")))
+                let piece = sse::string(&data, "delta");
+                budget.live_text(label, false, piece.len())?;
+                on_event(StreamEvent::Text(piece));
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                on_event(StreamEvent::Reasoning(sse::string(&data, "delta")))
+                let piece = sse::string(&data, "delta");
+                budget.live_text(label, true, piece.len())?;
+                on_event(StreamEvent::Reasoning(piece));
             }
             "response.output_item.added" if data["item"]["type"] == "function_call" => {
+                note_output(&mut budget, &mut seen, label, data["output_index"].as_u64())?;
                 on_event(StreamEvent::ToolCallStart {
                     id: sse::string(&data["item"], "call_id"),
                     name: sse::string(&data["item"], "name"),
@@ -142,6 +148,7 @@ pub async fn read_stream(
                 if (kind == "response.output_item.added" || has_query)
                     && searches.insert(id.clone())
                 {
+                    note_output(&mut budget, &mut seen, label, data["output_index"].as_u64())?;
                     on_event(StreamEvent::ToolCallStart {
                         id,
                         name: "web_search".into(),
@@ -153,6 +160,8 @@ pub async fn read_stream(
                     let index = data["output_index"]
                         .as_u64()
                         .context("output item missing output_index")?;
+                    note_output(&mut budget, &mut seen, label, Some(index))?;
+                    charge(&mut budget, label, &item)?;
                     items.insert(index, item);
                 }
             }
@@ -183,6 +192,40 @@ pub async fn read_stream(
     anyhow::ensure!(completed, "{label} stream ended before response.completed");
     response.items = items.into_values().collect();
     Ok(response)
+}
+
+/// Count a new output index, or one item when the event has no index.
+fn note_output(
+    budget: &mut sse::Budget,
+    seen: &mut HashSet<u64>,
+    label: &str,
+    index: Option<u64>,
+) -> Result<()> {
+    let Some(index) = index else {
+        return budget.item(label);
+    };
+    budget.check_index(label, "output", index)?;
+    if seen.insert(index) {
+        budget.item(label)?;
+    }
+    Ok(())
+}
+
+fn charge(budget: &mut sse::Budget, label: &str, item: &Item) -> Result<()> {
+    match item {
+        Item::Assistant { text } => budget.text(label, false, text.len()),
+        Item::Reasoning {
+            summary, encrypted, ..
+        } => {
+            budget.text(label, true, summary.len())?;
+            if let Some(blob) = encrypted {
+                budget.text(label, true, blob.len())?;
+            }
+            Ok(())
+        }
+        Item::ToolCall { arguments, .. } => budget.tool_arguments(label, 0, arguments.len()),
+        _ => Ok(()),
+    }
 }
 
 /// A Responses API endpoint at `{base_url}/responses` with a bearer key.
@@ -313,5 +356,90 @@ mod tests {
         // Anthropic thinking signatures are not replayed as encrypted reasoning.
         assert_eq!(sent["input"].as_array().unwrap().len(), 1);
         task.await.unwrap();
+    }
+
+    async fn capped(
+        body: String,
+        limits: crate::settings::ProviderStreamLimits,
+    ) -> anyhow::Result<Response> {
+        let (url, _requests, task) = server(vec![(200, body)]).await;
+        let provider = ResponsesProvider {
+            label: "xai".into(),
+            base_url: url,
+            api_key: None,
+            model: "m".into(),
+            effort: None,
+            headers: Vec::new(),
+        };
+        let result = crate::provider::sse::STREAM_LIMITS_OVERRIDE
+            .scope(
+                limits,
+                provider.stream(
+                    Request {
+                        system: "",
+                        items: &[],
+                        tools: &[],
+                    },
+                    &mut |_| {},
+                ),
+            )
+            .await;
+        task.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn stream_caps_reject_runaway_output() {
+        let err = capped(
+            events(&[
+                json!({"type":"response.output_text.delta","delta":"hello"}),
+                json!({"type":"response.completed","response":{}}),
+            ]),
+            crate::settings::ProviderStreamLimits {
+                max_assistant_bytes: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("assistant text"), "{err}");
+
+        let err = capped(
+            events(&[json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "call_id": "c",
+                    "name": "read",
+                    "arguments": "abcdef"
+                }
+            })]),
+            crate::settings::ProviderStreamLimits {
+                max_tool_arguments_bytes: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("per-tool-call argument"), "{err}");
+
+        let err = capped(
+            events(&[json!({
+                "type": "response.output_item.done",
+                "output_index": 4,
+                "item": {"type": "message", "content": [{"type": "output_text", "text": "ok"}]}
+            })]),
+            crate::settings::ProviderStreamLimits {
+                max_items: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("output index 4"), "{err}");
     }
 }

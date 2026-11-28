@@ -10,7 +10,6 @@
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result};
-use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use serde_json::{json, Value};
 
@@ -343,12 +342,16 @@ pub async fn read_stream_opts(
     on_event: EventSink<'_>,
 ) -> Result<Response> {
     let usage_from = opts.usage;
-    let mut events = sse::checked(http).await?.bytes_stream().eventsource();
+    let mut events = sse::events(sse::checked(http).await?);
+    let mut budget = sse::Budget::new(sse::stream_limits());
     let mut blocks: BTreeMap<u64, Block> = BTreeMap::new();
     let mut usage = Usage::default();
     let mut saw_usage = false;
     let mut completed = false;
     let mut truncated = false;
+    // A stop_reason finishes the message. Later content blocks are rejected;
+    // `message_stop` still ends the stream.
+    let mut terminal = false;
     while let Some(event) = events.next().await {
         let event = event?;
         let data: Value = serde_json::from_str(&event.data)?;
@@ -363,16 +366,39 @@ pub async fn read_stream_opts(
                 }
             }
             "content_block_start" => {
+                if terminal {
+                    return Err(sse::after_terminal(label));
+                }
+                budget.check_index(label, "content block", index)?;
+                anyhow::ensure!(
+                    !blocks.contains_key(&index),
+                    "provider stream limit exceeded: {label} stream repeated content block index {index}"
+                );
                 let block = &data["content_block"];
                 let new = match block["type"].as_str().unwrap_or_default() {
-                    "text" => Block::Text(sse::string(block, "text")),
-                    "thinking" => Block::Thinking {
-                        text: sse::string(block, "thinking"),
-                        signature: sse::string(block, "signature"),
-                    },
-                    "redacted_thinking" => Block::Redacted(sse::string(block, "data")),
+                    "text" => {
+                        let text = sse::string(block, "text");
+                        budget.item(label)?;
+                        budget.text(label, false, text.len())?;
+                        Block::Text(text)
+                    }
+                    "thinking" => {
+                        let text = sse::string(block, "thinking");
+                        let signature = sse::string(block, "signature");
+                        budget.item(label)?;
+                        budget.text(label, true, text.len())?;
+                        budget.text(label, true, signature.len())?;
+                        Block::Thinking { text, signature }
+                    }
+                    "redacted_thinking" => {
+                        let data = sse::string(block, "data");
+                        budget.item(label)?;
+                        budget.text(label, true, data.len())?;
+                        Block::Redacted(data)
+                    }
                     "tool_use" => {
                         let (id, name) = (sse::string(block, "id"), sse::string(block, "name"));
+                        budget.item(label)?;
                         on_event(StreamEvent::ToolCallStart {
                             id: id.clone(),
                             name: name.clone(),
@@ -388,6 +414,10 @@ pub async fn read_stream_opts(
                 blocks.insert(index, new);
             }
             "content_block_delta" => {
+                if terminal {
+                    return Err(sse::after_terminal(label));
+                }
+                budget.check_index(label, "content block", index)?;
                 let delta = &data["delta"];
                 match (
                     blocks.get_mut(&index),
@@ -395,19 +425,25 @@ pub async fn read_stream_opts(
                 ) {
                     (Some(Block::Text(text)), "text_delta") => {
                         let piece = sse::string(delta, "text");
+                        budget.text(label, false, piece.len())?;
                         text.push_str(&piece);
                         on_event(StreamEvent::Text(piece));
                     }
                     (Some(Block::Thinking { text, .. }), "thinking_delta") => {
                         let piece = sse::string(delta, "thinking");
+                        budget.text(label, true, piece.len())?;
                         text.push_str(&piece);
                         on_event(StreamEvent::Reasoning(piece));
                     }
                     (Some(Block::Thinking { signature, .. }), "signature_delta") => {
-                        signature.push_str(&sse::string(delta, "signature"))
+                        let piece = sse::string(delta, "signature");
+                        budget.text(label, true, piece.len())?;
+                        signature.push_str(&piece);
                     }
                     (Some(Block::Tool { json, .. }), "input_json_delta") => {
-                        json.push_str(&sse::string(delta, "partial_json"))
+                        let piece = sse::string(delta, "partial_json");
+                        budget.tool_arguments(label, json.len(), piece.len())?;
+                        json.push_str(&piece);
                     }
                     _ => {}
                 }
@@ -418,11 +454,15 @@ pub async fn read_stream_opts(
                     saw_usage = true;
                 }
                 match data["delta"]["stop_reason"].as_str() {
-                    None
-                    | Some("end_turn" | "tool_use" | "stop_sequence" | "pause_turn" | "refusal") => {
+                    None => {}
+                    Some("end_turn" | "tool_use" | "stop_sequence" | "pause_turn" | "refusal") => {
+                        terminal = true;
                     }
                     // The output cap is a finished reply, not a protocol failure.
-                    Some("max_tokens") => truncated = true,
+                    Some("max_tokens") => {
+                        truncated = true;
+                        terminal = true;
+                    }
                     Some(other) => {
                         anyhow::bail!("{label} stream stopped early: stop_reason {other}")
                     }
@@ -1206,5 +1246,103 @@ mod tests {
             "{request}"
         );
         task.await.unwrap();
+    }
+
+    async fn capped(
+        body: String,
+        limits: crate::settings::ProviderStreamLimits,
+    ) -> anyhow::Result<Response> {
+        let (url, _requests, task) = server(vec![(200, body)]).await;
+        let result = crate::provider::sse::STREAM_LIMITS_OVERRIDE
+            .scope(
+                limits,
+                provider(url).stream(
+                    Request {
+                        system: "",
+                        items: &[],
+                        tools: &[],
+                    },
+                    &mut |_| {},
+                ),
+            )
+            .await;
+        task.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn stream_caps_reject_runaway_blocks() {
+        let err = capped(
+            events(&[
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello"}}),
+                json!({"type":"message_stop"}),
+            ]),
+            crate::settings::ProviderStreamLimits {
+                max_assistant_bytes: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("assistant text"), "{err}");
+
+        let err = capped(
+            events(&[
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"read","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"abcdef"}}),
+                json!({"type":"message_stop"}),
+            ]),
+            crate::settings::ProviderStreamLimits {
+                max_tool_arguments_bytes: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("per-tool-call argument"), "{err}");
+
+        let err = capped(
+            events(&[
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"a"}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"b"}}),
+                json!({"type":"message_stop"}),
+            ]),
+            crate::settings::ProviderStreamLimits::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("repeated content block index 0"), "{err}");
+
+        let err = capped(
+            events(&[
+                json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":"a"}}),
+                json!({"type":"message_stop"}),
+            ]),
+            crate::settings::ProviderStreamLimits {
+                max_items: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("content block index 2"), "{err}");
+
+        let err = capped(
+            events(&[
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"a"}}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"b"}}),
+                json!({"type":"message_stop"}),
+            ]),
+            crate::settings::ProviderStreamLimits::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("continued after a terminal event"), "{err}");
     }
 }

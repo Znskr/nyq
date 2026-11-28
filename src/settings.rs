@@ -219,6 +219,51 @@ impl Default for Intents {
     }
 }
 
+/// Hard budgets for one provider SSE response. These stop a broken or
+/// malicious compatible endpoint from growing memory without bound or keeping
+/// a turn open forever; the defaults are far above normal model output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderStreamLimits {
+    /// All SSE wire bytes for one response (default: 64 MiB).
+    pub max_total_bytes: u64,
+    /// One SSE event (default: 8 MiB).
+    pub max_event_bytes: u64,
+    /// One SSE line before its terminator (default: 8 MiB).
+    pub max_line_bytes: u64,
+    /// All assistant text in one response (default: 16 MiB).
+    pub max_assistant_bytes: u64,
+    /// All reasoning text/signatures in one response (default: 16 MiB).
+    pub max_reasoning_bytes: u64,
+    /// Arguments for one tool call (default: 8 MiB).
+    pub max_tool_arguments_bytes: u64,
+    /// Arguments for every tool call in one response (default: 32 MiB).
+    pub max_tool_arguments_total_bytes: u64,
+    /// Content blocks/output items/tool calls in one response (default: 1024).
+    pub max_items: u64,
+    /// No wire bytes for this many seconds ends the stream (default: 180).
+    pub idle_timeout_secs: u64,
+    /// A whole response stream ends after this many seconds (default: 3600).
+    pub total_timeout_secs: u64,
+}
+
+impl Default for ProviderStreamLimits {
+    fn default() -> Self {
+        Self {
+            max_total_bytes: 64 * 1024 * 1024,
+            max_event_bytes: 8 * 1024 * 1024,
+            max_line_bytes: 8 * 1024 * 1024,
+            max_assistant_bytes: 16 * 1024 * 1024,
+            max_reasoning_bytes: 16 * 1024 * 1024,
+            max_tool_arguments_bytes: 8 * 1024 * 1024,
+            max_tool_arguments_total_bytes: 32 * 1024 * 1024,
+            max_items: 1024,
+            idle_timeout_secs: 180,
+            total_timeout_secs: 3600,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -304,6 +349,8 @@ pub struct Settings {
     /// a call may still ask for more). Profiles use it; a project may not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_timeout_secs: Option<u64>,
+    /// Hard caps for provider server-sent-event streams.
+    pub provider_stream_limits: ProviderStreamLimits,
     /// Skills (by id, as `/skills` shows them) never offered to the model or
     /// in `$`/`/` completion; `/skills` still lists them. A project's list
     /// adds to the user's.
@@ -353,6 +400,7 @@ impl Default for Settings {
             disabled_tools: Vec::new(),
             enabled_tools: Vec::new(),
             command_timeout_secs: None,
+            provider_stream_limits: ProviderStreamLimits::default(),
             disabled_skills: Vec::new(),
             workset: Workset::default(),
             intents: Intents::default(),
@@ -1926,6 +1974,39 @@ mod tests {
         assert!(s.enabled_tools.is_empty(), "{:?}", s.enabled_tools);
         assert_eq!(s.auto_compact, 50);
         assert!(warnings.iter().any(|w| w.contains("enabled_tools")));
+    }
+
+    #[test]
+    fn provider_stream_limits_partial_table_and_project_cannot_set_them() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("settings.toml"),
+            "[provider_stream_limits]\nmax_total_bytes = 1024\n",
+        )
+        .unwrap();
+        let (s, warn) = load(home.path());
+        assert!(warn.is_none(), "{warn:?}");
+        assert_eq!(s.provider_stream_limits.max_total_bytes, 1024);
+        assert_eq!(s.provider_stream_limits.max_event_bytes, 8 * 1024 * 1024);
+        assert_eq!(s.provider_stream_limits.max_items, 1024);
+        assert_eq!(s.provider_stream_limits.idle_timeout_secs, 180);
+        assert_eq!(s.provider_stream_limits.total_timeout_secs, 3600);
+
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cwd.path().join(".nyq")).unwrap();
+        std::fs::write(
+            cwd.path().join(".nyq/settings.toml"),
+            "[provider_stream_limits]\nmax_total_bytes = 1\n",
+        )
+        .unwrap();
+        let (s, warnings) = load_layered(home.path(), cwd.path());
+        assert_eq!(s.provider_stream_limits.max_total_bytes, 1024);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("provider_stream_limits")),
+            "{warnings:?}"
+        );
     }
 
     #[test]

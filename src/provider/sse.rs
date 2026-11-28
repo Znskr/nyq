@@ -1,7 +1,20 @@
 //! Shared server-sent-events helpers for streaming providers.
 
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use anyhow::Result;
+use eventsource_stream::EventStream;
+use futures::{Future, Stream, StreamExt};
 use serde_json::Value;
+use tokio::time::Instant;
+
+// Test-only override so a provider stream can be exercised against small
+// caps without changing the process-wide settings other tests read.
+#[cfg(test)]
+tokio::task_local! {
+    pub static STREAM_LIMITS_OVERRIDE: crate::settings::ProviderStreamLimits;
+}
 
 /// A non-success HTTP reply from a model endpoint.
 #[derive(Debug)]
@@ -36,6 +49,378 @@ impl std::fmt::Display for EmptyStream {
 }
 
 impl std::error::Error for EmptyStream {}
+
+/// The configured provider stream limits, with zeroes treated as their
+/// defaults so a partly populated settings table cannot disable a bound.
+pub fn stream_limits() -> crate::settings::ProviderStreamLimits {
+    #[cfg(test)]
+    if let Ok(limits) = STREAM_LIMITS_OVERRIDE.try_with(|limits| *limits) {
+        return effective_limits(limits);
+    }
+    effective_limits(crate::settings::current().provider_stream_limits)
+}
+
+/// Replace any zero field with its default. Zero never means "unlimited".
+pub fn effective_limits(
+    configured: crate::settings::ProviderStreamLimits,
+) -> crate::settings::ProviderStreamLimits {
+    let defaults = crate::settings::ProviderStreamLimits::default();
+    crate::settings::ProviderStreamLimits {
+        max_total_bytes: nonzero(configured.max_total_bytes, defaults.max_total_bytes),
+        max_event_bytes: nonzero(configured.max_event_bytes, defaults.max_event_bytes),
+        max_line_bytes: nonzero(configured.max_line_bytes, defaults.max_line_bytes),
+        max_assistant_bytes: nonzero(configured.max_assistant_bytes, defaults.max_assistant_bytes),
+        max_reasoning_bytes: nonzero(configured.max_reasoning_bytes, defaults.max_reasoning_bytes),
+        max_tool_arguments_bytes: nonzero(
+            configured.max_tool_arguments_bytes,
+            defaults.max_tool_arguments_bytes,
+        ),
+        max_tool_arguments_total_bytes: nonzero(
+            configured.max_tool_arguments_total_bytes,
+            defaults.max_tool_arguments_total_bytes,
+        ),
+        max_items: nonzero(configured.max_items, defaults.max_items),
+        idle_timeout_secs: nonzero(configured.idle_timeout_secs, defaults.idle_timeout_secs),
+        total_timeout_secs: nonzero(configured.total_timeout_secs, defaults.total_timeout_secs),
+    }
+}
+
+/// A provider kept sending model content after a terminal finish event.
+pub fn after_terminal(label: &str) -> anyhow::Error {
+    anyhow::anyhow!("{label} stream continued after a terminal event")
+}
+
+fn nonzero(value: u64, default: u64) -> u64 {
+    if value == 0 {
+        default
+    } else {
+        value
+    }
+}
+
+/// Error produced by the bounded byte layer underneath the SSE parser.
+#[derive(Debug)]
+pub enum StreamError {
+    Transport(reqwest::Error),
+    Limit(String),
+}
+
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StreamError::Transport(e) => write!(f, "{e}"),
+            StreamError::Limit(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for StreamError {}
+
+type BoxedBytes = Pin<Box<dyn Stream<Item = std::result::Result<Vec<u8>, StreamError>> + Send>>;
+
+/// A byte stream that enforces limits before `eventsource-stream` can buffer
+/// an unbounded event. Timeouts are measured at wire activity, not parsed
+/// events, so a drip-fed partial event cannot keep a response alive.
+pub struct BoundedByteStream {
+    inner: BoxedBytes,
+    limits: crate::settings::ProviderStreamLimits,
+    total_bytes: u64,
+    event_bytes: u64,
+    line_bytes: u64,
+    skip_lf: bool,
+    idle_deadline: Instant,
+    total_deadline: Instant,
+    idle: std::time::Duration,
+    timer: Pin<Box<tokio::time::Sleep>>,
+    failed: bool,
+}
+
+impl BoundedByteStream {
+    fn new(inner: BoxedBytes, limits: crate::settings::ProviderStreamLimits) -> Self {
+        let limits = effective_limits(limits);
+        let started = Instant::now();
+        let idle = std::time::Duration::from_secs(limits.idle_timeout_secs.max(1));
+        let total = std::time::Duration::from_secs(limits.total_timeout_secs.max(1));
+        let idle_deadline = started + idle;
+        let total_deadline = started + total;
+        let timer = Box::pin(tokio::time::sleep_until(idle_deadline.min(total_deadline)));
+        Self {
+            inner,
+            limits,
+            total_bytes: 0,
+            event_bytes: 0,
+            line_bytes: 0,
+            skip_lf: false,
+            idle_deadline,
+            total_deadline,
+            idle,
+            timer,
+            failed: false,
+        }
+    }
+
+    fn reset_timer(&mut self) {
+        let next = self.idle_deadline.min(self.total_deadline);
+        self.timer.as_mut().reset(next);
+    }
+
+    fn scan(&mut self, chunk: &[u8]) -> std::result::Result<(), StreamError> {
+        for &byte in chunk {
+            self.total_bytes += 1;
+            if self.total_bytes > self.limits.max_total_bytes {
+                return Err(limit(format!(
+                    "SSE stream exceeded its total byte cap of {} bytes",
+                    self.limits.max_total_bytes
+                )));
+            }
+            if self.skip_lf && byte == b'\n' {
+                self.skip_lf = false;
+                continue;
+            }
+            self.skip_lf = false;
+            self.event_bytes += 1;
+            if self.event_bytes > self.limits.max_event_bytes {
+                return Err(limit(format!(
+                    "SSE stream exceeded its per-event byte cap of {} bytes",
+                    self.limits.max_event_bytes
+                )));
+            }
+            match byte {
+                b'\r' | b'\n' => {
+                    if byte == b'\r' {
+                        self.skip_lf = true;
+                    }
+                    let blank = self.line_bytes == 0;
+                    self.line_bytes = 0;
+                    if blank {
+                        self.event_bytes = 0;
+                    }
+                }
+                _ => {
+                    self.line_bytes += 1;
+                    if self.line_bytes > self.limits.max_line_bytes {
+                        return Err(limit(format!(
+                            "SSE stream exceeded its per-line byte cap of {} bytes",
+                            self.limits.max_line_bytes
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn limit(message: String) -> StreamError {
+    StreamError::Limit(format!("provider stream limit exceeded: {message}"))
+}
+
+impl Stream for BoundedByteStream {
+    type Item = std::result::Result<Vec<u8>, StreamError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.failed {
+            return Poll::Ready(None);
+        }
+        let now = Instant::now();
+        if now >= self.total_deadline {
+            self.failed = true;
+            return Poll::Ready(Some(Err(limit(format!(
+                "SSE stream exceeded its total duration cap of {} seconds",
+                self.limits.total_timeout_secs
+            )))));
+        }
+        if now >= self.idle_deadline {
+            self.failed = true;
+            return Poll::Ready(Some(Err(limit(format!(
+                "SSE stream received no bytes for {} seconds",
+                self.limits.idle_timeout_secs
+            )))));
+        }
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                if let Err(error) = BoundedByteStream::scan(self.as_mut().get_mut(), &chunk) {
+                    self.failed = true;
+                    return Poll::Ready(Some(Err(error)));
+                }
+                self.idle_deadline = Instant::now() + self.idle;
+                self.reset_timer();
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                self.failed = true;
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => match self.timer.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    self.failed = true;
+                    let now = Instant::now();
+                    let error = if now >= self.total_deadline {
+                        limit(format!(
+                            "SSE stream exceeded its total duration cap of {} seconds",
+                            self.limits.total_timeout_secs
+                        ))
+                    } else {
+                        limit(format!(
+                            "SSE stream received no bytes for {} seconds",
+                            self.limits.idle_timeout_secs
+                        ))
+                    };
+                    Poll::Ready(Some(Err(error)))
+                }
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+}
+
+/// Events from a response body, bounded at the wire layer. Every streaming
+/// provider enters through here so compatible gateways inherit the same caps.
+pub fn events(response: reqwest::Response) -> EventStream<BoundedByteStream> {
+    events_with_limits(response, stream_limits())
+}
+
+pub fn events_with_limits(
+    response: reqwest::Response,
+    limits: crate::settings::ProviderStreamLimits,
+) -> EventStream<BoundedByteStream> {
+    let bytes = response.bytes_stream().map(|chunk| {
+        chunk
+            .map(|bytes| bytes.to_vec())
+            .map_err(StreamError::Transport)
+    });
+    bounded(bytes, limits)
+}
+
+/// Wrap an already-decoded byte stream. `events` uses this for a response
+/// body; tests use it for in-memory frames.
+pub fn bounded<S>(
+    stream: S,
+    limits: crate::settings::ProviderStreamLimits,
+) -> EventStream<BoundedByteStream>
+where
+    S: Stream<Item = std::result::Result<Vec<u8>, StreamError>> + Send + 'static,
+{
+    EventStream::new(BoundedByteStream::new(Box::pin(stream), limits))
+}
+
+/// Semantic accumulation budgets for one response. These complement the wire
+/// caps: text and JSON strings are counted as they are concatenated, so a
+/// provider cannot use many small well-formed events to grow one value without
+/// bound. Counting is response-wide for text and per-call plus response-wide
+/// for tool arguments.
+pub struct Budget {
+    limits: crate::settings::ProviderStreamLimits,
+    assistant_bytes: u64,
+    reasoning_bytes: u64,
+    /// Text forwarded to the live UI before a provider stores the final item
+    /// (Responses deltas). Capped separately so the stored copy can use the
+    /// full budget too.
+    live_assistant_bytes: u64,
+    live_reasoning_bytes: u64,
+    tool_arguments_total_bytes: u64,
+    items: u64,
+}
+
+impl Budget {
+    pub fn new(limits: crate::settings::ProviderStreamLimits) -> Self {
+        Self {
+            limits: effective_limits(limits),
+            assistant_bytes: 0,
+            reasoning_bytes: 0,
+            live_assistant_bytes: 0,
+            live_reasoning_bytes: 0,
+            tool_arguments_total_bytes: 0,
+            items: 0,
+        }
+    }
+
+    /// `index` must address one of the allowed blocks. Callers that accept a
+    /// non-protocol sentinel (legacy OpenAI `function_call`) skip this.
+    pub fn check_index(&self, label: &str, what: &str, index: u64) -> Result<()> {
+        anyhow::ensure!(
+            index < self.limits.max_items,
+            "provider stream limit exceeded: {label} stream {what} index {index} is outside the cap of {}",
+            self.limits.max_items
+        );
+        Ok(())
+    }
+
+    pub fn item(&mut self, label: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.items < self.limits.max_items,
+            "provider stream limit exceeded: {label} stream exceeded its content block and tool call cap of {}",
+            self.limits.max_items
+        );
+        self.items += 1;
+        Ok(())
+    }
+
+    /// Count text that is stored on the response.
+    pub fn text(&mut self, label: &str, reasoning: bool, bytes: usize) -> Result<()> {
+        self.account(label, reasoning, false, bytes)
+    }
+
+    /// Count text handed to the live event sink before the final item exists.
+    pub fn live_text(&mut self, label: &str, reasoning: bool, bytes: usize) -> Result<()> {
+        self.account(label, reasoning, true, bytes)
+    }
+
+    fn account(&mut self, label: &str, reasoning: bool, live: bool, bytes: usize) -> Result<()> {
+        let (used, cap, what) = match (live, reasoning) {
+            (false, false) => (
+                &mut self.assistant_bytes,
+                self.limits.max_assistant_bytes,
+                "assistant text",
+            ),
+            (false, true) => (
+                &mut self.reasoning_bytes,
+                self.limits.max_reasoning_bytes,
+                "reasoning text",
+            ),
+            (true, false) => (
+                &mut self.live_assistant_bytes,
+                self.limits.max_assistant_bytes,
+                "assistant text",
+            ),
+            (true, true) => (
+                &mut self.live_reasoning_bytes,
+                self.limits.max_reasoning_bytes,
+                "reasoning text",
+            ),
+        };
+        add_cap(used, bytes as u64, cap, label, what)
+    }
+
+    /// Check an arguments fragment before appending it to a call whose current
+    /// length is `current`.
+    pub fn tool_arguments(&mut self, label: &str, current: usize, added: usize) -> Result<()> {
+        let next = (current as u64).saturating_add(added as u64);
+        anyhow::ensure!(
+            next <= self.limits.max_tool_arguments_bytes,
+            "provider stream limit exceeded: {label} stream exceeded its per-tool-call argument cap of {} bytes",
+            self.limits.max_tool_arguments_bytes
+        );
+        add_cap(
+            &mut self.tool_arguments_total_bytes,
+            added as u64,
+            self.limits.max_tool_arguments_total_bytes,
+            label,
+            "total tool-call arguments",
+        )
+    }
+}
+
+fn add_cap(used: &mut u64, added: u64, cap: u64, label: &str, what: &str) -> Result<()> {
+    let next = used.saturating_add(added);
+    anyhow::ensure!(
+        next <= cap,
+        "provider stream limit exceeded: {label} stream exceeded its {what} cap of {cap} bytes"
+    );
+    *used = next;
+    Ok(())
+}
 
 pub async fn checked(response: reqwest::Response) -> Result<reqwest::Response> {
     let status = response.status();
@@ -267,8 +652,11 @@ pub mod tests {
                 tx.send(String::from_utf8(bytes).unwrap()).unwrap();
                 socket.write_all(format!("HTTP/1.1 {status} Test\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
                 // Split through SSE framing and UTF-8 boundaries, as real transports can.
+                // A client that hits a stream cap drops the socket; that is not a test failure.
                 for chunk in body.as_bytes().chunks(7) {
-                    socket.write_all(chunk).await.unwrap();
+                    if socket.write_all(chunk).await.is_err() {
+                        break;
+                    }
                     tokio::task::yield_now().await;
                 }
             }
@@ -331,5 +719,209 @@ mod parsing_tests {
         assert_eq!(event.data, "{\"delta\":\"héllo\"}");
         assert_eq!(events.next().await.unwrap().unwrap().data, "[DONE]");
         assert!(events.next().await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use futures::{Stream, StreamExt};
+
+    use super::StreamError;
+    use crate::settings::ProviderStreamLimits;
+
+    fn limits(
+        max_total_bytes: u64,
+        max_event_bytes: u64,
+        max_line_bytes: u64,
+    ) -> ProviderStreamLimits {
+        ProviderStreamLimits {
+            max_total_bytes,
+            max_event_bytes,
+            max_line_bytes,
+            idle_timeout_secs: 60,
+            total_timeout_secs: 60,
+            ..ProviderStreamLimits::default()
+        }
+    }
+
+    fn frame(
+        body: Vec<u8>,
+        caps: ProviderStreamLimits,
+    ) -> eventsource_stream::EventStream<super::BoundedByteStream> {
+        super::bounded(futures::stream::iter([Ok(body)]), caps)
+    }
+
+    #[test]
+    fn zero_fields_keep_defaults() {
+        let limits = super::effective_limits(ProviderStreamLimits {
+            max_total_bytes: 0,
+            max_items: 3,
+            ..ProviderStreamLimits::default()
+        });
+        assert_eq!(
+            limits.max_total_bytes,
+            ProviderStreamLimits::default().max_total_bytes
+        );
+        assert_eq!(limits.max_items, 3);
+        assert_eq!(limits.idle_timeout_secs, 180);
+    }
+
+    #[test]
+    fn budget_rejects_text_arguments_and_item_count() {
+        let mut budget = super::Budget::new(ProviderStreamLimits {
+            max_assistant_bytes: 4,
+            max_reasoning_bytes: 4,
+            max_tool_arguments_bytes: 4,
+            max_tool_arguments_total_bytes: 6,
+            max_items: 2,
+            ..ProviderStreamLimits::default()
+        });
+        budget.text("OpenAI", false, 4).unwrap();
+        let err = budget.text("OpenAI", false, 1).unwrap_err().to_string();
+        assert!(
+            err.contains("assistant text") && err.contains("provider stream limit exceeded"),
+            "{err}"
+        );
+        budget.live_text("Responses", true, 4).unwrap();
+        let err = budget
+            .live_text("Responses", true, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("reasoning text"), "{err}");
+        budget.tool_arguments("Anthropic", 0, 4).unwrap();
+        let err = budget
+            .tool_arguments("Anthropic", 4, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("per-tool-call argument"), "{err}");
+        let mut budget = super::Budget::new(ProviderStreamLimits {
+            max_tool_arguments_bytes: 8,
+            max_tool_arguments_total_bytes: 6,
+            ..ProviderStreamLimits::default()
+        });
+        budget.tool_arguments("OpenAI", 0, 4).unwrap();
+        let err = budget
+            .tool_arguments("OpenAI", 0, 4)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("total tool-call arguments"), "{err}");
+        let mut budget = super::Budget::new(ProviderStreamLimits {
+            max_items: 1,
+            ..ProviderStreamLimits::default()
+        });
+        budget.item("OpenAI").unwrap();
+        let err = budget.item("OpenAI").unwrap_err().to_string();
+        assert!(err.contains("content block and tool call"), "{err}");
+        let err = budget
+            .check_index("Anthropic", "content block", 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("index 1"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn split_frames_reset_the_event_cap() {
+        let body = b"data: aaaa\n\ndata: bbbb\n\n".to_vec();
+        let chunks = body
+            .chunks(1)
+            .map(|chunk| Ok(chunk.to_vec()))
+            .collect::<Vec<_>>();
+        let mut events = super::bounded(futures::stream::iter(chunks), limits(10_000, 12, 10_000));
+        assert_eq!(events.next().await.unwrap().unwrap().data, "aaaa");
+        assert_eq!(events.next().await.unwrap().unwrap().data, "bbbb");
+        assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn oversized_line_event_and_total_are_rejected() {
+        let mut line = b"data: ".to_vec();
+        line.extend(std::iter::repeat_n(b'a', 64));
+        line.extend(b"\n\n");
+        let err = frame(line, limits(10_000, 10_000, 32))
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("per-line") && err.contains("provider stream limit exceeded"),
+            "{err}"
+        );
+
+        let mut event = Vec::new();
+        for _ in 0..20 {
+            event.extend(b"data: hello\n");
+        }
+        event.extend(b"\n");
+        let err = frame(event, limits(10_000, 40, 1_000))
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("per-event"), "{err}");
+
+        let err = frame(b"data: hello\n\n".to_vec(), limits(8, 1_000, 1_000))
+            .next()
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("total byte"), "{err}");
+    }
+
+    struct OneThenHang {
+        sent: bool,
+    }
+
+    impl Stream for OneThenHang {
+        type Item = std::result::Result<Vec<u8>, StreamError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if self.sent {
+                return Poll::Pending;
+            }
+            self.sent = true;
+            Poll::Ready(Some(Ok(b"data: hi\n\n".to_vec())))
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_and_total_timeouts_end_the_stream() {
+        let idle = ProviderStreamLimits {
+            idle_timeout_secs: 1,
+            total_timeout_secs: 30,
+            ..ProviderStreamLimits::default()
+        };
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::bounded(futures::stream::pending(), idle).next(),
+        )
+        .await
+        .expect("idle timeout hung")
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no bytes for 1 seconds"), "{err}");
+
+        let total = ProviderStreamLimits {
+            idle_timeout_secs: 30,
+            total_timeout_secs: 1,
+            ..ProviderStreamLimits::default()
+        };
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut events = super::bounded(OneThenHang { sent: false }, total);
+            assert_eq!(events.next().await.unwrap().unwrap().data, "hi");
+            events.next().await
+        })
+        .await
+        .expect("total timeout hung")
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("total duration cap of 1 seconds"), "{err}");
     }
 }

@@ -1671,3 +1671,32 @@ a larger SKILL.md or skill resource is not loaded), `skill_chunk_bytes` (32 KiB;
 `project_instruction_file_bytes` (off), `project_instructions_total_bytes` (off) and
 `read_file_bytes` (12 KiB: a `read_file` result ends at the last whole line that fits, with
 the offset to continue from).
+
+Provider streams (OpenAI-compatible chat, Responses, Anthropic-compatible messages,
+and the Codex, Grok, and Zalthar paths that use them) stop when a response exceeds
+a budget, so a broken or hostile endpoint cannot grow memory without bound or hold
+a turn open. Defaults sit far above normal model output. Set them in
+`~/.nyq/settings.toml` or a profile; a project file cannot:
+
+```toml
+[provider_stream_limits]
+max_total_bytes = 67108864
+max_event_bytes = 8388608
+max_line_bytes = 8388608
+max_assistant_bytes = 16777216
+max_reasoning_bytes = 16777216
+max_tool_arguments_bytes = 8388608
+max_tool_arguments_total_bytes = 33554432
+max_items = 1024
+idle_timeout_secs = 180
+total_timeout_secs = 3600
+```
+
+`max_total_bytes` is every SSE byte of one response (64 MiB). `max_event_bytes` and
+`max_line_bytes` bound one event and one line (8 MiB). `max_assistant_bytes` and
+`max_reasoning_bytes` bound accumulated text (16 MiB). `max_tool_arguments_bytes`
+bounds one tool call's arguments (8 MiB) and `max_tool_arguments_total_bytes` bounds
+every call in the response (32 MiB). `max_items` bounds content blocks, output items,
+and tool calls (1024). `idle_timeout_secs` ends a stream that sends no bytes for 3
+minutes; `total_timeout_secs` ends it after one hour. A zero value keeps that field's
+default. Hitting a cap ends the turn with an error.

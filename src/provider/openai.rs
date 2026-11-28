@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use serde_json::{json, Value};
 
@@ -241,13 +240,15 @@ impl Provider for OpenAiProvider {
         for (k, v) in &self.headers {
             request = request.header(k, v);
         }
-        let mut events = sse::checked(request.send().await?)
-            .await?
-            .bytes_stream()
-            .eventsource();
+        let http = sse::checked(request.send().await?).await?;
+        let mut events = sse::events(http);
+        let mut budget = sse::Budget::new(sse::stream_limits());
         let mut response = Response::default();
         let mut calls = BTreeMap::<u64, Call>::new();
         let mut completed = false;
+        // Content after a finish_reason is a protocol violation. The chunk
+        // that carries the reason is still applied; later chunks are not.
+        let mut terminal = false;
         while let Some(event) = events.next().await {
             let event = event?;
             if event.data.trim() == "[DONE]" {
@@ -278,20 +279,20 @@ impl Provider for OpenAiProvider {
             else {
                 continue;
             };
-            if let Some(reason) = choice.get("finish_reason").filter(|v| !v.is_null()) {
+            let finish = if let Some(reason) = choice.get("finish_reason").filter(|v| !v.is_null())
+            {
                 match reason.as_str() {
-                    Some("stop" | "tool_calls" | "function_call") => completed = true,
+                    Some("stop" | "tool_calls" | "function_call") => Some(false),
                     // `length` means the output cap was hit; keep the text already streamed.
-                    Some("length") => {
-                        completed = true;
-                        response.truncated = true;
-                    }
+                    Some("length") => Some(true),
                     Some(other) => {
                         anyhow::bail!("OpenAI stream stopped early: finish_reason {other}")
                     }
                     None => anyhow::bail!("OpenAI stream stopped early: finish_reason {reason}"),
                 }
-            }
+            } else {
+                None
+            };
             let delta = &choice["delta"];
             for (key, reasoning) in [
                 ("reasoning_content", true),
@@ -300,6 +301,18 @@ impl Provider for OpenAiProvider {
                 ("refusal", false),
             ] {
                 if let Some(text) = delta[key].as_str().filter(|s| !s.is_empty()) {
+                    if terminal {
+                        return Err(sse::after_terminal("OpenAI"));
+                    }
+                    let new_item = !matches!(
+                        (response.items.last(), reasoning),
+                        (Some(Item::Reasoning { .. }), true)
+                            | (Some(Item::Assistant { .. }), false)
+                    );
+                    if new_item {
+                        budget.item("OpenAI")?;
+                    }
+                    budget.text("OpenAI", reasoning, text.len())?;
                     on_event(if reasoning {
                         StreamEvent::Reasoning(text.into())
                     } else {
@@ -320,6 +333,23 @@ impl Provider for OpenAiProvider {
             if let Some(deltas) = delta["tool_calls"].as_array() {
                 for delta in deltas {
                     let index = delta["index"].as_u64().unwrap_or(0);
+                    budget.check_index("OpenAI", "tool call", index)?;
+                    if !calls.contains_key(&index) {
+                        if terminal {
+                            return Err(sse::after_terminal("OpenAI"));
+                        }
+                        budget.item("OpenAI")?;
+                    } else if terminal
+                        && (delta["id"].as_str().is_some_and(|s| !s.is_empty())
+                            || delta["function"]["name"]
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty())
+                            || delta["function"]["arguments"]
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty()))
+                    {
+                        return Err(sse::after_terminal("OpenAI"));
+                    }
                     let call = calls.entry(index).or_insert_with(|| {
                         let position = response.items.len();
                         response.items.push(Item::ToolCall {
@@ -339,6 +369,7 @@ impl Provider for OpenAiProvider {
                         call.name.push_str(name);
                     }
                     if let Some(args) = delta["function"]["arguments"].as_str() {
+                        budget.tool_arguments("OpenAI", call.arguments.len(), args.len())?;
                         call.arguments.push_str(args);
                     }
                     if !call.started && !call.id.is_empty() && !call.name.is_empty() {
@@ -353,6 +384,14 @@ impl Provider for OpenAiProvider {
             if let Some(function) = delta.get("function_call").filter(|v| !v.is_null()) {
                 // Legacy completions put the call here instead of `tool_calls`.
                 // `u64::MAX` does not collide with a `tool_calls` index.
+                if !calls.contains_key(&u64::MAX) {
+                    if terminal {
+                        return Err(sse::after_terminal("OpenAI"));
+                    }
+                    budget.item("OpenAI")?;
+                } else if terminal {
+                    return Err(sse::after_terminal("OpenAI"));
+                }
                 let call = calls.entry(u64::MAX).or_insert_with(|| {
                     let position = response.items.len();
                     response.items.push(Item::ToolCall {
@@ -370,6 +409,7 @@ impl Provider for OpenAiProvider {
                     call.name.push_str(name);
                 }
                 if let Some(args) = function["arguments"].as_str() {
+                    budget.tool_arguments("OpenAI", call.arguments.len(), args.len())?;
                     call.arguments.push_str(args);
                 }
                 if !call.started && !call.name.is_empty() {
@@ -379,6 +419,13 @@ impl Provider for OpenAiProvider {
                     });
                     call.started = true;
                 }
+            }
+            if let Some(truncated) = finish {
+                completed = true;
+                if truncated {
+                    response.truncated = true;
+                }
+                terminal = true;
             }
         }
         for call in calls.into_values() {
@@ -704,5 +751,103 @@ mod tests {
                 text: "I can't help with that.".into()
             }]
         );
+    }
+
+    async fn capped(
+        body: String,
+        limits: crate::settings::ProviderStreamLimits,
+    ) -> anyhow::Result<Response> {
+        crate::provider::sse::STREAM_LIMITS_OVERRIDE
+            .scope(limits, one_stream(body))
+            .await
+    }
+
+    #[tokio::test]
+    async fn stream_caps_reject_runaway_output() {
+        let err = capped(
+            events(&[json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "hello"},
+                    "finish_reason": "stop"
+                }]
+            })]),
+            crate::settings::ProviderStreamLimits {
+                max_assistant_bytes: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("assistant text"), "{err}");
+
+        let err = capped(
+            events(&[json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"tool_calls": [{
+                        "index": 0,
+                        "id": "a",
+                        "function": {"name": "one", "arguments": "{\"x\":1}"}
+                    }]},
+                    "finish_reason": "tool_calls"
+                }]
+            })]),
+            crate::settings::ProviderStreamLimits {
+                max_tool_arguments_bytes: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("per-tool-call argument"), "{err}");
+
+        let err = capped(
+            events(&[
+                json!({"choices":[{"index":0,"delta":{"content":"a"}}]}),
+                json!({"choices":[{"index":0,"delta":{"reasoning":"b"},"finish_reason":"stop"}]}),
+            ]),
+            crate::settings::ProviderStreamLimits {
+                max_items: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("content block and tool call"), "{err}");
+
+        let err = capped(
+            events(&[json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {"tool_calls": [{
+                        "index": 4,
+                        "id": "a",
+                        "function": {"name": "one", "arguments": "{}"}
+                    }]},
+                    "finish_reason": "tool_calls"
+                }]
+            })]),
+            crate::settings::ProviderStreamLimits {
+                max_items: 4,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("tool call index 4"), "{err}");
+
+        let err = one_stream(events(&[
+            json!({"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"more"}}]}),
+        ]))
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("continued after a terminal event"), "{err}");
     }
 }
