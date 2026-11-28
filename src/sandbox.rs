@@ -70,6 +70,9 @@ pub struct Policy {
     /// Linux helper.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub git_strict: bool,
+    /// Let sandboxed commands read credential stores. Hidden by default;
+    /// `NYQ_SANDBOX_ALLOW_CREDENTIALS=1` is the documented override.
+    pub expose_credentials: bool,
     /// Extra writable roots besides the workspace (WorkspaceWrite only).
     pub writable: Vec<PathBuf>,
 }
@@ -82,6 +85,7 @@ impl Default for Policy {
             unix_sockets: env_flag("NYQ_SANDBOX_UNIX"),
             git_writable: env_flag("NYQ_SANDBOX_GIT_WRITABLE"),
             git_strict: env_flag("NYQ_SANDBOX_GIT_STRICT"),
+            expose_credentials: env_flag("NYQ_SANDBOX_ALLOW_CREDENTIALS"),
             writable: Vec::new(),
         }
     }
@@ -189,6 +193,44 @@ fn writable_roots(policy: &Policy, cwd: &Path) -> Vec<PathBuf> {
     }
     v.retain(|p| p.exists());
     v
+}
+
+/// Credential stores a sandboxed command must not read. Linux cannot subtract
+/// these from Landlock's `/` read rule, so the helper over-mounts them with
+/// empty inaccessible files/directories inside its mount namespace; Seatbelt
+/// denies reads directly. `NYQ_SANDBOX_ALLOW_CREDENTIALS=1` opts out.
+fn credential_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push = |p: PathBuf| {
+        let p = if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(p)
+        };
+        if !out.iter().any(|q| q == &p) {
+            out.push(p);
+        }
+    };
+    if let Some(home) = dirs::home_dir() {
+        for rel in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".config/gcloud",
+            ".kube",
+            ".docker/config.json",
+            ".netrc",
+            ".git-credentials",
+            ".config/gh",
+            ".codex",
+        ] {
+            push(home.join(rel));
+        }
+    }
+    // nyq's profile holds provider credentials, sessions and settings. It is
+    // `$NYQ_HOME` when overridden, otherwise ~/.nyq.
+    push(crate::config::home());
+    out
 }
 
 /// The real git directory behind a `.git` file (worktrees and submodules use
@@ -960,7 +1002,7 @@ fn wrap(policy: &Policy, cwd: &Path, argv: Vec<String>) -> anyhow::Result<Vec<St
     let mut v = vec![
         "/usr/bin/sandbox-exec".to_string(),
         "-p".into(),
-        seatbelt_profile(&writable, policy.network, &git),
+        seatbelt_profile(&writable, policy.network, &git, !policy.expose_credentials),
     ];
     v.extend(argv);
     Ok(v)
@@ -976,7 +1018,12 @@ fn wrap(_policy: &Policy, _cwd: &Path, _argv: Vec<String>) -> anyhow::Result<Vec
 /// and `git.pin` the directories that must not be moved aside; deny rules
 /// come last because Seatbelt lets later rules win.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn seatbelt_profile(roots: &[PathBuf], network: bool, git: &GitTargets) -> String {
+fn seatbelt_profile(
+    roots: &[PathBuf],
+    network: bool,
+    git: &GitTargets,
+    hide_credentials: bool,
+) -> String {
     let quote = |p: &Path| {
         format!(
             "\"{}\"",
@@ -999,6 +1046,19 @@ fn seatbelt_profile(roots: &[PathBuf], network: bool, git: &GitTargets) -> Strin
         // `unix_sockets` escape hatch is Linux-only (seccomp); a static
         // profile cannot carve AF_UNIX back out safely.
         s.push_str("(deny network*)\n");
+    }
+    if hide_credentials {
+        let mut has = false;
+        for p in credential_paths() {
+            if !has {
+                s.push_str("(deny file-read*");
+                has = true;
+            }
+            s.push_str(&format!(" (literal {}) (subpath {})", quote(&p), quote(&p)));
+        }
+        if has {
+            s.push_str(")\n");
+        }
     }
     let readonly = git
         .required
@@ -1224,7 +1284,7 @@ mod linux {
         })
     }
 
-    /// `exe __sandbox [--net] [--unix] [--git-writable] [--git-strict] [--write PATH]... -- argv...`
+    /// `exe __sandbox [--net] [--unix] [--git-writable] [--git-strict] [--expose-credentials] [--write PATH]... -- argv...`
     pub fn helper_args(
         exe: &Path,
         writable: &[PathBuf],
@@ -1243,6 +1303,9 @@ mod linux {
         }
         if policy.git_strict {
             v.push("--git-strict".into());
+        }
+        if policy.expose_credentials {
+            v.push("--expose-credentials".into());
         }
         for w in writable {
             v.push("--write".into());
@@ -1263,6 +1326,8 @@ mod linux {
         pub git_writable: bool,
         /// Refuse to run when `.git` protection cannot be applied.
         pub git_strict: bool,
+        /// Leave credential stores readable.
+        pub expose_credentials: bool,
         /// Probe mode: apply `.git` protection, report, and exit.
         pub git_probe: bool,
         pub argv: Vec<String>,
@@ -1277,6 +1342,7 @@ mod linux {
             unix_sockets: false,
             git_writable: false,
             git_strict: false,
+            expose_credentials: false,
             git_probe: false,
             argv: Vec::new(),
         };
@@ -1287,6 +1353,7 @@ mod linux {
                 "--unix" => spec.unix_sockets = true,
                 "--git-writable" => spec.git_writable = true,
                 "--git-strict" => spec.git_strict = true,
+                "--expose-credentials" => spec.expose_credentials = true,
                 "--git-probe" => spec.git_probe = true,
                 "--write" => spec
                     .writable
@@ -1340,7 +1407,7 @@ mod linux {
             match if spec.git_writable {
                 Ok(())
             } else {
-                git::protect(&t)
+                git::protect(&t, &[])
             } {
                 Ok(()) => {
                     eprintln!("nyq sandbox: git protection available");
@@ -1352,21 +1419,37 @@ mod linux {
         // The `.git` links are recorded here (before the command) and
         // re-checked after it exits; the outer nyq process repeats the
         // check for the kill paths it sees.
-        let links = if spec.git_writable {
+        let masks = if spec.expose_credentials {
             Vec::new()
         } else {
+            super::credential_paths()
+        };
+        // The `.git` links are recorded here (before the command) and
+        // re-checked after it exits; the outer nyq process repeats the
+        // check for the kill paths it sees. Credential masks apply even when
+        // the user opted out of git-metadata protection.
+        let links = {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-            let targets = super::git_targets(&cwd, &spec.writable);
-            for note in &targets.notes {
-                eprintln!("nyq sandbox: {note}");
-            }
-            if let Err(e) = git::protect(&targets) {
-                if spec.git_strict {
-                    fail(format!(".git metadata protection failed: {e}"));
+            let targets = if spec.git_writable {
+                super::GitTargets::default()
+            } else {
+                let targets = super::git_targets(&cwd, &spec.writable);
+                for note in &targets.notes {
+                    eprintln!("nyq sandbox: {note}");
+                }
+                targets
+            };
+            if let Err(e) = git::protect(&targets, &masks) {
+                if spec.git_strict || !masks.is_empty() {
+                    fail(format!("sandbox protection failed: {e}"));
                 }
                 eprintln!("nyq sandbox: .git metadata stays writable: {e}");
             }
-            targets.links
+            if spec.git_writable {
+                Vec::new()
+            } else {
+                targets.links
+            }
         };
         match restrict(&spec.writable, spec.network) {
             Ok(RulesetStatus::NotEnforced) => {
@@ -1753,8 +1836,14 @@ mod linux {
         /// `MOVE_MOUNT_T_SYMLINKS` follows the link and the clone lands on
         /// the resolved target instead of failing with EINVAL.
         fn bind(path: &Path, read_only: bool) -> Result<(), String> {
-            let c = c_path(path)?;
-            let dest_flags = if path.is_symlink() {
+            bind_over(path, path, read_only)
+        }
+
+        /// Bind `source` over `target` inside the private mount namespace.
+        fn bind_over(source: &Path, target: &Path, read_only: bool) -> Result<(), String> {
+            let src = c_path(source)?;
+            let dest = c_path(target)?;
+            let dest_flags = if target.is_symlink() {
                 libc::MOVE_MOUNT_F_EMPTY_PATH | libc::MOVE_MOUNT_T_SYMLINKS
             } else {
                 libc::MOVE_MOUNT_F_EMPTY_PATH
@@ -1763,13 +1852,13 @@ mod linux {
                 let tree = libc::syscall(
                     libc::SYS_open_tree,
                     libc::AT_FDCWD,
-                    c.as_ptr(),
+                    src.as_ptr(),
                     libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC,
                 );
                 if tree < 0 {
                     return Err(format!(
                         "open_tree {}: {}",
-                        path.display(),
+                        source.display(),
                         std::io::Error::last_os_error()
                     ));
                 }
@@ -1791,7 +1880,7 @@ mod linux {
                     {
                         let e = std::io::Error::last_os_error();
                         libc::close(tree as i32);
-                        return Err(format!("mount_setattr {}: {e}", path.display()));
+                        return Err(format!("mount_setattr {}: {e}", target.display()));
                     }
                 }
                 if libc::syscall(
@@ -1799,23 +1888,27 @@ mod linux {
                     tree,
                     c"".as_ptr(),
                     libc::AT_FDCWD,
-                    c.as_ptr(),
+                    dest.as_ptr(),
                     dest_flags,
                 ) != 0
                 {
                     let e = std::io::Error::last_os_error();
                     libc::close(tree as i32);
-                    return Err(format!("move_mount {}: {e}", path.display()));
+                    return Err(format!("move_mount {}: {e}", target.display()));
                 }
                 libc::close(tree as i32);
             }
             Ok(())
         }
 
-        /// Pin `targets.pin` with self-binds and bind every read-only path,
+        /// Pin `targets.pin` with self-binds, bind every read-only path and
+        /// over-mount credential stores with inaccessible empty placeholders,
         /// then drop CAP_SYS_ADMIN from the bounding set so the command
         /// cannot undo the mounts.
-        pub fn protect(targets: &super::super::GitTargets) -> Result<(), String> {
+        pub fn protect(
+            targets: &super::super::GitTargets,
+            credential_masks: &[PathBuf],
+        ) -> Result<(), String> {
             // Capture the cwd before unshare: it points into the original
             // mount, and lookups that start from a stale cwd or dirfd never
             // cross the mounts we stack on top. Re-resolving it after the
@@ -1845,33 +1938,91 @@ mod linux {
                     mounts.push(path.clone());
                 }
             }
-            if pins.is_empty() && mounts.is_empty() {
+
+            // Prepare one inaccessible placeholder per existing credential
+            // path before entering the namespace. The placeholders are bound
+            // over the real paths and can then be deleted: the mounts hold
+            // their own references.
+            let existing: Vec<&PathBuf> = credential_masks
+                .iter()
+                .filter(|p| std::fs::metadata(p).is_ok())
+                .collect();
+            let staging = if existing.is_empty() {
+                None
+            } else {
+                let dir = std::env::temp_dir().join(format!(
+                    "nyq-credential-mask-{}",
+                    std::process::id()
+                ));
+                std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                Some(dir)
+            };
+            let mut masks = Vec::new();
+            if let Some(stage) = &staging {
+                use std::os::unix::fs::PermissionsExt;
+                for (i, target) in existing.iter().enumerate() {
+                    let source = stage.join(i.to_string());
+                    let is_dir = std::fs::metadata(target)
+                        .map(|m| m.is_dir())
+                        .unwrap_or(false);
+                    if is_dir {
+                        std::fs::create_dir(&source)
+                            .map_err(|e| format!("{}: {e}", source.display()))?;
+                    } else {
+                        std::fs::write(&source, [])
+                            .map_err(|e| format!("{}: {e}", source.display()))?;
+                    }
+                    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o0))
+                        .map_err(|e| format!("{}: {e}", source.display()))?;
+                    masks.push((source, (*target).clone()));
+                }
+            }
+
+            if pins.is_empty() && mounts.is_empty() && masks.is_empty() {
+                if let Some(stage) = staging {
+                    let _ = std::fs::remove_dir_all(stage);
+                }
                 return Ok(());
             }
-            enter_namespaces()?;
-            // Pins first: the read-only binds then land inside an already
-            // pinned tree.
-            for p in &pins {
-                bind(p, false)?;
+
+            let result = (|| {
+                enter_namespaces()?;
+                // Credential masks first: a failure here is fatal to the
+                // command because Landlock cannot subtract these reads.
+                for (source, target) in &masks {
+                    bind_over(source, target, true).map_err(|e| {
+                        format!("credential-store protection for {}: {e}", target.display())
+                    })?;
+                }
+                // Pins next: the read-only git binds then land inside an
+                // already pinned tree.
+                for p in &pins {
+                    bind(p, false)?;
+                }
+                for m in &mounts {
+                    bind(m, true)?;
+                }
+                // Without CAP_SYS_ADMIN in the bounding set, nothing in the
+                // command tree can umount or rebind these paths — even inside
+                // a user namespace it creates itself.
+                const CAP_SYS_ADMIN: libc::c_int = 21;
+                if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, CAP_SYS_ADMIN, 0, 0, 0) } != 0 {
+                    return Err(format!(
+                        "drop CAP_SYS_ADMIN: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                if let Some(dir) = cwd {
+                    std::env::set_current_dir(&dir).map_err(|e| {
+                        format!("re-enter {} through the mounts: {e}", dir.display())
+                    })?;
+                }
+                Ok(())
+            })();
+            if let Some(stage) = staging {
+                let _ = std::fs::remove_dir_all(stage);
             }
-            for m in &mounts {
-                bind(m, true)?;
-            }
-            // Without CAP_SYS_ADMIN in the bounding set, nothing in the
-            // command tree can umount or rebind these paths — even inside a
-            // user namespace it creates itself.
-            const CAP_SYS_ADMIN: libc::c_int = 21;
-            if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, CAP_SYS_ADMIN, 0, 0, 0) } != 0 {
-                return Err(format!(
-                    "drop CAP_SYS_ADMIN: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            if let Some(dir) = cwd {
-                std::env::set_current_dir(&dir)
-                    .map_err(|e| format!("re-enter {} through the mounts: {e}", dir.display()))?;
-            }
-            Ok(())
+            result
         }
 
         /// Run `nyq __sandbox --git-probe` in a scratch repo to learn whether
@@ -1938,10 +2089,13 @@ mod linux {
             let spec = parse(&v[2..]).unwrap();
             assert_eq!(spec.writable, vec![PathBuf::from("/w s")]);
             assert!(spec.network && spec.unix_sockets && spec.git_writable && spec.git_strict);
+            assert!(!spec.expose_credentials);
             assert!(!spec.git_probe);
             assert_eq!(spec.argv, argv);
             assert!(parse(&["--net".into()]).is_err());
             assert!(parse(&["--bogus".into(), "--".into(), "x".into()]).is_err());
+            let exposed = parse(&["--expose-credentials".into(), "--".into(), "x".into()]).unwrap();
+            assert!(exposed.expose_credentials);
         }
     }
 }
@@ -2019,11 +2173,13 @@ mod tests {
             }],
             notes: Vec::new(),
         };
-        let p = seatbelt_profile(&[PathBuf::from("/tmp/a\"b")], false, &git);
+        let p = seatbelt_profile(&[PathBuf::from("/tmp/a\"b")], false, &git, true);
         assert!(p.contains("(deny file-write*)"));
         assert!(p.contains(r#""/tmp/a\"b""#));
         assert!(p.contains("(deny network*)"));
         assert!(!p.contains("unix-socket"));
+        assert!(p.contains("(deny file-read*"));
+        assert!(p.contains(".ssh"));
         // Git metadata is denied after the allows, so the rest of .git (and
         // the workspace) stays writable while hooks and config are not.
         assert!(p.contains(r#"(literal "/w/.git/config")"#));
@@ -2036,8 +2192,8 @@ mod tests {
             r#"(deny file-write-unlink (literal "/w") (literal "/w/.git") (literal "/w/.git"))"#
         ));
         let empty = GitTargets::default();
-        assert!(!seatbelt_profile(&[], true, &empty).contains("deny network"));
-        assert!(!seatbelt_profile(&[], false, &empty).contains(".git"));
+        assert!(!seatbelt_profile(&[], true, &empty, true).contains("deny network"));
+        assert!(!seatbelt_profile(&[], false, &empty, true).contains(".git/hooks"));
     }
 
     #[test]

@@ -74,6 +74,50 @@ fn writes_only_inside_allowed_roots() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "readable");
 }
 
+
+#[test]
+fn credential_stores_are_masked_and_override_restores_them() {
+    if !landlock_available() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+    std::fs::create_dir_all(home.path().join(".nyq")).unwrap();
+    std::fs::write(home.path().join(".ssh/id_rsa"), "dummy-ssh").unwrap();
+    std::fs::write(home.path().join(".nyq/model.json"), "dummy-nyq").unwrap();
+
+    let run = |extra: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_nyq"));
+        c.arg("__sandbox")
+            .args(extra)
+            .arg("--write")
+            .arg("/dev/null")
+            .arg("--write")
+            .arg(work.path())
+            .args([
+                "--",
+                "bash",
+                "-c",
+                r#"cat "$HOME/.ssh/id_rsa" 2>/dev/null; echo ssh:$?; cat "$HOME/.nyq/model.json" 2>/dev/null; echo nyq:$?"#,
+            ])
+            .current_dir(work.path())
+            .env("HOME", home.path())
+            .env("NYQ_HOME", home.path().join(".nyq"))
+            .output()
+            .unwrap()
+    };
+
+    let masked = run(&[]);
+    let stdout = String::from_utf8_lossy(&masked.stdout);
+    assert!(stdout.contains("ssh:1") && stdout.contains("nyq:1"), "{stdout}");
+    assert!(!stdout.contains("dummy-ssh") && !stdout.contains("dummy-nyq"));
+
+    let exposed = run(&["--expose-credentials"]);
+    let stdout = String::from_utf8_lossy(&exposed.stdout);
+    assert!(stdout.contains("ssh:0") && stdout.contains("nyq:0"), "{stdout}");
+}
+
 #[test]
 fn read_only_mode_blocks_workspace_writes() {
     if !landlock_available() {

@@ -1117,6 +1117,13 @@ they can read everything but write only inside the workspace and temp dirs.
 On Unix they also start in a new session without a controlling terminal, and the
 terminal devices are not writable scratch paths, so a command cannot write to or
 inject input into your tty through `/dev/tty` or `/dev/pts`.
+Credential stores are hidden as well: `~/.ssh`, `~/.aws`, `~/.gnupg`,
+`~/.config/gcloud`, `~/.kube`, `~/.docker/config.json`, `~/.netrc`,
+`~/.git-credentials`, `~/.config/gh`, `~/.codex`, and nyq's profile directory
+(`$NYQ_HOME`, normally `~/.nyq`) cannot be read by sandboxed commands. Linux
+masks them with private mounts and refuses the command when that protection
+cannot be established; macOS denies the reads in the Seatbelt profile.
+`NYQ_SANDBOX_ALLOW_CREDENTIALS=1` is the explicit override.
 `--allow-network` lifts the network block, `--sandbox read-only` also protects the
 workspace, and `--sandbox off` runs commands with your full permissions. Linux uses
 Landlock (kernel 5.13+, TCP rules need 6.7+) plus a seccomp filter that fails
