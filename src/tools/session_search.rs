@@ -87,14 +87,14 @@ impl Hits {
     /// Add each line of `text` that matches, labelled `where_`.
     fn scan(&mut self, m: &Matcher, where_: &str, text: &str) {
         for (n, line) in text.lines().enumerate() {
-            if !m.0.is_match(line) {
+            let line = crate::tools::redact::scrub(line);
+            if !m.0.is_match(line.as_ref()) {
                 continue;
             }
             if self.full() {
                 self.truncated = true;
                 return;
             }
-            let line = crate::tools::redact::scrub(line);
             let line = line.trim();
             let shown: String = line.chars().take(LINE_MAX).collect();
             let more = if shown.len() < line.len() { "…" } else { "" };
@@ -450,5 +450,51 @@ mod tests {
         let mut unsaved = ctx_for(&sessions, &id, &cwd);
         unsaved.session_id = None;
         assert!(tool.run(json!({"pattern": "x"}), &unsaved).await.is_error);
+    }
+
+    #[tokio::test]
+    async fn secrets_are_redacted_before_matching() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        let cwd = home.path().join("w");
+        let id = saved(
+            &sessions,
+            &cwd,
+            &[Item::user("transcript api_key=abcdef123456 suffix")],
+        );
+        let stored = home
+            .path()
+            .join("artifacts")
+            .join(crate::tools::artifacts::session_key(Some(&id)));
+        std::fs::create_dir_all(&stored).unwrap();
+        std::fs::write(
+            stored.join("legacy.txt"),
+            "artifact api_key=abcdef123456 suffix\n",
+        )
+        .unwrap();
+
+        let tool = SessionSearch;
+        let ctx = ctx_for(&sessions, &id, &cwd);
+        for prefix in ["api_key=abcde", "api_key=aaaaa"] {
+            let out = tool.run(json!({"pattern": prefix}), &ctx).await;
+            assert!(
+                out.content.starts_with("No matches"),
+                "{prefix}: {}",
+                out.content
+            );
+        }
+
+        let out = tool.run(json!({"pattern": "api_key"}), &ctx).await;
+        assert!(
+            out.content.contains("transcript api_key=[redacted] suffix"),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content.contains("artifact api_key=[redacted] suffix"),
+            "{}",
+            out.content
+        );
+        assert!(!out.content.contains("abcdef123456"), "{}", out.content);
     }
 }

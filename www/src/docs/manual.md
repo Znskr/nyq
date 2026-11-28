@@ -657,7 +657,8 @@ the path, plus the image itself for PNG/JPEG/GIF/WebP), `web_search` (Codex's na
 DuckDuckGo otherwise, with optional allowed/blocked domains), `subagent` (delegates a
 self-contained task to a fresh agent: read-only `explore`, or `general` after approval),
 `skill`, `install_skill`, `session_search` (searches the whole saved conversation,
-including parts compacted into a summary), `run_code` (a JavaScript program, in an
+including parts compacted into a summary; transcript and stored-result lines are
+redacted before matching), `run_code` (a JavaScript program, in an
 embedded QuickJS without file, network or process access, that calls your tools as
 `await tools.grep({…})`; each call goes through the normal checks), and
 `ask_user_question` (up to four multiple-choice questions, each option with a short
