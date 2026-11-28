@@ -262,7 +262,8 @@ impl Approver for PlainApprover {
 
 /// One approval-prompt line whose control bytes remain visible.
 fn approval_line(text: &str, max: usize) -> String {
-    one_line(&crate::textsafe::escape_controls(text), max)
+    let escaped = crate::textsafe::escape_controls(text).replace('\n', "\\n");
+    one_line(&escaped, max)
 }
 
 /// Why print mode denied a call it could not ask about.
@@ -417,6 +418,10 @@ mod tests {
         assert_eq!(
             approval_line("echo hi\u{1b}]rm -rf x", 120),
             "echo hi\\x1b]rm -rf x"
+        );
+        assert_eq!(
+            approval_line("echo hi\n\u{1b}]rm -rf x", 120),
+            "echo hi\\n\\x1b]rm -rf x"
         );
         assert_eq!(approval_line("a\tb", 120), "a\\x09b");
         assert_eq!(approval_line("safe\u{202e}txt", 120), "safe<U+202E>txt");
