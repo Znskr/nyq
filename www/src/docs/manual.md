@@ -1188,7 +1188,12 @@ why. `write_file`/`edit_file` always ask before touching anything under `.git`,
 even with an "always" grant. Other files that tools may run later
 (`.envrc`, `.vscode/tasks.json`, a project `.mcp.json`) are not special-cased: an
 "always" grant for `write_file`/`edit_file` covers them, though each still needs
-your own action (allowing direnv, running the task, `/mcp connect`) to execute. Where no sandbox is available (e.g. Windows) nyq warns and runs
+your own action (allowing direnv, running the task, `/mcp connect`) to execute. For file edits and patches,
+the approved preview is also the execution plan: nyq does not choose a fresh
+match or recompute the patch after approval. It hashes file contents (not just
+length and mtime) when they are read and again before writing; if the bytes
+changed after the preview, the write is refused and a fresh call must be
+approved. Where no sandbox is available (e.g. Windows) nyq warns and runs
 commands unconfined. `!cmd` commands you type yourself are not sandboxed.
 `write_file` and `edit_file` follow the same writable roots (read-only refuses
 them). Windows workspace writes pin every traversed directory with an open

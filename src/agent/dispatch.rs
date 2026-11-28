@@ -572,7 +572,7 @@ impl Agent {
         ctx: &ToolCtx,
         taint: &crate::taint::Taint,
         cancel: &CancellationToken,
-    ) -> crate::classifier::ReviewResult {
+    ) -> (crate::classifier::ReviewResult, Option<String>) {
         let tool = self.tools.get(name);
         let writes_files = tool.is_some_and(|t| {
             matches!(
@@ -580,10 +580,12 @@ impl Agent {
                 crate::tools::Writes::Known(paths) if !paths.is_empty()
             )
         });
+        let mut approval_preview = None;
         let file_change = writes_files.then(|| {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("");
             let existed = !path.is_empty() && self.cwd.join(path).exists();
             let preview = tool.and_then(|t| t.preview(args, ctx)).unwrap_or_default();
+            approval_preview = Some(preview.clone());
             let content = args.get("content").and_then(Value::as_str);
             crate::classifier::file_change(path, existed, &preview, content)
         });
@@ -670,12 +672,15 @@ impl Agent {
                 .get(&prepared.cache_key)
                 .cloned();
             if let Some(verdict) = hit {
-                return crate::classifier::ReviewResult {
-                    verdict,
-                    fallback: false,
-                    usage: None,
-                    cancelled: false,
-                };
+                return (
+                    crate::classifier::ReviewResult {
+                        verdict,
+                        fallback: false,
+                        usage: None,
+                        cancelled: false,
+                    },
+                    approval_preview,
+                );
             }
         }
         let mut local = HashMap::new();
@@ -695,7 +700,7 @@ impl Agent {
                     .insert(prepared.cache_key, verdict);
             }
         }
-        result
+        (result, approval_preview)
     }
 
     /// Run one wave of prepared calls: the runnable members concurrently,
@@ -1022,6 +1027,7 @@ impl Agent {
             shared_tools: self.tools.shared(),
             workset: std::sync::Arc::clone(&self.workset),
             file_ledger: self.tools.file_ledger(),
+            approval_plan: Default::default(),
             delegation: None,
         };
         let summary_of = |args: &Value| {
@@ -1235,6 +1241,7 @@ impl Agent {
             };
         }
         let mut rebuilt = auto_rebuilt;
+        let mut reviewed_preview = None;
         let forced = match decision {
             Decision::Run => None,
             Decision::Deny(rule) => {
@@ -1263,9 +1270,10 @@ impl Agent {
                 None
             }
             Decision::Classify => {
-                let review = self
+                let (review, classifier_preview) = self
                     .auto_review(id, name, arguments, &policy_args, &ctx, &taint, cancel)
                     .await;
+                reviewed_preview = classifier_preview;
                 if let Some(usage) = review.usage {
                     self.account_usage(Some(usage), ui);
                 }
@@ -1325,12 +1333,12 @@ impl Agent {
         }
         // A deferred built-in called directly: list its schema from now on.
         self.tools.note_called(name);
-        let preview = self
-            .tools
-            .get(name)
-            .and_then(|tool| tool.preview(&policy_args, &ctx));
+        let preview = reviewed_preview.or_else(|| {
+            self.tools
+                .get(name)
+                .and_then(|tool| tool.preview(&policy_args, &ctx))
+        });
         let mut note = None;
-        let asked = forced.is_some();
         if let Some(forced) = forced {
             // A call that an `ask` rule forces can't be covered by a grant.
             let rule = if forced.is_some() {
@@ -1398,29 +1406,6 @@ impl Agent {
                     ui.tool_end(name, &out);
                     return Prepared::Done(out);
                 }
-            }
-        }
-        // The user approved the diff they saw. If the file changed while the
-        // prompt was open, applying the call now would write something else.
-        let writes_files = matches!(
-            footprint.as_ref().map(|f| &f.class),
-            Some(crate::tools::Concurrency::WriteFs(paths)) if !paths.is_empty()
-        );
-        if asked && writes_files && preview.is_some() {
-            let now = self
-                .tools
-                .get(name)
-                .and_then(|tool| tool.preview(&args, &ctx));
-            if now != preview {
-                return done(
-                    ui,
-                    name,
-                    &summary,
-                    ToolOutput::err(
-                        "The file changed after the approval preview was shown, so nothing was written. \
-                         Read the file again and make a new call.",
-                    ),
-                );
             }
         }
         if let Some(cmd) = read_only.or(rebuilt) {

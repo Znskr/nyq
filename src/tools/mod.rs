@@ -322,9 +322,16 @@ pub struct ToolCtx {
     /// The session working set (`open`/`focus`/`close`/`note_intent`). An
     /// empty set is harmless where no session owns it (tests, subagent ctxs).
     pub workset: std::sync::Arc<std::sync::Mutex<workset::Workset>>,
-    /// Files this session read or wrote, for the read-before-edit and mtime
+    /// Files this session read or wrote, for the read-before-edit content-hash
     /// guard the mutating file tools enforce.
     pub file_ledger: std::sync::Arc<FileLedger>,
+    /// The exact file-write plan computed for this call's approval preview.
+    /// File tools store it through interior mutability because preview takes
+    /// `&ToolCtx`; dispatch moves this same context into execution. Type
+    /// erasure keeps the core tool interface independent of one tool family's
+    /// plan representation.
+    pub approval_plan:
+        std::sync::Arc<std::sync::Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>>,
     /// For a `subagent` call whose arguments copy untrusted content: the
     /// taint the child inherits (see `crate::taint::Delegation`). Set by
     /// dispatch, never by the model.

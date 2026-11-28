@@ -89,17 +89,112 @@ const MAX_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const DISPLAY_CHARS: usize = 2000;
 
+// --------------------------------------------------------- approved plans
+
+#[derive(Clone)]
+struct TextPlan {
+    path: PathBuf,
+    base_hash: [u8; 32],
+    new: String,
+    diff: String,
+}
+
+/// Store the exact write outcome computed for this call's preview on the
+/// per-call context. Execution consumes it only after proving every input
+/// file's bytes are unchanged; otherwise the write is refused and must be
+/// approved again.
+fn remember_plan<T: 'static + Send + Sync>(ctx: &ToolCtx, plan: T) {
+    *ctx.approval_plan.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(plan));
+}
+
+fn take_plan<T: 'static + Send + Sync>(ctx: &ToolCtx) -> Option<T> {
+    let boxed = ctx
+        .approval_plan
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()?;
+    boxed.downcast::<T>().ok().map(|plan| *plan)
+}
+
+fn remember_text_plan(ctx: &ToolCtx, path: &Path, old: &str, new: &str, diff: &str) {
+    remember_plan(
+        ctx,
+        TextPlan {
+            path: path.to_path_buf(),
+            base_hash: hash_bytes(old.as_bytes()),
+            new: new.to_string(),
+            diff: diff.to_string(),
+        },
+    );
+}
+
+fn changed_after_approval(tool: &str, path: &Path) -> ToolOutput {
+    ToolOutput::err(format!(
+        "{tool}: {} changed after the approval preview was computed, so nothing was written.          Read the file again and make a new call.",
+        display_path(path)
+    ))
+}
+
+/// Consume this call's cached text edit and prove that the file's bytes are
+/// still the bytes the preview planned from. The returned `new`/`diff` are
+/// exactly the approved computation; no replacement or range selection is
+/// repeated.
+fn approved_text_plan(
+    tool: &str,
+    ctx: &ToolCtx,
+    user_path: &str,
+    path: &Path,
+) -> Option<Result<(String, String), ToolOutput>> {
+    let plan: TextPlan = take_plan(ctx)?;
+    if plan.path != path {
+        return None;
+    }
+    Some((|| {
+        let bytes = load_edit_bytes(ctx, user_path, path, tool)?;
+        if hash_bytes(&bytes) != plan.base_hash {
+            return Err(changed_after_approval(tool, path));
+        }
+        Ok((plan.new, plan.diff))
+    })())
+}
+
 // --------------------------------------------------------------- read guard
 
+/// Streaming SHA-256 of a regular file. Mtime and length are metadata a
+/// same-length rewrite can preserve or coincidentally reuse; freshness must
+/// be the bytes themselves.
+fn content_hash(path: &Path) -> Option<[u8; 32]> {
+    use sha2::Digest;
+    let mut file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match std::io::Read::read(&mut file, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return None,
+        }
+    }
+    Some(hasher.finalize().into())
+}
+
+fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
+}
+
 /// Per-session record of files `read_file` returned or the write tools
-/// touched, each with the size and mtime seen then. Mutating tools refuse an
-/// existing file that was never recorded ("read it first") or whose stamp
+/// touched, each with the content hash seen then. Mutating tools refuse an
+/// existing file that was never recorded ("read it first") or whose bytes
 /// changed ("re-read"); a missing file (a creation) passes unconditionally,
 /// as does the guard when the `read_before_edit` setting is off. Files the
 /// model creates are recorded, so a fresh write stays editable.
 #[derive(Default)]
 pub(crate) struct FileLedger {
-    seen: std::sync::Mutex<HashMap<PathBuf, (u64, Option<std::time::SystemTime>)>>,
+    seen: std::sync::Mutex<HashMap<PathBuf, [u8; 32]>>,
 }
 
 impl FileLedger {
@@ -109,13 +204,13 @@ impl FileLedger {
         std::fs::canonicalize(path).unwrap_or_else(|_| super::lexical(path))
     }
 
-    /// Record `path`'s current stamp (a successful read or write).
+    /// Record `path`'s current content hash (a successful read or write).
     pub(crate) fn note(&self, path: &Path) {
-        if let Ok(meta) = std::fs::metadata(path) {
+        if let Some(hash) = content_hash(path) {
             self.seen
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(Self::key(path), (meta.len(), meta.modified().ok()));
+                .insert(Self::key(path), hash);
         }
     }
 
@@ -148,21 +243,22 @@ impl FileLedger {
         if !crate::settings::current().read_before_edit {
             return Ok(());
         }
-        let Ok(meta) = std::fs::metadata(path) else {
+        if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
             return Ok(());
         };
-        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        match seen.get(&Self::key(path)) {
+        let recorded = {
+            let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            seen.get(&Self::key(path)).copied()
+        };
+        match recorded {
             None => Err(format!(
                 "{tool}: {} has not been read in this session; read it first.",
                 display_path(path)
             )),
-            Some(&(len, modified)) if len != meta.len() || modified != meta.modified().ok() => {
-                Err(format!(
-                    "{tool}: {} changed on disk since you last read it; re-read it.",
-                    display_path(path)
-                ))
-            }
+            Some(seen) if Some(seen) != content_hash(path) => Err(format!(
+                "{tool}: {} changed on disk since you last read it; re-read it.",
+                display_path(path)
+            )),
             Some(_) => Ok(()),
         }
     }
@@ -847,7 +943,9 @@ impl Tool for EditFile {
         let p = args.get("path")?.as_str()?;
         let path = resolve(&ctx.cwd, p);
         let (old, new) = apply_edit(ctx, p, &path, args).ok()?;
-        Some(unified_diff(&path, &old, &new))
+        let diff = unified_diff(&path, &old, &new);
+        remember_text_plan(ctx, &path, &old, &new, &diff);
+        Some(diff)
     }
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -867,11 +965,20 @@ impl Tool for EditFile {
         if let Err(e) = ctx.file_ledger.check("edit_file", &path) {
             return ToolOutput::err(e);
         }
-        let (old, new) = match apply_edit(ctx, p, &path, &args) {
-            Ok(v) => v,
-            Err(e) => return e,
+        let (new, diff) = match approved_text_plan("edit_file", ctx, p, &path) {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => return e,
+            None => {
+                let (old, new) = match apply_edit(ctx, p, &path, &args) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                {
+                    let diff = unified_diff(&path, &old, &new);
+                    (new, diff)
+                }
+            }
         };
-        let diff = unified_diff(&path, &old, &new);
         if let Err(e) = commit_bytes(ctx, p, &path, new.as_bytes()) {
             return ToolOutput::err(format!("edit_file: {e}: {}", display_path(&path)));
         }
@@ -1179,7 +1286,9 @@ impl Tool for MultiEdit {
         let p = args.get("path")?.as_str()?;
         let path = resolve(&ctx.cwd, p);
         let (old, new) = apply_multi(ctx, p, &path, args).ok()?;
-        Some(unified_diff(&path, &old, &new))
+        let diff = unified_diff(&path, &old, &new);
+        remember_text_plan(ctx, &path, &old, &new, &diff);
+        Some(diff)
     }
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -1193,11 +1302,20 @@ impl Tool for MultiEdit {
         if let Err(e) = ctx.file_ledger.check("multi_edit", &path) {
             return ToolOutput::err(e);
         }
-        let (old, new) = match apply_multi(ctx, p, &path, &args) {
-            Ok(v) => v,
-            Err(e) => return e,
+        let (new, diff) = match approved_text_plan("multi_edit", ctx, p, &path) {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => return e,
+            None => {
+                let (old, new) = match apply_multi(ctx, p, &path, &args) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                {
+                    let diff = unified_diff(&path, &old, &new);
+                    (new, diff)
+                }
+            }
         };
-        let diff = unified_diff(&path, &old, &new);
         if let Err(e) = commit_bytes(ctx, p, &path, new.as_bytes()) {
             return ToolOutput::err(format!("multi_edit: {e}: {}", display_path(&path)));
         }
@@ -1324,7 +1442,9 @@ impl Tool for EditRange {
         let p = args.get("path")?.as_str()?;
         let path = resolve(&ctx.cwd, p);
         let (old, new) = apply_range_args(ctx, p, &path, args).ok()?;
-        Some(unified_diff(&path, &old, &new))
+        let diff = unified_diff(&path, &old, &new);
+        remember_text_plan(ctx, &path, &old, &new, &diff);
+        Some(diff)
     }
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -1338,11 +1458,20 @@ impl Tool for EditRange {
         if let Err(e) = ctx.file_ledger.check("edit_range", &path) {
             return ToolOutput::err(e);
         }
-        let (old, new) = match apply_range_args(ctx, p, &path, &args) {
-            Ok(v) => v,
-            Err(e) => return e,
+        let (new, diff) = match approved_text_plan("edit_range", ctx, p, &path) {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => return e,
+            None => {
+                let (old, new) = match apply_range_args(ctx, p, &path, &args) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                {
+                    let diff = unified_diff(&path, &old, &new);
+                    (new, diff)
+                }
+            }
         };
-        let diff = unified_diff(&path, &old, &new);
         if let Err(e) = commit_bytes(ctx, p, &path, new.as_bytes()) {
             return ToolOutput::err(format!("edit_range: {e}: {}", display_path(&path)));
         }
@@ -1407,14 +1536,21 @@ struct ApplyPatch;
 
 /// The writes a parsed patch would make: `(user path, resolved path)` plus
 /// the computed new content. Everything is validated before anything writes.
+#[derive(Clone)]
 enum Planned {
     Write { bytes: Vec<u8> },
     Delete,
 }
 
+#[derive(Clone)]
 struct PlannedFile {
     user_path: String,
     path: PathBuf,
+    /// Hash of the bytes the plan was computed from; None means creation of a
+    /// file that did not exist at preview time.
+    base_hash: Option<[u8; 32]>,
+    /// Bytes the preview diff was computed from; None for a new file.
+    base: Option<Vec<u8>>,
     plan: Planned,
 }
 
@@ -1527,6 +1663,8 @@ fn plan_patch(ctx: &ToolCtx, args: &Value) -> Result<Vec<PlannedFile>, ToolOutpu
                 planned.push(PlannedFile {
                     user_path: file.path.clone(),
                     path,
+                    base_hash: None,
+                    base: None,
                     plan: Planned::Write {
                         bytes: super::patch::created(lines).into_bytes(),
                     },
@@ -1552,9 +1690,18 @@ fn plan_patch(ctx: &ToolCtx, args: &Value) -> Result<Vec<PlannedFile>, ToolOutpu
                         display_path(&path)
                     )));
                 }
+                let Some(base_hash) = content_hash(&path) else {
+                    return Err(ToolOutput::err(format!(
+                        "apply_patch: could not hash {} before deleting it.",
+                        display_path(&path)
+                    )));
+                };
+                let base = super::safeio::read_capped(&path, MAX_SCAN_BYTES).ok();
                 planned.push(PlannedFile {
                     user_path: file.path.clone(),
                     path,
+                    base_hash: Some(base_hash),
+                    base,
                     plan: Planned::Delete,
                 });
             }
@@ -1568,6 +1715,8 @@ fn plan_patch(ctx: &ToolCtx, args: &Value) -> Result<Vec<PlannedFile>, ToolOutpu
                 planned.push(PlannedFile {
                     user_path: file.path.clone(),
                     path,
+                    base_hash: Some(hash_bytes(old.as_bytes())),
+                    base: Some(old.into_bytes()),
                     plan: Planned::Write {
                         bytes: new.into_bytes(),
                     },
@@ -1578,44 +1727,75 @@ fn plan_patch(ctx: &ToolCtx, args: &Value) -> Result<Vec<PlannedFile>, ToolOutpu
     Ok(planned)
 }
 
+/// Every input file must still have the bytes the cached patch plan used.
+/// Creation is freshness-checked too: a file that appeared since approval is
+/// not overwritten.
+fn validate_patch_plan(ctx: &ToolCtx, planned: &[PlannedFile]) -> Result<(), ToolOutput> {
+    for file in planned {
+        match file.base_hash {
+            Some(hash) => {
+                if let Err(e) = ctx.file_ledger.check("apply_patch", &file.path) {
+                    return Err(ToolOutput::err(e));
+                }
+                if content_hash(&file.path) != Some(hash) {
+                    return Err(changed_after_approval("apply_patch", &file.path));
+                }
+            }
+            None if file.path.exists() => {
+                return Err(changed_after_approval("apply_patch", &file.path));
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn remember_patch_plan(ctx: &ToolCtx, planned: &[PlannedFile]) {
+    remember_plan(ctx, planned.to_vec());
+}
+
+fn approved_patch_plan(ctx: &ToolCtx) -> Option<Result<Vec<PlannedFile>, ToolOutput>> {
+    let plan: Vec<PlannedFile> = take_plan(ctx)?;
+    Some(validate_patch_plan(ctx, &plan).map(|()| plan))
+}
+
 /// The approval preview: one section per touched file.
-fn patch_preview(ctx: &ToolCtx, args: &Value) -> Option<String> {
-    let planned = plan_patch(ctx, args).ok()?;
+fn render_patch_preview(_ctx: &ToolCtx, planned: &[PlannedFile]) -> String {
     let mut out = String::new();
-    for file in &planned {
+    for file in planned {
         if !out.is_empty() {
             out.push('\n');
         }
         match &file.plan {
             Planned::Delete => {
-                let old = load_edit_bytes(ctx, &file.user_path, &file.path, "apply_patch")
-                    .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .unwrap_or_default();
+                let old = String::from_utf8_lossy(file.base.as_deref().unwrap_or(&[]));
                 out.push_str(&unified_diff(&file.path, &old, ""));
             }
             Planned::Write { bytes } => {
                 let new = String::from_utf8_lossy(bytes);
-                match super::safeio::read_capped(&file.path, MAX_SCAN_BYTES) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match &file.base {
+                    None => {
                         out.push_str(&format!(
                             "new file: {}\n{}",
                             display_path(&file.path),
                             head(&new, 30)
                         ));
                     }
-                    _ => {
-                        let old = super::safeio::read_capped(&file.path, MAX_SCAN_BYTES)
-                            .ok()
-                            .and_then(|b| String::from_utf8(b).ok())
-                            .unwrap_or_default();
+                    Some(base) => {
+                        let old = String::from_utf8_lossy(base);
                         out.push_str(&unified_diff(&file.path, &old, &new));
                     }
                 }
             }
         }
     }
-    Some(out)
+    out
+}
+
+fn patch_preview(ctx: &ToolCtx, args: &Value) -> Option<String> {
+    let planned = plan_patch(ctx, args).ok()?;
+    remember_patch_plan(ctx, &planned);
+    Some(render_patch_preview(ctx, &planned))
 }
 
 #[async_trait::async_trait]
@@ -1674,11 +1854,15 @@ impl Tool for ApplyPatch {
     }
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
-        let planned = match plan_patch(ctx, &args) {
-            Ok(p) => p,
-            Err(e) => return e,
+        let planned = match approved_patch_plan(ctx) {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => return e,
+            None => match plan_patch(ctx, &args) {
+                Ok(p) => p,
+                Err(e) => return e,
+            },
         };
-        let preview = patch_preview(ctx, &args).unwrap_or_default();
+        let preview = render_patch_preview(ctx, &planned);
         // Snapshot every file for rollback before the first write; a file
         // that cannot be snapshotted whole stops the patch before anything
         // changes. A failure after some commits restores them best-effort.
@@ -2267,6 +2451,99 @@ mod tests {
             std::fs::read_to_string(dir.path().join("m.txt")).unwrap(),
             "x\r\ny\r\n"
         );
+    }
+
+    #[test]
+    fn approved_edit_refuses_changed_base_even_after_a_reread() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "one target two\n").unwrap();
+        prime(&c, "a.txt");
+        let args = json!({"path":"a.txt","old_string":"target","new_string":"APPROVED"});
+        assert!(EditFile.preview(&args, &c).is_some());
+        // Still contains the match, so recomputing would succeed; the cached
+        // base hash is what must refuse it. Re-reading models a user/agent
+        // refreshing the ledger after the approval was shown.
+        std::fs::write(&file, "one target two extra\n").unwrap();
+        prime(&c, "a.txt");
+        let out = run_ctx(&EditFile, args, &c);
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("changed after the approval preview"),
+            "{}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "one target two extra\n"
+        );
+    }
+
+    #[test]
+    fn approved_patch_refuses_changed_base_even_after_a_reread() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let file = dir.path().join("p.txt");
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        prime(&c, "p.txt");
+        let patch = "\
+diff --git a/p.txt b/p.txt
+--- a/p.txt
++++ b/p.txt
+@@ -1,3 +1,3 @@
+ one
+-two
++TWO
+ three
+";
+        let args = json!({"patch": patch});
+        assert!(ApplyPatch.preview(&args, &c).is_some());
+        std::fs::write(&file, "one\ntwo\nthree\nextra\n").unwrap();
+        prime(&c, "p.txt");
+        let out = run_ctx(&ApplyPatch, args, &c);
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("changed after the approval preview"),
+            "{}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "one\ntwo\nthree\nextra\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_ledger_hash_catches_same_length_same_mtime_writes() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("same.txt");
+        std::fs::write(&file, "abc").unwrap();
+        let ledger = FileLedger::default();
+        ledger.note(&file);
+        let modified = std::fs::metadata(&file)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        std::fs::write(&file, "abd").unwrap();
+        let path = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+        let times = [
+            libc::timespec {
+                tv_sec: modified.as_secs() as libc::time_t,
+                tv_nsec: modified.subsec_nanos() as _,
+            },
+            libc::timespec {
+                tv_sec: modified.as_secs() as libc::time_t,
+                tv_nsec: modified.subsec_nanos() as _,
+            },
+        ];
+        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), 0) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        assert!(ledger.check("edit_file", &file).is_err());
     }
 
     #[test]
