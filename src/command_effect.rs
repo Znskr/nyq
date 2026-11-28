@@ -280,7 +280,7 @@ fn read_only_stage(
                 ops.get(1..).unwrap_or(&[])
             };
             let recursive = if rg {
-                (files.is_empty() && !args.iter().any(|a| *a == "--files"))
+                (files.is_empty() && !args.contains(&"--files"))
                     || files.iter().any(|p| cwd.join(p).is_dir())
             } else {
                 args.iter().any(|a| {
