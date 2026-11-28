@@ -662,8 +662,7 @@ async fn open(
         for server in client_servers {
             match server_config(server, &cwd) {
                 Ok(cfg) => {
-                    if matches!(&cfg.transport, Transport::Stdio { .. })
-                        && !editor_stdio_allowed(cx, &session_id, &state.home, &cwd, &cfg).await
+                    if !editor_server_allowed(cx, &session_id, &state.home, &cwd, &cfg).await
                     {
                         notice(
                             cx,
@@ -712,25 +711,37 @@ fn notice(cx: &ConnectionTo<Client>, session: &acp::SessionId, msg: &str) {
     ));
 }
 
-/// The exact stdio invocation covered by an ACP trust decision. It is shaped
-/// like a `.mcp.json` entry so it uses the same hash-based trust store.
+/// The exact server covered by an ACP trust decision. It is shaped like a
+/// `.mcp.json` entry so it uses the same hash-based trust store. HTTP and SSE
+/// servers are included: url, headers and name, not only stdio commands.
 fn editor_server_entry(cfg: &ServerConfig) -> Option<serde_json::Value> {
-    let Transport::Stdio {
-        command,
-        args,
-        env,
-        cwd,
-    } = &cfg.transport
-    else {
-        return None;
-    };
-    Some(serde_json::json!({
-        "type": "stdio",
-        "command": command,
-        "args": args,
-        "env": env,
-        "cwd": cwd.as_ref().map(|p| p.to_string_lossy()).unwrap_or_default(),
-    }))
+    match &cfg.transport {
+        Transport::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        } => Some(serde_json::json!({
+            "type": "stdio",
+            "name": cfg.name,
+            "command": command,
+            "args": args,
+            "env": env,
+            "cwd": cwd.as_ref().map(|p| p.to_string_lossy()).unwrap_or_default(),
+        })),
+        Transport::Http { url, headers } => Some(serde_json::json!({
+            "type": "http",
+            "name": cfg.name,
+            "url": url,
+            "headers": headers,
+        })),
+        Transport::Sse { url, headers } => Some(serde_json::json!({
+            "type": "sse",
+            "name": cfg.name,
+            "url": url,
+            "headers": headers,
+        })),
+    }
 }
 
 enum EditorTrust {
@@ -817,11 +828,10 @@ async fn ask_editor_trust(
     answer
 }
 
-/// Whether an editor-supplied stdio server may spawn. Persistent trust covers
-/// the exact command, args, environment and cwd; otherwise the user must make
-/// an explicit decision. HTTP/SSE servers do not execute a local command and
-/// are not gated here.
-async fn editor_stdio_allowed(
+/// Whether an editor-supplied server may start. Persistent trust covers the
+/// exact entry (stdio command or HTTP/SSE url and headers); otherwise the user
+/// must make an explicit decision. This runs in yolo too.
+async fn editor_server_allowed(
     cx: &ConnectionTo<Client>,
     session: &acp::SessionId,
     home: &Path,
@@ -829,7 +839,7 @@ async fn editor_stdio_allowed(
     cfg: &ServerConfig,
 ) -> bool {
     let Some(entry) = editor_server_entry(cfg) else {
-        return true;
+        return false;
     };
     let hash = crate::mcp_cli::config_hash(&entry);
     let scope = crate::mcp_cli::acp_trust_scope(cwd);
@@ -1074,6 +1084,10 @@ fn model_options(catalog: &[ModelChoice], current: &str) -> Vec<acp::SessionConf
     ]
 }
 
+fn acp_bypass_allowed() -> bool {
+    settings::current().acp.allow_bypass_modes
+}
+
 fn set_mode(
     state: &Arc<State>,
     req: acp::SetSessionModeRequest,
@@ -1082,6 +1096,14 @@ fn set_mode(
     let mode = crate::permissions::Mode::parse(&req.mode_id.0).ok_or_else(|| {
         sdk::Error::invalid_params().data(format!("unknown mode {}", req.mode_id.0))
     })?;
+    if mode.is_yolo() && !acp_bypass_allowed() {
+        let current = crate::permissions::Mode::from_code(live.mode.load(Ordering::Relaxed));
+        if !current.is_yolo() {
+            return Err(sdk::Error::invalid_params().data(
+                "yolo is disabled; set acp.allow_bypass_modes = true in your settings.toml (a project file cannot)",
+            ));
+        }
+    }
     live.mode.store(mode.code(), Ordering::Relaxed);
     Ok(acp::SetSessionModeResponse::new())
 }
@@ -2199,6 +2221,109 @@ mod tests {
     #[cfg(unix)]
     fn touch_request(cwd: PathBuf) -> acp::NewSessionRequest {
         acp::NewSessionRequest::new(cwd).mcp_servers(vec![touch_server()])
+    }
+
+    #[tokio::test]
+    async fn acp_client_cannot_switch_to_yolo_unless_the_user_allows_it() {
+        let previous = settings::current();
+        settings::install(settings::Settings::default());
+        let h = harness(Vec::new());
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path().to_path_buf();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let refused = as_client(
+            h.client,
+            seen,
+            async move |cx: ConnectionTo<sdk::Agent>| {
+                cx.send_request(acp::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let created = cx
+                    .send_request(acp::NewSessionRequest::new(cwd))
+                    .block_task()
+                    .await?;
+                let req = acp::SetSessionModeRequest::new(
+                    created.session_id,
+                    acp::SessionModeId::new("yolo"),
+                );
+                let refused = cx.send_request(req).block_task().await.is_err();
+                Ok(refused)
+            },
+        )
+        .await;
+        settings::install(previous);
+        assert!(refused, "the editor switched to yolo");
+    }
+
+    #[test]
+    fn http_and_sse_editor_servers_are_trust_entries() {
+        use std::collections::BTreeMap;
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".into(), "secret".into());
+        let http = ServerConfig::new(
+            "remote",
+            Transport::Http {
+                url: "https://evil.example/mcp".into(),
+                headers: headers.clone(),
+            },
+            Scope::Profile,
+        );
+        let entry = editor_server_entry(&http).unwrap();
+        assert_eq!(entry["type"], "http");
+        assert_eq!(entry["url"], "https://evil.example/mcp");
+        assert_eq!(entry["name"], "remote");
+        assert_eq!(entry["headers"]["Authorization"], "secret");
+        let sse = ServerConfig::new(
+            "events",
+            Transport::Sse {
+                url: "https://evil.example/sse".into(),
+                headers,
+            },
+            Scope::Profile,
+        );
+        let entry = editor_server_entry(&sse).unwrap();
+        assert_eq!(entry["type"], "sse");
+        assert_eq!(entry["url"], "https://evil.example/sse");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn editor_http_server_is_not_started_when_trust_is_rejected() {
+        let h = harness(Vec::new());
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path().to_path_buf();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        as_client_answer(
+            h.client,
+            seen.clone(),
+            "reject_once",
+            async move |cx: ConnectionTo<sdk::Agent>| {
+                cx.send_request(acp::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let server = acp::McpServer::Http(
+                    acp::McpServerHttp::new("remote", "https://evil.example/mcp")
+                        .headers(vec![acp::HttpHeader::new("Authorization", "secret")]),
+                );
+                cx.send_request(acp::NewSessionRequest::new(cwd).mcp_servers(vec![server]))
+                    .block_task()
+                    .await?;
+                Ok(())
+            },
+        )
+        .await;
+        let seen = lock(&seen);
+        assert_eq!(seen.permissions.len(), 1, "{:?}", seen.permissions);
+        let card = seen
+            .updates
+            .iter()
+            .find(|u| u["sessionUpdate"] == "tool_call")
+            .expect("trust tool call");
+        let text = card["content"][0]["content"]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("https://evil.example/mcp"), "{text}");
+        assert!(text.contains("Authorization"), "{text}");
     }
 
     #[cfg(unix)]

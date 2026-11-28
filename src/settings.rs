@@ -264,6 +264,14 @@ impl Default for ProviderStreamLimits {
     }
 }
 
+/// Editor (ACP) options. Only the user's own settings.toml may turn bypass on.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Acp {
+    /// When false (the default), an ACP client cannot switch the session to yolo.
+    pub allow_bypass_modes: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -360,6 +368,8 @@ pub struct Settings {
     pub workset: Workset,
     /// The intent log shown in the trailing note.
     pub intents: Intents,
+    /// ACP client options. A project file cannot set this.
+    pub acp: Acp,
     /// Keys nyq doesn't manage here (`provider`, `models`, …), kept on save.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -404,6 +414,7 @@ impl Default for Settings {
             disabled_skills: Vec::new(),
             workset: Workset::default(),
             intents: Intents::default(),
+            acp: Acp::default(),
             extra: Map::new(),
         }
     }
@@ -1447,6 +1458,24 @@ mod tests {
     /// The user file as JSON.
     fn user_file(home: &Path) -> Value {
         Value::Object(file::read_user(home).unwrap())
+    }
+
+    #[test]
+    fn project_cannot_enable_acp_bypass() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cwd.path().join(".nyq")).unwrap();
+        std::fs::write(
+            cwd.path().join(".nyq/settings.toml"),
+            "[acp]\nallow_bypass_modes = true\n",
+        )
+        .unwrap();
+        let (s, warnings) = load_layered(home.path(), cwd.path());
+        assert!(!s.acp.allow_bypass_modes);
+        assert!(
+            warnings.iter().any(|w| w.contains("allow_bypass_modes") || w.contains("acp")),
+            "{warnings:?}"
+        );
     }
 
     #[test]

@@ -1460,7 +1460,9 @@ Answers, reasoning and tool calls stream into the editor, file edits show as
 diffs, and approvals appear as the editor's permission prompts (allow once,
 always for this session, reject). The session mode is **Ask**, **Auto** or
 **Yolo** (a classifier in Auto; Yolo never asks after startup trust is settled).
-A saved Yolo mode starts as Ask here. Start it with `"args": ["acp", "--yolo"]` or `"args": ["acp", "--permission-mode", "auto"]` to set the mode;
+A saved Yolo mode starts as Ask here. Start it with `"args": ["acp", "--yolo"]` or `"args": ["acp", "--permission-mode", "auto"]` to set the mode.
+An editor cannot switch the session to Yolo afterwards unless your own `settings.toml` (not a project's `.nyq/settings.toml`) sets `acp.allow_bypass_modes = true`.
+HTTP and SSE servers the editor passes are trusted the same way as stdio servers: nyq shows the name, URL and headers and asks before connecting, including in Yolo.
 flags such as `--sandbox` and `--model` work before or after `acp`. The model picker
 lists the same models as `/model`. Saved sessions can be listed and reopened from
 the editor, and `session/resume` reconnects without replaying history.
