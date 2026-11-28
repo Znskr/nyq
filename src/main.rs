@@ -52,6 +52,7 @@ mod taint;
 mod task;
 mod team;
 mod templates;
+mod textsafe;
 mod tool_list;
 mod tools;
 mod trace;

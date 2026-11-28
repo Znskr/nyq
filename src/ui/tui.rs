@@ -28,10 +28,11 @@ use super::render::{
     sanitize_text, table, table_cells, truncate, visible_width, wrap_row, Fence, Markdown,
 };
 use super::statusline::{tilde, tokens};
-use super::theme::{fg, BRIGHT, FAINT, GRAY, MID, RED, YELLOW};
+use super::theme::{fg, BLUE, BRIGHT, FAINT, GRAY, GREEN, MID, RED, YELLOW};
 use crate::agent::{Approval, ApprovalRequest, Approver, Ui};
 use crate::models::ModelChoice;
 use crate::session::Meta;
+use crate::textsafe::CONTROL_WARNING;
 use crate::tools::ToolOutput;
 use crate::types::{Item, StreamEvent, Usage};
 
@@ -3882,6 +3883,70 @@ impl Drop for ClearQuestion {
     }
 }
 
+struct PreparedPreview {
+    lines: Vec<String>,
+    prewrapped: bool,
+    review: String,
+}
+
+/// Prepare approval text for display without deleting any input byte invisibly.
+/// Long input is cut before escaping, so an escape marker itself is never split;
+/// the omission is signposted explicitly.
+fn prepare_approval_preview(preview: &str, width: usize) -> PreparedPreview {
+    const MAX_PREVIEW_CHARS: usize = 200_000;
+    let mut end = preview.len();
+    let mut truncated = false;
+    if preview.chars().count() > MAX_PREVIEW_CHARS {
+        end = preview
+            .char_indices()
+            .nth(MAX_PREVIEW_CHARS)
+            .map(|(i, _)| i)
+            .unwrap_or(preview.len());
+        truncated = true;
+    }
+    let shown = &preview[..end];
+    let mut body = crate::textsafe::escape_controls(shown);
+    if truncated {
+        body.push_str("\n… [preview truncated; the rest is omitted from the display]");
+    }
+    let is_diff = looks_like_diff(&body);
+    let (mut lines, prewrapped) = if is_diff {
+        // Numbered and condensed diff renderers drop file headers, hunk lines
+        // and `\ No newline` markers. Approval text cannot make those lines
+        // disappear, so color the complete diff instead of reformatting it.
+        let room = width.saturating_sub(2).max(1);
+        let lines: Vec<String> = body
+            .split('\n')
+            .map(|line| {
+                let style = if line.starts_with("+++ ") || line.starts_with("--- ") {
+                    Style::new().bold()
+                } else if line.starts_with('+') {
+                    fg(GREEN)
+                } else if line.starts_with('-') {
+                    fg(RED)
+                } else if line.starts_with("@@") {
+                    fg(BLUE)
+                } else {
+                    Style::new()
+                };
+                format!("  {}", paint(style, &truncate(line, room)))
+            })
+            .collect();
+        (lines, true)
+    } else {
+        (body.split('\n').map(str::to_string).collect(), false)
+    };
+    if crate::textsafe::has_controls(shown) {
+        lines.insert(0, CONTROL_WARNING.to_string());
+        body = format!("{CONTROL_WARNING}\n{body}");
+    }
+    PreparedPreview {
+        lines,
+        prewrapped,
+        review: body,
+    }
+}
+
 /// Show the approval pane on `screen` and wait for the answer and any note
 /// the user typed. `origin` names who asks when it isn't the main agent
 /// (shown above the title).
@@ -3896,7 +3961,8 @@ async fn approve_on(
         let mut s = lock(screen);
         s.flush_live();
         let w = s.width;
-        let (verb, target) = describe_tool(tool, summary);
+        let faithful_summary = crate::textsafe::escape_controls(summary);
+        let (verb, target) = describe_tool(tool, &faithful_summary);
         let title = format!(
             "{} {}",
             paint(fg(BRIGHT), &verb),
@@ -3909,26 +3975,15 @@ async fn approve_on(
         let mut prewrapped = false;
         let mut review = None;
         if let Some(p) = preview {
-            let mut p = sanitize_text(p);
-            const MAX_PREVIEW_CHARS: usize = 200_000;
-            if p.chars().count() > MAX_PREVIEW_CHARS {
-                let cut = p
-                    .char_indices()
-                    .nth(MAX_PREVIEW_CHARS)
-                    .map(|(i, _)| i)
-                    .unwrap_or(p.len());
-                p.truncate(cut);
-                p.push_str("\n… [preview truncated; the rest is omitted from the display]");
-            }
-            review = Some(p.clone());
-            if looks_like_diff(&p) {
-                lines = numbered_diff(&p, true, w, "  ");
-                prewrapped = true;
-            } else {
-                lines = p.lines().map(str::to_string).collect();
-            }
+            let prepared = prepare_approval_preview(p, w);
+            lines = prepared.lines;
+            prewrapped = prepared.prewrapped;
+            review = Some(prepared.review);
         } else if tool == "bash" || tool == "web_fetch" {
-            lines = sanitize_text(summary).lines().map(str::to_string).collect();
+            lines = faithful_summary.split('\n').map(str::to_string).collect();
+            if crate::textsafe::has_controls(summary) {
+                lines.insert(0, CONTROL_WARNING.to_string());
+            }
         }
         if lines.len() > 500 {
             lines.truncate(500);
@@ -3939,7 +3994,7 @@ async fn approve_on(
                 Some((who, what)) => format!("{who} · {what}"),
                 None => o.to_string(),
             };
-            one_line(&o, 200)
+            one_line(&crate::textsafe::escape_controls(&o), 200)
         });
         crate::notify::notify(&crate::notify::Event::Attention(&format!(
             "Approve: {verb} {}",
@@ -3951,8 +4006,14 @@ async fn approve_on(
             lines,
             prewrapped,
             scroll: 0,
-            rule: req.rule.as_deref().map(|r| one_line(r, 300)),
-            save_rule: req.save_rule.as_deref().map(|r| one_line(r, 300)),
+            rule: req
+                .rule
+                .as_deref()
+                .map(|r| one_line(&crate::textsafe::escape_controls(r), 300)),
+            save_rule: req
+                .save_rule
+                .as_deref()
+                .map(|r| one_line(&crate::textsafe::escape_controls(r), 300)),
             origin,
             note: String::new(),
             noting: false,
@@ -4282,6 +4343,64 @@ mod tests {
         assert_eq!(tokens(950), "950");
         assert_eq!(tokens(14_000), "14k");
         assert_eq!(tokens(1_400), "1.4k");
+    }
+
+    #[test]
+    fn approval_preview_shows_control_bytes_without_swallowing_lines() {
+        let prepared = prepare_approval_preview("echo hi\n\u{1b}]rm -rf x", 80);
+        assert_eq!(prepared.lines[0], CONTROL_WARNING);
+        assert!(
+            prepared.lines.iter().any(|line| line == "\\x1b]rm -rf x"),
+            "{:?}",
+            prepared.lines
+        );
+        assert!(prepared.lines.iter().any(|line| line == "echo hi"));
+        assert!(prepared.review.contains("\\x1b]rm -rf x"));
+
+        let prepared =
+            prepare_approval_preview("echo hi\n\u{1b}]unterminated osc\nrm -rf x\necho after", 80);
+        for line in [
+            "echo hi",
+            "\\x1b]unterminated osc",
+            "rm -rf x",
+            "echo after",
+        ] {
+            assert!(
+                prepared.lines.iter().any(|l| l == line),
+                "missing {line:?}: {:?}",
+                prepared.lines
+            );
+        }
+    }
+
+    #[test]
+    fn approval_diff_preview_keeps_headers_hunks_and_markers() {
+        let diff = "--- a/x\n+++ b/x\n@@ -1 +1 @@ fn\n-old\n+new\n\\ No newline at end of file";
+        let prepared = prepare_approval_preview(diff, 100);
+        let plain: Vec<String> = prepared
+            .lines
+            .iter()
+            .map(|line| {
+                super::super::render::strip_ansi(line)
+                    .trim_start()
+                    .to_string()
+            })
+            .collect();
+        for line in diff.lines() {
+            assert!(plain.iter().any(|l| l == line), "missing {line}: {plain:?}");
+        }
+        assert!(prepared.prewrapped);
+    }
+
+    #[test]
+    fn approval_preview_makes_every_control_byte_visible() {
+        let prepared = prepare_approval_preview("a\tb\rc\u{7}d\u{1b}[31me\n", 80);
+        let body = prepared.lines.join("\n");
+        for escaped in ["\\x09", "\\x0d", "\\x07", "\\x1b[31m"] {
+            assert!(body.contains(escaped), "missing {escaped}: {body}");
+        }
+        assert!(!body.contains('\u{1b}'), "{body}");
+        assert_eq!(prepared.lines.last().map(String::as_str), Some(""));
     }
 
     #[test]

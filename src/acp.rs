@@ -1447,14 +1447,16 @@ impl Asker {
     /// Show the call as pending and ask. Returns the decision and the tool call id.
     async fn ask(&self, origin: Option<&str>, req: &ApprovalRequest<'_>) -> (Approval, String) {
         let id = uuid::Uuid::new_v4().to_string();
-        let mut name = title(req.tool, req.summary);
+        let faithful_summary = crate::textsafe::escape_controls(req.summary);
+        let mut name = title(req.tool, &faithful_summary);
         if let Some(origin) = origin {
-            name = format!("[{origin}] {name}");
+            name = format!("[{}] {name}", crate::textsafe::escape_controls(origin));
         }
         let mut content = Vec::new();
-        if let Some(preview) = req.preview.filter(|p| !p.trim().is_empty()) {
-            let lang = if is_diff(preview) { "diff" } else { "" };
-            content.push(text_content(&fenced(&shorten(preview), lang)));
+        if let Some(raw_preview) = req.preview.filter(|p| !p.trim().is_empty()) {
+            let preview = approval_preview_text(raw_preview);
+            let lang = if is_diff(&preview) { "diff" } else { "" };
+            content.push(text_content(&fenced(&shorten(&preview), lang)));
         }
         let call = acp::ToolCall::new(id.clone(), name.clone())
             .kind(tool_kind(req.tool))
@@ -1473,7 +1475,10 @@ impl Asker {
         if let Some(rule) = &req.rule {
             options.push(acp::PermissionOption::new(
                 "allow_always",
-                format!("Always allow {rule} (this session)"),
+                format!(
+                    "Always allow {} (this session)",
+                    crate::textsafe::escape_controls(rule)
+                ),
                 acp::PermissionOptionKind::AllowAlways,
             ));
         }
@@ -1713,6 +1718,17 @@ fn tool_kind(tool: &str) -> acp::ToolKind {
 /// Tools whose output is prose or markdown rather than raw text.
 fn prose(tool: &str) -> bool {
     matches!(tool, "subagent" | "web_search" | "web_fetch" | "skill")
+}
+
+/// Approval preview text with control bytes visible and a warning when any
+/// had to be escaped.
+fn approval_preview_text(raw: &str) -> String {
+    let escaped = crate::textsafe::escape_controls(raw);
+    if crate::textsafe::has_controls(raw) {
+        format!("{}\n{escaped}", crate::textsafe::CONTROL_WARNING)
+    } else {
+        escaped
+    }
 }
 
 fn title(tool: &str, summary: &str) -> String {
@@ -2343,6 +2359,13 @@ mod tests {
     fn presentation_helpers() {
         assert_eq!(title("bash", "cargo  test\n--all"), "`cargo test --all`");
         assert_eq!(title("mcp__fs__read", "x"), "fs: read x");
+        assert_eq!(
+            approval_preview_text("echo hi\n\u{1b}]rm -rf x"),
+            format!(
+                "{}\necho hi\n\\x1b]rm -rf x",
+                crate::textsafe::CONTROL_WARNING
+            )
+        );
         assert_eq!(fenced("a ``` b", ""), "````\na ``` b\n````");
         assert!(shorten(&"x".repeat(20_000)).contains("characters omitted"));
         assert_eq!(

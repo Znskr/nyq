@@ -208,13 +208,13 @@ impl Ui for PlainUi {
             return Approval::Yes;
         }
         if can_prompt(self.prompt) {
-            let question = format!("Allow {}  {}?", req.tool, one_line(req.summary, 120));
+            let question = format!("Allow {}  {}?", req.tool, approval_line(req.summary, 120));
             return ask_terminal(question).await;
         }
         eprintln!(
             "● {}  {} — denied ({})",
             req.tool,
-            one_line(req.summary, 120),
+            approval_line(req.summary, 120),
             denied_hint(req)
         );
         Approval::No
@@ -243,21 +243,26 @@ impl Approver for PlainApprover {
         if can_prompt(self.prompt) {
             let question = format!(
                 "Allow {} · {}  {}?",
-                one_line(origin, 60),
+                approval_line(origin, 60),
                 req.tool,
-                one_line(req.summary, 120)
+                approval_line(req.summary, 120)
             );
             return ask_terminal(question).await;
         }
         eprintln!(
             "● {} · {}  {} — denied ({})",
-            one_line(origin, 60),
+            approval_line(origin, 60),
             req.tool,
-            one_line(req.summary, 120),
+            approval_line(req.summary, 120),
             denied_hint(req)
         );
         Approval::No
     }
+}
+
+/// One approval-prompt line whose control bytes remain visible.
+fn approval_line(text: &str, max: usize) -> String {
+    one_line(&crate::textsafe::escape_controls(text), max)
 }
 
 /// Why print mode denied a call it could not ask about.
@@ -405,6 +410,15 @@ mod tests {
         assert_eq!(r.tool_calls[0]["summary"], "ls");
         assert_eq!(r.tool_calls[1]["status"], "denied");
         assert_eq!(clip("ééé", 3), "é…");
+    }
+
+    #[test]
+    fn approval_lines_keep_control_bytes_visible() {
+        assert_eq!(
+            approval_line("echo hi\u{1b}]rm -rf x", 120),
+            "echo hi\\x1b]rm -rf x"
+        );
+        assert_eq!(approval_line("a\tb", 120), "a\\x09b");
     }
 
     #[test]
