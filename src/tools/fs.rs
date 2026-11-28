@@ -618,6 +618,103 @@ impl Tool for ListDir {
 
 // -------------------------------------------------------------------------- write_file
 
+/// The path a write will really target, resolving an existing final symlink
+/// even when its target does not exist yet, then the canonical existing
+/// prefix. This is a preview-only spelling helper; the write itself still goes
+/// through `safeio`'s confined implementation.
+fn write_target_path(path: &Path) -> PathBuf {
+    let mut current = super::lexical(path);
+    for _ in 0..40 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let Ok(link) = fs::read_link(&current) else {
+                    break;
+                };
+                let next = if link.is_absolute() {
+                    link
+                } else {
+                    current.parent().unwrap_or(Path::new(".")).join(link)
+                };
+                current = super::lexical(&next);
+            }
+            Ok(_) => return fs::canonicalize(&current).unwrap_or(current),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => break,
+        }
+    }
+    let mut missing = Vec::new();
+    let mut at = current.as_path();
+    loop {
+        if let Ok(real) = fs::canonicalize(at) {
+            let mut out = real;
+            for part in missing.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = at.file_name() else { break };
+        missing.push(name.to_os_string());
+        match at.parent() {
+            Some(parent) if parent != at => at = parent,
+            _ => break,
+        }
+    }
+    current
+}
+
+fn under_resolved(root: &Path, path: &Path) -> bool {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    path.starts_with(root)
+}
+
+/// Whether a write preview must not open the existing target before the write
+/// is authorized: likely-secret or credential-store files, and targets that
+/// really land outside the workspace/extra writable roots.
+fn write_preview_protected(ctx: &ToolCtx, path: &Path) -> bool {
+    if super::likely_secret_path(path) || super::SecretRoots::load().blocks_path(path) {
+        return true;
+    }
+    let target = write_target_path(path);
+    !under_resolved(&ctx.cwd, &target)
+        && !ctx
+            .sandbox
+            .writable
+            .iter()
+            .any(|root| under_resolved(root, &target))
+}
+
+/// Preview text for a target whose existing bytes stay unread until the write
+/// is authorized. The new content is already part of the requested write; the
+/// old content is represented only by existence/type metadata.
+fn protected_write_preview(path: &Path, content: &str) -> String {
+    match fs::metadata(path) {
+        Ok(meta) => format!(
+            "overwrites existing file: {} ({} bytes; existing content withheld until approval)\nnew content:\n{}",
+            display_path(path),
+            meta.len(),
+            head(content, 30)
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            format!("new file: {}\n{}", display_path(path), head(content, 30))
+        }
+        Err(_) => format!(
+            "cannot inspect existing target: {}\nnew content:\n{}",
+            display_path(path),
+            head(content, 30)
+        ),
+    }
+}
+
+/// The pre-authorization preview. Ordinary workspace files keep the full diff;
+/// protected targets use metadata plus the proposed new content instead.
+fn write_approval_preview(ctx: &ToolCtx, path: &Path, content: &str) -> String {
+    if write_preview_protected(ctx, path) {
+        protected_write_preview(path, content)
+    } else {
+        write_preview(path, content)
+    }
+}
+
 /// Diff / new-file text for writing `content` to `path`. No side effects.
 fn write_preview(path: &Path, content: &str) -> String {
     match super::safeio::read_capped(path, MAX_SCAN_BYTES) {
@@ -674,7 +771,7 @@ impl Tool for WriteFile {
     fn preview(&self, args: &Value, ctx: &ToolCtx) -> Option<String> {
         let p = args.get("path")?.as_str()?;
         let content = args.get("content")?.as_str()?;
-        Some(write_preview(&resolve(&ctx.cwd, p), content))
+        Some(write_approval_preview(ctx, &resolve(&ctx.cwd, p), content))
     }
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -1896,6 +1993,79 @@ mod tests {
 
         let out = run(&WriteFile, json!({"path": "a/b"}), dir.path()); // path is a directory
         assert!(out.is_error);
+    }
+
+    #[test]
+    fn write_approval_previews_hide_protected_existing_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        std::fs::write(dir.path().join("ordinary.txt"), "ordinary old\n").unwrap();
+        let ordinary = WriteFile
+            .preview(
+                &json!({"path": "ordinary.txt", "content": "ordinary new\n"}),
+                &c,
+            )
+            .unwrap();
+        assert!(ordinary.contains("-ordinary old"), "{ordinary}");
+
+        std::fs::write(dir.path().join(".env"), "old workspace secret\n").unwrap();
+        let secret = WriteFile
+            .preview(&json!({"path": ".env", "content": "replacement\n"}), &c)
+            .unwrap();
+        assert!(secret.contains("overwrites existing file"), "{secret}");
+        assert!(secret.contains("bytes"), "{secret}");
+        assert!(secret.contains("replacement"), "{secret}");
+        assert!(!secret.contains("old workspace secret"), "{secret}");
+        let evidence = crate::classifier::file_change(".env", true, &secret, Some("replacement\n"));
+        assert!(!evidence.contains("old workspace secret"), "{evidence}");
+
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("notes.txt");
+        std::fs::write(&target, "outside old content\n").unwrap();
+        let abs = target.to_str().unwrap();
+        let out = WriteFile
+            .preview(&json!({"path": abs, "content": "replacement\n"}), &c)
+            .unwrap();
+        assert!(out.contains("overwrites existing file"), "{out}");
+        assert!(out.contains("replacement"), "{out}");
+        assert!(!out.contains("outside old content"), "{out}");
+
+        // An explicitly writable additional root is part of the workspace for
+        // file tools, so its preview keeps the ordinary diff.
+        let mut extra_ctx = ctx(dir.path());
+        extra_ctx.sandbox = std::sync::Arc::new(crate::sandbox::Policy {
+            writable: vec![outside.path().to_path_buf()],
+            ..Default::default()
+        });
+        let extra = WriteFile
+            .preview(
+                &json!({"path": abs, "content": "replacement\n"}),
+                &extra_ctx,
+            )
+            .unwrap();
+        assert!(extra.contains("-outside old content"), "{extra}");
+
+        #[cfg(unix)]
+        {
+            let link_target = outside.path().join("linked.txt");
+            std::fs::write(&link_target, "linked old content\n").unwrap();
+            std::os::unix::fs::symlink(&link_target, dir.path().join("alias.txt")).unwrap();
+            let aliased = WriteFile
+                .preview(
+                    &json!({"path": "alias.txt", "content": "replacement\n"}),
+                    &c,
+                )
+                .unwrap();
+            assert!(aliased.contains("overwrites existing file"), "{aliased}");
+            assert!(!aliased.contains("linked old content"), "{aliased}");
+
+            let dangling = outside.path().join("made-later.txt");
+            std::os::unix::fs::symlink(&dangling, dir.path().join("dangling.txt")).unwrap();
+            assert!(write_preview_protected(
+                &c,
+                &dir.path().join("dangling.txt")
+            ));
+        }
     }
 
     #[test]

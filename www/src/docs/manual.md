@@ -957,7 +957,11 @@ ask instead because nyq cannot post-filter what the shell read. Reads of paths o
 workspace and reads of likely secret files (`.env` and variants except
 `.env.example`/`.env.sample`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, `.pypirc`,
 and credentials JSON files), every `web_fetch` and `web_search` (showing the URL or query), writes, edits, other shell commands and MCP tools ask first, showing a diff for file
-changes: **y** once, **a** always (this command; for a path outside the
+changes. A `write_file` preview for a likely-secret file, or for a target that
+really lands outside the workspace and its extra writable roots, does not read
+the existing target before approval: the prompt and the classifier see only the
+proposed new content plus metadata such as the existing file's size, not its old
+bytes: **y** once, **a** always (this command; for a path outside the
 workspace, that directory tree; for `web_fetch`, that site; for `web_search`, all searches), **s** always
 and save the rule to `permissions.json` (see below), **l** always and save it
 for this workspace only, **n** deny. Number keys pick a choice too, and `↑↓`
