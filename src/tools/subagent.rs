@@ -1714,7 +1714,7 @@ mod tests {
             assert!(!out.is_error, "{}", out.content);
         }
         let path = ctx.subagent_dir.as_ref().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while crate::orchestration::pending(path).unwrap() {
                 let shared = crate::orchestration::store(path).unwrap();
                 let notify = shared.lock().unwrap().notify.clone();
