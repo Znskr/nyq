@@ -1007,7 +1007,8 @@ Path-scoped rules limit file tools to paths: `edit_file:src/**`,
 `edit_range`, and `apply_patch` for each file its patch names) — so a
 `deny: ["read_file:secrets/*"]` also stops `grep` there. Relative patterns are
 relative to the workspace; `*` matches within a path segment and `**` across
-segments. Ask and deny rules match the path as written or with symlinks
+segments. Unicode composed/decomposed spellings are normalized before matching,
+and matching is case-insensitive on Windows and macOS. Ask and deny rules match the path as written or with symlinks
 resolved; an allow matches only where the path really leads, may cover paths
 outside the workspace (that is what it names), and never covers edits under
 `.git`.

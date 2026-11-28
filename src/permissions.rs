@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::agent::{bash_matches, is_file_tool, program_base, subagent_mode};
 
@@ -1002,7 +1003,15 @@ pub(crate) fn path_glob(pattern: &str, path: &str) -> bool {
             .split('/')
             .enumerate()
             .filter(|(i, seg)| *i == 0 || (!seg.is_empty() && *seg != "."))
-            .map(|(_, seg)| seg.to_string())
+            .map(|(_, seg)| {
+                // HFS+/APFS commonly expose NFD while users write NFC rules.
+                // Compare a single canonical Unicode spelling on every
+                // platform so composed/decomposed aliases cannot bypass a rule.
+                let normalized: String = seg.nfc().collect();
+                #[cfg(any(windows, target_os = "macos"))]
+                let normalized = normalized.to_lowercase();
+                normalized
+            })
             .collect()
     };
     let (p, t) = (split(pattern), split(path));
@@ -2036,6 +2045,13 @@ mod tests {
         assert!(path_glob("**/*.env", "a/b/.env"));
         assert!(path_glob("/etc/**", "/etc/hosts"));
         assert!(!path_glob("/etc/**", "/etcetera/x"));
+        // NFC and NFD spellings are the same path for rule matching.
+        assert!(path_glob("docs/café/**", "docs/cafe\u{301}/x"));
+        assert!(path_glob("docs/cafe\u{301}/**", "docs/café/x"));
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(path_glob("SRC/*.RS", "src/a.rs"));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        assert!(!path_glob("SRC/*.RS", "src/a.rs"));
     }
 
     #[test]
