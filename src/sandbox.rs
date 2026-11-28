@@ -195,23 +195,121 @@ fn writable_roots(policy: &Policy, cwd: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Credential stores a sandboxed command must not read. Linux cannot subtract
-/// these from Landlock's `/` read rule, so the helper over-mounts them with
-/// empty inaccessible files/directories inside its mount namespace; Seatbelt
-/// denies reads directly. `NYQ_SANDBOX_ALLOW_CREDENTIALS=1` opts out.
-fn credential_paths() -> Vec<PathBuf> {
-    let mut out = Vec::new();
+/// The account home from the passwd database, independent of the process's
+/// current `$HOME` (which launchers can isolate).
+#[cfg(unix)]
+fn passwd_home() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStringExt;
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut result = std::ptr::null_mut();
+        let mut size = 4096usize;
+        for _ in 0..8 {
+            let mut buf = vec![0u8; size];
+            let rc = libc::getpwuid_r(
+                libc::geteuid(),
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            );
+            if rc == libc::ERANGE {
+                size *= 2;
+                continue;
+            }
+            if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
+                return None;
+            }
+            let bytes = CStr::from_ptr(pwd.pw_dir).to_bytes().to_vec();
+            return (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(bytes)));
+        }
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn passwd_home() -> Option<PathBuf> {
+    None
+}
+
+fn effective_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+}
+
+fn absolute(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    }
+}
+
+/// The lexical path, its canonical target, and—for a not-yet-existing final
+/// component—the canonical existing prefix with the missing suffix reattached.
+fn canonical_variants(path: &Path) -> Vec<PathBuf> {
+    let lexical = absolute(path.to_path_buf());
+    let mut out = vec![lexical.clone()];
     let mut push = |p: PathBuf| {
-        let p = if p.is_absolute() {
-            p
-        } else {
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(p)
-        };
         if !out.iter().any(|q| q == &p) {
             out.push(p);
         }
     };
-    if let Some(home) = dirs::home_dir() {
+    if let Ok(real) = std::fs::canonicalize(&lexical) {
+        push(real);
+        return out;
+    }
+    let mut missing = Vec::new();
+    let mut cur = lexical.as_path();
+    loop {
+        match cur.parent() {
+            Some(parent) if parent != cur => {
+                missing.push(cur.file_name().map(|n| n.to_os_string()));
+                cur = parent;
+            }
+            _ => break,
+        }
+        if let Ok(real) = std::fs::canonicalize(cur) {
+            let mut resolved = real;
+            for part in missing.iter().rev().flatten() {
+                resolved.push(part);
+            }
+            push(resolved);
+            break;
+        }
+    }
+    out
+}
+
+fn push_credential(out: &mut Vec<PathBuf>, path: PathBuf) {
+    for variant in canonical_variants(&path) {
+        if !variant.as_os_str().is_empty()
+            && variant != Path::new("/")
+            && !out.iter().any(|q| q == &variant)
+        {
+            out.push(variant);
+        }
+    }
+}
+
+/// Credential paths for explicit homes and an environment lookup. Split out
+/// from process state so tests can use a fake passwd home and fake overrides.
+fn credential_paths_with(
+    homes: &[PathBuf],
+    getenv: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut logical = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !logical.iter().any(|q| q == &p) {
+            logical.push(p);
+        }
+    };
+    for home in homes {
         for rel in [
             ".ssh",
             ".aws",
@@ -221,16 +319,58 @@ fn credential_paths() -> Vec<PathBuf> {
             ".docker/config.json",
             ".netrc",
             ".git-credentials",
-            ".config/gh",
             ".codex",
         ] {
             push(home.join(rel));
         }
     }
+    let env = |name: &str| getenv(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(p) = env("AWS_SHARED_CREDENTIALS_FILE") { push(p); }
+    if let Some(p) = env("AWS_CONFIG_FILE") { push(p); }
+    if let Some(paths) = getenv("KUBECONFIG").filter(|v| !v.is_empty()) {
+        for p in std::env::split_paths(&paths) {
+            if !p.as_os_str().is_empty() { push(p); }
+        }
+    }
+    if let Some(p) = env("DOCKER_CONFIG") { push(p.join("config.json")); }
+    if let Some(p) = env("GNUPGHOME") { push(p); }
+    if let Some(p) = env("CLOUDSDK_CONFIG") { push(p); }
+    if let Some(p) = env("GH_CONFIG_DIR") {
+        push(p);
+    } else if let Some(xdg) = env("XDG_CONFIG_HOME") {
+        push(xdg.join("gh"));
+    } else {
+        for home in homes { push(home.join(".config/gh")); }
+    }
+    if let Some(p) = env("NETRC") { push(p); }
+    if let Some(p) = env("GIT_CONFIG_GLOBAL") { push(p); }
+    if let Some(p) = env("SSH_AUTH_SOCK") { push(p); }
     // nyq's profile holds provider credentials, sessions and settings. It is
     // `$NYQ_HOME` when overridden, otherwise ~/.nyq.
     push(crate::config::home());
+
+    let mut out = Vec::new();
+    for path in logical {
+        push_credential(&mut out, path);
+    }
     out
+}
+
+/// Credential stores a sandboxed command must not read. Linux cannot subtract
+/// these from Landlock's `/` read rule, so the helper over-mounts them with
+/// empty inaccessible files/directories inside its mount namespace; Seatbelt
+/// denies reads directly. `NYQ_SANDBOX_ALLOW_CREDENTIALS=1` opts out.
+fn credential_paths() -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    if let Some(home) = effective_home() {
+        homes.push(home);
+    }
+    if let Some(home) = passwd_home() {
+        if !homes.iter().any(|h| h == &home) {
+            homes.push(home);
+        }
+    }
+    credential_paths_with(&homes, &|name| std::env::var_os(name))
 }
 
 /// The real git directory behind a `.git` file (worktrees and submodules use
@@ -2600,6 +2740,67 @@ mod tests {
         let other = std::env::temp_dir().join(format!("nyq-not-the-binary-{}", std::process::id()));
         let err = trusted_helper(&exe, Some(&other)).unwrap_err();
         assert!(err.to_string().contains("NYQ_SANDBOX_HELPER"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_paths_cover_dual_homes_overrides_and_canonical_targets() {
+        use std::collections::HashMap;
+        use std::ffi::OsString;
+        let t = tempfile::tempdir().unwrap();
+        let effective = t.path().join("effective-home");
+        let passwd = t.path().join("passwd-home");
+        std::fs::create_dir_all(&effective).unwrap();
+        std::fs::create_dir_all(&passwd).unwrap();
+
+        let target = t.path().join("real-ssh");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, effective.join(".ssh")).unwrap();
+
+        let mut map: HashMap<&str, OsString> = HashMap::new();
+        let values = [
+            ("AWS_SHARED_CREDENTIALS_FILE", "aws-creds"),
+            ("AWS_CONFIG_FILE", "aws-config"),
+            ("DOCKER_CONFIG", "docker"),
+            ("GNUPGHOME", "gpg"),
+            ("CLOUDSDK_CONFIG", "gcloud"),
+            ("GH_CONFIG_DIR", "gh"),
+            ("NETRC", "netrc"),
+            ("GIT_CONFIG_GLOBAL", "gitconfig"),
+            ("SSH_AUTH_SOCK", "agent.sock"),
+        ];
+        for (key, leaf) in values {
+            let path = t.path().join(leaf);
+            if matches!(leaf, "docker" | "gpg" | "gcloud" | "gh") {
+                std::fs::create_dir_all(&path).unwrap();
+            } else {
+                std::fs::write(&path, "x").unwrap();
+            }
+            map.insert(key, path.into_os_string());
+        }
+        let kube_a = t.path().join("kube-a");
+        let kube_b = t.path().join("kube-b");
+        std::fs::write(&kube_a, "x").unwrap();
+        std::fs::write(&kube_b, "x").unwrap();
+        map.insert(
+            "KUBECONFIG",
+            std::env::join_paths([&kube_a, &kube_b]).unwrap(),
+        );
+        let getenv = |name: &str| map.get(name).cloned();
+        let paths = credential_paths_with(&[effective.clone(), passwd.clone()], &getenv);
+
+        assert!(paths.contains(&effective.join(".ssh")), "missing link spelling");
+        assert!(paths.contains(&target), "missing canonical .ssh target");
+        assert!(paths.contains(&passwd.join(".aws")), "missing passwd-home store");
+        for (_, leaf) in values {
+            let expected = if leaf == "docker" {
+                t.path().join(leaf).join("config.json")
+            } else {
+                t.path().join(leaf)
+            };
+            assert!(paths.contains(&expected), "missing {expected:?}");
+        }
+        assert!(paths.contains(&kube_a) && paths.contains(&kube_b));
     }
 
     #[test]
