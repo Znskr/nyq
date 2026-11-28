@@ -70,6 +70,160 @@ fn is_flag(w: &str) -> bool {
     w.starts_with('-') && w.len() > 1
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionKind {
+    Read,
+    Mutating,
+    Other,
+    Unknown,
+}
+
+/// Verbs that change local, remote, or deployment state. The list is
+/// deliberately conservative: one of these words anywhere after a read-action
+/// grant makes the command ask again.
+const MUTATING_VERBS: &[&str] = &[
+    "add",
+    "apply",
+    "approve",
+    "clean",
+    "close",
+    "comment",
+    "commit",
+    "cp",
+    "create",
+    "delete",
+    "deploy",
+    "destroy",
+    "edit",
+    "fix",
+    "import",
+    "install",
+    "kill",
+    "login",
+    "logout",
+    "merge",
+    "mv",
+    "patch",
+    "post",
+    "prune",
+    "publish",
+    "push",
+    "put",
+    "release",
+    "remove",
+    "rename",
+    "restart",
+    "review",
+    "rm",
+    "send",
+    "set",
+    "start",
+    "stop",
+    "sync",
+    "tag",
+    "uninstall",
+    "update",
+    "upload",
+    "write",
+];
+/// Read/action words used to recognize where a multi-word CLI command path
+/// ends (`gcloud compute instances list`, `aws ec2 describe-instances`).
+const READ_VERBS: &[&str] = &[
+    "can-i", "cat", "check", "describe", "diff", "find", "get", "help", "inspect", "list", "log",
+    "logs", "ls", "query", "read", "search", "show", "status", "verify", "version", "view",
+    "whoami",
+];
+/// Verbs that are actions but neither plainly read-only nor one of the
+/// mutating verbs above (`terraform plan`, `gh api`, `cargo test`).
+const OTHER_ACTION_VERBS: &[&str] = &[
+    "api", "audit", "bench", "build", "fmt", "plan", "test", "validate",
+];
+
+fn verb_listed(word: &str, verbs: &[&str]) -> bool {
+    verbs.iter().any(|verb| {
+        word == *verb
+            || (word.len() > verb.len()
+                && word.starts_with(verb)
+                && word.as_bytes().get(verb.len()) == Some(&b'-'))
+    })
+}
+
+fn action_kind(word: &str) -> ActionKind {
+    let lower = word.to_ascii_lowercase();
+    if verb_listed(&lower, MUTATING_VERBS) {
+        ActionKind::Mutating
+    } else if verb_listed(&lower, READ_VERBS) {
+        ActionKind::Read
+    } else if verb_listed(&lower, OTHER_ACTION_VERBS) {
+        ActionKind::Other
+    } else {
+        ActionKind::Unknown
+    }
+}
+
+/// How many leading positional words form the command/action path. A first
+/// action verb ends it immediately (`kubectl get`); otherwise keep words until
+/// an action (`gh pr list`, `gcloud compute instances list`). When no action
+/// can be recognized, the whole positional shape (capped at four words) stays
+/// in the grant, making it narrower rather than broader than what was approved.
+fn action_path_len(positionals: &[&str]) -> usize {
+    let Some(first) = positionals.first() else {
+        return 0;
+    };
+    if action_kind(first) != ActionKind::Unknown {
+        return 1;
+    }
+    let mut len = 1;
+    while len < positionals.len() && len < 4 {
+        len += 1;
+        if action_kind(positionals[len - 1]) != ActionKind::Unknown {
+            break;
+        }
+    }
+    len
+}
+
+fn first_action_kind(want: &[&str]) -> ActionKind {
+    want.iter()
+        .skip(1)
+        .filter(|w| !is_flag(w))
+        .map(|w| action_kind(w))
+        .find(|kind| *kind != ActionKind::Unknown)
+        .unwrap_or(ActionKind::Unknown)
+}
+
+/// Programs with a hand-written trailing-flags model in [`tail_flags_ok_in`].
+fn modelled_tail_program(base: &str) -> bool {
+    matches!(
+        base,
+        "git"
+            | "cargo"
+            | "grep"
+            | "rg"
+            | "find"
+            | "sort"
+            | "sed"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "tar"
+            | "make"
+            | "dd"
+            | "rsync"
+            | "cpio"
+            | "7z"
+            | "7za"
+            | "7zr"
+            | "patch"
+            | "ed"
+            | "ex"
+            | "env"
+            | "xargs"
+    ) || RUNNERS.contains(&base)
+        || INTERPRETERS.contains(&base)
+        || crate::fileutil::file_command_spec(base).is_some()
+}
+
 /// Last path component, so `./sh` and `bin/bash` match wrappers by name.
 pub(crate) fn program_base(program: &str) -> &str {
     program.rsplit(['/', '\\']).next().unwrap_or(program)
@@ -273,17 +427,28 @@ pub fn bash_prefix(cmd: &str) -> Option<String> {
         prefix.push(words.get(i).filter(|w| plain_word(w))?);
         return Some(prefix.join(" "));
     }
-    if let Some(sub) = words.get(i) {
-        if plain_word(sub) {
-            prefix.push(sub);
-            if RUNNERS.contains(&base) && matches!(*sub, "run" | "exec" | "x") {
-                prefix.extend(words.get(i + 1).filter(|w| plain_word(w)));
-            }
-        } else {
+    let mut positionals = Vec::new();
+    let mut j = i;
+    while let Some(word) = words.get(j) {
+        if is_flag(word) {
+            break;
+        }
+        if !plain_word(word) {
             // A quoted, escaped, or otherwise unparsed operand must not fall
-            // back to a grant of the bare program (`rm 'file'` is not `rm`).
+            // back to a shorter grant (`rm 'file'` is not `rm`).
             return None;
         }
+        positionals.push(*word);
+        j += 1;
+    }
+    let action_len = action_path_len(&positionals);
+    prefix.extend(positionals.iter().take(action_len));
+    // Unmodelled CLIs have no safe flag algebra: a durable grant is offered
+    // only when the approved invocation itself carries no trailing flags.
+    // Otherwise the grant would purport to cover the action while refusing
+    // the very shape the user approved.
+    if !modelled_tail_program(base) && words[j..].iter().any(|w| is_flag(w)) {
+        return None;
     }
     Some(prefix.join(" "))
 }
@@ -1640,6 +1805,25 @@ fn package_runner_tail_ok(
     true
 }
 
+/// Conservative tail rule for a program with no argv model. A recognized
+/// action-path grant may cover operands for that same action, but trailing
+/// flags always ask because the CLI may use them to write files, select a
+/// mutating method, or invoke extensions. A grant with no recognizable action
+/// is the complete positional shape approved by the user, so no extra tail at
+/// all is covered. Mutating verbs never ride on a read/other-action grant.
+fn default_tail_ok(want: &[&str], tail: &[&str]) -> bool {
+    if tail.iter().any(|w| is_flag(w)) {
+        return false;
+    }
+    match first_action_kind(want) {
+        ActionKind::Unknown => tail.is_empty(),
+        ActionKind::Mutating => true,
+        ActionKind::Read | ActionKind::Other => {
+            !tail.iter().any(|w| action_kind(w) == ActionKind::Mutating)
+        }
+    }
+}
+
 /// Whether the words a `bash:` grant leaves unscoped stay within what the
 /// granted prefix suggests. Programs whose options or operands can write
 /// files or start programs use explicit per-program allowlists; unknown or
@@ -1670,7 +1854,7 @@ fn tail_flags_ok_in(want: &[&str], tail: &[&str], cwd: &Path, extra: &[PathBuf])
         "env" | "xargs" => false,
         base if RUNNERS.contains(&base) => package_runner_tail_ok(base, want, tail, cwd, extra),
         base if INTERPRETERS.contains(&base) => interpreter_tail_ok(base, want, tail),
-        _ => true,
+        _ => default_tail_ok(want, tail),
     }
 }
 
@@ -1795,7 +1979,17 @@ pub(crate) fn normalize_url(url: &str) -> Option<String> {
 /// How a rule reads in the approval menu.
 pub fn rule_label(rule: &str) -> String {
     if let Some(p) = rule.strip_prefix("bash:") {
-        return format!("`{p} …`");
+        let words: Vec<&str> = p.split_whitespace().collect();
+        let base = words.first().map(|w| program_base(w)).unwrap_or("");
+        if modelled_tail_program(base) {
+            return format!("`{p} …`");
+        }
+        return match first_action_kind(&words) {
+            ActionKind::Unknown => {
+                format!("`{p}` exactly (extra arguments or flags ask again)")
+            }
+            _ => format!("`{p} …` (same action path; extra flags ask again)"),
+        };
     }
     if let Some(mode) = rule.strip_prefix("subagent:") {
         if let Some(name) = mode.strip_prefix("external:") {
@@ -2257,16 +2451,92 @@ mod tests {
             "pnpm run build",
             "pnpm run build --script-shell=/tmp/evil-shell"
         ));
-        assert!(bash_matches("ls", "ls -la"));
+        // An unmodelled bare-program rule is the exact approved shape, not a
+        // license for unknown flags. `ls src` can be granted as its own shape.
+        assert!(!bash_matches("ls", "ls -la"));
+        assert!(bash_matches("ls", "ls"));
+        assert!(bash_matches("ls src", "ls src"));
+        assert!(!bash_matches("ls src", "ls src -la"));
         assert!(!bash_matches("ls", "lsof"));
         assert!(bash_matches("rm -rf", "rm -rf dir"));
         assert!(!bash_matches("rm -rf", "rm dir"));
-        assert!(bash_matches("ls -la", "ls -la src"));
+        // Even a manually written flag-shaped unmodelled rule is exact: an
+        // extra operand is outside what was approved.
+        assert!(!bash_matches("ls -la", "ls -la src"));
         assert!(!bash_matches("ls -la", "ls src"));
         assert!(!bash_matches("git -C", "git status"));
         assert!(!bash_matches("git -C", "git -C elsewhere status"));
         assert!(!bash_matches("git -C safe status", "git -C safe status"));
         assert!(!bash_matches("", "anything"));
+    }
+
+    #[test]
+    fn multi_action_cli_grants_stay_on_the_approved_action() {
+        let p = |c: &str| bash_prefix(c);
+        assert_eq!(p("gh pr list").as_deref(), Some("gh pr list"));
+        assert_eq!(p("gh pr merge --admin"), None);
+        assert_eq!(
+            p("aws ec2 describe-instances").as_deref(),
+            Some("aws ec2 describe-instances")
+        );
+        assert_eq!(
+            p("gcloud compute instances list").as_deref(),
+            Some("gcloud compute instances list")
+        );
+        assert_eq!(
+            p("docker container ls").as_deref(),
+            Some("docker container ls")
+        );
+        assert_eq!(
+            p("terraform workspace list").as_deref(),
+            Some("terraform workspace list")
+        );
+        assert_eq!(
+            p("npm config get registry").as_deref(),
+            Some("npm config get")
+        );
+        // Unmodelled trailing flags are not scopeable: once-only approval is safe.
+        assert_eq!(p("gh pr list --json number"), None);
+        assert_eq!(p("terraform plan -out=tfplan"), None);
+
+        assert!(bash_matches("gh pr list", "gh pr list"));
+        for cmd in [
+            "gh pr merge",
+            "gh pr merge --admin",
+            "gh pr close 123",
+            "gh pr checkout 123",
+            "gh pr review --approve",
+            "gh pr comment 123 --body x",
+        ] {
+            assert!(!bash_matches("gh pr list", cmd), "{cmd}");
+        }
+        assert!(!bash_matches("gh pr list", "gh pr list --json number"));
+        assert!(!bash_matches("kubectl get", "kubectl get delete"));
+        assert!(!bash_matches(
+            "docker container ls",
+            "docker container ls rm"
+        ));
+        assert!(!bash_matches(
+            "terraform workspace list",
+            "terraform workspace list delete"
+        ));
+        assert!(bash_matches("npm config get", "npm config get registry"));
+        assert!(!bash_matches("npm config get", "npm config set registry x"));
+
+        // With no recognizable action verb the complete positional shape is the grant.
+        assert_eq!(
+            p("vendorcli alpha beta").as_deref(),
+            Some("vendorcli alpha beta")
+        );
+        assert!(bash_matches("vendorcli alpha beta", "vendorcli alpha beta"));
+        assert!(!bash_matches(
+            "vendorcli alpha beta",
+            "vendorcli alpha beta gamma"
+        ));
+        assert!(!bash_matches(
+            "vendorcli alpha beta",
+            "vendorcli alpha beta --verbose"
+        ));
     }
 
     #[test]

@@ -997,7 +997,7 @@ agents nor a follow-up to a child stored as `general`. In `allow`, a bash prefix
 "always" grant would (no `;`, `&&`, pipes, redirects, dollar signs or
 backticks, including `$'…'` and `$"…"` quoting); in `ask`/`deny` it also
 catches the words anywhere in the command (`ls; git push`, `sh -c 'git push'`) —
-best effort, the sandbox is the real boundary.
+best effort, the sandbox is the real boundary. Multi-action CLI grants capture the whole action path (`gh pr list`, `aws ec2 describe-instances`, `terraform workspace list`), not just the first namespace; a read-action grant never covers mutating verbs such as `merge`, `delete`, `apply`, `push`, `publish`, `deploy`, `rm`, `destroy`, `close`, `checkout`, `review`, or `comment`. For a CLI without an argv model, trailing flags always ask again — so no durable grant is offered when the approved invocation itself already uses them — and when no action verb is recognizable the complete positional command shape is the grant.
 
 Path-scoped rules limit file tools to paths: `edit_file:src/**`,
 `write_file:docs/*.md`, `read_file:secrets/*`, `read:~/notes/**`,
