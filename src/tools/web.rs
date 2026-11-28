@@ -783,6 +783,10 @@ impl Tool for WebSearch {
         }
     }
 
+    fn needs_approval(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn effects(&self, _args: &Value) -> super::Effects {
         super::Effects {
             reads: false,
@@ -794,6 +798,13 @@ impl Tool for WebSearch {
 
     fn summary(&self, args: &Value) -> String {
         args["query"].as_str().unwrap_or("").to_string()
+    }
+
+    fn preview(&self, args: &Value, _ctx: &ToolCtx) -> Option<String> {
+        args["query"]
+            .as_str()
+            .filter(|query| !query.is_empty())
+            .map(str::to_string)
     }
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -1188,6 +1199,41 @@ mod tests {
         assert_eq!(
             WebFetch.preview(&args, &ToolCtx::default()).as_deref(),
             Some(long.as_str())
+        );
+    }
+
+    #[test]
+    fn every_search_needs_approval_and_shows_the_query() {
+        let args = json!({"query": "workspace details to research"});
+        assert!(WebSearch.needs_approval(&args));
+        assert_eq!(WebSearch.summary(&args), "workspace details to research");
+        assert_eq!(
+            WebSearch.preview(&args, &ToolCtx::default()).as_deref(),
+            Some("workspace details to research")
+        );
+    }
+
+    #[test]
+    fn search_requires_approval_in_ask_mode_but_keeps_mode_and_rule_semantics() {
+        use crate::permissions::{Decision, Mode, Permissions};
+
+        let args = json!({"query": "unattended network egress check"});
+        let needs = WebSearch.needs_approval(&args);
+        let cwd = std::path::Path::new("/workspace");
+        let session = std::collections::HashSet::new();
+        let permissions = Permissions::default();
+        let decide =
+            |mode| permissions.decide_in(&session, "web_search", &args, cwd, &[], needs, mode);
+        assert_eq!(decide(Mode::Ask), Decision::Ask { forced: None });
+        assert_eq!(decide(Mode::Auto), Decision::Classify);
+        assert_eq!(decide(Mode::Yolo), Decision::Run);
+
+        let mut allowed = Permissions::default();
+        allowed.allow.push("web_search".into());
+        assert_eq!(
+            allowed.decide_in(&session, "web_search", &args, cwd, &[], needs, Mode::Ask),
+            Decision::Run,
+            "an explicit user allow rule still approves web_search"
         );
     }
 }

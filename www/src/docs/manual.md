@@ -918,9 +918,9 @@ nyq parses these itself and runs the parsed
 words (with Git's fsmonitor, hooks, external diff and textconv turned off);
 anything with redirection, `$(…)`, backticks, variables, globs, `~`, assignments,
 unknown programs or options still asks. Reads of paths outside the
-workspace, every `web_fetch`, writes, edits, other shell commands and MCP tools ask first, showing a diff for file
+workspace, every `web_fetch` and `web_search` (showing the URL or query), writes, edits, other shell commands and MCP tools ask first, showing a diff for file
 changes: **y** once, **a** always (this command; for a path outside the
-workspace, that directory tree; for `web_fetch`, that site), **s** always
+workspace, that directory tree; for `web_fetch`, that site; for `web_search`, all searches), **s** always
 and save the rule to `permissions.json` (see below), **l** always and save it
 for this workspace only, **n** deny. Number keys pick a choice too, and `↑↓`
 select one for `Enter` to confirm. `PgUp`/`PgDn` scroll the preview and **v**
