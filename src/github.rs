@@ -3,7 +3,7 @@
 //! the GitHub CLI (`gh`).
 
 use std::io::{IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
@@ -204,7 +204,13 @@ pub fn gather_pr(cwd: &Path, base: Option<&str>) -> Result<PrContext> {
     let diff = truncate(
         git(
             cwd,
-            &["diff", "--no-ext-diff", "--no-textconv", &merge_base, "HEAD"],
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                &merge_base,
+                "HEAD",
+            ],
         )
         .unwrap_or_default(),
         MAX_DIFF_BYTES,
@@ -419,10 +425,17 @@ fn ask(question: &str) -> Result<String> {
     Ok(line.trim().to_lowercase())
 }
 
+/// A private draft file (0600, random name) under nyq's config directory.
+fn draft_file(home: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    let path = home.join(format!("draft-{}.md", uuid::Uuid::new_v4()));
+    crate::tools::safeio::write_private_atomic(&path, bytes)
+        .with_context(|| format!("creating {}", path.display()))?;
+    Ok(path)
+}
+
 /// Open the draft in `$VISUAL`/`$EDITOR` and parse it back.
 fn edit(draft: &Draft) -> Result<Draft> {
-    let path = std::env::temp_dir().join(format!("nyq-draft-{}.md", uuid::Uuid::new_v4()));
-    std::fs::write(&path, draft.render())?;
+    let path = draft_file(&crate::config::home(), draft.render().as_bytes())?;
     let editor = std::env::var("VISUAL")
         .ok()
         .or_else(|| std::env::var("EDITOR").ok())
@@ -543,6 +556,23 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_request_draft_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let path = draft_file(home.path(), b"Title\n\nbody\n").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "draft mode is {mode:o}");
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(
+            name.starts_with("draft-") && name.ends_with(".md"),
+            "{name}"
+        );
+        assert!(path.starts_with(home.path()));
+        assert_ne!(path, home.path().join("draft-.md"));
+    }
 
     #[test]
     fn parse_draft_extracts_title_and_body() {
@@ -820,14 +850,20 @@ mod tests {
         std::fs::write(work.join("a.txt"), "one\n").unwrap();
         sh(&work, &["add", "."]);
         sh(&work, &["commit", "-q", "-m", "initial"]);
-        sh(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        sh(
+            &work,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
 
         push(&work, "main").unwrap();
         assert!(
             !proof.exists(),
             "the local remote's pre-receive hook executed"
         );
-        assert_eq!(git(&work, &["rev-parse", "--abbrev-ref", "@{u}"]).as_deref(), Some("origin/main"));
+        assert_eq!(
+            git(&work, &["rev-parse", "--abbrev-ref", "@{u}"]).as_deref(),
+            Some("origin/main")
+        );
     }
 
     #[test]

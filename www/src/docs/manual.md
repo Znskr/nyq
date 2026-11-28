@@ -1567,7 +1567,9 @@ first. Both commands accept a unique filename id prefix.
 
 ## Pull requests and issues
 
-`nyq pr [context]` drafts a pull request for the current branch: it collects the
+`nyq pr [context]` drafts a pull request for the current branch. The draft file
+is created mode 0600 with a random name under `~/.nyq`, not in the shared temp
+directory. nyq collects the
 commits and diff since the merge base with the default branch (`origin/HEAD`, else
 `main`/`master`; `--base BRANCH` overrides) plus your context, asks the configured
 model for a title and a body with `## Summary` and `## Testing`, and prints it. In a

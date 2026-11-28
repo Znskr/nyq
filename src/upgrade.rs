@@ -578,7 +578,17 @@ pub(crate) async fn download_verified(
 pub(crate) fn install_archive(bytes: &[u8], name: &str, exe: &Path) -> Result<()> {
     let _ = std::fs::remove_file(aside_path(exe)); // left over from a previous Windows upgrade
     let tmp = TempDir(std::env::temp_dir().join(format!("nyq-upgrade-{}", uuid::Uuid::new_v4())));
-    std::fs::create_dir_all(&tmp.0)?;
+    std::fs::create_dir(&tmp.0)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp.0, std::fs::Permissions::from_mode(0o700))?;
+        let mode = std::fs::metadata(&tmp.0)?.permissions().mode() & 0o777;
+        anyhow::ensure!(
+            mode == 0o700,
+            "refusing to unpack an upgrade into a directory whose mode is {mode:o}"
+        );
+    }
     let archive = tmp.0.join(name);
     std::fs::write(&archive, bytes)?;
     let unpacked = tmp.0.join("unpacked");
