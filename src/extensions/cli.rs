@@ -186,7 +186,11 @@ fn render_argv(argv: &[String]) -> String {
     while !rendered.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{} …[truncated {} bytes]", &rendered[..end], rendered.len() - end)
+    format!(
+        "{} …[truncated {} bytes]",
+        &rendered[..end],
+        rendered.len() - end
+    )
 }
 
 /// Show the extension and install commands and run the latter in `dir` once confirmed.
@@ -228,6 +232,8 @@ fn run_install(
         PathBuf::from(&cmd[0])
     };
     let status = std::process::Command::new(program)
+        .env_clear()
+        .envs(super::inherited_env(std::env::vars_os()))
         .args(&cmd[1..])
         .current_dir(dir)
         .status()

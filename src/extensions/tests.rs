@@ -363,6 +363,36 @@ async fn cli_install_copies_and_runs_the_install_command() {
 }
 
 #[test]
+fn extension_environments_drop_inherited_credentials() {
+    let vars = vec![
+        (
+            std::ffi::OsString::from("PATH"),
+            std::ffi::OsString::from("/bin"),
+        ),
+        (
+            std::ffi::OsString::from("OPENAI_API_KEY"),
+            std::ffi::OsString::from("dummy"),
+        ),
+        (
+            std::ffi::OsString::from("ZALTHAR_API_KEY"),
+            std::ffi::OsString::from("dummy"),
+        ),
+    ];
+    let install = inherited_env(vars.clone());
+    assert!(install.iter().any(|(k, _)| k == "PATH"));
+    assert!(!install.iter().any(|(k, _)| k == "OPENAI_API_KEY"));
+    assert!(!install.iter().any(|(k, _)| k == "ZALTHAR_API_KEY"));
+
+    let mut explicit = BTreeMap::new();
+    explicit.insert("EXT_OWN".to_string(), "yes".to_string());
+    let process = process_env(vars, &explicit);
+    assert!(process.iter().any(|(k, _)| k == "PATH"));
+    assert!(process.iter().any(|(k, v)| k == "EXT_OWN" && v == "yes"));
+    assert!(!process.iter().any(|(k, _)| k == "OPENAI_API_KEY"));
+    assert!(!process.iter().any(|(k, _)| k == "ZALTHAR_API_KEY"));
+}
+
+#[test]
 fn examples_parse_and_the_node_example_bundles_the_sdk() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/extensions");
     let (found, warnings) = discover(&root.join("none"), &root.join("none"));

@@ -66,9 +66,10 @@ impl Conn {
     ) -> anyhow::Result<Arc<Conn>> {
         let stderr = crate::tools::safeio::open_append_private(log, false)?;
         let mut cmd = tokio::process::Command::new(program(dir, &manifest.command[0]));
-        cmd.args(&manifest.command[1..])
+        cmd.env_clear()
+            .envs(super::process_env(std::env::vars_os(), &manifest.env))
+            .args(&manifest.command[1..])
             .current_dir(dir)
-            .envs(&manifest.env)
             .env("NYQ_EXTENSION_DIR", dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

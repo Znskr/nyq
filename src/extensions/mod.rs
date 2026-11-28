@@ -51,6 +51,29 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Environment inherited by extension install commands: exactly the same
+/// scrubbed parent environment stdio MCP servers receive.
+pub(crate) fn inherited_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    crate::mcp::scrub_inherited_env(vars)
+}
+
+/// Environment for an extension process: scrubbed inheritance plus entries
+/// the manifest explicitly selects for this extension.
+pub(crate) fn process_env(
+    inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    explicit: &BTreeMap<String, String>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut env = inherited_env(inherited);
+    env.extend(
+        explicit
+            .iter()
+            .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v))),
+    );
+    env
+}
+
 pub fn user_dir(home: &Path) -> PathBuf {
     home.join("extensions")
 }
