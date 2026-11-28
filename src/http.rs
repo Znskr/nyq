@@ -26,6 +26,7 @@ pub fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
 }
 
+#[cfg(test)]
 pub fn client() -> reqwest::Client {
     init();
     reqwest::Client::new()
