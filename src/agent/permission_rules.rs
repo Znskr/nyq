@@ -164,7 +164,7 @@ fn action_kind(word: &str) -> ActionKind {
 /// How many leading positional words form the command/action path. A first
 /// action verb ends it immediately (`kubectl get`); otherwise keep words until
 /// an action (`gh pr list`, `gcloud compute instances list`). When no action
-/// can be recognized, the whole positional shape (capped at four words) stays
+/// can be recognized, the whole positional shape stays
 /// in the grant, making it narrower rather than broader than what was approved.
 fn action_path_len(positionals: &[&str]) -> usize {
     let Some(first) = positionals.first() else {
@@ -173,14 +173,12 @@ fn action_path_len(positionals: &[&str]) -> usize {
     if action_kind(first) != ActionKind::Unknown {
         return 1;
     }
-    let mut len = 1;
-    while len < positionals.len() && len < 4 {
-        len += 1;
-        if action_kind(positionals[len - 1]) != ActionKind::Unknown {
-            break;
+    for i in 1..positionals.len() {
+        if action_kind(positionals[i]) != ActionKind::Unknown {
+            return i + 1;
         }
     }
-    len
+    positionals.len()
 }
 
 fn first_action_kind(want: &[&str]) -> ActionKind {
@@ -2529,6 +2527,18 @@ mod tests {
             Some("vendorcli alpha beta")
         );
         assert!(bash_matches("vendorcli alpha beta", "vendorcli alpha beta"));
+        assert_eq!(
+            p("vendorcli alpha beta gamma delta epsilon").as_deref(),
+            Some("vendorcli alpha beta gamma delta epsilon")
+        );
+        assert!(bash_matches(
+            "vendorcli alpha beta gamma delta epsilon",
+            "vendorcli alpha beta gamma delta epsilon"
+        ));
+        assert!(!bash_matches(
+            "vendorcli alpha beta gamma delta epsilon",
+            "vendorcli alpha beta gamma delta"
+        ));
         assert!(!bash_matches(
             "vendorcli alpha beta",
             "vendorcli alpha beta gamma"
