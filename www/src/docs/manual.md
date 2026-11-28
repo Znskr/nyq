@@ -1007,7 +1007,10 @@ Path-scoped rules limit file tools to paths: `edit_file:src/**`,
 `edit_range`, and `apply_patch` for each file its patch names) — so a
 `deny: ["read_file:secrets/*"]` also stops `grep` there. Relative patterns are
 relative to the workspace; `*` matches within a path segment and `**` across
-segments. Unicode composed/decomposed spellings are normalized before matching,
+segments. A permissions file larger than 256 KiB is ignored (64 KiB for a
+project file). Each of `allow`, `ask`, and `deny` keeps at most 512 rules
+(64 in a project file); a rule longer than 2048 characters (512 in a project
+file) is dropped. nyq warns about both. Unicode composed/decomposed spellings are normalized before matching,
 and matching is case-insensitive on Windows and macOS. The non-glob prefix of a rule is
 canonicalized too, so a rule written through a symlink means the directory it
 resolves to. Ask and deny rules match the path as written or with symlinks

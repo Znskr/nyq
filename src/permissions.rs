@@ -366,8 +366,32 @@ pub fn project_path(cwd: &Path) -> PathBuf {
     cwd.join(".nyq").join("permissions.json")
 }
 
-/// Parse a permissions file. Unknown keys are ignored.
+/// How many rules a permissions file may load. Project files are tighter
+/// because the repository writes them and they are loaded automatically.
+struct LoadLimits {
+    max_file_bytes: u64,
+    max_rules: usize,
+    max_rule_chars: usize,
+}
+
+const USER_LIMITS: LoadLimits = LoadLimits {
+    max_file_bytes: 256 * 1024,
+    max_rules: 512,
+    max_rule_chars: 2048,
+};
+
+const PROJECT_LIMITS: LoadLimits = LoadLimits {
+    max_file_bytes: 64 * 1024,
+    max_rules: 64,
+    max_rule_chars: 512,
+};
+
+/// Parse a permissions file with the user's limits. Unknown keys are ignored.
 fn parse(text: &str) -> Result<Rules, String> {
+    parse_with(text, &USER_LIMITS)
+}
+
+fn parse_with(text: &str, limits: &LoadLimits) -> Result<Rules, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("not valid JSON: {e}"))?;
     let Value::Object(map) = v else {
         return Err("expected a JSON object with \"allow\", \"ask\" and \"deny\" lists".into());
@@ -390,7 +414,7 @@ fn parse(text: &str) -> Result<Rules, String> {
     let mut dropped = Vec::new();
     // A bad condition drops that rule, not the file; conditions on allow
     // rules would loosen, so they are dropped too.
-    let mut checked = |key: &str| -> Result<Vec<String>, String> {
+    let mut take = |key: &str| -> Result<Vec<String>, String> {
         let mut rules = list(key)?;
         rules.retain(|r| match conditional(r) {
             None => true,
@@ -406,21 +430,66 @@ fn parse(text: &str) -> Result<Rules, String> {
                 false
             }
         });
-        Ok(rules)
+        Ok(cap_rules(key, rules, limits, &mut dropped))
     };
+    let allow = take("allow")?;
+    let ask = take("ask")?;
+    let deny = take("deny")?;
     Ok(Rules {
-        allow: checked("allow")?,
-        ask: checked("ask")?,
-        deny: checked("deny")?,
+        allow,
+        ask,
+        deny,
         taint: parse_taint(map.get("taint"))?,
         dropped,
     })
 }
 
-/// Read one file: `Ok(None)` when it doesn't exist.
-fn read(path: &Path) -> Result<Option<Rules>, String> {
+fn cap_rules(
+    key: &str,
+    mut rules: Vec<String>,
+    limits: &LoadLimits,
+    dropped: &mut Vec<String>,
+) -> Vec<String> {
+    let before = rules.len();
+    rules.retain(|rule| rule.chars().count() <= limits.max_rule_chars);
+    let long = before - rules.len();
+    if long > 0 {
+        dropped.push(format!(
+            "\"{key}\": ignored {long} rules longer than {} characters",
+            limits.max_rule_chars
+        ));
+    }
+    if rules.len() > limits.max_rules {
+        let extra = rules.len() - limits.max_rules;
+        rules.truncate(limits.max_rules);
+        dropped.push(format!(
+            "\"{key}\": ignored {extra} rules past the limit of {}",
+            limits.max_rules
+        ));
+    }
+    rules
+}
+
+/// Read one file: `Ok(None)` when it doesn't exist. A file past
+/// `limits.max_file_bytes` is an error so it is not parsed.
+fn read(path: &Path, limits: &LoadLimits) -> Result<Option<Rules>, String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > limits.max_file_bytes => {
+            return Err(format!(
+                "file is larger than {} bytes",
+                limits.max_file_bytes
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(_) => {}
+    }
     match std::fs::read_to_string(path) {
-        Ok(text) => parse(&text).map(Some),
+        Ok(text) if text.len() as u64 > limits.max_file_bytes => Err(format!(
+            "file is larger than {} bytes",
+            limits.max_file_bytes
+        )),
+        Ok(text) => parse_with(&text, limits).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
@@ -435,7 +504,7 @@ impl Permissions {
             ..Default::default()
         };
         let mut warnings = Vec::new();
-        match read(&perms.path) {
+        match read(&perms.path, &USER_LIMITS) {
             Ok(Some(r)) => {
                 for d in &r.dropped {
                     warnings.push(format!("ignoring a rule in {}: {d}", perms.path.display()));
@@ -453,7 +522,7 @@ impl Permissions {
         let project = project_path(cwd);
         // The workspace may be the profile directory itself.
         if project != perms.path {
-            match read(&project) {
+            match read(&project, &PROJECT_LIMITS) {
                 Ok(Some(r)) => {
                     if !r.allow.is_empty() {
                         warnings.push(format!(
@@ -1084,17 +1153,19 @@ fn canonical_pattern(pattern: &str, cwd: &Path, real_root: &Path) -> Option<Stri
     Some(join(&canonical))
 }
 
+/// Path segments in one pattern. A loaded rule cannot reach this; it stops a
+/// hand-built pattern from allocating an unbounded match table.
+const MAX_GLOB_PATTERN_SEGMENTS: usize = 1024;
+/// Path segments compared against one pattern. Deeper paths do not match.
+const MAX_GLOB_PATH_SEGMENTS: usize = 512;
+
 /// Path globbing by segment: `*` within a segment, `**` across segments.
+///
+/// `**` is collapsed when it repeats, then matched by dynamic programming over
+/// `(pattern segment, path segment)`. That is polynomial; a chain of `**`
+/// used to retry every split of the remaining path and could freeze on a
+/// pattern a repository committed.
 pub(crate) fn path_glob(pattern: &str, path: &str) -> bool {
-    fn go(p: &[&str], t: &[&str]) -> bool {
-        match p.split_first() {
-            None => t.is_empty(),
-            Some((&"**", rest)) => (0..=t.len()).any(|i| go(rest, &t[i..])),
-            Some((seg, rest)) => t
-                .split_first()
-                .is_some_and(|(x, tail)| glob(seg, x) && go(rest, tail)),
-        }
-    }
     let split = |s: &str| -> Vec<String> {
         s.trim_end_matches('/')
             .split('/')
@@ -1111,10 +1182,30 @@ pub(crate) fn path_glob(pattern: &str, path: &str) -> bool {
             })
             .collect()
     };
-    let (p, t) = (split(pattern), split(path));
-    let p: Vec<&str> = p.iter().map(String::as_str).collect();
-    let t: Vec<&str> = t.iter().map(String::as_str).collect();
-    go(&p, &t)
+    let mut pattern = split(pattern);
+    pattern.dedup_by(|seg, prev| seg == "**" && prev == "**");
+    let path = split(path);
+    if pattern.len() > MAX_GLOB_PATTERN_SEGMENTS || path.len() > MAX_GLOB_PATH_SEGMENTS {
+        return false;
+    }
+    let n = pattern.len();
+    let m = path.len();
+    // `dp[i * (m + 1) + j]` means pattern[i..] matches path[j..].
+    let mut dp = vec![false; (n + 1) * (m + 1)];
+    let at = |i: usize, j: usize| i * (m + 1) + j;
+    for i in (0..=n).rev() {
+        for j in (0..=m).rev() {
+            dp[at(i, j)] = if i == n {
+                j == m
+            } else if pattern[i] == "**" {
+                // Zero path segments, or one segment and the same `**` again.
+                dp[at(i + 1, j)] || (j < m && dp[at(i, j + 1)])
+            } else {
+                j < m && glob(&pattern[i], &path[j]) && dp[at(i + 1, j + 1)]
+            };
+        }
+    }
+    dp[at(0, 0)]
 }
 
 /// Whether the words of `prefix` appear anywhere in `cmd`, after dropping
@@ -2198,6 +2289,75 @@ mod tests {
         assert!(path_glob("SRC/*.RS", "src/a.rs"));
         #[cfg(not(any(windows, target_os = "macos")))]
         assert!(!path_glob("SRC/*.RS", "src/a.rs"));
+    }
+
+    #[test]
+    fn many_doublestars_match_quickly() {
+        // Consecutive `**` and `**` separated by a single-segment `*` are both
+        // exponential in the old recursive matcher. Either pattern against a
+        // 30-segment path must finish immediately and keep the right answer.
+        let consecutive = format!(
+            "{}/x",
+            std::iter::repeat_n("**", 10).collect::<Vec<_>>().join("/")
+        );
+        let separated = format!(
+            "{}/p29",
+            std::iter::repeat_n("**/*", 8).collect::<Vec<_>>().join("/")
+        );
+        let deep = std::iter::repeat_n("seg", 30).collect::<Vec<_>>().join("/");
+        let numbered = (0..30)
+            .map(|i| format!("p{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let started = std::time::Instant::now();
+        assert!(path_glob(&consecutive, &format!("{deep}/x")));
+        assert!(!path_glob(&consecutive, &format!("{deep}/y")));
+        assert!(path_glob(&separated, &numbered));
+        assert!(!path_glob(&separated, &format!("{numbered}/nope")));
+        assert!(path_glob("**/**/x", "x"));
+        assert!(path_glob("**/**/x", "a/b/x"));
+        assert!(!path_glob("**/**/x", "a/b/y"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "path glob took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn permission_files_cap_rule_length_count_and_size() {
+        let mut deny: Vec<String> = (0..70).map(|i| format!("bash:cmd{i}")).collect();
+        deny.insert(0, "z".repeat(600));
+        let text = serde_json::json!({"deny": deny, "ask": ["bash:ls"]}).to_string();
+        let rules = parse_with(&text, &PROJECT_LIMITS).unwrap();
+        assert_eq!(rules.deny.len(), 64);
+        assert!(rules.deny.iter().all(|rule| rule.chars().count() <= 512));
+        assert!(
+            rules.dropped.iter().any(|d| d.contains("longer than")),
+            "{:?}",
+            rules.dropped
+        );
+        assert!(
+            rules.dropped.iter().any(|d| d.contains("past the limit")),
+            "{:?}",
+            rules.dropped
+        );
+        assert_eq!(rules.ask, ["bash:ls"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(work.path().join(".nyq")).unwrap();
+        std::fs::write(
+            work.path().join(".nyq/permissions.json"),
+            format!(r#"{{"deny":["{}"]}}"#, "x".repeat(70_000)),
+        )
+        .unwrap();
+        let (loaded, warnings) = Permissions::load(home.path(), work.path());
+        assert!(loaded.project_deny.is_empty(), "{:?}", loaded.project_deny);
+        assert!(
+            warnings.iter().any(|w| w.contains("larger than")),
+            "{warnings:?}"
+        );
     }
 
     #[test]
