@@ -69,6 +69,53 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Re-listing after a `list_changed` notification.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Credentials nyq itself uses that must not leak into every MCP server
+/// process. A server configuration can still pass any of these explicitly.
+const MCP_INHERITED_ENV_DENY: &[&str] = &[
+    "ZALTHAR_API_KEY",
+    "OPENCODE_API_KEY",
+    "XAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "DEEPSEEK_API_KEY",
+    "NYQ_API_KEY",
+    "OPENAI_API_KEY",
+    // Path to the ChatGPT/Codex OAuth credentials.
+    "NYQ_CODEX_AUTH",
+    // Credentials used for authenticated GitHub upgrade checks.
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+];
+
+#[cfg(windows)]
+fn env_name_eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+#[cfg(not(windows))]
+fn env_name_eq(a: &str, b: &str) -> bool {
+    a == b
+}
+
+fn sensitive_inherited_env(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        MCP_INHERITED_ENV_DENY
+            .iter()
+            .any(|denied| env_name_eq(name, denied))
+    })
+}
+
+/// The parent environment for a stdio server: everything except credentials
+/// nyq uses. Explicit server `env` entries are applied afterwards, so a user
+/// can intentionally pass one of the denied names to that one server.
+fn scrub_inherited_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    vars.into_iter()
+        .filter(|(name, _)| !sensitive_inherited_env(name))
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     /// `<home>/mcp.json` — trusted, connected at startup.
@@ -928,7 +975,10 @@ impl McpManager {
                     None => (args.clone(), None),
                 };
                 let mut cmd = tokio::process::Command::new(&program);
-                cmd.args(&args).envs(env);
+                cmd.env_clear()
+                    .envs(scrub_inherited_env(std::env::vars_os()))
+                    .args(&args)
+                    .envs(env);
                 if let Some(dir) = cwd {
                     cmd.current_dir(dir);
                 }
@@ -3420,6 +3470,56 @@ for line in sys.stdin:
             Scope::Profile,
         );
         assert!(mgr.connect(&bad).await.is_err());
+    }
+
+    #[test]
+    fn stdio_servers_get_a_scrubbed_inherited_environment() {
+        let vars = vec![
+            (
+                std::ffi::OsString::from("PATH"),
+                std::ffi::OsString::from("/bin"),
+            ),
+            (
+                std::ffi::OsString::from("HOME"),
+                std::ffi::OsString::from("/home/u"),
+            ),
+            (
+                std::ffi::OsString::from("ZALTHAR_API_KEY"),
+                std::ffi::OsString::from("secret"),
+            ),
+            (
+                std::ffi::OsString::from("OPENAI_API_KEY"),
+                std::ffi::OsString::from("secret"),
+            ),
+            (
+                std::ffi::OsString::from("NYQ_CODEX_AUTH"),
+                std::ffi::OsString::from("/home/u/auth.json"),
+            ),
+            (
+                std::ffi::OsString::from("GITHUB_TOKEN"),
+                std::ffi::OsString::from("secret"),
+            ),
+            (
+                std::ffi::OsString::from("SERVER_OWN_VALUE"),
+                std::ffi::OsString::from("kept"),
+            ),
+        ];
+        let scrubbed = scrub_inherited_env(vars);
+        let names: Vec<_> = scrubbed
+            .iter()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n == "PATH"));
+        assert!(names.iter().any(|n| n == "HOME"));
+        assert!(names.iter().any(|n| n == "SERVER_OWN_VALUE"));
+        for denied in [
+            "ZALTHAR_API_KEY",
+            "OPENAI_API_KEY",
+            "NYQ_CODEX_AUTH",
+            "GITHUB_TOKEN",
+        ] {
+            assert!(!names.iter().any(|n| n == denied), "{denied} leaked");
+        }
     }
 
     #[test]

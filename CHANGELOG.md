@@ -58,6 +58,10 @@ graph, scripts). Old sessions, settings and permission files keep loading.
   worktree when it can. The main agent's taint (files written from untrusted
   content) is saved with the session and still applies after `--resume` or
   `--continue`.
+- **Scrubbed MCP environments**: stdio MCP servers no longer inherit nyq's
+  provider API keys, Codex auth-file path, or GitHub upgrade tokens. `PATH`,
+  `HOME` and other ordinary variables remain, and explicit server `"env"`
+  entries can still pass a credential deliberately to that server.
 - **Safer upgrade install**: the updater no longer executes a downloaded
   release binary with `--version` before installing it. Installation instead
   uses a non-executing executable-format and CPU-architecture check. Release

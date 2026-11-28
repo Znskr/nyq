@@ -1234,6 +1234,14 @@ stdio servers trusted for this workspace. Until then a project server may not re
 variables (`${VAR}`) or send credentials (`Authorization` headers,
 `bearer_token_env`, `header_env`); such entries are skipped with a hint to trust them.
 
+Stdio servers do not inherit nyq's provider or upgrade credentials. Variables
+such as `ZALTHAR_API_KEY`, `OPENCODE_API_KEY`, `XAI_API_KEY`,
+`ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`, `DEEPSEEK_API_KEY`, `NYQ_API_KEY`,
+`OPENAI_API_KEY`, `NYQ_CODEX_AUTH`, `GITHUB_TOKEN` and `GH_TOKEN` are removed
+from the inherited environment; ordinary variables such as `PATH` and `HOME`
+remain, and a server's explicit `"env"` entries are still passed exactly as
+configured.
+
 HTTP servers that require OAuth: run `/mcp login NAME` to sign in through your
 browser (dynamic client registration + PKCE); tokens are stored under
 `~/.nyq/mcp-auth/` (mode 0600) and refreshed automatically. `/mcp logout NAME`
