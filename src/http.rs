@@ -6,6 +6,9 @@
 
 #[cfg(feature = "tls-rustls")]
 use std::sync::Once;
+use std::time::Duration;
+
+use futures::StreamExt;
 
 /// Install the process-wide rustls provider. Clients built by dependencies
 /// (rmcp's OAuth and transports) rely on it too, so it runs before any of them.
@@ -44,6 +47,127 @@ pub fn authed_client() -> reqwest::Client {
     no_redirect_builder()
         .build()
         .expect("failed to build the HTTP client")
+}
+
+/// One response body read to a byte cap. `truncated` means the cap was hit
+/// and the rest of the body was abandoned rather than buffered.
+#[derive(Debug)]
+pub struct ReadBody {
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+}
+
+pub const ERROR_BODY_CAP: usize = 64 * 1024;
+pub const JSON_BODY_CAP: usize = 8 * 1024 * 1024;
+pub const TEXT_BODY_CAP: usize = 8 * 1024 * 1024;
+pub const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const BODY_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+pub const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Read a response body without ever materializing more than `max_bytes`.
+/// Idle and total deadlines are independent of any request timeout, so a peer
+/// cannot keep a one-shot body open indefinitely after sending its headers.
+pub async fn read_body(
+    response: reqwest::Response,
+    max_bytes: usize,
+    idle_timeout: Duration,
+    total_timeout: Duration,
+) -> anyhow::Result<ReadBody> {
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    let total = tokio::time::sleep(total_timeout);
+    tokio::pin!(total);
+    loop {
+        let chunk = tokio::select! {
+            _ = &mut total => {
+                anyhow::bail!(
+                    "response body exceeded its total read timeout of {} seconds",
+                    total_timeout.as_secs()
+                )
+            }
+            item = tokio::time::timeout(idle_timeout, stream.next()) => {
+                match item {
+                    Ok(Some(chunk)) => chunk?,
+                    Ok(None) => break,
+                    Err(_) => anyhow::bail!(
+                        "response body received no bytes for {} seconds",
+                        idle_timeout.as_secs()
+                    ),
+                }
+            }
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        let room = max_bytes.saturating_sub(bytes.len());
+        if chunk.len() > room {
+            bytes.extend_from_slice(&chunk[..room]);
+            truncated = true;
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(ReadBody { bytes, truncated })
+}
+
+/// Text for formatting an error response: capped and truncated, with read
+/// failures represented in the string so the original status is not lost.
+pub async fn error_text(
+    response: reqwest::Response,
+    idle_timeout: Duration,
+    total_timeout: Duration,
+) -> String {
+    match read_body(response, ERROR_BODY_CAP, idle_timeout, total_timeout).await {
+        Ok(read) => {
+            let mut text = String::from_utf8_lossy(&read.bytes).into_owned();
+            if read.truncated {
+                text.insert_str(0, "[error body truncated] … ");
+            }
+            text
+        }
+        Err(error) => format!("[error body unreadable: {error}]"),
+    }
+}
+
+/// Read a complete body, failing clearly when the cap is exceeded.
+pub async fn bytes_body(response: reqwest::Response, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
+    let body = read_body(response, max_bytes, BODY_IDLE_TIMEOUT, BODY_TOTAL_TIMEOUT).await?;
+    anyhow::ensure!(
+        !body.truncated,
+        "response body exceeded its cap of {max_bytes} bytes"
+    );
+    Ok(body.bytes)
+}
+
+/// Read a complete UTF-8-ish body, failing clearly when the cap is exceeded.
+pub async fn text_body(response: reqwest::Response, max_bytes: usize) -> anyhow::Result<String> {
+    let bytes = bytes_body(response, max_bytes).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Read and parse a JSON body, failing clearly when the cap is exceeded.
+pub async fn json_body<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<T> {
+    let bytes = bytes_body(response, max_bytes).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Send a request with a deadline for the response headers alone. Request
+/// timeouts cover the body too, which makes them wrong for long-lived SSE.
+pub async fn send_with_header_timeout(
+    request: reqwest::RequestBuilder,
+    timeout: Duration,
+) -> anyhow::Result<reqwest::Response> {
+    match tokio::time::timeout(timeout, request.send()).await {
+        Ok(response) => Ok(response?),
+        Err(_) => anyhow::bail!(
+            "timed out waiting for response headers after {} seconds",
+            timeout.as_secs()
+        ),
+    }
 }
 
 pub(crate) const MCP_REDIRECT_MESSAGE: &str =
@@ -141,6 +265,122 @@ mod tests {
         ] {
             assert!(!secure_url(bad), "{bad}");
         }
+    }
+
+    async fn one_response(
+        head: String,
+        body: Vec<u8>,
+        hold_open: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                assert_eq!(socket.read(&mut byte).await.unwrap(), 1);
+                request.push(byte[0]);
+            }
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n{head}\r\n",
+                        body.len() + usize::from(hold_open)
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(&body).await.unwrap();
+            if hold_open {
+                std::future::pending::<()>().await;
+            }
+        });
+        (url, task)
+    }
+
+    #[tokio::test]
+    async fn read_body_stops_at_the_cap() {
+        let (url, task) = one_response(String::new(), vec![b'x'; 4096], false).await;
+        let response = client().get(url).send().await.unwrap();
+        let started = std::time::Instant::now();
+        let body = read_body(
+            response,
+            128,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body.bytes, vec![b'x'; 128]);
+        assert!(body.truncated);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn read_body_times_out_when_the_body_stalls() {
+        let (url, task) = one_response(String::new(), b"x".to_vec(), true).await;
+        let response = client().get(url).send().await.unwrap();
+        let err = read_body(
+            response,
+            128,
+            Duration::from_millis(30),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("received no bytes"), "{err}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn read_body_has_a_total_deadline() {
+        let (url, task) = one_response(String::new(), b"x".to_vec(), true).await;
+        let response = client().get(url).send().await.unwrap();
+        let err = read_body(
+            response,
+            128,
+            Duration::from_secs(2),
+            Duration::from_millis(30),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("total read timeout"), "{err}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn json_body_rejects_overlong_json() {
+        let (url, task) = one_response(String::new(), vec![b'x'; 64], false).await;
+        let response = client().get(url).send().await.unwrap();
+        let err = json_body::<serde_json::Value>(response, 16)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeded its cap of 16 bytes"), "{err}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn send_with_header_timeout_does_not_wait_for_a_silent_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let err = send_with_header_timeout(client().get(url), Duration::from_millis(30))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("response headers"), "{err}");
+        task.abort();
     }
 
     #[test]

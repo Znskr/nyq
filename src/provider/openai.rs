@@ -88,7 +88,11 @@ impl OpenAiProvider {
         for (k, v) in &self.headers {
             request = request.header(k, v);
         }
-        let catalog: Catalog = sse::checked(request.send().await?).await?.json().await?;
+        let catalog: Catalog = crate::http::json_body(
+            sse::checked(request.send().await?).await?,
+            crate::http::JSON_BODY_CAP,
+        )
+        .await?;
         Ok(catalog
             .data
             .into_iter()
@@ -240,7 +244,9 @@ impl Provider for OpenAiProvider {
         for (k, v) in &self.headers {
             request = request.header(k, v);
         }
-        let http = sse::checked(request.send().await?).await?;
+        let response =
+            crate::http::send_with_header_timeout(request, crate::http::HEADER_TIMEOUT).await?;
+        let http = sse::checked(response).await?;
         let mut events = sse::events(http);
         let mut budget = sse::Budget::new(sse::stream_limits());
         let mut response = Response::default();

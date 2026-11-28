@@ -357,7 +357,13 @@ pub async fn check_key(service: Service, base_url: &str, key: &str) -> KeyCheck 
     if status.is_success() {
         return KeyCheck::Accepted;
     }
-    let message = super::sse::http_error(status, &response.text().await.unwrap_or_default());
+    let body = crate::http::error_text(
+        response,
+        crate::http::BODY_IDLE_TIMEOUT,
+        crate::http::BODY_TOTAL_TIMEOUT,
+    )
+    .await;
+    let message = super::sse::http_error(status, &body);
     match status.as_u16() {
         401 | 403 => KeyCheck::Refused(message),
         _ => KeyCheck::Unknown(message),

@@ -262,7 +262,9 @@ async fn list_models_at(url: &str, key: Option<&str>) -> Result<Vec<ListedModel>
         .timeout(std::time::Duration::from_secs(10));
     let request = anthropic::authorize(request, key, false);
     let response = sse::checked(request.send().await.context("listing models")?).await?;
-    let page: Value = response.json().await.context("parsing the model list")?;
+    let page: Value = crate::http::json_body(response, crate::http::JSON_BODY_CAP)
+        .await
+        .context("parsing the model list")?;
     let data = page["data"]
         .as_array()
         .context("the model list has no data")?;
@@ -718,7 +720,9 @@ impl Provider for DeepSeekProvider {
             request = request.header("anthropic-beta", TOOL_CHANGES_BETA);
         }
         anthropic::read_stream_opts(
-            request.send().await.context("sending request")?,
+            crate::http::send_with_header_timeout(request, crate::http::HEADER_TIMEOUT)
+                .await
+                .context("sending request")?,
             &self.label,
             anthropic::StreamOpts {
                 usage: usage_from,

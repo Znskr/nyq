@@ -312,7 +312,7 @@ async fn discover_inner(d: &Definition) -> Result<Vec<ModelChoice>> {
                 anthropic::authorize(request, d.api_key.as_deref(), false)
             }
         };
-        let mut response = request.send().await.map_err(|e| {
+        let response = request.send().await.map_err(|e| {
             if e.is_timeout() {
                 anyhow::anyhow!("model discovery timed out")
             } else if e.is_connect() {
@@ -338,18 +338,7 @@ async fn discover_inner(d: &Definition) -> Result<Vec<ModelChoice>> {
             }
             .into());
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| anyhow::anyhow!("reading model discovery response failed"))?
-        {
-            ensure!(
-                bytes.len() + chunk.len() <= 4 * 1024 * 1024,
-                "model discovery response exceeds 4 MiB"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = crate::http::bytes_body(response, 4 * 1024 * 1024).await?;
         let page: Value = serde_json::from_slice(&bytes)
             .map_err(|_| anyhow::anyhow!("model discovery returned invalid JSON"))?;
         let data = page["data"]

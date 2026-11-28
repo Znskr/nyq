@@ -311,14 +311,18 @@ async fn exchange(api: &str, code: &str, verifier: &str) -> Result<Account> {
         .context("exchanging the Zalthar authorization code")?;
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::http::error_text(
+            response,
+            crate::http::BODY_IDLE_TIMEOUT,
+            crate::http::BODY_TOTAL_TIMEOUT,
+        )
+        .await;
         bail!(
             "Zalthar token exchange failed · {}",
             super::sse::http_error(status, &body)
         );
     }
-    let account: Account = response
-        .json()
+    let account: Account = crate::http::json_body(response, crate::http::JSON_BODY_CAP)
         .await
         .context("invalid Zalthar token response")?;
     anyhow::ensure!(
@@ -521,11 +525,12 @@ async fn whoami_at(api: &str, key: &str) -> Result<Whoami> {
         .send()
         .await
         .context("asking Zalthar who this key belongs to")?;
-    super::sse::checked(response)
-        .await?
-        .json()
-        .await
-        .context("invalid Zalthar whoami response")
+    crate::http::json_body(
+        super::sse::checked(response).await?,
+        crate::http::JSON_BODY_CAP,
+    )
+    .await
+    .context("invalid Zalthar whoami response")
 }
 
 /// What happened to the stored key on the server during `nyq logout zalthar`.

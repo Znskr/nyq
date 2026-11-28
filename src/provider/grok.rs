@@ -552,7 +552,7 @@ async fn post_form(client: &reqwest::Client, url: &str, body: String) -> Result<
         .await
         .context("Grok token request")?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let text = crate::http::text_body(response, crate::http::JSON_BODY_CAP).await?;
     anyhow::ensure!(
         status.is_success(),
         "Grok token request failed (HTTP {status})"
@@ -595,8 +595,7 @@ async fn fetch_account(
         status.is_success(),
         "Grok account lookup failed (HTTP {status})"
     );
-    let value: Value = response
-        .json()
+    let value: Value = crate::http::json_body(response, crate::http::JSON_BODY_CAP)
         .await
         .context("invalid Grok account response")?;
     let account_id = value["sub"]
@@ -981,17 +980,15 @@ impl GrokProvider {
             return Ok(Fetched::Unauthorized);
         }
         let status = response.status();
-        let bytes = response.bytes().await.context("listing Grok models")?;
-        anyhow::ensure!(
-            bytes.len() <= MAX_CATALOG_BYTES,
-            "Grok model catalog is too large"
-        );
+        let bytes = crate::http::bytes_body(response, MAX_CATALOG_BYTES)
+            .await
+            .context("listing Grok models")?;
         anyhow::ensure!(
             status.is_success(),
             "Grok model list failed (HTTP {status})"
         );
         Ok(Fetched::Ok(
-            String::from_utf8(bytes.to_vec()).context("invalid Grok model catalog")?,
+            String::from_utf8(bytes).context("invalid Grok model catalog")?,
         ))
     }
 
@@ -1073,7 +1070,7 @@ impl GrokProvider {
         if !self.session_id.is_empty() {
             request = request.header("x-grok-conv-id", &self.session_id);
         }
-        Ok(request.json(body).send().await?)
+        crate::http::send_with_header_timeout(request.json(body), crate::http::HEADER_TIMEOUT).await
     }
 }
 

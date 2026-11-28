@@ -252,7 +252,9 @@ impl ResponsesProvider {
         for (k, v) in &self.headers {
             request = request.header(k, v);
         }
-        read_stream(request.send().await?, &self.label, on_event).await
+        let response =
+            crate::http::send_with_header_timeout(request, crate::http::HEADER_TIMEOUT).await?;
+        read_stream(response, &self.label, on_event).await
     }
 }
 

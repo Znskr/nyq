@@ -232,7 +232,9 @@ impl Github {
         }
         let resp = req.send().await.context("contacting GitHub")?;
         match resp.status().as_u16() {
-            200 => Ok(resp.json().await.context("reading the release list")?),
+            200 => Ok(crate::http::json_body(resp, crate::http::JSON_BODY_CAP)
+                .await
+                .context("reading the release list")?),
             403 | 429 => bail!(
                 "GitHub rate-limited the release check (HTTP {}): retry later or set GITHUB_TOKEN",
                 resp.status().as_u16()
@@ -255,11 +257,9 @@ impl Github {
             asset.name,
             resp.status()
         );
-        Ok(resp
-            .bytes()
+        crate::http::bytes_body(resp, 64 * 1024 * 1024)
             .await
-            .with_context(|| format!("downloading {}", asset.name))?
-            .to_vec())
+            .with_context(|| format!("downloading {}", asset.name))
     }
 }
 

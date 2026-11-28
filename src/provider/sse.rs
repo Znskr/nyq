@@ -436,7 +436,10 @@ pub async fn checked(response: reqwest::Response) -> Result<reqwest::Response> {
             .get("x-zalthar-quota-reset")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let body = response.text().await?;
+        let limits = stream_limits();
+        let idle = std::time::Duration::from_secs(limits.idle_timeout_secs.max(1));
+        let total = std::time::Duration::from_secs(limits.total_timeout_secs.max(1));
+        let body = crate::http::error_text(response, idle, total).await;
         let (plan_quota, message) =
             match quota_message(status, &body, quota_reset.as_deref(), retry_after) {
                 Some(message) => (true, message),
@@ -704,6 +707,23 @@ mod parsing_tests {
             e(500, r#"{"detail":"x"}"#),
             r#"HTTP 500 Internal Server Error: {"detail":"x"}"#
         );
+    }
+
+    #[tokio::test]
+    async fn checked_caps_error_bodies() {
+        let (url, _requests, task) =
+            super::tests::server(vec![(500, "x".repeat(crate::http::ERROR_BODY_CAP + 4096))]).await;
+        let response = crate::http::client().get(url).send().await.unwrap();
+        let err = super::checked(response).await.unwrap_err();
+        let http = err.downcast_ref::<super::HttpError>().unwrap();
+        assert_eq!(http.status, 500);
+        assert!(
+            http.message.contains("[error body truncated]"),
+            "{}",
+            http.message
+        );
+        assert!(http.message.chars().count() <= 4096 + 64);
+        task.abort();
     }
 
     #[tokio::test]

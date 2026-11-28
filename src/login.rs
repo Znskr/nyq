@@ -206,8 +206,7 @@ async fn login_with_issuer(
         "ChatGPT token exchange failed (HTTP {})",
         response.status()
     );
-    let tokens: Tokens = response
-        .json()
+    let tokens: Tokens = crate::http::json_body(response, crate::http::JSON_BODY_CAP)
         .await
         .context("invalid ChatGPT token response")?;
     anyhow::ensure!(

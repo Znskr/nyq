@@ -574,7 +574,9 @@ impl Provider for AnthropicProvider {
             request = request.header(k, v);
         }
         read_stream(
-            request.send().await.context("sending request")?,
+            crate::http::send_with_header_timeout(request, crate::http::HEADER_TIMEOUT)
+                .await
+                .context("sending request")?,
             &self.label,
             on_event,
         )
@@ -697,7 +699,9 @@ pub async fn list_models(
                 .context("listing models")?,
         )
         .await?;
-        let page: Value = response.json().await.context("parsing the model list")?;
+        let page: Value = crate::http::json_body(response, crate::http::JSON_BODY_CAP)
+            .await
+            .context("parsing the model list")?;
         let data = page["data"]
             .as_array()
             .context("the model list has no data")?;
@@ -727,7 +731,12 @@ pub async fn retrieve_model(
         .send()
         .await
         .ok()?;
-    let value: Value = sse::checked(response).await.ok()?.json().await.ok()?;
+    let value: Value = crate::http::json_body(
+        sse::checked(response).await.ok()?,
+        crate::http::JSON_BODY_CAP,
+    )
+    .await
+    .ok()?;
     parse_model(&value).filter(|m| m.id == model)
 }
 

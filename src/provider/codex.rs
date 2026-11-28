@@ -103,13 +103,13 @@ async fn latest_published() -> Option<String> {
             .timeout(std::time::Duration::from_secs(3))
             .build()
             .ok()?;
-        let body: serde_json::Value = client
+        let response = client
             .get("https://registry.npmjs.org/@openai/codex/latest")
             .header("User-Agent", concat!("nyq/", env!("CARGO_PKG_VERSION")))
             .send()
             .await
-            .ok()?
-            .json()
+            .ok()?;
+        let body: serde_json::Value = crate::http::json_body(response, crate::http::JSON_BODY_CAP)
             .await
             .ok()?;
         body["version"].as_str().map(str::to_string)
@@ -205,7 +205,8 @@ impl CodexProvider {
         if http.status() == reqwest::StatusCode::UNAUTHORIZED {
             http = send(self.token(Some(&auth.access_token)).await?).await?;
         }
-        let mut catalog: Catalog = sse::checked(http).await?.json().await?;
+        let mut catalog: Catalog =
+            crate::http::json_body(sse::checked(http).await?, crate::http::JSON_BODY_CAP).await?;
         catalog
             .models
             .retain(|m| m.visibility == "list" && m.supported_in_api != Some(false));
@@ -278,20 +279,16 @@ impl CodexProvider {
                 .unwrap_or_else(|| "https://auth.openai.com".into());
             format!("{}/oauth/token", issuer.trim_end_matches('/'))
         });
-        let result: Value = sse::checked(
-            self.client
-                .post(url)
-                .json(&json!({
-                    "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
-                    "grant_type": "refresh_token",
-                    "refresh_token": auth.refresh_token,
-                }))
-                .send()
-                .await?,
+        let request = self.client.post(url).json(&json!({
+            "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+            "grant_type": "refresh_token",
+            "refresh_token": auth.refresh_token,
+        }));
+        let response = sse::checked(
+            crate::http::send_with_header_timeout(request, crate::http::HEADER_TIMEOUT).await?,
         )
-        .await?
-        .json()
         .await?;
+        let result: Value = crate::http::json_body(response, crate::http::JSON_BODY_CAP).await?;
         let mut refreshed = auth.clone();
         refreshed.access_token = result["access_token"]
             .as_str()
@@ -372,7 +369,7 @@ impl CodexProvider {
     }
 
     async fn send(&self, url: &str, body: &Value, auth: &Auth) -> Result<reqwest::Response> {
-        Ok(self
+        let request = self
             .client
             .post(url)
             .bearer_auth(&auth.access_token)
@@ -381,9 +378,8 @@ impl CodexProvider {
             .header("OpenAI-Beta", "responses=experimental")
             .header("accept", "text/event-stream")
             .header("session_id", &self.session_id)
-            .json(body)
-            .send()
-            .await?)
+            .json(body);
+        crate::http::send_with_header_timeout(request, crate::http::HEADER_TIMEOUT).await
     }
 }
 

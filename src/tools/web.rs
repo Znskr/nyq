@@ -203,7 +203,7 @@ async fn fetch(raw: &str, allow_loopback: bool) -> Result<Fetched> {
         .no_proxy()
         .build()?;
     let mut redirects = 0;
-    let mut resp = loop {
+    let resp = loop {
         let resp = client
             .get(url.clone())
             .header(
@@ -257,19 +257,19 @@ async fn fetch(raw: &str, allow_loopback: bool) -> Result<Fetched> {
     if !text_like && resp.content_length().is_some_and(|n| n > MAX_FILE as u64) {
         return Err(too_big());
     }
-    let mut bytes = Vec::new();
-    let mut truncated_download = false;
-    while let Some(chunk) = resp.chunk().await? {
-        bytes.extend_from_slice(&chunk);
-        if !text_like && bytes.len() > MAX_FILE {
-            return Err(too_big());
-        }
-        if text_like && bytes.len() > MAX_DOWNLOAD {
-            bytes.truncate(MAX_DOWNLOAD);
-            truncated_download = true;
-            break;
-        }
+    let cap = if text_like { MAX_DOWNLOAD } else { MAX_FILE };
+    let read = crate::http::read_body(
+        resp,
+        cap,
+        crate::http::BODY_IDLE_TIMEOUT,
+        crate::http::BODY_TOTAL_TIMEOUT,
+    )
+    .await?;
+    if read.truncated && !text_like {
+        return Err(too_big());
     }
+    let bytes = read.bytes;
+    let truncated_download = text_like && read.truncated;
     if !text_like {
         return Ok(Fetched::File(Download {
             url: url.to_string(),
@@ -719,7 +719,7 @@ async fn search(endpoint: &str, query: &str, max: usize, domains: &Domains) -> R
     if !status.is_success() {
         bail!("DuckDuckGo returned HTTP {status}");
     }
-    let html = resp.text().await?;
+    let html = crate::http::text_body(resp, crate::http::TEXT_BODY_CAP).await?;
     let mut results = parse_results(&html, MAX_RESULTS * 2);
     results.retain(|r| domains.admits(&r.url));
     results.truncate(max);
