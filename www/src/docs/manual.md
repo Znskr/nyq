@@ -1370,8 +1370,10 @@ nyq extensions remove word-tools
 nyq extensions path
 ```
 
-An `install` command in the manifest (e.g. `npm install`) is shown and run only after
-you confirm (`--yes` skips the question). In a session, `/extensions` lists them with
+An `install` command in the manifest (e.g. `npm install`) is shown with shell-visible
+argv quoting, control characters escaped and long lines truncated, together with the
+extension command that will auto-start, and run only after you confirm (`--yes` skips
+the question). In a session, `/extensions` lists them with
 their state, tools, commands and log path, and `/extensions reload` restarts them.
 The protocol, a dependency-free TypeScript/JavaScript helper
 (`examples/extensions/sdk/`) and two examples (Python: a `word_count` tool, `/hello`

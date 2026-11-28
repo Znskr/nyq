@@ -149,18 +149,58 @@ pub async fn install(home: &Path, cwd: &Path, source: &str, yes: bool) -> Result
         std::fs::rename(&stage.0, &target)
             .with_context(|| format!("installing {}", target.display()))?;
         if let Some(cmd) = &manifest.install {
-            run_install(&target, &manifest.name, cmd, yes)?;
+            run_install(&target, &manifest.name, &manifest.command, cmd, yes)?;
         }
         names.push(manifest.name);
     }
     Ok(names)
 }
 
-/// Show the install command and run it in `dir` once confirmed.
-fn run_install(dir: &Path, name: &str, cmd: &[String], yes: bool) -> Result<()> {
-    let shown = cmd.join(" ");
+/// Longest rendered command line shown for review.
+const MAX_SHOWN: usize = 1500;
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Render argv with shell-visible boundaries and no raw control characters.
+fn render_argv(argv: &[String]) -> String {
+    let rendered = argv
+        .iter()
+        .map(|arg| {
+            let escaped = crate::textsafe::escape_controls(arg).replace('\n', "\\x0a");
+            shell_quote(&escaped)
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if rendered.len() <= MAX_SHOWN {
+        return rendered;
+    }
+    let mut end = MAX_SHOWN;
+    while !rendered.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} …[truncated {} bytes]", &rendered[..end], rendered.len() - end)
+}
+
+/// Show the extension and install commands and run the latter in `dir` once confirmed.
+fn run_install(
+    dir: &Path,
+    name: &str,
+    extension_cmd: &[String],
+    cmd: &[String],
+    yes: bool,
+) -> Result<()> {
+    let shown = render_argv(cmd);
+    let extension_shown = render_argv(extension_cmd);
     eprintln!(
-        "Extension {name} has an install command:\n  {shown}\n  (in {})",
+        "Extension {name} has an install command:\n  {shown}\nAfter installation it will start as:\n  {extension_shown}\n  (in {})",
         dir.display()
     );
     if !yes {
@@ -197,4 +237,26 @@ fn run_install(dir: &Path, name: &str, cmd: &[String], yes: bool) -> Result<()> 
         "`{shown}` failed ({status}); the extension is installed but may not work"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn install_display_escapes_controls_quotes_and_caps() {
+        let shown = super::render_argv(&[
+            "echo".into(),
+            "two words".into(),
+            "bad\u{1b}]52;c;eA==\u{7}".into(),
+            "line\nbreak".into(),
+        ]);
+        assert!(shown.contains("'two words'"));
+        assert!(shown.contains("\\x1b"));
+        assert!(shown.contains("\\x07"));
+        assert!(shown.contains("\\x0a"));
+        assert!(!shown.contains('\u{1b}'));
+        assert!(!shown.contains('\n'));
+        let long = super::render_argv(&["x".repeat(3000)]);
+        assert!(long.contains("truncated"));
+        assert!(long.len() < 1700);
+    }
 }
