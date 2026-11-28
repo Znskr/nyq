@@ -15,32 +15,10 @@ const RECENT_ITEMS: usize = 50;
 /// Characters of text kept per item.
 const EXCERPT: usize = 240;
 
-/// Replace things that look like credentials with `[redacted]`: API keys,
-/// bearer tokens, JWTs, `key=value` secrets, URL credentials and long opaque
-/// strings.
+/// Replace things that look like credentials with `[redacted]`, using the
+/// shared credential scrubber plus diagnostic-only conservative token rules.
 pub fn redact(text: &str) -> String {
-    use std::sync::OnceLock;
-    static PATTERNS: OnceLock<Vec<(regex::Regex, &'static str)>> = OnceLock::new();
-    let patterns = PATTERNS.get_or_init(|| {
-        [
-            (r#"(?i)\b(https?://)[^\s/?#"'`<>@:]+:[^\s/?#"'`<>@]+@"#, "${1}[redacted]@"),
-            (r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}", "[redacted]"),
-            (r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*", "[redacted]"),
-            (r"\b(sk|pk|rk)-[A-Za-z0-9_-]{12,}", "[redacted]"),
-            (r"\b(ghp|gho|ghu|ghs|ghr|github_pat|glpat|xox[abprs])[-_][A-Za-z0-9_-]{10,}", "[redacted]"),
-            (r"\bAKIA[0-9A-Z]{16}\b", "[redacted]"),
-            (r#"(?i)\b([a-z0-9_]*(api[_-]?key|token|secret|password|passwd|auth)[a-z0-9_]*)\s*[:=]\s*["']?[^\s"',;]{4,}"#, "$1=[redacted]"),
-            (r"\b[A-Za-z0-9+/_-]{40,}={0,2}", "[redacted]"),
-        ]
-        .iter()
-        .map(|(p, with)| (regex::Regex::new(p).expect("valid redaction pattern"), *with))
-        .collect()
-    });
-    let mut out = text.to_string();
-    for (re, with) in patterns {
-        out = re.replace_all(&out, *with).into_owned();
-    }
-    out
+    crate::tools::redact::scrub_diagnostic(text)
 }
 
 fn excerpt(text: &str) -> Value {

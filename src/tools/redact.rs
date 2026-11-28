@@ -327,6 +327,100 @@ pub(crate) fn scrub(text: &str) -> Cow<'_, str> {
     out
 }
 
+/// Diagnostic excerpts are hostile by default: in addition to the ordinary
+/// credential shapes, hide space-separated secret flags, shell environment
+/// assignments with secret-bearing names, authorization headers and opaque
+/// high-entropy tokens down to 20 characters.
+pub(crate) fn scrub_diagnostic(text: &str) -> String {
+    static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+        [
+            // `--api-key VALUE`, `--token VALUE`, `-k VALUE`, including a
+            // quoted value. The assignment forms are covered above.
+            (
+                r#"(?i)(^|\s)(--[A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd)[A-Za-z0-9_-]*|-k)\s+(?:"[^"\n]{1,}"|'[^'\n]{1,}'|[^\s"']{4,})"#,
+                "$1$2 [redacted]",
+            ),
+            // `-H 'Authorization: ...'`, whatever auth scheme the value uses.
+            (
+                r#"(?i)(^|\s)(-H\s+["']?Authorization\s*:\s*)[^"'\r\n]{4,}"#,
+                "$1$2[redacted]",
+            ),
+            // `NAME=VALUE` for any NAME containing KEY, TOKEN, SECRET or
+            // PASSWORD. Diagnostics prefer false positives to leaked keys.
+            (
+                r#"(?i)\b([A-Za-z_][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Za-z0-9_]*)\s*=\s*(?:"[^"\n]{1,}"|'[^'\n]{1,}'|[^\s"',;]{1,})"#,
+                "$1=[redacted]",
+            ),
+        ]
+        .iter()
+        .map(|(p, with)| (Regex::new(p).expect("valid diagnostic redaction pattern"), *with))
+        .collect()
+    });
+    let mut out = scrub(text).into_owned();
+    for (re, with) in PATTERNS.iter() {
+        out = re.replace_all(&out, *with).into_owned();
+    }
+    redact_opaque_tokens(&out)
+}
+
+fn token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '_' | '-' | '=')
+}
+
+fn shannon_entropy(token: &str) -> f64 {
+    let mut counts = [0usize; 256];
+    for b in token.bytes() {
+        counts[b as usize] += 1;
+    }
+    let len = token.len() as f64;
+    counts
+        .iter()
+        .filter(|n| **n > 0)
+        .map(|n| {
+            let p = *n as f64 / len;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+/// A conservative opaque-token test: random-looking ASCII, not merely a long
+/// English word or repeated string. Hex-like secrets pass through the digit /
+/// letter character-class mix; very high entropy single-alphabet tokens pass
+/// on entropy alone.
+fn opaque_token(token: &str) -> bool {
+    if token.len() < 20 || !token.is_ascii() {
+        return false;
+    }
+    let entropy = shannon_entropy(token);
+    let mut classes = 0;
+    classes += token.bytes().any(|b| b.is_ascii_lowercase()) as usize;
+    classes += token.bytes().any(|b| b.is_ascii_uppercase()) as usize;
+    classes += token.bytes().any(|b| b.is_ascii_digit()) as usize;
+    classes += token.bytes().any(|b| !b.is_ascii_alphanumeric()) as usize;
+    entropy >= 4.5 || (entropy >= 3.7 && classes >= 2)
+}
+
+fn redact_opaque_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut start = None;
+    for (i, c) in text.char_indices() {
+        if token_char(c) {
+            start.get_or_insert(i);
+        } else {
+            if let Some(s) = start.take() {
+                let token = &text[s..i];
+                out.push_str(if opaque_token(token) { MASK } else { token });
+            }
+            out.push(c);
+        }
+    }
+    if let Some(s) = start {
+        let token = &text[s..];
+        out.push_str(if opaque_token(token) { MASK } else { token });
+    }
+    out
+}
+
 /// Scrub a transcript item's credential-bearing fields in place: user and
 /// assistant text, tool-call argument JSON, compaction and reasoning
 /// summaries. `ToolResult.output` is already scrubbed where it is
@@ -352,6 +446,35 @@ pub(crate) fn scrub_item(item: &mut crate::types::Item) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_scrub_covers_flags_env_headers_and_opaque_tokens() {
+        let input = "curl --api-key abcdef1234567890xyz --token tok-abcdef1234567890                      -H 'Authorization: Token abcdefghijklmnopqrstuvwxyz'                      CUSTOM_KEY=customvalue123 REFRESH_TOKEN=refreshvalue123                      opaque=0123456789abcdef0123456789abcdef";
+        let out = scrub_diagnostic(input);
+        for secret in [
+            "abcdef1234567890xyz",
+            "tok-abcdef1234567890",
+            "abcdefghijklmnopqrstuvwxyz",
+            "customvalue123",
+            "refreshvalue123",
+            "0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(!out.contains(secret), "{secret} leaked: {out}");
+        }
+        assert!(out.contains("--api-key [redacted]"), "{out}");
+        assert!(out.contains("--token [redacted]"), "{out}");
+        assert!(out.contains("Authorization: [redacted]"), "{out}");
+        assert!(out.contains("CUSTOM_KEY=[redacted]"), "{out}");
+        assert!(out.contains("REFRESH_TOKEN=[redacted]"), "{out}");
+
+        for ordinary in [
+            "antidisestablishmentarianism",
+            "abcdefghijklmnopqrst",
+            "aaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert_eq!(scrub_diagnostic(ordinary), ordinary);
+        }
+    }
 
     #[test]
     fn masks_assignments_in_numbered_reads_and_search_results() {
