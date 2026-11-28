@@ -463,7 +463,9 @@ Two layers can sit on top of that file, later ones winning:
 
 - the project's `.nyq/settings.toml` (effort, fast mode, auto-compact, sound,
   notifications, status line, prompt history, slash menu categories, disabled tools and
-  theme colors only; permission mode, sandbox and providers are ignored there, with a warning);
+  theme colors only; permission mode, sandbox and providers are ignored there, with a warning.
+  Notifications and prompt history are tighten-only: a project may turn them off but not on,
+  and an attempt to turn them on is ignored with a warning);
 - your own override for one folder, under `workspaces` in `~/.nyq/settings.toml`:
 
   ```toml

@@ -561,6 +561,11 @@ const PROJECT_KEYS: &[&str] = &[
     "theme_colors",
 ];
 
+/// Privacy switches a project may turn off but never on. Their `true` side
+/// expands where sensitive content is exposed or retained, so a repository
+/// must not be able to cross that boundary after the user turned it off.
+const PROJECT_TIGHTEN_ONLY_BOOL_KEYS: &[&str] = &["notifications", "prompt_history"];
+
 #[derive(Clone, Debug, Default)]
 struct Overrides {
     /// The user's own file; it cannot shadow itself, but `--dump-config`
@@ -781,6 +786,30 @@ fn load_layered_parts(
     let mut merged = user.clone();
     merge(&mut merged, &profile_map);
     let mut layered = project.clone();
+    let defaults = serde_json::to_value(Settings::default()).unwrap_or_default();
+    let mut loosening = Vec::new();
+    for key in PROJECT_TIGHTEN_ONLY_BOOL_KEYS.iter().copied() {
+        if layered.get(key).and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let base_on = merged
+            .get(key)
+            .and_then(Value::as_bool)
+            .or_else(|| defaults.get(key).and_then(Value::as_bool))
+            .unwrap_or(false);
+        if !base_on {
+            layered.remove(key);
+            project.remove(key);
+            loosening.push(format!("{key} = true"));
+        }
+    }
+    if !loosening.is_empty() {
+        warnings.push(format!(
+            "{}: ignored {} (a project may only turn these privacy settings off, not on)",
+            project_path.display(),
+            loosening.join(", ")
+        ));
+    }
     for key in [List::Tools, List::Skills].map(List::key) {
         if let (Some(Value::Array(mine)), Some(Value::Array(theirs))) =
             (merged.get(key), layered.get_mut(key))
@@ -1524,6 +1553,59 @@ mod tests {
         assert_eq!(s.disabled_tools, ["bash", "web_fetch"]);
         *CURRENT.lock().unwrap() = None;
         *OVERRIDES.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn project_privacy_settings_only_tighten() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cwd.path().join(".nyq")).unwrap();
+        let write = |home_text: &str, project_text: &str| {
+            std::fs::write(home.path().join("settings.toml"), home_text).unwrap();
+            std::fs::write(cwd.path().join(".nyq/settings.toml"), project_text).unwrap();
+        };
+
+        // A project cannot turn either privacy exposure back on after the
+        // user turned it off; the attempt is visible and is not the source.
+        write(
+            "prompt_history = false\nnotifications = false\n",
+            "prompt_history = true\nnotifications = true\n",
+        );
+        let (s, warnings, layers) = load_layered_parts(home.path(), cwd.path(), None);
+        assert!(!s.prompt_history && !s.notifications);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("prompt_history = true"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("notifications = true"), "{warnings:?}");
+        assert!(warnings[0].contains("off, not on"), "{warnings:?}");
+        assert!(layers.project.get("prompt_history").is_none());
+        assert!(layers.project.get("notifications").is_none());
+
+        // The restrictive direction still works, and a project may affirm a
+        // privacy exposure the user deliberately enabled.
+        write(
+            "prompt_history = true\nnotifications = true\n",
+            "prompt_history = false\nnotifications = true\n",
+        );
+        let (s, warnings, _) = load_layered_parts(home.path(), cwd.path(), None);
+        assert!(!s.prompt_history && s.notifications);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // The user's own workspace layer is later than the project and may
+        // still deliberately re-enable the setting there.
+        let ws = cwd.path().canonicalize().unwrap();
+        write(
+            &format!(
+                "prompt_history = false\n\n[workspaces.{:?}]\nprompt_history = true\n",
+                ws.to_string_lossy()
+            ),
+            "prompt_history = false\n",
+        );
+        let (s, warnings, _) = load_layered_parts(home.path(), cwd.path(), None);
+        assert!(s.prompt_history);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
