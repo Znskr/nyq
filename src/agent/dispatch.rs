@@ -1408,6 +1408,43 @@ impl Agent {
                 }
             }
         }
+        // Generic file-writing tools still get a freshness check: their
+        // preview is the only representation dispatch understands. Built-in
+        // edit tools use a structured per-call plan, so preserve that plan and
+        // discard the temporary plan this confirmation preview creates. Their
+        // content hashes perform the authoritative check at execution; this
+        // outer comparison is the backstop for custom tools.
+        let writes_files = matches!(
+            footprint.as_ref().map(|f| &f.class),
+            Some(crate::tools::Concurrency::WriteFs(paths)) if !paths.is_empty()
+        );
+        if writes_files && preview.is_some() {
+            let saved_plan = ctx
+                .approval_plan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let now = self
+                .tools
+                .get(name)
+                .and_then(|tool| tool.preview(&args, &ctx));
+            let _ = ctx
+                .approval_plan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            *ctx.approval_plan.lock().unwrap_or_else(|e| e.into_inner()) = saved_plan;
+            if now != preview {
+                return done(
+                    ui,
+                    name,
+                    &summary,
+                    ToolOutput::err(
+                        "The file changed after the approval preview was shown, so nothing was written.                          Read the file again and make a new call.",
+                    ),
+                );
+            }
+        }
         if let Some(cmd) = read_only.or(rebuilt) {
             args["command"] = Value::String(cmd);
         }
