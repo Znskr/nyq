@@ -921,7 +921,10 @@ ignored files and non-git workspaces are covered too; if that walk is
 truncated or unreadable, nyq reports that change detection was incomplete. Git commands nyq runs itself for worktrees, external-agent snapshots,
 diagnostics and pull-request metadata start with user/system git configuration
 detached and hooks, fsmonitor, credential/program helpers, external diff/textconv
-and every enumerated repo-local filter/diff/merge driver blanked. A repo-local
+and every enumerated repo-local filter/diff/merge driver blanked. Local/file
+transports used by those internal commands run upload-pack or receive-pack with
+server-side hooks disabled, so a push cannot execute hooks in a receiving
+repository that is merely another path on this machine. A repo-local
 `include`/`includeIf` makes the internal operation fail closed because included
 files could hide a driver nyq did not enumerate; this does not change git commands
 you type yourself.
@@ -948,7 +951,9 @@ allowlist; unknown options need approval. Common forms such as `git log --onelin
 nyq parses these itself and runs the parsed
 words (with Git's fsmonitor, hooks, external diff and textconv turned off);
 anything with redirection, `$(…)`, backticks, variables, globs, `~`, assignments,
-unknown programs or options still asks. Reads of paths outside the
+unknown programs or options still asks. Recursive `grep` results omit likely
+secret files and say how many were omitted; recursive shell `grep`/`rg` forms
+ask instead because nyq cannot post-filter what the shell read. Reads of paths outside the
 workspace and reads of likely secret files (`.env` and variants except
 `.env.example`/`.env.sample`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, `.pypirc`,
 and credentials JSON files), every `web_fetch` and `web_search` (showing the URL or query), writes, edits, other shell commands and MCP tools ask first, showing a diff for file
@@ -1134,12 +1139,18 @@ they can read everything but write only inside the workspace and temp dirs.
 On Unix they also start in a new session without a controlling terminal, and the
 terminal devices are not writable scratch paths, so a command cannot write to or
 inject input into your tty through `/dev/tty` or `/dev/pts`.
-Credential stores are hidden as well: `~/.ssh`, `~/.aws`, `~/.gnupg`,
+Credential stores are hidden as well: the standard stores under both the
+process-home and passwd-account home (`~/.ssh`, `~/.aws`, `~/.gnupg`,
 `~/.config/gcloud`, `~/.kube`, `~/.docker/config.json`, `~/.netrc`,
-`~/.git-credentials`, `~/.config/gh`, `~/.codex`, and nyq's profile directory
-(`$NYQ_HOME`, normally `~/.nyq`) cannot be read by sandboxed commands. Linux
-masks them with private mounts and refuses the command when that protection
-cannot be established; macOS denies the reads in the Seatbelt profile.
+`~/.git-credentials`, `~/.config/gh`, `~/.codex`), override locations selected
+through `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`, `KUBECONFIG`,
+`DOCKER_CONFIG`, `GNUPGHOME`, `CLOUDSDK_CONFIG`, `GH_CONFIG_DIR`,
+`XDG_CONFIG_HOME`, `NETRC`, `GIT_CONFIG_GLOBAL` and `SSH_AUTH_SOCK`, and nyq's
+profile directory (`$NYQ_HOME`, normally `~/.nyq`) cannot be read by sandboxed
+commands. Symlinked credential paths are protected both under their link
+spelling and at their canonical target. Linux masks them with private mounts
+and refuses the command when that protection cannot be established; macOS
+denies the reads in the Seatbelt profile.
 `NYQ_SANDBOX_ALLOW_CREDENTIALS=1` is the explicit override.
 `--allow-network` lifts the network block, `--sandbox read-only` also protects the
 workspace, and `--sandbox off` runs commands with your full permissions. Linux uses
