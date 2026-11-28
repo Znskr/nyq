@@ -1654,7 +1654,7 @@ async fn slash(
         "/hooks" => {
             hooks::command(agent, arg.first().copied());
             if arg.first().copied() == Some("trust") {
-                commands::sync_prompt(agent, &skills);
+                commands::sync_prompt(agent, skills);
             }
         }
         "/extensions" => {
