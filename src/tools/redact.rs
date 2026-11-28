@@ -105,6 +105,228 @@ static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         .collect()
 });
 
+// ---------------------------------------------------------------- streaming
+
+/// Largest single line held back while it is scrubbed. Longer lines are
+/// omitted from streaming artifacts rather than risk splitting a secret across
+/// a chunk boundary.
+const STREAM_LINE_MAX: usize = 256 * 1024;
+/// Begin markers shorter than this are still detected across overlong-line
+/// chunks.
+const PEM_SCAN_TAIL: usize = 128;
+
+static PEM_BEGIN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----BEGIN ([A-Z0-9 ]*)PRIVATE KEY-----").expect("valid PEM begin pattern")
+});
+static PEM_END: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").expect("valid PEM end pattern")
+});
+
+/// Scrub a byte stream incrementally. Complete lines are scrubbed with the
+/// same patterns as complete text; private-key blocks are suppressed until
+/// their end marker. Nothing is emitted for a partial line, so a token split
+/// across reads cannot reach disk before it is recognized.
+pub(crate) struct StreamScrub {
+    pending: String,
+    utf8_tail: Vec<u8>,
+    pem: Option<String>,
+    pem_scan_tail: String,
+    overlong: bool,
+}
+
+impl Default for StreamScrub {
+    fn default() -> Self {
+        Self {
+            pending: String::new(),
+            utf8_tail: Vec::new(),
+            pem: None,
+            pem_scan_tail: String::new(),
+            overlong: false,
+        }
+    }
+}
+
+impl StreamScrub {
+    /// Scrub the next input bytes. The returned bytes are safe to persist;
+    /// incomplete lines stay buffered until more input or [`Self::finish`].
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let text = self.decode(bytes, false);
+        self.pending.push_str(&text);
+        self.process(false)
+    }
+
+    /// Flush the end of the stream, closing an unterminated private-key block
+    /// the same way scrubbing one complete string does.
+    pub(crate) fn finish(&mut self) -> Vec<u8> {
+        let text = self.decode(&[], true);
+        self.pending.push_str(&text);
+        self.process(true)
+    }
+
+    /// Decode UTF-8 across read boundaries; malformed input becomes U+FFFD,
+    /// matching the artifact reader's text-only purpose.
+    fn decode(&mut self, input: &[u8], eof: bool) -> String {
+        if input.is_empty() && self.utf8_tail.is_empty() {
+            return String::new();
+        }
+        let mut data = std::mem::take(&mut self.utf8_tail);
+        data.extend_from_slice(input);
+        let mut out = String::new();
+        let mut pos = 0;
+        while pos < data.len() {
+            match std::str::from_utf8(&data[pos..]) {
+                Ok(s) => {
+                    out.push_str(s);
+                    pos = data.len();
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        out.push_str(
+                            std::str::from_utf8(&data[pos..pos + valid])
+                                .expect("valid UTF-8 prefix"),
+                        );
+                        pos += valid;
+                    }
+                    match e.error_len() {
+                        Some(bad) => {
+                            out.push('\u{fffd}');
+                            pos += bad;
+                        }
+                        None if eof => {
+                            out.push('\u{fffd}');
+                            pos = data.len();
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        self.utf8_tail.extend_from_slice(&data[pos..]);
+        out
+    }
+
+    fn process(&mut self, eof: bool) -> Vec<u8> {
+        let mut out = String::new();
+        loop {
+            if self.overlong {
+                if let Some(pos) = self.pending.find('\n') {
+                    let discarded: String = self.pending.drain(..=pos).collect();
+                    self.scan_begin(&discarded);
+                    out.push('\n');
+                    self.overlong = false;
+                } else {
+                    self.scan_begin(&self.pending.clone());
+                    self.pending.clear();
+                    break;
+                }
+                continue;
+            }
+            match self.pending.find('\n') {
+                Some(pos) if pos + 1 <= STREAM_LINE_MAX => {
+                    let line: String = self.pending.drain(..=pos).collect();
+                    self.emit_line(&line, &mut out);
+                }
+                Some(pos) => {
+                    let discarded: String = self.pending.drain(..=pos).collect();
+                    self.scan_begin(&discarded);
+                    out.push_str("[overlong line omitted for safe redaction]\n");
+                }
+                None => {
+                    if self.pending.len() > STREAM_LINE_MAX {
+                        self.scan_begin(&self.pending.clone());
+                        self.pending.clear();
+                        out.push_str("[overlong line omitted for safe redaction]");
+                        self.overlong = true;
+                    }
+                    break;
+                }
+            }
+        }
+        if eof {
+            if self.overlong {
+                self.scan_begin(&self.pending.clone());
+                self.pending.clear();
+                out.push('\n');
+                self.overlong = false;
+            } else if !self.pending.is_empty() {
+                let line = std::mem::take(&mut self.pending);
+                self.emit_line(&line, &mut out);
+            }
+            if let Some(kind) = self.pem.take() {
+                out.push_str("-----END ");
+                out.push_str(&kind);
+                out.push_str("PRIVATE KEY-----\n");
+            }
+        }
+        out.into_bytes()
+    }
+
+    /// Detect a private-key begin marker even inside an omitted overlong line,
+    /// so a crafted stream cannot use that line to hide the start of a key
+    /// whose following lines would otherwise be emitted.
+    fn scan_begin(&mut self, text: &str) {
+        if self.pem.is_some() || text.is_empty() {
+            return;
+        }
+        let mut combined = self.pem_scan_tail.clone();
+        combined.push_str(text);
+        if let Some(caps) = PEM_BEGIN.captures(&combined) {
+            self.pem = Some(
+                caps.get(1)
+                    .map(|m| m.as_str().to_string())
+                    .unwrap_or_default(),
+            );
+        }
+        let start = combined.len().saturating_sub(PEM_SCAN_TAIL);
+        let start = boundary_ceil(&combined, start);
+        self.pem_scan_tail = combined[start..].to_string();
+    }
+
+    fn emit_line(&mut self, line: &str, out: &mut String) {
+        if let Some(kind) = self.pem.clone() {
+            if let Some(end) = PEM_END.find(line) {
+                out.push_str("-----END ");
+                out.push_str(&kind);
+                out.push_str("PRIVATE KEY-----");
+                out.push_str(&scrub(&line[end.end()..]));
+                self.pem = None;
+            }
+            return;
+        }
+        let Some(begin) = PEM_BEGIN.captures(line) else {
+            out.push_str(&scrub(line));
+            return;
+        };
+        let marker = begin.get(0).expect("whole begin match");
+        out.push_str(&scrub(&line[..marker.start()]));
+        let kind = begin
+            .get(1)
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default();
+        out.push_str("-----BEGIN ");
+        out.push_str(&kind);
+        out.push_str("PRIVATE KEY-----\n[redacted]\n");
+        let suffix = &line[marker.end()..];
+        if let Some(end) = PEM_END.find(suffix) {
+            out.push_str("-----END ");
+            out.push_str(&kind);
+            out.push_str("PRIVATE KEY-----");
+            out.push_str(&scrub(&suffix[end.end()..]));
+        } else {
+            self.pem = Some(kind);
+        }
+    }
+}
+
+fn boundary_ceil(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
 /// `text` with credentials replaced by `[redacted]`.
 pub(crate) fn scrub(text: &str) -> Cow<'_, str> {
     let mut out = Cow::Borrowed(text);
@@ -325,6 +547,56 @@ mod tests {
         assert_eq!(
             v["encrypted"].as_str().unwrap(),
             "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+        );
+    }
+
+    #[test]
+    fn stream_scrubs_secrets_split_across_chunks() {
+        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let line = format!("before aws_secret_access_key = {secret} after\nnext line\n");
+        let split = line.find(secret).unwrap() + 11;
+        let mut stream = StreamScrub::default();
+        let mut stored = stream.push(line[..split].as_bytes());
+        assert!(stored.is_empty(), "partial lines stay buffered");
+        stored.extend_from_slice(&stream.push(line[split..].as_bytes()));
+        stored.extend_from_slice(&stream.finish());
+        let stored = String::from_utf8(stored).unwrap();
+        assert!(!stored.contains(secret), "{stored}");
+        assert!(
+            stored.contains("aws_secret_access_key = [redacted]"),
+            "{stored}"
+        );
+        assert!(stored.contains("next line"), "{stored}");
+    }
+
+    #[test]
+    fn stream_suppresses_multiline_private_keys() {
+        let text = concat!(
+            "pre\n",
+            "-----BEGIN PRIVATE KEY-----\n",
+            "abcdefghijklmnopqrstuvwxyz0123456789\n",
+            "more-base64-but-not-a-token-value\n",
+            "-----END PRIVATE KEY-----\n",
+            "after\n"
+        );
+        let mut stream = StreamScrub::default();
+        let mut stored = Vec::new();
+        for chunk in text.as_bytes().chunks(7) {
+            stored.extend_from_slice(&stream.push(chunk));
+        }
+        stored.extend_from_slice(&stream.finish());
+        let stored = String::from_utf8(stored).unwrap();
+        assert!(
+            stored.contains("-----BEGIN PRIVATE KEY-----\n[redacted]"),
+            "{stored}"
+        );
+        assert!(
+            !stored.contains("abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{stored}"
+        );
+        assert!(
+            stored.contains("-----END PRIVATE KEY-----\nafter"),
+            "{stored}"
         );
     }
 

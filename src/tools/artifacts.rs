@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{Registry, Tool, ToolCtx, ToolOutput};
+use super::{redact, redact::StreamScrub, Registry, Tool, ToolCtx, ToolOutput};
 use crate::types::ToolSpec;
 
 /// Results larger than this are stored as artifacts (not `skill` results,
@@ -67,6 +67,10 @@ fn ceil(s: &str, mut i: usize) -> usize {
 
 /// Store `content` when it is too large and return what the model should see.
 pub(crate) fn spill(home: &Path, key: &str, call_id: &str, tool: &str, content: String) -> String {
+    let content = match redact::scrub(&content) {
+        std::borrow::Cow::Borrowed(_) => content,
+        std::borrow::Cow::Owned(clean) => clean,
+    };
     if content.len() <= SPILL_AT || tool == TOOL || tool == "skill" {
         return content;
     }
@@ -98,6 +102,7 @@ pub(crate) fn store_result(
     tool: &str,
     content: &str,
 ) -> std::io::Result<String> {
+    let content = redact::scrub(content);
     let mut hash = Sha256::new();
     hash.update(call_id.as_bytes());
     hash.update([0]);
@@ -137,23 +142,48 @@ pub(crate) fn store_file(
     Ok(path)
 }
 
-/// Start a stored result for output that is still arriving: writes `first`
-/// and returns the id and the file to append the rest to.
-pub(crate) fn store_open(
-    home: &Path,
-    key: &str,
-    tool: &str,
-    first: &[u8],
-) -> std::io::Result<(String, std::fs::File)> {
+/// A streaming artifact writer. Every chunk passes through incremental secret
+/// redaction before it touches disk, so a credential split across pipe reads is
+/// still withheld.
+pub(crate) struct OpenResult {
+    id: String,
+    file: std::fs::File,
+    scrub: StreamScrub,
+}
+
+impl OpenResult {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let clean = self.scrub.push(bytes);
+        self.file.write_all(&clean)
+    }
+
+    pub(crate) fn finish(&mut self) -> std::io::Result<()> {
+        let clean = self.scrub.finish();
+        self.file.write_all(&clean)
+    }
+}
+
+use std::io::Write as _;
+
+/// Start a stored result for output that is still arriving.
+pub(crate) fn store_open(home: &Path, key: &str, tool: &str) -> std::io::Result<OpenResult> {
     let id = format!(
         "{}-{}",
         safe(tool),
         &uuid::Uuid::new_v4().simple().to_string()[..12]
     );
     let path = dir(home, key).join(format!("{id}.txt"));
-    crate::session::write_private(&path, first)?;
+    crate::session::write_private(&path, b"")?;
     let file = std::fs::OpenOptions::new().append(true).open(&path)?;
-    Ok((id, file))
+    Ok(OpenResult {
+        id,
+        file,
+        scrub: StreamScrub::default(),
+    })
 }
 
 /// A byte range of a stored result, or the lines containing `query`.
@@ -172,7 +202,8 @@ pub(crate) fn read(
     let path = dir(home, key).join(format!("{id}.txt"));
     let text = std::fs::read_to_string(&path).map_err(|_| {
         format!("no stored tool result \"{id}\" in this session; copy the id exactly from the truncated tool output")
-    })?;
+    })
+        .map(|text| redact::scrub(&text).into_owned())?;
     if let Some(query) = query.map(str::trim).filter(|q| !q.is_empty()) {
         let mut out = format!("[tool result {id}: lines containing {query:?}]\n");
         let mut n = 0;
@@ -366,5 +397,49 @@ mod tests {
         remove_session(h, "../../etc");
         assert!(h.join("artifacts/s2").exists());
         assert!(h.exists());
+    }
+
+    #[test]
+    fn stored_results_are_redacted_and_queries_have_no_secret_oracle() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let content = format!("line one\naws_secret_access_key = {secret}\nline three");
+        let id = store_result(h, "s1", "call", "bash", &content).unwrap();
+        let file = h.join("artifacts/s1").join(format!("{id}.txt"));
+        let disk = std::fs::read_to_string(file).unwrap();
+        assert!(!disk.contains(secret), "{disk}");
+        assert!(
+            disk.contains("aws_secret_access_key = [redacted]"),
+            "{disk}"
+        );
+
+        let exact = read(h, "s1", &id, 0, READ_MAX, Some(secret)).unwrap();
+        let wrong = read(h, "s1", &id, 0, READ_MAX, Some("wrong-guess")).unwrap();
+        assert!(exact.contains("(no matches)"), "{exact}");
+        assert_eq!(
+            exact.split_once('\n').map(|(_, body)| body),
+            wrong.split_once('\n').map(|(_, body)| body)
+        );
+        assert!(read(h, "s1", &id, 0, READ_MAX, Some("[redacted]"))
+            .unwrap()
+            .contains("aws_secret_access_key = [redacted]"));
+    }
+
+    #[test]
+    fn legacy_unredacted_artifacts_are_scrubbed_before_reading() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        crate::session::write_private(
+            &h.join("artifacts/s1/legacy.txt"),
+            format!("aws_secret_access_key = {secret}\n").as_bytes(),
+        )
+        .unwrap();
+        let exact = read(h, "s1", "legacy", 0, READ_MAX, Some(secret)).unwrap();
+        assert!(exact.contains("(no matches)"), "{exact}");
+        assert!(read(h, "s1", "legacy", 0, READ_MAX, None)
+            .unwrap()
+            .contains("[redacted]"));
     }
 }

@@ -220,6 +220,7 @@ async fn run_command(
         Outcome::Cancelled => {
             terminate(&mut child, pid, job.as_ref()).await;
             abort_pumps(pumps).await;
+            tail.lock().unwrap_or_else(|e| e.into_inner()).finish();
             return ToolOutput::err("Cancelled by user.");
         }
         Outcome::TimedOut => (terminate(&mut child, pid, job.as_ref()).await, true),
@@ -229,7 +230,10 @@ async fn run_command(
     // made before the output is rendered.
     let link_warnings = git_guard.finish();
     finish_pumps(pumps).await;
-    let bytes = tail.lock().unwrap_or_else(|e| e.into_inner()).render();
+    let mut capture = tail.lock().unwrap_or_else(|e| e.into_inner());
+    capture.finish();
+    let bytes = capture.render();
+    drop(capture);
     let (exit, failed) = match status.as_ref().and_then(exit_note) {
         Some(note) => match status
             .as_ref()
@@ -300,17 +304,16 @@ struct Capture {
     dropped: usize,
     /// Home and session key for the stored result; None keeps only the ends.
     store: Option<(std::path::PathBuf, String)>,
-    /// The stored result's id and open file once the output overflowed
-    /// (the file is None after a write error).
-    stored: Option<(String, Option<std::fs::File>)>,
+    /// The stored result's id and redacting writer once the output overflowed
+    /// (the writer is None after a write error).
+    stored: Option<(String, Option<super::artifacts::OpenResult>)>,
 }
 
 impl Capture {
     fn push(&mut self, mut chunk: &[u8]) {
-        if let Some((_, file)) = &mut self.stored {
-            use std::io::Write;
-            if file.as_mut().is_some_and(|f| f.write_all(chunk).is_err()) {
-                *file = None;
+        if let Some((_, writer)) = &mut self.stored {
+            if writer.as_mut().is_some_and(|w| w.push(chunk).is_err()) {
+                *writer = None;
             }
         }
         if self.head.len() < HEAD_BYTES {
@@ -325,17 +328,31 @@ impl Capture {
                 if let Some((home, key)) = &self.store {
                     let mut all = self.head.clone();
                     all.extend_from_slice(&self.tail);
-                    self.stored = Some(
-                        match super::artifacts::store_open(home, key, "bash", &all) {
-                            Ok((id, file)) => (id, Some(file)),
+                    self.stored = Some(match super::artifacts::store_open(home, key, "bash") {
+                        Ok(mut writer) => match writer.push(&all) {
+                            Ok(()) => {
+                                let id = writer.id().to_string();
+                                (id, Some(writer))
+                            }
                             Err(_) => (String::new(), None),
                         },
-                    );
+                        Err(_) => (String::new(), None),
+                    });
                 }
             }
             let extra = self.tail.len() - TAIL_BYTES;
             self.tail.drain(..extra);
             self.dropped += extra;
+        }
+    }
+
+    /// Flush any partial final line through the redactor into the artifact.
+    /// Called only after the output pumps have stopped.
+    fn finish(&mut self) {
+        if let Some((_, writer)) = &mut self.stored {
+            if writer.as_mut().is_some_and(|w| w.finish().is_err()) {
+                *writer = None;
+            }
         }
     }
 
@@ -960,6 +977,45 @@ mod tests {
         let full = super::super::artifacts::read(home.path(), "s1", id, 0, 1 << 20, Some("10000"))
             .unwrap();
         assert!(full.contains("10000"), "{full}");
+    }
+
+    #[tokio::test]
+    async fn streamed_output_is_redacted_before_it_reaches_the_artifact() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = make_ctx(dir.path(), &CancellationToken::new());
+        let store = Some((home.path().to_path_buf(), "s1".to_string()));
+        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        let command =
+            format!("seq 1 3000; printf 'aws_secret_access_key = %s\n' '{secret}'; seq 1 1000");
+        let out = run_command(&command, dir.path(), &ctx.sandbox, &ctx.cancel, None, store).await;
+        assert!(!out.is_error);
+        let id = out
+            .content
+            .split("tool result \"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let file = home.path().join("artifacts/s1").join(format!("{id}.txt"));
+        let disk = std::fs::read_to_string(file).unwrap();
+        assert!(!disk.contains(secret));
+        assert!(
+            disk.contains("aws_secret_access_key = [redacted]"),
+            "{disk}"
+        );
+
+        let exact =
+            super::super::artifacts::read(home.path(), "s1", id, 0, 1 << 20, Some(secret)).unwrap();
+        let wrong =
+            super::super::artifacts::read(home.path(), "s1", id, 0, 1 << 20, Some("wrong-guess"))
+                .unwrap();
+        assert!(exact.contains("(no matches)"), "{exact}");
+        assert_eq!(
+            exact.split_once('\n').map(|(_, body)| body),
+            wrong.split_once('\n').map(|(_, body)| body)
+        );
     }
 
     #[tokio::test]
