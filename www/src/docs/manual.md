@@ -669,7 +669,9 @@ lines are redacted before matching), `run_code` (a JavaScript program, in an
 embedded QuickJS without file, network or process access, that calls your tools as
 `await tools.grep({…})`; each call goes through the normal checks), and
 `ask_user_question` (up to four multiple-choice questions, each option with a short
-description, shown as menus). `/undo` reverts nyq's file changes one at a time;
+description, shown as menus). `/undo` reverts nyq's file changes one at a time
+(non-regular files such as FIFOs are never opened for snapshots; they are marked
+unavailable instead);
 `/copy` copies the last answer.
 
 Edits and overwrites of an existing file need a read of it earlier in the session

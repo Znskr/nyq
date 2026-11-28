@@ -1,7 +1,7 @@
 //! Bounded, in-memory snapshots of this session's file mutations.
 
 use std::collections::VecDeque;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
@@ -28,6 +28,50 @@ struct Entry {
     missing_dirs: Vec<PathBuf>,
 }
 
+/// Read a regular file for a before-image without ever blocking on a FIFO
+/// or opening a device/socket. Symlinks are followed as before, but both the
+/// link target and the finally opened descriptor must be regular files.
+fn snapshot_file(path: &Path) -> Before {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Before::Missing,
+        Err(e) => return Before::Unavailable(format!("could not inspect the original file: {e}")),
+    };
+    if !meta.is_file() && !meta.file_type().is_symlink() {
+        return Before::Unavailable("the original path is not a regular file".into());
+    }
+    if meta.file_type().is_symlink()
+        && fs::metadata(path).is_ok_and(|m| !m.is_file())
+    {
+        return Before::Unavailable("the original path is not a regular file".into());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Before::Missing,
+        Err(e) => return Before::Unavailable(format!("could not read the original file: {e}")),
+    };
+    match file.metadata() {
+        Ok(m) if !m.is_file() => {
+            return Before::Unavailable("the original path is not a regular file".into())
+        }
+        Err(e) => return Before::Unavailable(format!("could not inspect the original file: {e}")),
+        _ => {}
+    }
+    let mut bytes = Vec::new();
+    match file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes) {
+        Ok(_) if bytes.len() <= MAX_BYTES => Before::Bytes(bytes),
+        Ok(_) => Before::Unavailable("file exceeded the 10 MB snapshot limit".into()),
+        Err(e) => Before::Unavailable(format!("could not read the original file: {e}")),
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct UndoLog {
     entries: VecDeque<Entry>,
@@ -48,18 +92,7 @@ impl UndoLog {
         }
         let cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         let path = cwd.join(path);
-        let before = match File::open(&path) {
-            Ok(file) => {
-                let mut bytes = Vec::new();
-                match file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes) {
-                    Ok(_) if bytes.len() <= MAX_BYTES => Before::Bytes(bytes),
-                    Ok(_) => Before::Unavailable("file exceeded the 10 MB snapshot limit".into()),
-                    Err(e) => Before::Unavailable(format!("could not read the original file: {e}")),
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => Before::Missing,
-            Err(e) => Before::Unavailable(format!("could not read the original file: {e}")),
-        };
+        let before = snapshot_file(&path);
         let mut missing_dirs = Vec::new();
         if matches!(before, Before::Missing) {
             let mut parent = path.parent();
@@ -206,7 +239,31 @@ fn restore_bytes(path: &Path, cwd: &Path, mode: Mode, bytes: &[u8]) -> std::io::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_snapshots_are_unavailable_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("pipe");
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let root = dir.path().to_path_buf();
+        let arg = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut log = UndoLog::default();
+            log.snapshot(&root, Mode::WorkspaceWrite, &[arg]);
+            tx.send(log).unwrap();
+        });
+        let mut log = rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("snapshotting a FIFO blocked");
+        let err = log.undo().unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+    }
 
     #[test]
     fn undo_edit_restores_bytes_even_after_external_changes() {
