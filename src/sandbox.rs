@@ -1164,6 +1164,16 @@ fn seatbelt_profile(
     git: &GitTargets,
     hide_credentials: bool,
 ) -> String {
+    seatbelt_profile_with_credentials(roots, network, git, hide_credentials, &credential_paths())
+}
+
+fn seatbelt_profile_with_credentials(
+    roots: &[PathBuf],
+    network: bool,
+    git: &GitTargets,
+    hide_credentials: bool,
+    credentials: &[PathBuf],
+) -> String {
     let quote = |p: &Path| {
         format!(
             "\"{}\"",
@@ -1189,7 +1199,7 @@ fn seatbelt_profile(
     }
     if hide_credentials {
         let mut has = false;
-        for p in credential_paths() {
+        for p in credentials {
             if !has {
                 s.push_str("(deny file-read*");
                 has = true;
@@ -2334,6 +2344,22 @@ mod tests {
         let empty = GitTargets::default();
         assert!(!seatbelt_profile(&[], true, &empty, true).contains("deny network"));
         assert!(!seatbelt_profile(&[], false, &empty, true).contains(".git/hooks"));
+
+        let profile = seatbelt_profile_with_credentials(
+            &[],
+            true,
+            &empty,
+            true,
+            &[
+                PathBuf::from("/Users/u/.ssh"),
+                PathBuf::from("/private/var/credential-target/ssh"),
+            ],
+        );
+        assert!(profile.contains(r#"(literal "/Users/u/.ssh")"#), "{profile}");
+        assert!(
+            profile.contains(r#"(literal "/private/var/credential-target/ssh")"#),
+            "{profile}"
+        );
     }
 
     #[test]
