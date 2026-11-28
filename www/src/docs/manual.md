@@ -625,6 +625,13 @@ during a history search, `Backspace`/`Delete`, and with a selection `Ctrl+C`/`Ct
 (copy/cut) and `Super+A` (select all). Modified keys never answer an approval,
 whatever they are bound to.
 
+An approval or a question ignores keys that were already sitting in the terminal
+when the prompt was drawn. The key has to arrive after that, with nothing else
+queued, and it is held for a fraction of a second so a burst or a slow drip
+cannot answer. A bracketed paste, including the keys that follow an embedded
+paste-end, stays a paste across any pause. Press Alt or Ctrl once to leave that
+tail, then the approval key. `Esc` still denies.
+
 ## System prompt
 
 `~/.nyq/system.md` replaces nyq's built-in base prompt, and

@@ -1,6 +1,7 @@
 //! Terminal frontends: the interactive pi-style TUI (`tui`) and a plain
 //! renderer for `--print` and piped input.
 
+mod admit;
 mod chrome;
 pub mod clipboard;
 pub mod editor;

@@ -10,11 +10,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::{cursor, execute, queue, terminal};
-use futures::StreamExt;
 use nu_ansi_term::Style;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -334,6 +333,9 @@ pub struct Screen {
     pub queue: Vec<(Queued, String)>,
     approval: Option<PendingApproval>,
     question: Option<PendingQuestion>,
+    /// Bumped when an approval or question is drawn, so the input task can
+    /// discard keys that were already buffered.
+    modal_gen: u64,
     secret: Option<PendingSecret>,
     tools: Vec<ToolRow>,
     menu: Option<ModelMenu>,
@@ -696,6 +698,7 @@ impl Screen {
             queue: Vec::new(),
             approval: None,
             question: None,
+            modal_gen: 0,
             secret: None,
             tools: Vec::new(),
             menu: None,
@@ -725,6 +728,12 @@ impl Screen {
             home,
             upgrader: None,
         }
+    }
+
+    /// An approval or question is on screen. The input task discards whatever
+    /// was already buffered, then accepts a key only if it is read after this.
+    fn open_modal(&mut self) {
+        self.modal_gen = self.modal_gen.wrapping_add(1);
     }
 
     // ------------------------------------------------------------ drawing
@@ -3494,41 +3503,43 @@ fn paste_key(
     }
 }
 
-/// How long key events after a bracketed paste are treated as paste tail.
-/// crossterm 0.29 ends a paste at the first embedded ESC[201~, so the rest of
-/// the clipboard can otherwise arrive as ordinary key events. Terminal input
-/// has no out-of-band batch boundary; this conservative window is the input
-/// layer's batch approximation.
-const PASTE_TAIL_WINDOW: Duration = Duration::from_millis(75);
+/// One read from the terminal. `at` is the instant the bytes were read, before
+/// the screen lock. Every event in the batch was already buffered together.
+struct InputBatch {
+    at: Instant,
+    events: Vec<Event>,
+}
 
-fn paste_tail_text(key: &KeyEvent) -> Option<String> {
-    let without_shift = key.modifiers - KeyModifiers::SHIFT;
-    match key.code {
-        KeyCode::Char(c) if without_shift.is_empty() && !c.is_control() => Some(c.to_string()),
-        KeyCode::Enter if key.modifiers.is_empty() => Some("\n".into()),
-        KeyCode::Tab if key.modifiers.is_empty() => Some("\t".into()),
-        _ => None,
+fn poll_input(wait: Duration) -> io::Result<Option<InputBatch>> {
+    if !crossterm::event::poll(wait)? {
+        return Ok(None);
+    }
+    // Before any screen lock: a redraw must not widen the gap between keys.
+    let at = Instant::now();
+    let mut events = vec![crossterm::event::read()?];
+    while crossterm::event::poll(Duration::ZERO)? {
+        events.push(crossterm::event::read()?);
+    }
+    Ok(Some(InputBatch { at, events }))
+}
+
+fn drain_input() {
+    while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
+        if crossterm::event::read().is_err() {
+            break;
+        }
     }
 }
 
-/// Handle a key that arrived in the paste-tail window. Every key is swallowed:
-/// text-like keys become editor text, while control keys must never operate an
-/// approval, question, menu, or shell escape. Returns false once the window has
-/// expired and the key should be processed normally.
-fn paste_tail_key(s: &mut Screen, key: &KeyEvent, now: Instant, last: &mut Instant) -> bool {
-    if now.duration_since(*last) >= PASTE_TAIL_WINDOW {
-        return false;
-    }
-    if let Some(secret) = &mut s.secret {
-        if let KeyCode::Char(c) = key.code {
-            if (key.modifiers - KeyModifiers::SHIFT).is_empty() && !c.is_control() {
-                secret.text.push(c);
-            }
-        }
-        *last = now;
-        return true;
-    }
-    let capture = s.approval.is_some()
+fn shield_open(s: &Screen) -> bool {
+    let noting = s.approval.as_ref().is_some_and(|a| a.noting);
+    (s.approval.is_some() && !noting && s.viewer.is_none()) || s.question.is_some()
+}
+
+fn modal_blocks_editor(s: &Screen) -> bool {
+    s.approval.is_some()
+        || s.question.is_some()
+        || s.secret.is_some()
         || s.menu.is_some()
         || s.sessions.is_some()
         || s.settings.is_some()
@@ -3538,14 +3549,124 @@ fn paste_tail_key(s: &mut Screen, key: &KeyEvent, now: Instant, last: &mut Insta
         || s.skills.is_some()
         || s.tools_menu.is_some()
         || s.viewer.is_some()
-        || (s.question.is_some() && s.question.as_ref().is_some_and(|q| q.menu.is_some()));
-    if !capture {
-        if let Some(text) = paste_tail_text(key) {
-            s.editor.paste(&text);
+}
+
+fn insert_untrusted(s: &mut Screen, text: Option<String>) {
+    let Some(text) = text else {
+        return;
+    };
+    if let Some(secret) = &mut s.secret {
+        for c in text.chars() {
+            if !c.is_control() {
+                secret.text.push(c);
+            }
+        }
+        s.redraw();
+        return;
+    }
+    if modal_blocks_editor(s) {
+        return;
+    }
+    if text == "\n" {
+        s.hint = Some("Paste is still active. Press Alt or Ctrl, then Enter.".into());
+    }
+    s.editor.paste(&text);
+    s.redraw();
+}
+
+/// Apply one read. Approval and question keys count only through [`admit::Gate`].
+fn apply_terminal_input(
+    s: &mut Screen,
+    gate: &mut crate::ui::admit::Gate,
+    batch: &InputBatch,
+    commands: &mpsc::UnboundedSender<Command>,
+) {
+    let pending = batch.events.len().saturating_sub(1);
+    for ev in &batch.events {
+        let shield = shield_open(s);
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                let decision = gate.push(
+                    crate::ui::admit::Stamp {
+                        at: batch.at,
+                        pending,
+                    },
+                    crate::ui::admit::Incoming::Key(*k),
+                    shield,
+                );
+                match decision {
+                    crate::ui::admit::Decision::Paste { text } => insert_untrusted(s, text),
+                    crate::ui::admit::Decision::Live(key) => {
+                        if s.secret.is_none() {
+                            if let Some(text) = crate::record_tape::key_text(&key) {
+                                crate::record_tape::input(&text);
+                            }
+                        }
+                        s.on_key(key, commands);
+                    }
+                    crate::ui::admit::Decision::Hold { .. } => {}
+                }
+            }
+            Event::Paste(text) => {
+                let _ = gate.push(
+                    crate::ui::admit::Stamp {
+                        at: batch.at,
+                        pending,
+                    },
+                    crate::ui::admit::Incoming::Paste,
+                    shield,
+                );
+                if let Some(secret) = &mut s.secret {
+                    secret.text.push_str(text.trim());
+                    s.redraw();
+                } else if !modal_blocks_editor(s) {
+                    s.editor.paste(text);
+                    s.redraw();
+                }
+            }
+            Event::Mouse(m) => {
+                use crossterm::event::MouseEventKind;
+                let up = match m.kind {
+                    MouseEventKind::ScrollUp => true,
+                    MouseEventKind::ScrollDown => false,
+                    _ => continue,
+                };
+                if let Some(v) = &mut s.viewer {
+                    v.wheel(up);
+                    s.draw_viewer(true);
+                }
+            }
+            Event::Resize(w, h) => {
+                s.width = (*w as usize).max(1);
+                s.height = (*h as usize).max(1);
+                s.reflow();
+            }
+            _ => {}
         }
     }
-    *last = now;
-    true
+}
+
+fn note_clipboard(screen: &Arc<Mutex<Screen>>) {
+    let take = {
+        let mut s = lock(screen);
+        std::mem::take(&mut s.clipboard_request)
+    };
+    if !take {
+        return;
+    }
+    let screen = screen.clone();
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(super::clipboard::read_image)
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        let mut s = lock(&screen);
+        s.hint = None;
+        match result {
+            Ok(image) => s.attach(image, "clipboard"),
+            Err(e) => s.hint = Some(e),
+        }
+        s.redraw();
+    });
 }
 
 // ---------------------------------------------------------------- lifecycle
@@ -3610,111 +3731,54 @@ impl Tui {
         let input = {
             let screen = screen.clone();
             tokio::spawn(async move {
-                let mut events = EventStream::new();
-                let mut paste_started = None::<Instant>;
-                #[cfg(windows)]
-                let (mut previous, mut streak) = (None::<Instant>, 0usize);
-                while let Some(Ok(ev)) = events.next().await {
-                    let mut s = lock(&screen);
-                    match ev {
-                        Event::Key(k) if k.kind != KeyEventKind::Release => {
-                            if let Some(mut last) = paste_started {
-                                if paste_tail_key(&mut s, &k, Instant::now(), &mut last) {
-                                    paste_started = Some(last);
-                                    continue;
-                                }
-                                paste_started = None;
-                            }
-                            #[cfg(windows)]
-                            {
-                                let now = Instant::now();
-                                let pasted = paste_key(k, previous, now, streak);
-                                streak = if previous.is_some_and(|t| {
-                                    now.duration_since(t) < Duration::from_millis(10)
-                                }) {
-                                    streak + 1
-                                } else {
-                                    0
-                                };
-                                if let Some(text) = pasted.filter(|_| {
-                                    s.approval.is_none()
-                                        && s.menu.is_none()
-                                        && s.modes.is_none()
-                                        && s.efforts.is_none()
-                                        && s.skills.is_none()
-                                        && s.sessions.is_none()
-                                        && s.secret.is_none()
-                                }) {
-                                    s.editor.paste(text);
-                                    s.redraw();
-                                    previous = Some(Instant::now());
-                                    continue;
-                                }
-                            }
-                            // Typed secrets (API keys) never reach a tape.
-                            if s.secret.is_none() {
-                                if let Some(text) = crate::record_tape::key_text(&k) {
-                                    crate::record_tape::input(&text);
-                                }
-                            }
-                            s.on_key(k, &tx);
-                            if std::mem::take(&mut s.clipboard_request) {
-                                let screen = screen.clone();
-                                tokio::spawn(async move {
-                                    let result =
-                                        tokio::task::spawn_blocking(super::clipboard::read_image)
-                                            .await
-                                            .unwrap_or_else(|e| Err(e.to_string()));
-                                    let mut s = lock(&screen);
-                                    s.hint = None;
-                                    match result {
-                                        Ok(image) => s.attach(image, "clipboard"),
-                                        Err(e) => s.hint = Some(e),
-                                    }
-                                    s.redraw();
-                                });
-                            }
-                            // Exclude rendering time when measuring the pause between keys.
-                            #[cfg(windows)]
-                            {
-                                previous = matches!(
-                                    k.code,
-                                    KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab
-                                )
-                                .then_some(Instant::now());
-                            }
-                        }
-                        Event::Paste(text) => {
-                            if let Some(sec) = &mut s.secret {
-                                sec.text.push_str(text.trim());
-                            } else if s.approval.is_none()
-                                && s.menu.is_none()
-                                && s.sessions.is_none()
-                            {
-                                s.editor.paste(&text);
-                            }
-                            paste_started = Some(Instant::now());
-                            s.redraw();
-                        }
-                        Event::Mouse(m) => {
-                            use crossterm::event::MouseEventKind;
-                            let up = match m.kind {
-                                MouseEventKind::ScrollUp => true,
-                                MouseEventKind::ScrollDown => false,
-                                _ => continue,
-                            };
-                            if let Some(v) = &mut s.viewer {
-                                v.wheel(up);
-                                s.draw_viewer(true);
-                            }
-                        }
-                        Event::Resize(w, h) => {
-                            s.width = (w as usize).max(1);
-                            s.height = (h as usize).max(1);
-                            s.reflow();
-                        }
-                        _ => {}
+                let mut gate = crate::ui::admit::Gate::new();
+                let mut seen_modal = 0u64;
+                loop {
+                    let gen = lock(&screen).modal_gen;
+                    if gen != seen_modal {
+                        drain_input();
+                        gate.arm(Instant::now());
+                        seen_modal = gen;
                     }
+                    let batch =
+                        match tokio::task::spawn_blocking(|| poll_input(Duration::from_millis(20)))
+                            .await
+                        {
+                            Ok(Ok(batch)) => batch,
+                            _ => break,
+                        };
+                    let gen_after = lock(&screen).modal_gen;
+                    if gen_after != seen_modal {
+                        // The prompt appeared while this read was in flight.
+                        // Those bytes were already buffered. Drop them.
+                        drain_input();
+                        gate.arm(Instant::now());
+                        seen_modal = gen_after;
+                        continue;
+                    }
+                    let Some(batch) = batch else {
+                        if gate
+                            .held_until()
+                            .is_some_and(|until| Instant::now() >= until)
+                        {
+                            if let Some(key) = gate.release(Instant::now()) {
+                                let mut s = lock(&screen);
+                                if s.secret.is_none() {
+                                    if let Some(text) = crate::record_tape::key_text(&key) {
+                                        crate::record_tape::input(&text);
+                                    }
+                                }
+                                s.on_key(key, &tx);
+                            }
+                            note_clipboard(&screen);
+                        }
+                        continue;
+                    };
+                    {
+                        let mut s = lock(&screen);
+                        apply_terminal_input(&mut s, &mut gate, &batch, &tx);
+                    }
+                    note_clipboard(&screen);
                 }
                 let _ = tx.send(Command::Exit);
             })
@@ -3784,6 +3848,7 @@ impl Tui {
                 menu: Some(title.to_string()),
                 reply: tx,
             });
+            s.open_modal();
             s.redraw();
         }
         let guard = ClearQuestion(Arc::clone(&self.screen));
@@ -4098,6 +4163,7 @@ async fn approve_on(
             review,
             reply: tx,
         });
+        s.open_modal();
         s.redraw();
     }
     let guard = ClearApproval(Arc::clone(screen));
@@ -4303,6 +4369,7 @@ async fn ask_on(screen: &Arc<Mutex<Screen>>, question: &str, options: &[String])
             menu: None,
             reply: tx,
         });
+        s.open_modal();
         s.redraw();
     }
     // Dropped on cancel: clear the pane so the next key isn't answered into a closed channel.
@@ -4345,62 +4412,198 @@ mod tests {
         assert_eq!(take_terminal_fixes(), (false, false));
     }
 
-    #[test]
-    fn paste_tail_keys_become_text_or_are_swallowed() {
-        let mut s = screen();
-        let started = Instant::now();
-        let mut last = started;
-        let bang = KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE);
-        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert!(paste_tail_key(
-            &mut s,
-            &bang,
-            started + Duration::from_millis(1),
-            &mut last
-        ));
-        assert!(paste_tail_key(
-            &mut s,
-            &enter,
-            started + Duration::from_millis(2),
-            &mut last
-        ));
-        assert!(paste_tail_key(
-            &mut s,
-            &ctrl_c,
-            started + Duration::from_millis(3),
-            &mut last
-        ));
-        assert_eq!(
-            s.editor.text(),
-            "!
-",
-            "control keys must not edit or submit"
-        );
-        let expired = last + PASTE_TAIL_WINDOW + Duration::from_millis(1);
-        assert!(!paste_tail_key(&mut s, &bang, expired, &mut last));
+    fn armed(s: &mut Screen, gate: &mut crate::ui::admit::Gate, at: Instant) {
+        s.open_modal();
+        gate.arm(at);
+    }
+
+    fn feed_keys(
+        s: &mut Screen,
+        gate: &mut crate::ui::admit::Gate,
+        at: Instant,
+        events: Vec<Event>,
+        commands: &mpsc::UnboundedSender<Command>,
+    ) {
+        apply_terminal_input(s, gate, &InputBatch { at, events }, commands);
     }
 
     #[test]
-    fn paste_tail_cannot_answer_an_approval() {
+    fn no_bracketed_paste_burst_does_not_approve() {
         let mut s = screen();
-        let started = Instant::now();
-        let mut last = started;
+        let mut gate = crate::ui::admit::Gate::new();
         let (tx, mut rx) = oneshot::channel();
         s.approval = Some(pending_approval(tx, None));
-        let yes = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
-        assert!(paste_tail_key(
-            &mut s,
-            &yes,
-            started + Duration::from_millis(20),
-            &mut last
-        ));
-        assert!(rx.try_recv().is_err(), "paste-tail y answered the approval");
-        assert!(s.approval.is_some());
-        let expired = last + PASTE_TAIL_WINDOW + Duration::from_millis(1);
-        assert!(!paste_tail_key(&mut s, &yes, expired, &mut last));
+        let base = Instant::now();
+        armed(&mut s, &mut gate, base);
         let (commands, _rx) = mpsc::unbounded_channel();
-        s.on_key(yes, &commands);
+        let keys = ['y', 'e', 's']
+            .into_iter()
+            .map(|c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)))
+            .collect();
+        feed_keys(
+            &mut s,
+            &mut gate,
+            base + Duration::from_millis(5),
+            keys,
+            &commands,
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a burst approved without bracketed paste"
+        );
+        assert!(s.approval.is_some());
+        assert!(gate.release(base + Duration::from_secs(2)).is_none());
+    }
+
+    #[test]
+    fn windows_burst_does_not_approve() {
+        // The same path runs on Windows, which never emits bracketed paste.
+        // The old filter rewrote Enter and Tab only, and skipped it while an
+        // approval was open, so a pasted `y` was the approval key.
+        let mut s = screen();
+        let mut gate = crate::ui::admit::Gate::new();
+        let (tx, mut rx) = oneshot::channel();
+        s.approval = Some(pending_approval(tx, None));
+        let base = Instant::now();
+        armed(&mut s, &mut gate, base);
+        let (commands, _rx) = mpsc::unbounded_channel();
+        feed_keys(
+            &mut s,
+            &mut gate,
+            base + Duration::from_millis(5),
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ],
+            &commands,
+        );
+        assert!(rx.try_recv().is_err(), "a windows burst approved");
+        assert!(s.approval.is_some());
+    }
+
+    #[test]
+    fn slow_drip_does_not_approve() {
+        let mut s = screen();
+        let mut gate = crate::ui::admit::Gate::new();
+        let (tx, mut rx) = oneshot::channel();
+        s.approval = Some(pending_approval(tx, None));
+        let base = Instant::now();
+        armed(&mut s, &mut gate, base);
+        let (commands, _rx) = mpsc::unbounded_channel();
+        for (i, c) in ['y', 'e', 's'].into_iter().enumerate() {
+            feed_keys(
+                &mut s,
+                &mut gate,
+                base + Duration::from_millis(30 + i as u64 * 80),
+                vec![Event::Key(KeyEvent::new(
+                    KeyCode::Char(c),
+                    KeyModifiers::NONE,
+                ))],
+                &commands,
+            );
+        }
+        assert!(rx.try_recv().is_err(), "a slow drip approved");
+        assert!(gate
+            .release(base + Duration::from_millis(30 + 160 + 400))
+            .is_none());
+        assert!(s.approval.is_some());
+    }
+
+    #[test]
+    fn embedded_paste_end_gap_does_not_approve() {
+        let mut s = screen();
+        let mut gate = crate::ui::admit::Gate::new();
+        let (tx, mut rx) = oneshot::channel();
+        s.approval = Some(pending_approval(tx, None));
+        let base = Instant::now();
+        armed(&mut s, &mut gate, base);
+        let (commands, _rx) = mpsc::unbounded_channel();
+        feed_keys(
+            &mut s,
+            &mut gate,
+            base + Duration::from_millis(1),
+            vec![Event::Paste("echo hi".into())],
+            &commands,
+        );
+        feed_keys(
+            &mut s,
+            &mut gate,
+            base + Duration::from_millis(501),
+            vec![Event::Key(KeyEvent::new(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+            ))],
+            &commands,
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a gap after an embedded paste-end approved"
+        );
+        assert!(s.approval.is_some());
+        assert!(gate.release(base + Duration::from_secs(2)).is_none());
+    }
+
+    #[test]
+    fn read_time_not_lock_time_keeps_a_burst() {
+        let mut s = screen();
+        let mut gate = crate::ui::admit::Gate::new();
+        let (tx, mut rx) = oneshot::channel();
+        s.approval = Some(pending_approval(tx, None));
+        let base = Instant::now();
+        armed(&mut s, &mut gate, base);
+        let (commands, _rx) = mpsc::unbounded_channel();
+        feed_keys(
+            &mut s,
+            &mut gate,
+            base + Duration::from_millis(10),
+            vec![Event::Key(KeyEvent::new(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+            ))],
+            &commands,
+        );
+        std::thread::sleep(Duration::from_millis(40));
+        feed_keys(
+            &mut s,
+            &mut gate,
+            base + Duration::from_millis(11),
+            vec![Event::Key(KeyEvent::new(
+                KeyCode::Char('a'),
+                KeyModifiers::NONE,
+            ))],
+            &commands,
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "handling delay was treated as a gap"
+        );
+        assert!(s.approval.is_some());
+    }
+
+    #[test]
+    fn a_lone_key_after_the_prompt_approves() {
+        let mut s = screen();
+        let mut gate = crate::ui::admit::Gate::new();
+        let (tx, mut rx) = oneshot::channel();
+        s.approval = Some(pending_approval(tx, None));
+        let base = Instant::now();
+        armed(&mut s, &mut gate, base);
+        let (commands, _rx) = mpsc::unbounded_channel();
+        feed_keys(
+            &mut s,
+            &mut gate,
+            base + Duration::from_millis(25),
+            vec![Event::Key(KeyEvent::new(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+            ))],
+            &commands,
+        );
+        assert!(rx.try_recv().is_err(), "the key approved before the hold");
+        let key = gate
+            .release(base + Duration::from_millis(25) + crate::ui::admit::DELIBERATE_HOLD)
+            .expect("a lone key is deliberate");
+        s.on_key(key, &commands);
         assert_eq!(rx.try_recv().unwrap().0, Approval::Yes);
     }
 
