@@ -94,6 +94,67 @@ fn split_rel(rel: &Path) -> io::Result<(Vec<OsString>, OsString)> {
     Ok((names, file_name))
 }
 
+/// Atomically replace a private file (0600) in a private directory (0700 on
+/// Unix). The temporary sibling has a random unique name and is opened with
+/// `create_new`, so a pre-created or swapped temp file cannot be reused.
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+
+    let tmp = parent.join(format!(".nyq-private-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        }
+        drop(file);
+        rename_over(&tmp, path)?;
+        sync_dir(parent)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Make a rename in `dir` durable: without it, a power loss can leave the
+/// directory pointing at the old file (or none) although the data was synced.
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 /// Replace `path`, following a final symlink (unsandboxed edits). The previous
 /// contents stay intact until the new bytes are durable.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1183,6 +1244,40 @@ fn map_loop(result: io::Result<File>) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_write_ignores_the_old_predictable_temp_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("private");
+        let target = parent.join("secret.json");
+        fs::create_dir(&parent).unwrap();
+        let predictable = target.with_extension(format!("tmp{}", std::process::id()));
+        fs::write(&predictable, b"decoy").unwrap();
+
+        write_private_atomic(&target, b"secret").unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"secret");
+        assert_eq!(fs::read(&predictable).unwrap(), b"decoy");
+        assert!(!fs::read_dir(&parent)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".nyq-private-")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]
