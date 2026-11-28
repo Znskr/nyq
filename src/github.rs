@@ -397,10 +397,14 @@ fn push_needed(cwd: &Path, branch: &str) -> Option<String> {
 fn push(cwd: &Path, branch: &str) -> Result<()> {
     let has_upstream = git(cwd, &["rev-parse", "--abbrev-ref", "@{u}"]).is_some();
     let mut cmd = crate::gitrun::std_command(cwd, crate::gitrun::RepoPolicy::Required)?;
+    let receive_pack = format!(
+        "--receive-pack={}",
+        crate::git_repo::hardened_receive_pack_command()
+    );
     if has_upstream {
-        cmd.arg("push");
+        cmd.args(["push", &receive_pack]);
     } else {
-        cmd.args(["push", "-u", "origin", branch]);
+        cmd.args(["push", "-u", "origin", branch, &receive_pack]);
     }
     let status = cmd.status().context("running git push")?;
     anyhow::ensure!(status.success(), "git push failed");
@@ -792,6 +796,38 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("no commits ahead"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn push_to_a_local_remote_does_not_run_receive_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let remote = root.join("remote.git");
+        let proof = root.join("hook-proof");
+        sh(root, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        let hook = remote.join("hooks/pre-receive");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\necho hook-ran >> '{}'\n", proof.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let work = root.join("work");
+        sh(root, &["init", "-q", work.to_str().unwrap()]);
+        std::fs::write(work.join("a.txt"), "one\n").unwrap();
+        sh(&work, &["add", "."]);
+        sh(&work, &["commit", "-q", "-m", "initial"]);
+        sh(&work, &["remote", "add", "origin", remote.to_str().unwrap()]);
+
+        push(&work, "main").unwrap();
+        assert!(
+            !proof.exists(),
+            "the local remote's pre-receive hook executed"
+        );
+        assert_eq!(git(&work, &["rev-parse", "--abbrev-ref", "@{u}"]).as_deref(), Some("origin/main"));
     }
 
     #[test]

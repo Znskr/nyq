@@ -10,6 +10,30 @@ use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+/// Platform spelling of the null device used to disable hook discovery.
+pub(crate) fn null_device() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
+}
+
+/// `git-upload-pack` wrapped so a local/file transport's server-side process
+/// cannot run hooks. The client environment detaches user/system git config;
+/// repository-local `uploadpack.packObjectsHook` is not protected config and
+/// is ignored by upload-pack, while overriding it with an empty replacement
+/// would break pack generation. The `-c` pin still rides in the command the
+/// local transport executes in the other repository.
+pub(crate) fn hardened_upload_pack_command() -> String {
+    format!("git -c core.hooksPath={} upload-pack", null_device())
+}
+
+/// `git-receive-pack` with server-side hooks disabled; see
+/// [`hardened_upload_pack_command`].
+pub(crate) fn hardened_receive_pack_command() -> String {
+    format!(
+        "git -c core.hooksPath={} receive-pack",
+        null_device()
+    )
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ObjectFormat {
     #[default]
@@ -120,8 +144,14 @@ impl RepoSafety {
             if !pinnable(name) {
                 return None;
             }
-            push(format!("remote.{name}.uploadpack=git-upload-pack"));
-            push(format!("remote.{name}.receivepack=git-receive-pack"));
+            push(format!(
+                "remote.{name}.uploadpack={}",
+                hardened_upload_pack_command()
+            ));
+            push(format!(
+                "remote.{name}.receivepack={}",
+                hardened_receive_pack_command()
+            ));
             push(format!("remote.{name}.proxy="));
         }
         Some(out)

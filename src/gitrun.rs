@@ -29,11 +29,7 @@ pub(crate) enum RepoPolicy {
 }
 
 fn null_device() -> &'static str {
-    if cfg!(windows) {
-        "NUL"
-    } else {
-        "/dev/null"
-    }
+    crate::git_repo::null_device()
 }
 
 fn static_pins() -> Vec<String> {
@@ -216,6 +212,14 @@ mod tests {
              [remote \"origin\"]\n\turl = https://example.invalid/x.git\n\tuploadpack = /tmp/up\n",
         );
         let args = args_text(dir.path(), RepoPolicy::Required);
+        let remote_origin_uploadpack_marker = format!(
+            "remote.origin.uploadpack={}",
+            crate::git_repo::hardened_upload_pack_command()
+        );
+        let remote_origin_receivepack_marker = format!(
+            "remote.origin.receivepack={}",
+            crate::git_repo::hardened_receive_pack_command()
+        );
         for needle in [
             "filter.pwn.clean=",
             "filter.pwn.smudge=",
@@ -224,13 +228,17 @@ mod tests {
             "diff.evil.textconv=",
             "merge.evil.driver=",
             "hook.evil.command=",
-            "remote.origin.uploadpack=git-upload-pack",
-            "remote.origin.receivepack=git-receive-pack",
             "core.fsmonitor=false",
             "core.hooksPath=",
             "core.attributesFile=",
         ] {
             assert!(args.contains(needle), "missing {needle}: {args}");
+        }
+        for needle in [
+            remote_origin_uploadpack_marker,
+            remote_origin_receivepack_marker,
+        ] {
+            assert!(args.contains(&needle), "missing {needle}: {args}");
         }
     }
 
