@@ -102,12 +102,18 @@ pub fn log(scope: &str, msg: impl FnOnce() -> String) {
     let line = format!(
         "{} [{scope}] {}\n",
         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        msg().replace('\n', "\\n")
+        escape_message(&msg())
     );
     let _ = match &mut t.file {
         Some((_, f)) => f.write_all(line.as_bytes()),
         None => std::io::stderr().write_all(line.as_bytes()),
     };
+}
+
+/// Terminal- and log-safe trace text: every control character is visible and
+/// newlines cannot split one event into several trace lines.
+fn escape_message(msg: &str) -> String {
+    crate::textsafe::escape_controls(msg).replace('\n', "\\n")
 }
 
 #[cfg(test)]
@@ -124,6 +130,16 @@ mod tests {
             parse_scopes("provider, mcp"),
             Some(Some(vec!["provider".to_string(), "mcp".into()]))
         );
+    }
+
+    #[test]
+    fn trace_escapes_terminal_controls_and_unicode_formats() {
+        let osc52 = "\u{1b}]52;c;eA==\u{7}";
+        let csi = "\u{1b}[2J";
+        let out = escape_message(&format!("pre{osc52}mid{csi}\n\u{202e}\t"));
+        assert_eq!(out, "pre\\x1b]52;c;eA==\\x07mid\\x1b[2J\\n<U+202E>\\x09");
+        assert!(!out.contains('\u{1b}'));
+        assert!(!out.contains('\u{202e}'));
     }
 
     #[test]
