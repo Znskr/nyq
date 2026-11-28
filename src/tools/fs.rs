@@ -386,26 +386,6 @@ pub(crate) fn file_numbered(path: &Path) -> Result<String, ToolOutput> {
     Ok(out)
 }
 
-/// Whether a path's basename commonly exists to hold secrets. These files
-/// ask even inside the workspace; shape-based output redaction is only a
-/// fallback, not the trust decision.
-fn likely_secret_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    if lower == ".env" || lower.starts_with(".env.") {
-        return !matches!(lower.as_str(), ".env.example" | ".env.sample");
-    }
-    if lower.ends_with(".pem") || lower.ends_with(".key") || lower.starts_with("id_rsa") {
-        return true;
-    }
-    if matches!(lower.as_str(), ".npmrc" | ".pypirc") {
-        return true;
-    }
-    lower.contains("credentials") && lower.ends_with(".json")
-}
-
 // --------------------------------------------------------------------------- read_file
 
 struct ReadFile;
@@ -442,10 +422,7 @@ impl Tool for ReadFile {
             return false;
         };
         let path = resolve(cwd, p);
-        likely_secret_file(&path)
-            || std::fs::canonicalize(&path)
-                .as_deref()
-                .is_ok_and(likely_secret_file)
+        super::likely_secret_path(&path)
     }
 
     fn effects(&self, _args: &Value) -> Effects {

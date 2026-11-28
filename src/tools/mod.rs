@@ -99,6 +99,48 @@ impl SecretRoots {
     }
 }
 
+/// Whether a path's basename commonly exists to hold secrets. These files
+/// ask even inside the workspace; shape-based output redaction is only a
+/// fallback, not the trust decision.
+pub(crate) fn likely_secret_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env" || lower.starts_with(".env.") {
+        return !matches!(lower.as_str(), ".env.example" | ".env.sample");
+    }
+    if lower.ends_with(".pem") || lower.ends_with(".key") || lower.starts_with("id_rsa") {
+        return true;
+    }
+    if matches!(lower.as_str(), ".npmrc" | ".pypirc") {
+        return true;
+    }
+    lower.contains("credentials") && lower.ends_with(".json")
+}
+
+/// A path is likely secret under its lexical spelling or, for a symlink
+/// alias, under its canonical target's spelling.
+pub(crate) fn likely_secret_path(path: &Path) -> bool {
+    likely_secret_file(path)
+        || std::fs::canonicalize(path)
+            .as_deref()
+            .is_ok_and(likely_secret_file)
+}
+
+/// Whether a tool call's `path` argument names a likely-secret file.
+pub(crate) fn likely_secret_path_arg(args: &Value, cwd: &Path) -> bool {
+    let Some(p) = args.get("path").and_then(Value::as_str) else {
+        return false;
+    };
+    let path = if Path::new(p).is_absolute() {
+        PathBuf::from(p)
+    } else {
+        cwd.join(p)
+    };
+    likely_secret_path(&path)
+}
+
 fn add_secret(roots: &mut Vec<PathBuf>, path: PathBuf) {
     let lexical = lexical(&path);
     if lexical.as_os_str().is_empty() || lexical == Path::new("/") {

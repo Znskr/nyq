@@ -538,7 +538,7 @@ impl Tool for Open {
     }
 
     fn needs_approval_for(&self, args: &Value, cwd: &Path) -> bool {
-        super::outside_path_arg(cwd, args)
+        super::outside_path_arg(cwd, args) || super::likely_secret_path_arg(args, cwd)
     }
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -608,7 +608,7 @@ impl Tool for Focus {
     }
 
     fn needs_approval_for(&self, args: &Value, cwd: &Path) -> bool {
-        super::outside_path_arg(cwd, args)
+        super::outside_path_arg(cwd, args) || super::likely_secret_path_arg(args, cwd)
     }
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {

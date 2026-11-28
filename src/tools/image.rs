@@ -327,6 +327,7 @@ impl Tool for ViewImage {
         args["path"]
             .as_str()
             .is_some_and(|raw| !crate::agent::inside(cwd, &resolve(cwd, raw).to_string_lossy()))
+            || super::likely_secret_path_arg(args, cwd)
     }
 
     fn effects(&self, _args: &Value) -> super::Effects {

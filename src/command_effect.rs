@@ -166,8 +166,10 @@ fn read_only_impl(cmd: &str, cwd: &Path, extra: &[PathBuf], check_git: bool) -> 
     }
     let secrets = crate::tools::SecretRoots::load();
     let ok_path = |p: &str| {
+        let full = crate::agent::lexical(cwd, p).unwrap_or_else(|| cwd.join(p));
         crate::agent::inside_any(cwd, extra, p)
-            && !secrets.blocks_path(&cwd.join(p))
+            && !secrets.blocks_path(&full)
+            && !crate::tools::likely_secret_path(&full)
             // `.git` reads (config credentials, packed-refs, objects) ask,
             // including through symlinks and custom `gitdir:` layouts.
             && !crate::git_repo::is_repo_metadata_path(cwd, p)
@@ -277,7 +279,17 @@ fn read_only_stage(
             } else {
                 ops.get(1..).unwrap_or(&[])
             };
-            let ok = (pattern_given || !ops.is_empty()) && paths(files);
+            let recursive = if rg {
+                files.is_empty() || files.iter().any(|p| cwd.join(p).is_dir())
+            } else {
+                args.iter().any(|a| {
+                    *a == "--recursive"
+                        || (a.starts_with('-')
+                            && !a.starts_with("--")
+                            && a[1..].contains(['r', 'R']))
+                }) && (files.is_empty() || files.iter().any(|p| cwd.join(p).is_dir()))
+            };
+            let ok = !recursive && (pattern_given || !ops.is_empty()) && paths(files);
             ok.then(|| owned(w))
         }
         "git" => git_stage(args, &paths, cwd, check_git),
@@ -2132,6 +2144,27 @@ mod tests {
         .unwrap();
         assert!(read_only("git status", bare.path(), &[]).is_none());
         assert!(hardened_git_fetch("git fetch origin", bare.path()).is_none());
+    }
+
+    #[test]
+    fn likely_secret_files_stay_off_the_read_only_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "TOKEN=1\n").unwrap();
+        std::fs::write(dir.path().join("ok.txt"), "TOKEN=1\n").unwrap();
+        for cmd in [
+            "cat .env",
+            "head .env",
+            "tail .env",
+            "grep TOKEN .env",
+            "rg TOKEN .env",
+        ] {
+            assert!(read_only(cmd, dir.path(), &[]).is_none(), "{cmd}");
+        }
+        // Recursive external searches cannot be post-filtered reliably.
+        assert!(read_only("rg TOKEN", dir.path(), &[]).is_none());
+        assert!(read_only("grep -r TOKEN .", dir.path(), &[]).is_none());
+        assert!(read_only("cat ok.txt", dir.path(), &[]).is_some());
+        assert!(read_only("rg TOKEN ok.txt", dir.path(), &[]).is_some());
     }
 
     #[test]

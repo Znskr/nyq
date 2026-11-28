@@ -1108,7 +1108,9 @@ impl Agent {
             )
         {
             let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-            if inside_any(&self.cwd, &self.sandbox.writable, path) {
+            if inside_any(&self.cwd, &self.sandbox.writable, path)
+                && !crate::tools::likely_secret_path_arg(&policy_args, &self.cwd)
+            {
                 needs_approval = false;
             }
         }

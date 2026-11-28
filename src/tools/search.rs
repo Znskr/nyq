@@ -31,15 +31,38 @@ fn resolve(cwd: &Path, p: &str) -> PathBuf {
 
 /// Walk `root` respecting .gitignore (hidden files included) but never
 /// descending into `.git`.
-fn walk(root: &Path, secrets: &super::SecretRoots) -> ignore::Walk {
+fn walk(
+    root: &Path,
+    secrets: &super::SecretRoots,
+    excluded: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> ignore::Walk {
     let secrets = secrets.clone();
+    let root_path = root.to_path_buf();
     ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
         .filter_entry(move |e| {
-            e.file_name() != std::ffi::OsStr::new(".git") && !secrets.blocks_path(e.path())
+            if e.file_name() == std::ffi::OsStr::new(".git") || secrets.blocks_path(e.path()) {
+                return false;
+            }
+            if e.path() != root_path && super::likely_secret_file(e.path()) {
+                excluded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return false;
+            }
+            true
         })
         .build()
+}
+
+fn exclusion_note(excluded: usize) -> String {
+    if excluded == 0 {
+        String::new()
+    } else {
+        format!(
+            "\n({excluded} likely-secret file{} excluded)",
+            if excluded == 1 { "" } else { "s" }
+        )
+    }
 }
 
 fn compile_glob(pattern: &str) -> Result<globset::GlobMatcher, ToolOutput> {
@@ -125,7 +148,7 @@ impl Tool for GlobFiles {
     }
 
     fn needs_approval_for(&self, args: &Value, cwd: &Path) -> bool {
-        super::outside_path_arg(cwd, args)
+        super::outside_path_arg(cwd, args) || super::likely_secret_path_arg(args, cwd)
     }
 
     fn effects(&self, _args: &Value) -> super::Effects {
@@ -176,7 +199,7 @@ impl Tool for GlobFiles {
         let found =
             tokio::task::spawn_blocking(move || collect_glob(&root, &matcher, &cancel, &secrets))
                 .await;
-        let mut found = match found {
+        let (mut found, excluded) = match found {
             Ok(Ok(f)) => f,
             Ok(Err(msg)) => return ToolOutput::err(msg),
             Err(e) => return ToolOutput::err(format!("glob: {e}")),
@@ -195,7 +218,9 @@ impl Tool for GlobFiles {
         for p in paths.iter().skip(offset).take(limit) {
             ctx.file_ledger.note_binary(&base.join(p));
         }
-        ToolOutput::ok(page(paths, offset, limit, "matches", true))
+        let mut text = page(paths, offset, limit, "matches", true);
+        text.push_str(&exclusion_note(excluded));
+        ToolOutput::ok(text)
     }
 }
 
@@ -205,9 +230,10 @@ fn collect_glob(
     matcher: &globset::GlobMatcher,
     cancel: &tokio_util::sync::CancellationToken,
     secrets: &super::SecretRoots,
-) -> Result<Vec<(SystemTime, String)>, String> {
+) -> Result<(Vec<(SystemTime, String)>, usize), String> {
     let mut found = Vec::new();
-    for entry in walk(root, secrets).flatten() {
+    let excluded = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for entry in walk(root, secrets, excluded.clone()).flatten() {
         if cancel.is_cancelled() {
             return Err("Cancelled by user.".into());
         }
@@ -227,7 +253,7 @@ fn collect_glob(
             .unwrap_or(SystemTime::UNIX_EPOCH);
         found.push((mtime, super::slash_path(rel)));
     }
-    Ok(found)
+    Ok((found, excluded.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 // ------------------------------------------------------------------------------- grep
@@ -286,7 +312,7 @@ impl Tool for Grep {
     }
 
     fn needs_approval_for(&self, args: &Value, cwd: &Path) -> bool {
-        super::outside_path_arg(cwd, args)
+        super::outside_path_arg(cwd, args) || super::likely_secret_path_arg(args, cwd)
     }
 
     fn effects(&self, _args: &Value) -> super::Effects {
@@ -360,8 +386,10 @@ impl Tool for Grep {
             offset.saturating_add(limit).saturating_add(1)
         };
         let found = tokio::task::spawn_blocking(move || {
-            let hits = collect_grep(&root, &re, filter.as_ref(), output, cap, &cancel, &secrets)?;
-            Ok::<_, String>(render_grep(&root, hits, output, offset, limit, context))
+            let (hits, excluded) = collect_grep(&root, &re, filter.as_ref(), output, cap, &cancel, &secrets)?;
+            let mut text = render_grep(&root, hits, output, offset, limit, context);
+            text.push_str(&exclusion_note(excluded));
+            Ok::<_, String>(text)
         })
         .await;
         match found {
@@ -480,9 +508,10 @@ fn collect_grep(
     cap: usize,
     cancel: &tokio_util::sync::CancellationToken,
     secrets: &super::SecretRoots,
-) -> Result<Vec<Hit>, String> {
+) -> Result<(Vec<Hit>, usize), String> {
     let mut matches: Vec<Hit> = Vec::new();
     let owned = secrets.clone();
+    let scan_exclusions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut scan_error = None;
 
     // Search one file; returns true when the match cap was reached.
@@ -526,7 +555,7 @@ fn collect_grep(
         let rel = Path::new(root.file_name().unwrap_or_default());
         check(rel, root);
     } else {
-        for entry in walk(root, secrets).flatten() {
+        for entry in walk(root, secrets, scan_exclusions.clone()).flatten() {
             if cancel.is_cancelled() {
                 return Err("Cancelled by user.".into());
             }
@@ -545,7 +574,7 @@ fn collect_grep(
     if let Some(message) = scan_error {
         return Err(message);
     }
-    Ok(matches)
+    Ok((matches, scan_exclusions.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 enum GrepFile {
@@ -800,6 +829,24 @@ mod tests {
         assert!(!grep.content.contains("secret"), "{}", grep.content);
         let glob = run(&GlobFiles, json!({"pattern": "**/*"}), dir.path()).await;
         assert!(!glob.content.contains("link.txt"), "{}", glob.content);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn likely_secret_files_are_excluded_and_exact_reads_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "SHOULD_NOT_LEAK=1\n").unwrap();
+        std::fs::write(dir.path().join("ok.txt"), "needle\n").unwrap();
+        let out = run(&Grep, json!({"pattern":"needle|SHOULD_NOT_LEAK"}), dir.path()).await;
+        assert!(out.content.contains("ok.txt"), "{}", out.content);
+        assert!(!out.content.contains("SHOULD_NOT_LEAK"), "{}", out.content);
+        assert!(out.content.contains("likely-secret"), "{}", out.content);
+
+        let args = json!({"pattern":"x", "path":".env"});
+        assert!(Grep.needs_approval_for(&args, dir.path()));
+        assert!(GlobFiles.needs_approval_for(&json!({"pattern":"*", "path":".env"}), dir.path()));
+        std::os::unix::fs::symlink(dir.path().join(".env"), dir.path().join("alias.txt")).unwrap();
+        assert!(Grep.needs_approval_for(&json!({"pattern":"x", "path":"alias.txt"}), dir.path()));
     }
 
     use std::time::Duration;
