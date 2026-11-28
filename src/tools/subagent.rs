@@ -139,6 +139,74 @@ fn with_delegation(mut args: Value, ctx: &ToolCtx) -> Value {
     args
 }
 
+/// Serialize creation of a named child's authority record. The record is the
+/// durable source of truth for later approvals, so two queued first messages
+/// cannot race to create the same child with different modes.
+static CREATE_QUEUE_RECORD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Persist a queued child's record before its job exists in the orchestration
+/// journal. Until the worker first saves a turn this record carries no
+/// messages, but it already fixes the mode and isolation that approvals use.
+async fn ensure_queued_record(
+    args: &Value,
+    name: &str,
+    dir: &Path,
+    ctx: &ToolCtx,
+) -> Result<(), ToolOutput> {
+    let _serialize = CREATE_QUEUE_RECORD.lock().await;
+    match subagents::load(dir, name) {
+        Ok(Some(r)) if r.status == Status::Stopped => {
+            return Err(ToolOutput::err(format!(
+                "Subagent `{name}` is stopped; call subagent with action \"resume\" and name \"{name}\" to reopen it."
+            )))
+        }
+        Ok(Some(r)) => {
+            if let Some(mode) = str_arg(args, "mode") {
+                if mode != r.mode {
+                    return Err(ToolOutput::err(format!(
+                        "Subagent `{name}` was created with mode `{}`; mode is fixed when a child is created. Use a new name for a different mode.",
+                        r.mode
+                    )));
+                }
+            }
+            match str_arg(args, "isolation") {
+                Some("worktree") if r.isolation.as_deref() != Some("worktree") => {
+                    return Err(ToolOutput::err(format!(
+                        "Subagent `{name}` shares your workspace; isolation is fixed when a child is created. Use a new name for an isolated child."
+                    )))
+                }
+                Some("shared") if r.isolation.is_some() => {
+                    return Err(ToolOutput::err(format!(
+                        "Subagent `{name}` is isolated in a worktree; isolation is fixed when a child is created. Omit `isolation` for follow-ups or use a new name."
+                    )))
+                }
+                _ => {}
+            }
+        }
+        Ok(None) => {
+            let mut record = Record::new(name, mode_of(args), label(args));
+            if wants_worktree(args) {
+                match crate::worktree::create(&ctx.cwd, name).await {
+                    Ok(wt) => {
+                        record.isolation = Some("worktree".into());
+                        record.worktree = Some(wt);
+                    }
+                    Err(e) => {
+                        return Err(ToolOutput::err(format!(
+                            "Could not create a worktree: {e:#}"
+                        )))
+                    }
+                }
+            }
+            if let Err(e) = subagents::save(dir, &record) {
+                return Err(ToolOutput::err(format!("{e:#}")));
+            }
+        }
+        Err(e) => return Err(ToolOutput::err(format!("{e:#}"))),
+    }
+    Ok(())
+}
+
 /// The child's tools: builtins (minus mutating ones for explore), never
 /// itself, plus the session's skills and (for general) MCP tools. The child
 /// has its own file ledger, empty: it must read a file before editing it
@@ -389,6 +457,7 @@ impl Tool for Subagent {
             ("spawn" | "send", Some(n), Some(dir)) => {
                 if str_arg(&args, "task").is_none() { return ToolOutput::err("Missing task."); }
                 if ctx.provider.is_none() { return ToolOutput::err("No provider available."); }
+                if let Err(out) = ensure_queued_record(&args, n, dir, ctx).await { return out; }
                 match crate::orchestration::enqueue(dir, n, &args) {
                     Ok(id) => { let _ = pump(ctx); ToolOutput::ok(format!("Queued child {n}, task {id}. Results are delivered automatically; keep working or finish to wait. Do not poll.")) }
                     Err(e) => ToolOutput::err(format!("{e:#}")),
@@ -1743,6 +1812,39 @@ mod tests {
             crate::orchestration::acknowledge(path, &id).unwrap();
         }
         assert!(crate::orchestration::results(path).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_first_spawn_fixes_the_mode_before_a_followup() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake {
+            hang: true,
+            ..Default::default()
+        };
+        let store = dir.path().join("children");
+        let ctx = named_ctx(&fake, dir.path(), &store);
+        let out = Subagent
+            .run(
+                json!({"action":"spawn", "name":"worker", "mode":"general", "task":"first"}),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+
+        // No yield happens between the spawn returning and this policy check on
+        // the current-thread runtime, reproducing the old pre-worker window.
+        assert_eq!(
+            subagents::load(&store, "worker").unwrap().unwrap().mode,
+            "general"
+        );
+        let followup = json!({"action":"send", "name":"worker", "task":"second"});
+        let policy = policy_args(&followup, Some(&store));
+        assert_eq!(policy["mode"], "general");
+        assert!(Subagent.needs_approval(&policy));
+        let out = Subagent.run(followup, &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        let jobs = crate::orchestration::store(&store).unwrap().lock().unwrap().jobs.len();
+        assert_eq!(jobs, 2);
     }
 
     #[tokio::test]
