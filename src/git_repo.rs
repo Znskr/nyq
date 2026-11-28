@@ -32,6 +32,22 @@ pub(crate) struct RepoSafety {
     pub remotes: BTreeSet<String>,
     pub aliases: BTreeSet<String>,
     pub risky: bool,
+    /// Every remote subsection seen in repo-local config, whether or not its
+    /// URL passed the fetch fast-path validation.
+    pub remote_names: BTreeSet<String>,
+    /// Filter driver names configured repo-locally. Their commands are
+    /// blanked when nyq invokes git itself.
+    pub filter_drivers: BTreeSet<String>,
+    /// Hook names configured through git's `hook.<name>.command` mechanism.
+    pub configured_hooks: BTreeSet<String>,
+    /// External diff driver names configured repo-locally.
+    pub diff_drivers: BTreeSet<String>,
+    /// Merge driver names configured repo-locally.
+    pub merge_drivers: BTreeSet<String>,
+    /// Repo-local `include`/`includeIf` indirection was present. nyq does not
+    /// execute git in such a repository itself: included files could define
+    /// driver commands this static scan did not enumerate.
+    pub includes: bool,
     /// A bare repository has no workspace worktree to pin. Treating its
     /// metadata directory as one would disclose the metadata itself, so
     /// unattended git is refused for this layout.
@@ -53,6 +69,62 @@ impl RepoSafety {
     /// URL. URL-, host- and path-shaped spellings are never remote names.
     pub(crate) fn fetch_remote(&self, name: &str) -> bool {
         valid_remote_name(name) && self.remotes.contains(name)
+    }
+
+    /// Config overrides that neutralize every repo-local program driver this
+    /// scan can enumerate. `None` when includes or unusual subsection names
+    /// make complete enumeration uncertain; callers must fail closed then.
+    pub(crate) fn execution_pins(&self) -> Option<Vec<String>> {
+        if self.includes {
+            return None;
+        }
+        fn pinnable(name: &str) -> bool {
+            !name.is_empty()
+                && name.len() <= 200
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        }
+        let mut out = Vec::new();
+        let mut push = |key: String| {
+            out.push(key);
+        };
+        for name in &self.filter_drivers {
+            if !pinnable(name) {
+                return None;
+            }
+            for key in ["clean", "smudge", "process"] {
+                push(format!("filter.{name}.{key}="));
+            }
+        }
+        for name in &self.configured_hooks {
+            if !pinnable(name) {
+                return None;
+            }
+            push(format!("hook.{name}.command="));
+        }
+        for name in &self.diff_drivers {
+            if !pinnable(name) {
+                return None;
+            }
+            push(format!("diff.{name}.command="));
+            push(format!("diff.{name}.textconv="));
+        }
+        for name in &self.merge_drivers {
+            if !pinnable(name) {
+                return None;
+            }
+            push(format!("merge.{name}.driver="));
+        }
+        for name in &self.remote_names {
+            if !pinnable(name) {
+                return None;
+            }
+            push(format!("remote.{name}.uploadpack=git-upload-pack"));
+            push(format!("remote.{name}.receivepack=git-receive-pack"));
+            push(format!("remote.{name}.proxy="));
+        }
+        Some(out)
     }
 }
 
@@ -1325,11 +1397,49 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         .rfind(|e| e.section == "core" && e.subsection.is_none() && e.key == "ignorecase")
         .is_some_and(|e| config_bool(e.value.as_deref()));
     let remotes = fetch_remote_names(&entries);
+    let mut remote_names = BTreeSet::new();
+    let mut filter_drivers = BTreeSet::new();
+    let mut configured_hooks = BTreeSet::new();
+    let mut diff_drivers = BTreeSet::new();
+    let mut merge_drivers = BTreeSet::new();
+    let mut includes = false;
+    for entry in &entries {
+        if matches!(entry.section.as_str(), "include" | "includeif") {
+            includes = true;
+        }
+        let Some(subsection) = entry.subsection.as_deref() else {
+            continue;
+        };
+        match entry.section.as_str() {
+            "remote" => {
+                remote_names.insert(subsection.to_string());
+            }
+            "filter" => {
+                filter_drivers.insert(subsection.to_string());
+            }
+            "hook" => {
+                configured_hooks.insert(subsection.to_string());
+            }
+            "diff" => {
+                diff_drivers.insert(subsection.to_string());
+            }
+            "merge" => {
+                merge_drivers.insert(subsection.to_string());
+            }
+            _ => {}
+        }
+    }
     let risky = !entries_allowlisted(&entries) || !gitmodules_safe(&layout, &entries);
     Some(RepoSafety {
         remotes,
         aliases,
         risky,
+        remote_names,
+        filter_drivers,
+        configured_hooks,
+        diff_drivers,
+        merge_drivers,
+        includes,
         bare: layout.bare,
         gitdir: layout.gitdir,
         commondir: layout.commondir,

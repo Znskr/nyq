@@ -102,14 +102,11 @@ fn strip_fence(text: &str) -> &str {
     inner.strip_suffix("```").map(str::trim).unwrap_or(text)
 }
 
-/// Run a read-only git command in `cwd`; `None` when it fails or prints nothing.
+/// Run a read-only git command in `cwd`; `None` when it fails, prints nothing,
+/// or the repository's program-driver config cannot be pinned safely.
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("--no-optional-locks")
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .ok()?;
+    let mut cmd = crate::gitrun::std_command(cwd, crate::gitrun::RepoPolicy::Required).ok()?;
+    let out = cmd.args(args).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
     (out.status.success() && !text.trim().is_empty()).then_some(text)
 }
@@ -192,9 +189,24 @@ pub fn gather_pr(cwd: &Path, base: Option<&str>) -> Result<PrContext> {
         ],
     )
     .with_context(|| format!("nyq pr: `{branch}` has no commits ahead of `{base_ref}`"))?;
-    let stat = git(cwd, &["diff", "--stat", &merge_base, "HEAD"]).unwrap_or_default();
+    let stat = git(
+        cwd,
+        &[
+            "diff",
+            "--stat",
+            "--no-ext-diff",
+            "--no-textconv",
+            &merge_base,
+            "HEAD",
+        ],
+    )
+    .unwrap_or_default();
     let diff = truncate(
-        git(cwd, &["diff", &merge_base, "HEAD"]).unwrap_or_default(),
+        git(
+            cwd,
+            &["diff", "--no-ext-diff", "--no-textconv", &merge_base, "HEAD"],
+        )
+        .unwrap_or_default(),
         MAX_DIFF_BYTES,
     );
     let uncommitted = git(cwd, &["status", "--short"]);
@@ -229,8 +241,8 @@ pub fn snapshot(cwd: &Path) -> String {
         section(&["branch", "--show-current"], "unavailable"),
         section(&["status", "--short", "--branch"], "unavailable"),
         section(&["log", "--oneline", "-5"], "unavailable"),
-        section(&["diff", "--stat", "--cached"], "none"),
-        section(&["diff", "--stat"], "none"),
+        section(&["diff", "--stat", "--no-ext-diff", "--no-textconv", "--cached"], "none"),
+        section(&["diff", "--stat", "--no-ext-diff", "--no-textconv"], "none"),
     )
 }
 
@@ -384,13 +396,13 @@ fn push_needed(cwd: &Path, branch: &str) -> Option<String> {
 
 fn push(cwd: &Path, branch: &str) -> Result<()> {
     let has_upstream = git(cwd, &["rev-parse", "--abbrev-ref", "@{u}"]).is_some();
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::gitrun::std_command(cwd, crate::gitrun::RepoPolicy::Required)?;
     if has_upstream {
         cmd.arg("push");
     } else {
         cmd.args(["push", "-u", "origin", branch]);
     }
-    let status = cmd.current_dir(cwd).status().context("running git push")?;
+    let status = cmd.status().context("running git push")?;
     anyhow::ensure!(status.success(), "git push failed");
     Ok(())
 }

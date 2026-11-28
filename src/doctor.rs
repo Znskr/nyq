@@ -456,14 +456,15 @@ pub async fn doctor(
         "install git and add it to PATH",
     ));
     let repo = git
-        && tokio::process::Command::new("git")
-            .args(["rev-parse", "--is-inside-work-tree"])
-            .current_dir(cwd)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .await
-            .is_ok_and(|o| o.status.success());
+        && match crate::gitrun::tokio_command(cwd, crate::gitrun::RepoPolicy::Optional) {
+            Ok(mut cmd) => cmd
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .stderr(std::process::Stdio::null())
+                .output()
+                .await
+                .is_ok_and(|o| o.status.success()),
+            Err(_) => false,
+        };
     checks.push(info(
         "git repository",
         repo,

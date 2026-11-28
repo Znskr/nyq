@@ -903,7 +903,13 @@ summary, `action: "merge"` applies it as a patch (a conflict is reported and not
 is written), and `stop` discards it. `mode: "external:<name>"` runs one task on an
 external ACP agent from your own settings.toml (it runs outside nyq's sandbox, with
 its permission requests sent to you; a typed result is parsed from its final
-message):
+message). Git commands nyq runs itself for worktrees, external-agent snapshots,
+diagnostics and pull-request metadata start with user/system git configuration
+detached and hooks, fsmonitor, credential/program helpers, external diff/textconv
+and every enumerated repo-local filter/diff/merge driver blanked. A repo-local
+`include`/`includeIf` makes the internal operation fail closed because included
+files could hide a driver nyq did not enumerate; this does not change git commands
+you type yourself.
 
 ```toml
 [agents.external.claude]

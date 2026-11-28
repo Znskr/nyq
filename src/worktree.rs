@@ -47,29 +47,6 @@ pub enum Merge {
     Conflict { files: Vec<String>, detail: String },
 }
 
-/// Config every nyq-run `git` gets, ahead of its own arguments: diff output
-/// must not depend on the user's (or a repository's) porcelain settings, and
-/// no hook may run.
-const NEUTRAL_CONFIG: [&str; 8] = [
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "diff.noprefix=false",
-    "-c",
-    "diff.mnemonicPrefix=false",
-    "-c",
-    "diff.external=",
-];
-
-/// Environment for the same purpose: no user or system git config at all.
-const NEUTRAL_ENV: [(&str, &str); 5] = [
-    ("GIT_CONFIG_GLOBAL", "/dev/null"),
-    ("GIT_CONFIG_SYSTEM", "/dev/null"),
-    ("GIT_CONFIG_NOSYSTEM", "1"),
-    ("GIT_TERMINAL_PROMPT", "0"),
-    ("GIT_EXTERNAL_DIFF", ""),
-];
-
 /// Flags that make `git diff` print a plain, applyable patch whatever the
 /// config or a `.gitattributes` in the (child-controlled) tree says.
 const PATCH_FLAGS: [&str; 7] = [
@@ -96,15 +73,8 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String> {
 
 async fn git_raw(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<std::process::Output> {
     use tokio::io::AsyncWriteExt;
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.args(NEUTRAL_CONFIG)
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .envs(NEUTRAL_ENV)
-        // A user's pager or editor must not run or block here.
-        .env("GIT_EDITOR", "true")
-        .env("GIT_PAGER", "cat")
+    let mut cmd = crate::gitrun::tokio_command(dir, crate::gitrun::RepoPolicy::Required)?;
+    cmd.args(args)
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -335,17 +305,13 @@ impl Worktree {
     /// Remove the worktree and its branch. Missing pieces are not an error.
     /// Blocking but quick; also used from the synchronous `/agents stop`.
     pub fn remove(&self) -> Result<()> {
-        let git = |args: &[&str]| {
-            std::process::Command::new("git")
-                .args(NEUTRAL_CONFIG)
-                .arg("-C")
-                .arg(&self.repo)
+        let git = |args: &[&str]| -> Result<std::process::Output> {
+            let mut cmd = crate::gitrun::std_command(&self.repo, crate::gitrun::RepoPolicy::Required)?;
+            Ok(cmd
                 .args(args)
-                .envs(NEUTRAL_ENV)
-                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
-                .output()
+                .output()?)
         };
         let p = self.path.to_string_lossy().into_owned();
         if self.path.exists() {
@@ -606,6 +572,45 @@ pub(crate) mod tests {
         assert_eq!(read(d, "src/sub/only_new.txt"), "brand new\n");
         assert!(!d.join("sub/only_new.txt").exists());
         assert_eq!(read(d, "a.txt"), "one\nTWO\nthree\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repo_filters_do_not_run_for_checkout_or_diff() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = repo();
+        let driver = tempfile::tempdir().unwrap();
+        let script = driver.path().join("filter.sh");
+        let proof = driver.path().join("proof");
+        std::fs::write(&script, "#!/bin/sh\necho ran >> \"$1\"\ncat\n").unwrap();
+        let mut mode = std::fs::metadata(&script).unwrap().permissions();
+        mode.set_mode(0o755);
+        std::fs::set_permissions(&script, mode).unwrap();
+        let command = format!("sh {} {}", script.display(), proof.display());
+        let run = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(d.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        write(d.path(), ".gitattributes", "*.txt filter=pwn\n");
+        run(&["add", ".gitattributes"]);
+        run(&["commit", "-q", "-m", "attributes"]);
+        run(&["config", "filter.pwn.clean", &command]);
+        run(&["config", "filter.pwn.smudge", &command]);
+        run(&["config", "filter.pwn.process", &command]);
+
+        let wt = create(d.path(), "filtered").await.unwrap();
+        assert!(!proof.exists(), "smudge filter ran during worktree add");
+        write(&wt.path, "a.txt", "changed\n");
+        let (_patch, _stat) = wt.diff().await.unwrap();
+        assert!(!proof.exists(), "clean filter ran during worktree diff");
+        wt.remove().unwrap();
+        assert!(!proof.exists(), "filter ran during worktree removal");
     }
 
     #[tokio::test]

@@ -749,25 +749,13 @@ pub(crate) fn spellings(dir: &Path, path: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// `git` in `dir` for its output; None when it fails. No fsmonitor, hooks,
-/// external diff or text conversion: nothing repository-configured runs.
+/// `git` in `dir` for its output; None when it fails or repository config
+/// cannot be pinned safely. Hooks, fsmonitor, credential/program helpers and
+/// every enumerated filter/diff/merge driver are disabled before git runs.
 fn git_out(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let out = std::process::Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.quotepath=off",
-        ])
+    let mut cmd = crate::gitrun::std_command(dir, crate::gitrun::RepoPolicy::Required).ok()?;
+    let out = cmd
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
@@ -1444,6 +1432,34 @@ pub(crate) mod tests {
         // No repository, no snapshot.
         let plain = tempfile::tempdir().unwrap();
         assert!(Snapshot::take(plain.path()).await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshots_do_not_run_repo_clean_filters() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = crate::worktree::tests::repo();
+        let root = repo.path();
+        let driver = tempfile::tempdir().unwrap();
+        let script = driver.path().join("filter.sh");
+        let proof = driver.path().join("proof");
+        std::fs::write(&script, "#!/bin/sh\necho ran >> \"$1\"\ncat\n").unwrap();
+        let mut mode = std::fs::metadata(&script).unwrap().permissions();
+        mode.set_mode(0o755);
+        std::fs::set_permissions(&script, mode).unwrap();
+        let command = format!("sh {} {}", script.display(), proof.display());
+        std::fs::write(root.join(".gitattributes"), "*.txt filter=pwn\n").unwrap();
+        git(root, &["add", ".gitattributes"]);
+        git(root, &["commit", "-q", "-m", "attributes"]);
+        git(root, &["config", "filter.pwn.clean", &command]);
+        git(root, &["config", "filter.pwn.smudge", &command]);
+        git(root, &["config", "filter.pwn.process", &command]);
+
+        std::fs::write(root.join("a.txt"), "stat dirty\n").unwrap();
+        let snapshot = Snapshot::take(root).await;
+        assert!(snapshot.is_some());
+        assert!(!proof.exists(), "repo-configured clean filter ran");
     }
 
     #[test]

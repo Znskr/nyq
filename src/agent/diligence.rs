@@ -312,11 +312,9 @@ static PATCH_FILE: LazyLock<Regex> = LazyLock::new(|| {
 /// work tree. Large change sets are hashed by size and modification time.
 pub(super) fn code_fingerprint(cwd: &std::path::Path) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
+    let mut cmd = crate::gitrun::std_command(cwd, crate::gitrun::RepoPolicy::Required).ok()?;
+    let out = cmd
         .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
-        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()

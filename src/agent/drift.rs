@@ -117,11 +117,8 @@ pub(crate) fn classify(
 pub(super) fn fingerprint(cwd: &Path) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let run = |args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .stdin(std::process::Stdio::null())
+        let mut cmd = crate::gitrun::std_command(cwd, crate::gitrun::RepoPolicy::Required).ok()?;
+        cmd.args(args)
             .stderr(std::process::Stdio::null())
             .output()
             .ok()
@@ -129,7 +126,7 @@ pub(super) fn fingerprint(cwd: &Path) -> Option<u64> {
             .map(|o| o.stdout)
     };
     let status = run(&["status", "--porcelain=v1", "--untracked-files=all"])?;
-    let diff = run(&["diff", "--no-ext-diff", "HEAD"]).unwrap_or_default();
+    let diff = run(&["diff", "--no-ext-diff", "--no-textconv", "HEAD"]).unwrap_or_default();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     status.hash(&mut h);
     diff.hash(&mut h);

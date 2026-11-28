@@ -306,11 +306,10 @@ pub(crate) fn remove_path(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) async fn git_clone(url: &str, into: &Path) -> Result<()> {
-    let mut cmd = tokio::process::Command::new("git");
+    let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    let mut cmd = crate::gitrun::tokio_command(&cwd, crate::gitrun::RepoPolicy::Skip)?;
     cmd.args(["clone", "--depth", "1", "--quiet", "--", url])
         .arg(into)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let out = tokio::time::timeout(CLONE_TIMEOUT, cmd.output())
         .await

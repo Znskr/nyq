@@ -111,20 +111,11 @@ pub fn hash_files(root: &Path, files: &[PathBuf]) -> String {
 }
 
 /// Run git in `dir` for its output; None when it fails (not a repository,
-/// no git). External diff drivers, text conversion and fsmonitor hooks are
-/// off: computing a key never runs repository-configured programs.
+/// no git, or repo config cannot be pinned safely). Program drivers, text
+/// conversion and fsmonitor/hook execution are disabled by `crate::gitrun`.
 fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let out = std::process::Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(dir)
-        .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=off"])
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = crate::gitrun::std_command(dir, crate::gitrun::RepoPolicy::Required).ok()?;
+    let out = cmd.args(args).stderr(Stdio::null()).output().ok()?;
     out.status.success().then_some(out.stdout)
 }
 

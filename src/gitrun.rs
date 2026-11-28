@@ -1,0 +1,252 @@
+//! Process construction for git commands nyq runs itself.
+//!
+//! These invocations are not user-supplied shell commands: they are internal
+//! implementation details of worktrees, snapshots, diagnostics and PR flows.
+//! They therefore never honor repository-selected programs. The static pins
+//! disable hooks, fsmonitor, pagers/editors, credential helpers and network
+//! helper configuration; repo-local filter/diff/merge/hook drivers enumerated
+//! by [`crate::git_repo`] are blanked explicitly. User, system and
+//! environment-supplied git config is detached as well. Repo-local config
+//! includes fail closed because they could hide driver definitions the static
+//! scan did not enumerate.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::Stdio;
+
+use anyhow::{bail, Result};
+
+/// Whether the command must operate on an inspectable existing repository.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RepoPolicy {
+    /// Fail closed unless repository layout and config can be enumerated.
+    Required,
+    /// A repository is optional (for example a doctor probe), but if one is
+    /// present its config is still reviewed before git runs.
+    Optional,
+    /// The command does not read an existing repository at all (`git clone`).
+    Skip,
+}
+
+fn null_device() -> &'static str {
+    if cfg!(windows) {
+        "NUL"
+    } else {
+        "/dev/null"
+    }
+}
+
+fn static_pins() -> Vec<String> {
+    let null = null_device();
+    [
+        "core.fsmonitor=false".to_string(),
+        format!("core.hooksPath={null}"),
+        "core.askPass=".to_string(),
+        "core.pager=".to_string(),
+        "core.editor=".to_string(),
+        "core.sshCommand=ssh".to_string(),
+        "core.gitProxy=".to_string(),
+        "core.quotepath=off".to_string(),
+        format!("core.attributesFile={null}"),
+        "credential.helper=".to_string(),
+        "diff.external=".to_string(),
+        "diff.noprefix=false".to_string(),
+        "diff.mnemonicPrefix=false".to_string(),
+        "log.showSignature=false".to_string(),
+        "fetch.verifySignatures=false".to_string(),
+        "fetch.recurseSubmodules=false".to_string(),
+        "submodule.recurse=false".to_string(),
+        "gpg.program=".to_string(),
+        "gpg.ssh.program=".to_string(),
+        "sequence.editor=".to_string(),
+        "uploadpack.packObjectsHook=".to_string(),
+        // Helper-shaped transports can execute local commands. Network and
+        // ordinary local-file transports remain available for user-requested
+        // clone/push flows; `ext` stays forbidden even when repo config tries
+        // to re-enable it.
+        "protocol.allow=never".to_string(),
+        "protocol.https.allow=always".to_string(),
+        "protocol.http.allow=always".to_string(),
+        "protocol.ssh.allow=always".to_string(),
+        "protocol.git.allow=always".to_string(),
+        "protocol.file.allow=always".to_string(),
+        "protocol.ext.allow=never".to_string(),
+    ]
+    .into()
+}
+
+fn env_assignments() -> Vec<(&'static str, String)> {
+    vec![
+        ("GIT_CONFIG_GLOBAL", null_device().to_string()),
+        ("GIT_CONFIG_SYSTEM", null_device().to_string()),
+        ("GIT_CONFIG_NOSYSTEM", "1".to_string()),
+        ("GIT_TERMINAL_PROMPT", "0".to_string()),
+        ("GIT_OPTIONAL_LOCKS", "0".to_string()),
+        ("GIT_NO_LAZY_FETCH", "1".to_string()),
+        ("GIT_CONFIG_COUNT", "0".to_string()),
+        ("GIT_EDITOR", "true".to_string()),
+        ("GIT_PAGER", "cat".to_string()),
+        ("GIT_EXTERNAL_DIFF", String::new()),
+        ("VISUAL", "true".to_string()),
+        ("EDITOR", "true".to_string()),
+    ]
+}
+
+fn inherited_git_env_keys() -> Vec<OsString> {
+    std::env::vars_os()
+        .map(|(key, _)| key)
+        .filter(|key| {
+            key.to_string_lossy()
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GIT_"))
+        })
+        .collect()
+}
+
+fn scrub_env_assignments() -> (Vec<OsString>, Vec<(&'static str, String)>) {
+    (inherited_git_env_keys(), env_assignments())
+}
+
+fn apply_env_std(cmd: &mut std::process::Command) {
+    let (remove, assign) = scrub_env_assignments();
+    for key in remove {
+        cmd.env_remove(key);
+    }
+    for (key, value) in assign {
+        cmd.env(key, value);
+    }
+}
+
+fn apply_env_tokio(cmd: &mut tokio::process::Command) {
+    let (remove, assign) = scrub_env_assignments();
+    for key in remove {
+        cmd.env_remove(key);
+    }
+    for (key, value) in assign {
+        cmd.env(key, value);
+    }
+}
+
+fn base_args(dir: &Path, policy: RepoPolicy) -> Result<Vec<OsString>> {
+    let inspected = if policy == RepoPolicy::Skip {
+        None
+    } else {
+        crate::git_repo::inspect(dir)
+    };
+    let mut pins = static_pins();
+    match (policy, inspected) {
+        (_, Some(repo)) => {
+            let Some(dynamic) = repo.execution_pins() else {
+                bail!(
+                    "repository config in {} uses includes or driver names that cannot be pinned safely",
+                    repo.gitdir.display()
+                )
+            };
+            pins.extend(dynamic);
+        }
+        (RepoPolicy::Required, None) => {
+            bail!(
+                "{} is not an inspectable git repository; refusing to run git internally",
+                dir.display()
+            )
+        }
+        (RepoPolicy::Optional | RepoPolicy::Skip, None) => {}
+    }
+
+    let mut argv = vec![
+        OsString::from("--no-pager"),
+        OsString::from("--no-optional-locks"),
+    ];
+    for pin in pins {
+        argv.push(OsString::from("-c"));
+        argv.push(OsString::from(pin));
+    }
+    argv.push(OsString::from("-C"));
+    argv.push(dir.as_os_str().to_os_string());
+    Ok(argv)
+}
+
+/// A hardened synchronous git command. No stdin, stdout or stderr is attached
+/// by this helper beyond null stdin; callers choose capture/pass-through and
+/// remain responsible for rendering captured bytes safely.
+pub(crate) fn std_command(dir: &Path, policy: RepoPolicy) -> Result<std::process::Command> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(base_args(dir, policy)?);
+    apply_env_std(&mut cmd);
+    cmd.stdin(Stdio::null());
+    Ok(cmd)
+}
+
+/// A hardened asynchronous git command; see [`std_command`].
+pub(crate) fn tokio_command(dir: &Path, policy: RepoPolicy) -> Result<tokio::process::Command> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(base_args(dir, policy)?);
+    apply_env_tokio(&mut cmd);
+    cmd.stdin(Stdio::null());
+    Ok(cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_repo(config: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), config).unwrap();
+        dir
+    }
+
+    fn args_text(dir: &Path, policy: RepoPolicy) -> String {
+        base_args(dir, policy)
+            .unwrap()
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn repo_program_drivers_are_blanked() {
+        let dir = config_repo(
+            "[filter \"pwn\"]\n\tclean = /tmp/pwn\n\tsmudge = /tmp/pwn\n\
+             [diff \"evil\"]\n\tcommand = /tmp/diff\n\
+             [merge \"evil\"]\n\tdriver = /tmp/merge\n\
+             [hook \"evil\"]\n\tcommand = /tmp/hook\n\
+             [remote \"origin\"]\n\turl = https://example.invalid/x.git\n\tuploadpack = /tmp/up\n",
+        );
+        let args = args_text(dir.path(), RepoPolicy::Required);
+        for needle in [
+            "filter.pwn.clean=",
+            "filter.pwn.smudge=",
+            "filter.pwn.process=",
+            "diff.evil.command=",
+            "diff.evil.textconv=",
+            "merge.evil.driver=",
+            "hook.evil.command=",
+            "remote.origin.uploadpack=git-upload-pack",
+            "remote.origin.receivepack=git-receive-pack",
+            "core.fsmonitor=false",
+            "core.hooksPath=",
+            "core.attributesFile=",
+        ] {
+            assert!(args.contains(needle), "missing {needle}: {args}");
+        }
+    }
+
+    #[test]
+    fn includes_fail_closed() {
+        let dir = config_repo("[include]\n\tpath = ../inc\n");
+        assert!(base_args(dir.path(), RepoPolicy::Required).is_err());
+        assert!(base_args(dir.path(), RepoPolicy::Optional).is_err());
+    }
+
+    #[test]
+    fn optional_non_repositories_still_get_static_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = args_text(dir.path(), RepoPolicy::Optional);
+        assert!(args.contains("core.fsmonitor=false"));
+        assert!(args.contains("protocol.ext.allow=never"));
+        assert!(base_args(dir.path(), RepoPolicy::Required).is_err());
+    }
+}
