@@ -83,6 +83,8 @@ pub struct TaskRuntime {
     /// Test seam: the step cap for `drive` (Some(None) = unlimited) instead of
     /// `step_limit()`'s settings/env lookup.
     pub(crate) step_cap: Option<Option<usize>>,
+    /// Test seam for the turn cost ceiling (Some(None) = unlimited).
+    pub(crate) cost_cap: Option<Option<f64>>,
     /// What the accepted result's `--memo` entry keeps from this run.
     memo_evidence: Option<MemoEvidence>,
 }

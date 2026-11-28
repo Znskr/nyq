@@ -732,11 +732,15 @@ ends with a note that is never saved (so the cached prompt prefix stays the same
 the task and its budget, the latest build state, the working set, recent intents,
 and the session state (permission mode, whether it can ask questions, and which
 background processes are running, with any server URL they printed). Pressing Esc while a reply
-streams keeps the partial text, marked `[interrupted by the user]`. A turn has no step
-limit by default: it runs until the model finishes, you press Esc, or a task budget ends
-it. With an explicit cap (`max_agent_steps` / `NYQ_MAX_AGENT_STEPS`; 0 is unlimited) nyq
-tells the model at 80% to make its best edit now, gives it 3 more steps after the cap to
-finish, then stops with a notice instead of an error. If 15 tool rounds in a row change nothing in the
+streams keeps the partial text, marked `[interrupted by the user]`. An interactive turn
+has no step limit by default: it runs until the model finishes, you press Esc, or a task
+budget ends it. Headless/print turns default to 200 model steps. With a cap
+(`max_agent_steps` / `NYQ_MAX_AGENT_STEPS`; 0 is unlimited) nyq tells the model at 80%
+to make its best edit now, gives it 3 more steps after the cap to finish, then stops
+with a notice instead of an error. `max_agent_cost_usd` /
+`NYQ_MAX_AGENT_COST_USD` optionally caps the priced cost of one turn; when the ceiling
+is crossed nyq keeps the response but stops before further tool side effects. Cost
+enforcement needs known pricing for the active provider/model. If 15 tool rounds in a row change nothing in the
 workspace while most of the calls download, install, or work in temporary or home
 directories outside it, nyq steers the model back to editing the code (in a typed task
 this is a stall for the escalation ladder); edits made through the shell in a git
@@ -1618,7 +1622,8 @@ compares two result files.
 | `NYQ_DEBUG=1` | like `--debug`: developer-only features (the `/tools` menu) for this run |
 | `NYQ_MAX_OUTPUT_TOKENS=N` | per-request output cap (`max_tokens`) for the DeepSeek and Anthropic wires; also `max_output_tokens` in settings.toml. Default: the endpoint's listing or catalog value, else 256k on `api.deepseek.com` and 32k elsewhere |
 | `NYQ_AGENT_EFFORT=low\|medium\|high` | how much nyq checks its own code changes (see "Agent effort"); also `agent_effort` in settings.toml. Default: medium for `-p`, low interactively |
-| `NYQ_MAX_AGENT_STEPS=N` | cap on model requests per turn (default unlimited; 0 is unlimited; also `max_agent_steps` in settings.toml). At 80% the model is told to make its best edit; after the cap it gets 3 steps to finish, then nyq stops with a notice |
+| `NYQ_MAX_AGENT_STEPS=N` | cap on model requests per turn (interactive default unlimited; headless/print default 200; 0 is unlimited; also `max_agent_steps` in settings.toml). At 80% the model is told to make its best edit; after the cap it gets 3 steps to finish, then nyq stops with a notice |
+| `NYQ_MAX_AGENT_COST_USD=X` | priced cost ceiling per turn (default unlimited; 0 is unlimited; also `max_agent_cost_usd` in settings.toml). Unknown provider/model pricing cannot enforce it |
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `NYQ_ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` | the `anthropic` provider: key (`x-api-key`), bearer token, Anthropic-compatible endpoint, default model |
 | `NYQ_NO_OPEN_BROWSER=1` | sign-in flows print the URL instead of opening a browser (also when stdin is not a terminal) |
 | `NYQ_SOUND=off\|on\|max` | overrides the sound setting |

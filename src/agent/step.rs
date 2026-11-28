@@ -17,10 +17,39 @@ use crate::types::{Item, Request, StreamEvent};
 /// hits the cap still gets to make its final edit and answer.
 const GRACE_STEPS: usize = 3;
 
-/// The step cap: `NYQ_MAX_AGENT_STEPS`, else `max_agent_steps` in settings,
-/// with where it came from. None (the default, or an explicit 0) is
-/// unlimited: a turn runs until the model stops, the user cancels, or a task
-/// budget ends it.
+/// The configured step cap: `NYQ_MAX_AGENT_STEPS`, else `max_agent_steps` in
+/// settings, with where it came from. None means no configured cap; an
+/// explicit 0 is intentionally unlimited. Headless turns add their own
+/// default in [`step_limit_for_mode`].
+/// Default ceiling for unattended print/headless turns. Interactive turns
+/// stay unlimited unless the user configures a cap.
+pub const DEFAULT_HEADLESS_STEP_LIMIT: usize = 200;
+
+/// The configured cost ceiling for one turn, in dollars: `NYQ_MAX_AGENT_COST_USD`,
+/// else `max_agent_cost_usd` in settings. Zero or unset means unlimited.
+pub fn cost_limit() -> Option<f64> {
+    let positive = |v: f64| (v.is_finite() && v > 0.0).then_some(v);
+    if let Some(v) = std::env::var("NYQ_MAX_AGENT_COST_USD")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+    {
+        return positive(v);
+    }
+    crate::settings::current().max_agent_cost_usd.and_then(positive)
+}
+
+/// `configured` plus the headless default. `source` distinguishes unset from
+/// an explicit zero, which remains an intentional unlimited setting.
+fn step_limit_for_mode(
+    configured: Option<usize>,
+    source: &'static str,
+    headless: bool,
+) -> Option<usize> {
+    configured.or_else(|| {
+        (headless && source == "default").then_some(DEFAULT_HEADLESS_STEP_LIMIT)
+    })
+}
+
 pub fn step_limit() -> (Option<usize>, &'static str) {
     let parse = |v: &str| v.trim().parse::<usize>().ok();
     if let Some(n) = std::env::var("NYQ_MAX_AGENT_STEPS")
@@ -201,8 +230,14 @@ impl Agent {
         cancel: CancellationToken,
         continue_note: bool,
     ) -> Result<TurnEnd> {
-        // W9: a task's own step budget may raise the limit.
-        let max_steps = self.task_max_steps(self.task.step_cap.unwrap_or_else(|| step_limit().0));
+        // W9: a task's own step budget may raise the limit. Plain headless
+        // turns get a conservative default; interactive behavior is unchanged.
+        let (configured_steps, step_source) = step_limit();
+        let max_steps = self.task_max_steps(self.task.step_cap.unwrap_or_else(|| {
+            step_limit_for_mode(configured_steps, step_source, self.task.headless)
+        }));
+        let max_cost = self.task.cost_cap.unwrap_or_else(cost_limit);
+        let mut turn_cost = 0.0;
         let warn_at = max_steps.map(|n| (n * 4).div_ceil(5).max(1));
         // W9: a fresh task state (budget, ladder, verifier baseline).
         self.task_begin();
@@ -328,6 +363,13 @@ impl Agent {
             // W9: token and cost budgets.
             self.task_spent(response.usage);
             if let Some(u) = response.usage {
+                if let Some(price) = crate::pricing::lookup(
+                    &crate::config::home(),
+                    self.provider.pricing_provider(),
+                    self.provider.model(),
+                ) {
+                    turn_cost += price.cost(u);
+                }
                 self.calibrate(raw, u.input_tokens);
                 self.context_tokens = u.input_tokens + u.output_tokens;
                 self.context_estimated = false;
@@ -349,6 +391,14 @@ impl Agent {
                 .collect();
             for item in response.items {
                 self.push(item);
+            }
+            if max_cost.is_some_and(|max| turn_cost >= max) {
+                ui.notice(&format!(
+                    "Stopped at the turn cost ceiling (${turn_cost:.4} of ${:.4} used; NYQ_MAX_AGENT_COST_USD or max_agent_cost_usd in settings).",
+                    max_cost.unwrap_or_default()
+                ));
+                self.submitted = self.items.len();
+                return Ok(TurnEnd::Done);
             }
             self.journal_requested(&calls);
             crate::subagents::checkpoint(&self.items)?;
@@ -452,15 +502,14 @@ impl Agent {
                 self.push_counted(item);
             }
         }
-        // Only an explicit cap ends the loop (see `step_limit`).
+        // Only a cap ends the loop (configured, or the headless default).
         let max_steps = max_steps.unwrap_or_default();
         // W9: a typed task that never got a result is exhausted.
         self.task_out_of_steps(ui);
         // Not an error: the work so far is kept and the user can go on.
         ui.notice(&format!(
             "Stopped after {max_steps} model steps (+{GRACE_STEPS} to finish) without a final answer. Send a \
-             message to continue (the cap is NYQ_MAX_AGENT_STEPS or max_agent_steps in settings; 0 or unset \
-             is unlimited)."
+             message to continue (the cap is NYQ_MAX_AGENT_STEPS or max_agent_steps in settings; headless turns default to 200; 0 is unlimited)."
         ));
         self.submitted = self.items.len();
         Ok(TurnEnd::Done)
@@ -547,6 +596,102 @@ mod tests {
             .iter()
             .any(|i| matches!(i, Item::User { text, .. } if text.contains("run the tests first"))));
         assert!(matches!(agent.items.last(), Some(Item::Assistant { text }) if text == "second"));
+    }
+
+    #[test]
+    fn headless_step_default_is_bounded_but_interactive_is_not() {
+        assert_eq!(step_limit_for_mode(None, "default", true), Some(200));
+        assert_eq!(step_limit_for_mode(None, "default", false), None);
+        assert_eq!(step_limit_for_mode(None, "settings", true), None);
+        assert_eq!(step_limit_for_mode(Some(7), "default", true), Some(7));
+    }
+
+    #[tokio::test]
+    async fn headless_looping_model_stops_at_the_default_cap() {
+        const CAP: usize = DEFAULT_HEADLESS_STEP_LIMIT;
+        let (tool, _) = probe("mcp__x__go", unknown_fx, false);
+        let script = (0..CAP + GRACE_STEPS)
+            .map(|i| reply(vec![call(&i.to_string(), "mcp__x__go", serde_json::json!({}))]))
+            .collect();
+        let mut agent = scripted(script);
+        agent.tools.add(Box::new(tool));
+        agent.task.headless = true;
+        let mut ui = NoticeCatch(Vec::new());
+        let end = agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(end, TurnEnd::Done));
+        assert!(
+            ui.0.iter().any(|n| n.contains("Stopped after 200")),
+            "{:?}",
+            ui.0
+        );
+        let calls = agent
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::ToolCall { .. }))
+            .count();
+        assert_eq!(calls, CAP + GRACE_STEPS);
+    }
+
+    struct PricedScripted {
+        left: std::sync::Arc<std::sync::Mutex<Vec<Response>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::provider::Provider for PricedScripted {
+        fn name(&self) -> &str {
+            "openai"
+        }
+        fn model(&self) -> &str {
+            "gpt-4o-mini"
+        }
+        fn set_model(&mut self, _: String) {}
+        fn fork(&self) -> Box<dyn crate::provider::Provider> {
+            Box::new(Self {
+                left: self.left.clone(),
+            })
+        }
+        async fn stream(
+            &self,
+            _: crate::types::Request<'_>,
+            _: crate::provider::EventSink<'_>,
+        ) -> anyhow::Result<Response> {
+            let mut left = self.left.lock().unwrap();
+            anyhow::ensure!(!left.is_empty(), "script exhausted");
+            Ok(left.remove(0))
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_cost_ceiling_stops_before_more_tool_side_effects() {
+        let usage = crate::types::Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+            ..Default::default()
+        };
+        let mut first = reply(vec![call("a", "mcp__x__go", serde_json::json!({}))]);
+        first.usage = Some(usage);
+        let script = std::sync::Arc::new(std::sync::Mutex::new(vec![first]));
+        let mut agent = scripted(Vec::new());
+        agent.provider = Box::new(PricedScripted { left: script });
+        let (tool, runs) = probe("mcp__x__go", unknown_fx, false);
+        agent.tools.add(Box::new(tool));
+        // gpt-4o-mini input is $0.15/M, so one response crosses this cap.
+        agent.task.cost_cap = Some(Some(0.10));
+        let mut ui = NoticeCatch(Vec::new());
+        let end = agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(end, TurnEnd::Done));
+        assert!(
+            ui.0.iter().any(|n| n.contains("turn cost ceiling")),
+            "{:?}",
+            ui.0
+        );
+        assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

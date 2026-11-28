@@ -256,6 +256,12 @@ pub struct Settings {
     /// warns at 80% and grants a short grace to finish.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_agent_steps: Option<usize>,
+    /// Dollars one turn may cost before nyq stops asking the model for more
+    /// steps (default: unlimited; 0 is unlimited too;
+    /// `NYQ_MAX_AGENT_COST_USD` overrides it). Enforced only when pricing is
+    /// known for the active provider/model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_agent_cost_usd: Option<f64>,
     /// How much nyq checks its own code changes in a turn: `low` (nothing
     /// extra), `medium` (reproduce bug reports first; run changed code before
     /// finishing, fix failures) or `high` (also more rounds and a diff
@@ -335,6 +341,7 @@ impl Default for Settings {
             prompt_history: true,
             auto_upgrade: true,
             max_agent_steps: None,
+            max_agent_cost_usd: None,
             agent_effort: None,
             max_output_tokens: None,
             slash_menu_categories: true,
