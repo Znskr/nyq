@@ -386,6 +386,26 @@ pub(crate) fn file_numbered(path: &Path) -> Result<String, ToolOutput> {
     Ok(out)
 }
 
+/// Whether a path's basename commonly exists to hold secrets. These files
+/// ask even inside the workspace; shape-based output redaction is only a
+/// fallback, not the trust decision.
+fn likely_secret_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env" || lower.starts_with(".env.") {
+        return !matches!(lower.as_str(), ".env.example" | ".env.sample");
+    }
+    if lower.ends_with(".pem") || lower.ends_with(".key") || lower.starts_with("id_rsa") {
+        return true;
+    }
+    if matches!(lower.as_str(), ".npmrc" | ".pypirc") {
+        return true;
+    }
+    lower.contains("credentials") && lower.ends_with(".json")
+}
+
 // --------------------------------------------------------------------------- read_file
 
 struct ReadFile;
@@ -415,7 +435,17 @@ impl Tool for ReadFile {
     }
 
     fn needs_approval_for(&self, args: &Value, cwd: &Path) -> bool {
-        super::outside_path_arg(cwd, args)
+        if super::outside_path_arg(cwd, args) {
+            return true;
+        }
+        let Some(p) = args.get("path").and_then(Value::as_str) else {
+            return false;
+        };
+        let path = resolve(cwd, p);
+        likely_secret_file(&path)
+            || std::fs::canonicalize(&path)
+                .as_deref()
+                .is_ok_and(likely_secret_file)
     }
 
     fn effects(&self, _args: &Value) -> Effects {
@@ -2883,6 +2913,29 @@ diff --git a/a.txt b/a.txt
         assert!(!ReadFile.needs_approval_for(&json!({"path": "notes.txt"}), dir.path()));
         assert!(ReadFile.needs_approval_for(&json!({"path": "../notes.txt"}), dir.path()));
         assert!(!ListDir.needs_approval_for(&json!({}), dir.path()));
+        for secret in [
+            ".env",
+            ".env.local",
+            "server.pem",
+            "private.key",
+            "id_rsa",
+            "id_rsa_backup",
+            ".npmrc",
+            ".pypirc",
+            "credentials.json",
+            "aws-credentials.json",
+        ] {
+            assert!(
+                ReadFile.needs_approval_for(&json!({"path": secret}), dir.path()),
+                "{secret}"
+            );
+        }
+        for example in [".env.example", ".env.sample", "notes.txt", "config.json"] {
+            assert!(
+                !ReadFile.needs_approval_for(&json!({"path": example}), dir.path()),
+                "{example}"
+            );
+        }
     }
 
     #[test]

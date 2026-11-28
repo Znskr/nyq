@@ -940,7 +940,9 @@ nyq parses these itself and runs the parsed
 words (with Git's fsmonitor, hooks, external diff and textconv turned off);
 anything with redirection, `$(…)`, backticks, variables, globs, `~`, assignments,
 unknown programs or options still asks. Reads of paths outside the
-workspace, every `web_fetch` and `web_search` (showing the URL or query), writes, edits, other shell commands and MCP tools ask first, showing a diff for file
+workspace and reads of likely secret files (`.env` and variants except
+`.env.example`/`.env.sample`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, `.pypirc`,
+and credentials JSON files), every `web_fetch` and `web_search` (showing the URL or query), writes, edits, other shell commands and MCP tools ask first, showing a diff for file
 changes: **y** once, **a** always (this command; for a path outside the
 workspace, that directory tree; for `web_fetch`, that site; for `web_search`, all searches), **s** always
 and save the rule to `permissions.json` (see below), **l** always and save it
