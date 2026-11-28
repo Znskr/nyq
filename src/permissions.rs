@@ -958,23 +958,36 @@ pub(crate) fn path_rule_matches(
     let Some(pattern) = expanded else {
         return false;
     };
-    let relative = !Path::new(&pattern).is_absolute() && !pattern.starts_with('/');
-    let hit = |full: &Path, root: &Path| {
-        if relative {
-            full.strip_prefix(root)
-                .is_ok_and(|rel| path_glob(&pattern, &slash(rel)))
-        } else {
-            path_glob(&pattern, &slash(full))
-        }
-    };
     let lexical_root = crate::agent::lexical(cwd, ".").unwrap_or_else(|| cwd.to_path_buf());
     let real_root = std::fs::canonicalize(cwd).unwrap_or_else(|_| lexical_root.clone());
+    let mut patterns = vec![pattern.clone()];
+    if let Some(canonical) = canonical_pattern(&pattern, cwd, &real_root) {
+        if canonical != pattern {
+            patterns.push(canonical);
+        }
+    }
+    let hit = |pattern: &str, full: &Path, root: &Path| {
+        let relative = !Path::new(pattern).is_absolute() && !pattern.starts_with('/');
+        if relative {
+            full.strip_prefix(root)
+                .is_ok_and(|rel| path_glob(pattern, &slash(rel)))
+        } else {
+            path_glob(pattern, &slash(full))
+        }
+    };
     let one = |path: &str| {
         let Some(lexical) = crate::agent::lexical(cwd, path) else {
             return false;
         };
         let resolved = crate::agent::resolved(cwd, path).unwrap_or_else(|| lexical.clone());
-        hit(&resolved, &real_root) || (!strict && hit(&lexical, &lexical_root))
+        // Allows remain symlink-safe: a lexical spelling may supplement the
+        // canonical match only when the canonical target stays inside the
+        // workspace. Otherwise `src/**` could follow `src/out -> /elsewhere`.
+        let lexical_ok = !strict || resolved.strip_prefix(&real_root).is_ok();
+        patterns.iter().any(|pattern| {
+            hit(pattern, &resolved, &real_root)
+                || (lexical_ok && hit(pattern, &lexical, &lexical_root))
+        })
     };
     if strict {
         paths.iter().all(|p| one(p))
@@ -985,6 +998,90 @@ pub(crate) fn path_rule_matches(
 
 fn slash(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
+}
+
+/// Canonicalize as much of `path` as exists, then reattach the missing tail.
+fn canonical_existing(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&existing) {
+            let mut out = real;
+            for part in missing.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(part) = existing.file_name().map(std::ffi::OsStr::to_os_string) else {
+            return path.to_path_buf();
+        };
+        missing.push(part);
+        if !existing.pop() {
+            return path.to_path_buf();
+        }
+    }
+}
+
+/// Resolve symlinks in the non-glob prefix of a path rule. Relative rules stay
+/// relative when their canonical prefix remains in the workspace; a prefix
+/// that leads elsewhere becomes an absolute rule for that real location.
+fn canonical_pattern(pattern: &str, cwd: &Path, real_root: &Path) -> Option<String> {
+    let absolute = Path::new(pattern).is_absolute() || pattern.starts_with('/');
+    let segments: Vec<&str> = pattern
+        .trim_end_matches('/')
+        .split('/')
+        .enumerate()
+        .filter(|(i, seg)| *i == 0 || (!seg.is_empty() && *seg != "."))
+        .map(|(_, seg)| seg)
+        .collect();
+    let glob_at = segments
+        .iter()
+        .position(|seg| seg.contains('*'))
+        .unwrap_or(segments.len());
+    let (prefix, suffix) = segments.split_at(glob_at);
+    if prefix.is_empty() && absolute {
+        return None;
+    }
+    let mut prefix_text = prefix.join("/");
+    if absolute && !prefix_text.starts_with('/') && !prefix_text.contains(':') {
+        prefix_text = format!("/{prefix_text}");
+    }
+    let prefix_path = if prefix_text.is_empty() {
+        if absolute {
+            Path::new("/").to_path_buf()
+        } else {
+            cwd.to_path_buf()
+        }
+    } else if absolute {
+        PathBuf::from(prefix_text)
+    } else {
+        cwd.join(prefix_text)
+    };
+    let canonical = canonical_existing(&prefix_path);
+    let suffix_text = suffix.join("/");
+    let join = |base: &Path| {
+        let mut out = slash(base);
+        if !suffix_text.is_empty() {
+            if !out.ends_with('/') {
+                out.push('/');
+            }
+            out.push_str(&suffix_text);
+        }
+        out
+    };
+    if absolute {
+        return Some(join(&canonical));
+    }
+    if let Ok(rel) = canonical.strip_prefix(real_root) {
+        let rel = slash(rel);
+        return Some(match (rel.is_empty(), suffix_text.is_empty()) {
+            (true, true) => ".".into(),
+            (true, false) => suffix_text,
+            (false, true) => rel,
+            (false, false) => format!("{rel}/{suffix_text}"),
+        });
+    }
+    Some(join(&canonical))
 }
 
 /// Path globbing by segment: `*` within a segment, `**` across segments.
@@ -2034,6 +2131,55 @@ mod tests {
         assert!(!saveable("read_file", &json!({"path": "/etc/hosts"}), cwd));
         assert!(saveable("write_file", &json!({"path": "a.txt"}), cwd));
         assert!(saveable("bash", &json!({"command": "cargo test"}), cwd));
+    }
+
+    #[test]
+    fn path_rule_prefixes_are_canonicalized() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir_all(cwd.join("real/deep")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(cwd.join("real"), cwd.join("link")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(cwd.join("real"), cwd.join("link")).unwrap();
+        let args = serde_json::json!({"path":"real/deep/new.txt"});
+        assert!(path_rule_matches(
+            "edit:link/**",
+            "write_file",
+            &args,
+            cwd,
+            true
+        ));
+        let linked = serde_json::json!({"path":"link/deep/new.txt"});
+        assert!(path_rule_matches(
+            "edit:real/**",
+            "write_file",
+            &linked,
+            cwd,
+            true
+        ));
+        assert!(path_rule_matches(
+            "edit:link/deep/*.txt",
+            "write_file",
+            &linked,
+            cwd,
+            true
+        ));
+        // Lexical matching is available to a strict allow when the canonical
+        // target remains inside the workspace.
+        std::fs::create_dir_all(cwd.join("src/real")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(cwd.join("src/real"), cwd.join("src/alias")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(cwd.join("src/real"), cwd.join("src/alias")).unwrap();
+        let alias = serde_json::json!({"path":"src/alias/new.txt"});
+        assert!(path_rule_matches(
+            "edit:src/**",
+            "write_file",
+            &alias,
+            cwd,
+            true
+        ));
     }
 
     #[test]
