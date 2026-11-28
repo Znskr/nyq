@@ -1299,7 +1299,10 @@ variables; `"oauth": {"client_id": …, "client_secret_env": …, "scopes": [...
 uses a pre-registered OAuth client and scopes. `${VAR}` and `${VAR:-default}` are
 expanded in commands, arguments, env values, URLs and headers. Streamable HTTP and
 SSE transports do not follow redirects; a redirect is an error, so configured
-credential headers cannot be replayed to another origin. For compatibility,
+credential headers cannot be replayed to another origin. Response bodies are
+capped the same way as model responses: an SSE event at 1 MiB, the stream at
+64 MiB with an idle and a total deadline, a JSON body at 8 MiB and an error
+body at 64 KiB. For compatibility,
 `"mcp"` works as the root key, `"type": "local"`/`"remote"` as stdio/http,
 `command` may be an array and `environment` an alias for `env`; near-miss root
 keys such as `servers` are reported. `docker run` servers get a `--cidfile`, and

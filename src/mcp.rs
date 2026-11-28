@@ -1037,7 +1037,7 @@ impl McpManager {
                 .map_err(|_| anyhow!("MCP server '{name}': OAuth discovery timed out"))?
                 .with_context(|| format!("MCP server '{name}': loading saved sign-in"))?;
             if signed_in {
-                let auth = AuthClient::new(crate::http::mcp_client(), manager);
+                let auth = AuthClient::new(bounded_client(), manager);
                 initialize(
                     client,
                     StreamableHttpClientTransport::with_client(auth, config),
@@ -1047,7 +1047,7 @@ impl McpManager {
             } else {
                 initialize(
                     client,
-                    StreamableHttpClientTransport::with_client(crate::http::mcp_client(), config),
+                    StreamableHttpClientTransport::with_client(bounded_client(), config),
                     timeout,
                 )
                 .await
@@ -1055,7 +1055,7 @@ impl McpManager {
         } else {
             initialize(
                 client,
-                StreamableHttpClientTransport::with_client(crate::http::mcp_client(), config),
+                StreamableHttpClientTransport::with_client(bounded_client(), config),
                 timeout,
             )
             .await
@@ -1386,7 +1386,7 @@ impl McpManager {
         let probe = initialize(
             client,
             StreamableHttpClientTransport::with_client(
-                crate::http::mcp_client(),
+                bounded_client(),
                 http_config(url, headers)?,
             ),
             timeout,
@@ -1677,7 +1677,13 @@ fn http_config(
             Ok((name, value))
         })
         .collect::<Result<_>>()?;
-    Ok(StreamableHttpClientTransportConfig::with_uri(url).custom_headers(custom))
+    Ok(StreamableHttpClientTransportConfig::with_uri(url)
+        .custom_headers(custom)
+        .max_sse_event_size(crate::mcp_limit::MCP_EVENT_CAP))
+}
+
+fn bounded_client() -> crate::mcp_limit::BoundedHttp {
+    crate::mcp_limit::BoundedHttp::new(crate::http::mcp_client())
 }
 
 enum Init {

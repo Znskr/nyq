@@ -1432,6 +1432,7 @@ dependencies = [
  "sha1",
  "sha2",
  "similar",
+ "sse-stream",
  "tempfile",
  "tokio",
  "tokio-util",

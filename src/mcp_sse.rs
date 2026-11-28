@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::Transport;
@@ -65,7 +64,8 @@ impl SseTransport {
         if !status.is_success() {
             return Err(io_err(format!("the event stream returned HTTP {status}")));
         }
-        let mut events = response.bytes_stream().eventsource();
+        let mut events =
+            crate::mcp_limit::bounded_events(response, crate::mcp_limit::MCP_EVENT_CAP);
         let endpoint = tokio::time::timeout(timeout, async {
             while let Some(event) = events.next().await {
                 let event = event.map_err(|e| io_err(e.to_string()))?;

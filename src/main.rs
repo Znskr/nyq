@@ -27,6 +27,7 @@ mod mcp;
 mod mcp_cli;
 mod mcp_client;
 mod mcp_features;
+mod mcp_limit;
 mod mcp_schema;
 mod mcp_slash;
 mod mcp_sse;
