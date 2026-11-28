@@ -902,8 +902,9 @@ its own git worktree and branch under `.nyq/worktrees/<name>`; the parent sees a
 summary, `action: "merge"` applies it as a patch (a conflict is reported and nothing
 is written), and `stop` discards it. `mode: "external:<name>"` runs one task on an
 external ACP agent from your own settings.toml (it runs outside nyq's sandbox, with
-its permission requests sent to you; a typed result is parsed from its final
-message). Git commands nyq runs itself for worktrees, external-agent snapshots,
+its permission requests sent to you; approvals are one-shot, and a request
+that offers only a persistent `allow_always` affirmative option is cancelled
+as protocol misuse; a typed result is parsed from its final message). Git commands nyq runs itself for worktrees, external-agent snapshots,
 diagnostics and pull-request metadata start with user/system git configuration
 detached and hooks, fsmonitor, credential/program helpers, external diff/textconv
 and every enumerated repo-local filter/diff/merge driver blanked. A repo-local

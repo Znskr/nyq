@@ -439,10 +439,12 @@ struct Permissions {
 
 impl Permissions {
     async fn decide(&self, req: &acp::RequestPermissionRequest) -> acp::RequestPermissionOutcome {
-        let allow = || {
-            pick(&req.options, acp::PermissionOptionKind::AllowOnce)
-                .or_else(|| pick(&req.options, acp::PermissionOptionKind::AllowAlways))
-        };
+        // Never choose `allow_always` from this bridge. ACP agents control
+        // their own option list, so an approval the user gave for one call
+        // must not become a durable grant inside the external process. When
+        // no one-shot affirmative option exists the request is cancelled as
+        // protocol misuse (`selected(None)` below).
+        let allow = || pick(&req.options, acp::PermissionOptionKind::AllowOnce);
         let reject = || {
             pick(&req.options, acp::PermissionOptionKind::RejectOnce)
                 .or_else(|| pick(&req.options, acp::PermissionOptionKind::RejectAlways))
@@ -971,6 +973,13 @@ pub(crate) mod tests {
     /// permission, then says "allowed" or "denied". With `hang` it never
     /// answers the prompt until cancelled.
     fn fake_agent(hang: bool) -> impl ConnectTo<sdk::Client> + 'static {
+        fake_agent_with_options(hang, true)
+    }
+
+    fn fake_agent_with_options(
+        hang: bool,
+        include_allow_once: bool,
+    ) -> impl ConnectTo<sdk::Client> + 'static {
         let (client_io, agent_io) = tokio::io::duplex(64 * 1024);
         let (cr, cw) = tokio::io::split(client_io);
         let (ar, aw) = tokio::io::split(agent_io);
@@ -1040,29 +1049,41 @@ pub(crate) mod tests {
                                     acp::ToolCallUpdateFields::new()
                                         .raw_input(serde_json::json!({"path": "src/lib.rs"})),
                                 ),
-                                vec![
-                                    acp::PermissionOption::new(
-                                        "always",
-                                        "Always",
-                                        acp::PermissionOptionKind::AllowAlways,
-                                    ),
-                                    acp::PermissionOption::new(
-                                        "once",
-                                        "Allow",
-                                        acp::PermissionOptionKind::AllowOnce,
-                                    ),
-                                    acp::PermissionOption::new(
-                                        "no",
-                                        "Reject",
-                                        acp::PermissionOptionKind::RejectOnce,
-                                    ),
-                                ],
+                                {
+                                    let mut options = vec![
+                                        acp::PermissionOption::new(
+                                            "always",
+                                            "Always",
+                                            acp::PermissionOptionKind::AllowAlways,
+                                        ),
+                                        acp::PermissionOption::new(
+                                            "no",
+                                            "Reject",
+                                            acp::PermissionOptionKind::RejectOnce,
+                                        ),
+                                    ];
+                                    if include_allow_once {
+                                        options.insert(
+                                            1,
+                                            acp::PermissionOption::new(
+                                                "once",
+                                                "Allow",
+                                                acp::PermissionOptionKind::AllowOnce,
+                                            ),
+                                        );
+                                    }
+                                    options
+                                },
                             );
                             let allowed = match cx.send_request(ask).block_task().await {
                                 Ok(r) => match r.outcome {
                                     acp::RequestPermissionOutcome::Selected(s) => {
-                                        // "always" must never be chosen for us.
-                                        &*s.option_id.0 == "once"
+                                        // The affirmative option this agent meant to grant:
+                                        // allow-once normally, or allow-always in the
+                                        // protocol-misuse regression test. Anything else
+                                        // (including cancellation) is a denial.
+                                        let expected = if include_allow_once { "once" } else { "always" };
+                                        &*s.option_id.0 == expected
                                     }
                                     _ => false,
                                 },
@@ -1144,6 +1165,23 @@ pub(crate) mod tests {
             *lock(&tools),
             vec!["Edit src/lib.rs:pending", "Edit src/lib.rs:completed"]
         );
+    }
+
+    #[tokio::test]
+    async fn allow_always_without_allow_once_is_protocol_misuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let approver = Arc::new(Recorder {
+            answer: Approval::Yes,
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut run = base(dir.path());
+        run.approver = Some(approver.clone());
+        run.auto_approve = true;
+        let out = run_with_transport(fake_agent_with_options(false, false), run)
+            .await
+            .unwrap();
+        assert!(out.text.contains("denied"), "{}", out.text);
+        assert_eq!(out.tool_calls[0].1, "failed");
     }
 
     #[tokio::test]
