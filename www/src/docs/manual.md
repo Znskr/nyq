@@ -993,8 +993,9 @@ development commands skip the classifier: `git status`, `git fetch` (without
 `install`/`ci`/`test`/`run SCRIPT` (not a global install, and not with a config file, `--config.*`, or a directory such as `--prefix`, `--dir`, `-C` or `--modules-dir`), `cargo build`/`test`/`check`/`clippy`,
 `cargo fmt --check`, `TOOL --version`, and the read-only commands above. Allow runs the call, ask shows
 the normal prompt, and deny refuses it. The same decision is reused for the
-rest of the session. If the classifier errors, times out, or returns an
-unusable answer, nyq asks instead. `--permission-mode ask|auto|yolo` overrides
+rest of the session only while the prior tool-result evidence the classifier
+saw is unchanged; new evidence causes a fresh review. If the classifier errors,
+times out, or returns an unusable answer, nyq asks instead. `--permission-mode ask|auto|yolo` overrides
 `--yolo` and the saved `permission_mode`.
 
 `/permissions` opens a mode menu (`↑↓`, type to filter, Enter, Esc).
