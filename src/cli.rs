@@ -260,7 +260,7 @@ pub enum Command {
         /// What the issue is about.
         context: Vec<String>,
     },
-    /// Upgrade nyq to the newest release (verifies SHA256SUMS).
+    /// Upgrade nyq to the newest release (verifies SHA256SUMS and binary format).
     Upgrade {
         /// Release channel; remembered for later upgrades [default: stable].
         #[arg(long, value_enum)]

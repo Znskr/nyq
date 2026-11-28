@@ -121,15 +121,13 @@ impl Source for GithubSource {
         Some(latest)
     }
 
-    async fn install(&mut self, version: &str, cancel: &CancellationToken) -> Result<()> {
+    async fn install(&mut self, _version: &str, cancel: &CancellationToken) -> Result<()> {
         let (gh, release) = self.found.take().context("no release to install")?;
         let name = upgrade::platform_archive().context("no prebuilt release for this platform")?;
         let exe = upgrade::current_exe()?;
         let bytes = upgrade::download_verified(&gh, &release, &name).await?;
         anyhow::ensure!(!cancel.is_cancelled(), "cancelled");
-        let version = version.to_string();
-        tokio::task::spawn_blocking(move || upgrade::install_archive(&bytes, &name, &version, &exe))
-            .await?
+        tokio::task::spawn_blocking(move || upgrade::install_archive(&bytes, &name, &exe)).await?
     }
 }
 

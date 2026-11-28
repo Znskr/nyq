@@ -375,22 +375,122 @@ pub fn replace_exe(
     result
 }
 
-/// Make sure the staged binary runs and reports the expected version.
-fn check_binary(path: &Path, version: &str) -> Result<()> {
-    let out = Command::new(path)
-        .arg("--version")
-        .output()
-        .context("the downloaded binary does not run")?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let reported = text
-        .trim()
-        .strip_prefix("nyq ")
-        .context("the downloaded binary is not nyq")?;
-    anyhow::ensure!(
-        Version::parse(reported) == Version::parse(version),
-        "the downloaded binary reports version {reported}, expected {version}"
-    );
+fn u16_at(bytes: &[u8], at: usize, little: bool) -> Option<u16> {
+    let pair: [u8; 2] = bytes.get(at..at + 2)?.try_into().ok()?;
+    Some(if little {
+        u16::from_le_bytes(pair)
+    } else {
+        u16::from_be_bytes(pair)
+    })
+}
+
+fn u32_at(bytes: &[u8], at: usize, little: bool) -> Option<u32> {
+    let word: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+    Some(if little {
+        u32::from_le_bytes(word)
+    } else {
+        u32::from_be_bytes(word)
+    })
+}
+
+/// Whether a Mach-O or fat Mach-O image contains the expected CPU type.
+fn macho_contains(bytes: &[u8], cpu: u32) -> bool {
+    // Thin 64-bit Mach-O: magic, then cputype. Both byte orders exist.
+    let (thin, little) = match bytes.get(..4) {
+        Some([0xcf, 0xfa, 0xed, 0xfe]) => (true, true),
+        Some([0xfe, 0xed, 0xfa, 0xcf]) => (true, false),
+        _ => (false, true),
+    };
+    if thin {
+        return u32_at(bytes, 4, little) == Some(cpu);
+    }
+    // Fat/universal Mach-O: big-endian magic and architecture records.
+    if bytes.get(..4) != Some(&[0xca, 0xfe, 0xba, 0xbe]) {
+        return false;
+    }
+    let Some(count) = u32_at(bytes, 4, false) else {
+        return false;
+    };
+    (0..count.min(64)).any(|i| {
+        let at = 8usize.saturating_add(i as usize * 20);
+        u32_at(bytes, at, false) == Some(cpu)
+    })
+}
+
+/// Validate the executable format and CPU architecture without running it.
+/// Version equality cannot be known this way; it comes from the release
+/// metadata and checksum-verified archive selection instead.
+fn validate_executable_format(bytes: &[u8], os: &str, arch: &str) -> Result<()> {
+    match os {
+        "linux" => {
+            let machine = match arch {
+                "x86_64" => 0x3e,
+                "aarch64" => 0xb7,
+                other => bail!("unsupported Linux architecture {other}"),
+            };
+            anyhow::ensure!(
+                bytes.get(..4) == Some(&[0x7f, b'E', b'L', b'F']),
+                "the downloaded binary is not an ELF executable"
+            );
+            anyhow::ensure!(
+                bytes.get(4) == Some(&2),
+                "the downloaded binary is not a 64-bit ELF executable"
+            );
+            let little = match bytes.get(5) {
+                Some(1) => true,
+                Some(2) => false,
+                _ => bail!("the downloaded ELF binary has no byte order"),
+            };
+            anyhow::ensure!(
+                u16_at(bytes, 18, little) == Some(machine),
+                "the downloaded ELF binary is for the wrong CPU architecture"
+            );
+        }
+        "macos" => {
+            let cpu = match arch {
+                "x86_64" => 0x0100_0007,
+                "aarch64" => 0x0100_000c,
+                other => bail!("unsupported macOS architecture {other}"),
+            };
+            anyhow::ensure!(
+                macho_contains(bytes, cpu),
+                "the downloaded binary is not a Mach-O executable for this CPU architecture"
+            );
+        }
+        "windows" => {
+            let machine = match arch {
+                "x86_64" => 0x8664,
+                "aarch64" => 0xaa64,
+                other => bail!("unsupported Windows architecture {other}"),
+            };
+            anyhow::ensure!(
+                bytes.get(..2) == Some(&[b'M', b'Z']),
+                "the downloaded binary is not a PE executable"
+            );
+            let pe = u32_at(bytes, 0x3c, true).context("the PE header offset is missing")? as usize;
+            anyhow::ensure!(
+                bytes.get(pe..pe + 4) == Some(&[b'P', b'E', 0, 0]),
+                "the downloaded binary has no PE header"
+            );
+            anyhow::ensure!(
+                u16_at(bytes, pe + 4, true) == Some(machine),
+                "the downloaded PE binary is for the wrong CPU architecture"
+            );
+        }
+        other => bail!("unsupported operating system {other}"),
+    }
     Ok(())
+}
+
+/// Check the staged binary's format and architecture without executing it.
+fn check_binary(path: &Path) -> Result<()> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).context("reading the downloaded binary")?;
+    let mut bytes = Vec::new();
+    file.take(8192)
+        .read_to_end(&mut bytes)
+        .context("reading the downloaded binary")?;
+    validate_executable_format(&bytes, std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Find the `nyq` executable in an extracted archive (top level or one directory down).
@@ -472,9 +572,10 @@ pub(crate) async fn download_verified(
     Ok(bytes)
 }
 
-/// Unpack a verified archive and install its `nyq` over `exe`, after checking
-/// that it runs and reports `version`. Blocking (runs `tar` and the binary).
-pub(crate) fn install_archive(bytes: &[u8], name: &str, version: &str, exe: &Path) -> Result<()> {
+/// Unpack a verified archive and install its `nyq` over `exe` after a
+/// non-executing format/architecture check. Blocking (runs `tar`, never the
+/// downloaded binary).
+pub(crate) fn install_archive(bytes: &[u8], name: &str, exe: &Path) -> Result<()> {
     let _ = std::fs::remove_file(aside_path(exe)); // left over from a previous Windows upgrade
     let tmp = TempDir(std::env::temp_dir().join(format!("nyq-upgrade-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir_all(&tmp.0)?;
@@ -485,7 +586,7 @@ pub(crate) fn install_archive(bytes: &[u8], name: &str, version: &str, exe: &Pat
     extract(&archive, &unpacked)?;
     let new_bin =
         find_binary(&unpacked).with_context(|| format!("{name} does not contain a nyq binary"))?;
-    replace_exe(&new_bin, exe, |staged| check_binary(staged, version))
+    replace_exe(&new_bin, exe, check_binary)
 }
 
 /// `nyq upgrade [--channel stable|latest] [--check] [--json]`.
@@ -536,7 +637,7 @@ pub async fn run(home: &Path, channel: Option<Channel>, check: bool, json: bool)
     let exe = current_exe()?;
     eprintln!("Downloading {name} ({})...", release.tag_name);
     let bytes = download_verified(&gh, &release, &name).await?;
-    install_archive(&bytes, &name, &latest, &exe)?;
+    install_archive(&bytes, &name, &exe)?;
     report(
         "upgraded",
         &latest,
@@ -711,6 +812,84 @@ mod tests {
             })
             .count();
         assert_eq!(staged, 0);
+    }
+
+    fn elf64(machine: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 64];
+        bytes[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        bytes[4] = 2; // 64-bit
+        bytes[5] = 1; // little-endian
+        bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn executable_format_is_checked_without_execution() {
+        validate_executable_format(&elf64(0x3e), "linux", "x86_64").unwrap();
+        validate_executable_format(&elf64(0xb7), "linux", "aarch64").unwrap();
+        assert!(validate_executable_format(&elf64(0xb7), "linux", "x86_64")
+            .unwrap_err()
+            .to_string()
+            .contains("wrong CPU"));
+        assert!(
+            validate_executable_format(b"#!/bin/sh\n", "linux", "x86_64")
+                .unwrap_err()
+                .to_string()
+                .contains("not an ELF")
+        );
+
+        // A thin little-endian Mach-O for arm64, and a fat image containing x86_64.
+        let mut macho = vec![0u8; 32];
+        macho[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        macho[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        validate_executable_format(&macho, "macos", "aarch64").unwrap();
+        let mut fat = vec![0u8; 28];
+        fat[..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        fat[4..8].copy_from_slice(&1u32.to_be_bytes());
+        fat[8..12].copy_from_slice(&0x0100_0007u32.to_be_bytes());
+        validate_executable_format(&fat, "macos", "x86_64").unwrap();
+
+        // PE32+: MZ header, PE header offset and x86_64 machine type.
+        let mut pe = vec![0u8; 0x120];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        validate_executable_format(&pe, "windows", "x86_64").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_install_accepts_format_valid_binary_without_running_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join("staging");
+        let pkg = staging.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let machine = match std::env::consts::ARCH {
+            "x86_64" => 0x3e,
+            "aarch64" => 0xb7,
+            other => panic!("test needs an ELF machine number for {other}"),
+        };
+        // This is only a header, not a runnable program. Installation must
+        // therefore succeed precisely because the updater does not execute it.
+        let mut fake = elf64(machine);
+        fake.resize(4096, 0);
+        std::fs::write(pkg.join("nyq"), &fake).unwrap();
+        let archive = tmp.path().join("nyq-test.tar.gz");
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&staging)
+            .arg("pkg")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bytes = std::fs::read(&archive).unwrap();
+        let exe = tmp.path().join("nyq-installed");
+        std::fs::write(&exe, "old").unwrap();
+        install_archive(&bytes, "nyq-test.tar.gz", &exe).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), fake);
     }
 
     #[test]

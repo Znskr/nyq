@@ -1468,15 +1468,17 @@ to publish.
 `nyq upgrade` installs the newest release of `Znskr/nyq` from GitHub:
 `--channel stable` (default) skips prereleases, `--channel latest` includes them; the
 choice is remembered. It downloads the archive for your platform, verifies it against
-the release's `SHA256SUMS`, checks that the new binary runs, and atomically replaces
-the running executable (on Windows the old one is renamed to `nyq.exe.old`).
+the release's `SHA256SUMS`, validates the new binary's executable format and CPU
+architecture without running it, and atomically replaces the running executable
+(on Windows the old one is renamed to `nyq.exe.old`).
 `--check` only reports. Release checks use GitHub's public API; if you hit its
 anonymous rate limit, set `GITHUB_TOKEN`.
 
 Interactive sessions upgrade themselves in the background: 10 seconds after start,
 and then every 30 minutes, nyq checks the saved channel and, when a newer release
-exists, downloads it, verifies it against `SHA256SUMS`, checks that it runs and
-installs it over the executable, the same way `nyq upgrade` does, without asking.
+exists, downloads it, verifies it against `SHA256SUMS`, validates its format and
+architecture without executing it, and installs it over the executable, the same
+way `nyq upgrade` does, without asking.
 The status line shows `upgrading to X.Y.Z...` meanwhile, then
 `update ready: ctrl+g to reload` (or `upgrade failed`, in which case the old binary
 keeps running and the next check tries again). Nothing changes in the running
@@ -1487,6 +1489,15 @@ and `--record` are not repeated). Ctrl+G waits while a reply is streaming, promp
 are queued, a question, approval, menu, picker or the transcript viewer is open, or
 the input holds a draft. Print mode (`-p`, `nyq ask`), `nyq acp` and binaries run
 from a cargo `target/debug` or `target/release` directory never auto-upgrade.
+
+Security note: `SHA256SUMS` verifies that the archive matches the checksum file
+in the same GitHub release; it is not publisher authentication. Release signing
+(for example with an offline key or Sigstore identity pinned by the updater) is
+still outstanding because no signing key has been chosen yet. Until signatures
+are verified, a compromised GitHub release could replace both files consistently;
+the updater's remaining pre-install check is strictly non-executing format and
+architecture validation. If that supply-chain risk is unacceptable, disable
+auto-upgrade and upgrade manually after reviewing the release.
 
 To turn auto-upgrade off, set `auto_upgrade = false` in `~/.nyq/settings.toml`
 (or **Auto-upgrade** under `/settings` → Advanced), or set `NYQ_AUTO_UPGRADE=0`

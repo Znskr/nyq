@@ -58,6 +58,11 @@ graph, scripts). Old sessions, settings and permission files keep loading.
   worktree when it can. The main agent's taint (files written from untrusted
   content) is saved with the session and still applies after `--resume` or
   `--continue`.
+- **Safer upgrade install**: the updater no longer executes a downloaded
+  release binary with `--version` before installing it. Installation instead
+  uses a non-executing executable-format and CPU-architecture check. Release
+  signing remains outstanding (the checksum file and archive still come from
+  the same GitHub release).
 - **ACP MCP server trust**: a stdio MCP server supplied by an editor no longer
   starts automatically when a session opens. nyq first shows the exact command,
   arguments, environment and working directory and asks whether to run it once
