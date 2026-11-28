@@ -3323,7 +3323,7 @@ impl Screen {
             || self.keys.matches(KeyAction::HistoryPrev, &key)
             || self.keys.matches(KeyAction::HistoryNext, &key);
         match &action {
-            Action::Submit(text) | Action::FollowUp(text) => self.prune_attachments(text),
+            Action::Submit(text, _) | Action::FollowUp(text, _) => self.prune_attachments(text),
             _ if !browsing && !self.attachments.is_empty() => {
                 self.prune_attachments(&self.editor.text())
             }
@@ -3331,7 +3331,14 @@ impl Screen {
         }
         match action {
             Action::None => {}
-            Action::Submit(text) => {
+            Action::Submit(text, pasted) => {
+                if pasted && text.trim_start().starts_with('!') {
+                    self.editor.set_text(&text);
+                    self.hint = Some(
+                        "Pasted shell command: press Enter again if you mean to run it".into(),
+                    );
+                    return self.redraw();
+                }
                 self.remember(&text);
                 if busy {
                     self.queue.push((Queued::Steer, text));
@@ -3339,7 +3346,14 @@ impl Screen {
                     let _ = commands.send(Command::Submit(text));
                 }
             }
-            Action::FollowUp(text) => {
+            Action::FollowUp(text, pasted) => {
+                if pasted && text.trim_start().starts_with('!') {
+                    self.editor.set_text(&text);
+                    self.hint = Some(
+                        "Pasted shell command: press Enter again if you mean to queue it".into(),
+                    );
+                    return self.redraw();
+                }
                 self.remember(&text);
                 self.queue.push((Queued::FollowUp, text));
             }
@@ -3480,6 +3494,60 @@ fn paste_key(
     }
 }
 
+/// How long key events after a bracketed paste are treated as paste tail.
+/// crossterm 0.29 ends a paste at the first embedded ESC[201~, so the rest of
+/// the clipboard can otherwise arrive as ordinary key events. Terminal input
+/// has no out-of-band batch boundary; this conservative window is the input
+/// layer's batch approximation.
+const PASTE_TAIL_WINDOW: Duration = Duration::from_millis(75);
+
+fn paste_tail_text(key: &KeyEvent) -> Option<String> {
+    let without_shift = key.modifiers - KeyModifiers::SHIFT;
+    match key.code {
+        KeyCode::Char(c) if without_shift.is_empty() && !c.is_control() => Some(c.to_string()),
+        KeyCode::Enter if key.modifiers.is_empty() => Some("\n".into()),
+        KeyCode::Tab if key.modifiers.is_empty() => Some("\t".into()),
+        _ => None,
+    }
+}
+
+/// Handle a key that arrived in the paste-tail window. Every key is swallowed:
+/// text-like keys become editor text, while control keys must never operate an
+/// approval, question, menu, or shell escape. Returns false once the window has
+/// expired and the key should be processed normally.
+fn paste_tail_key(s: &mut Screen, key: &KeyEvent, now: Instant, last: &mut Instant) -> bool {
+    if now.duration_since(*last) >= PASTE_TAIL_WINDOW {
+        return false;
+    }
+    if let Some(secret) = &mut s.secret {
+        if let KeyCode::Char(c) = key.code {
+            if (key.modifiers - KeyModifiers::SHIFT).is_empty() && !c.is_control() {
+                secret.text.push(c);
+            }
+        }
+        *last = now;
+        return true;
+    }
+    let capture = s.approval.is_some()
+        || s.menu.is_some()
+        || s.sessions.is_some()
+        || s.settings.is_some()
+        || s.modes.is_some()
+        || s.efforts.is_some()
+        || s.help.is_some()
+        || s.skills.is_some()
+        || s.tools_menu.is_some()
+        || s.viewer.is_some()
+        || (s.question.is_some() && s.question.as_ref().is_some_and(|q| q.menu.is_some()));
+    if !capture {
+        if let Some(text) = paste_tail_text(key) {
+            s.editor.paste(&text);
+        }
+    }
+    *last = now;
+    true
+}
+
 // ---------------------------------------------------------------- lifecycle
 
 /// Owns the terminal mode for the interactive session; restores it on drop.
@@ -3543,12 +3611,20 @@ impl Tui {
             let screen = screen.clone();
             tokio::spawn(async move {
                 let mut events = EventStream::new();
+                let mut paste_started = None::<Instant>;
                 #[cfg(windows)]
                 let (mut previous, mut streak) = (None::<Instant>, 0usize);
                 while let Some(Ok(ev)) = events.next().await {
                     let mut s = lock(&screen);
                     match ev {
                         Event::Key(k) if k.kind != KeyEventKind::Release => {
+                            if let Some(mut last) = paste_started {
+                                if paste_tail_key(&mut s, &k, Instant::now(), &mut last) {
+                                    paste_started = Some(last);
+                                    continue;
+                                }
+                                paste_started = None;
+                            }
                             #[cfg(windows)]
                             {
                                 let now = Instant::now();
@@ -3617,6 +3693,7 @@ impl Tui {
                             {
                                 s.editor.paste(&text);
                             }
+                            paste_started = Some(Instant::now());
                             s.redraw();
                         }
                         Event::Mouse(m) => {
@@ -4269,6 +4346,82 @@ mod tests {
     }
 
     #[test]
+    fn paste_tail_keys_become_text_or_are_swallowed() {
+        let mut s = screen();
+        let started = Instant::now();
+        let mut last = started;
+        let bang = KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(paste_tail_key(
+            &mut s,
+            &bang,
+            started + Duration::from_millis(1),
+            &mut last
+        ));
+        assert!(paste_tail_key(
+            &mut s,
+            &enter,
+            started + Duration::from_millis(2),
+            &mut last
+        ));
+        assert!(paste_tail_key(
+            &mut s,
+            &ctrl_c,
+            started + Duration::from_millis(3),
+            &mut last
+        ));
+        assert_eq!(
+            s.editor.text(),
+            "!
+",
+            "control keys must not edit or submit"
+        );
+        let expired = last + PASTE_TAIL_WINDOW + Duration::from_millis(1);
+        assert!(!paste_tail_key(&mut s, &bang, expired, &mut last));
+    }
+
+    #[test]
+    fn paste_tail_cannot_answer_an_approval() {
+        let mut s = screen();
+        let started = Instant::now();
+        let mut last = started;
+        let (tx, mut rx) = oneshot::channel();
+        s.approval = Some(pending_approval(tx, None));
+        let yes = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(paste_tail_key(
+            &mut s,
+            &yes,
+            started + Duration::from_millis(20),
+            &mut last
+        ));
+        assert!(rx.try_recv().is_err(), "paste-tail y answered the approval");
+        assert!(s.approval.is_some());
+        let expired = last + PASTE_TAIL_WINDOW + Duration::from_millis(1);
+        assert!(!paste_tail_key(&mut s, &yes, expired, &mut last));
+        let (commands, _rx) = mpsc::unbounded_channel();
+        s.on_key(yes, &commands);
+        assert_eq!(rx.try_recv().unwrap().0, Approval::Yes);
+    }
+
+    #[test]
+    fn pasted_shell_escape_requires_a_second_deliberate_enter() {
+        let mut s = screen();
+        let (commands, mut rx) = mpsc::unbounded_channel();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        s.editor.paste("!echo pasted");
+        s.on_key(enter, &commands);
+        assert!(rx.try_recv().is_err(), "pasted shell escape ran at once");
+        assert_eq!(s.editor.text(), "!echo pasted");
+        assert!(s
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("press Enter again")));
+        s.on_key(enter, &commands);
+        assert!(matches!(rx.try_recv().unwrap(), Command::Submit(line) if line == "!echo pasted"));
+    }
+
+    #[test]
     fn windows_input_and_clipboard() {
         let now = Instant::now();
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
@@ -4311,7 +4464,7 @@ mod tests {
         assert_eq!(editor.text(), "a\\\nb\n");
         assert_eq!(
             editor.handle_key(enter, true),
-            Action::Submit("a\\\nb\n".into())
+            Action::Submit("a\\\nb\n".into(), true)
         );
         assert!(text_key(
             KeyEvent::new(

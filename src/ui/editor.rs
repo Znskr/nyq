@@ -21,9 +21,11 @@ pub enum Action {
     /// Nothing for the app to do (the editor handled the key or ignored it).
     None,
     /// Enter: submit the text (when busy, the app queues it as steering).
-    Submit(String),
+    /// The flag is true when any of the draft arrived through a paste.
+    Submit(String, bool),
     /// Alt+Enter while busy: queue the text as a follow-up.
-    FollowUp(String),
+    /// The flag is true when any of the draft arrived through a paste.
+    FollowUp(String, bool),
     /// Esc: interrupt the running turn.
     Interrupt,
     /// Ctrl+C: the editor was cleared if it had text; `exit` is true on a
@@ -81,6 +83,10 @@ pub struct Editor {
     width: Cell<usize>,
     /// Folded pastes: (placeholder, text), expanded on submit.
     pastes: Vec<(String, String)>,
+    /// The draft includes text that arrived as a paste. Editing does not
+    /// clear this conservatively; replacing the draft does.
+    paste_tainted: bool,
+    draft_pasted: bool,
     keys: Arc<Keymap>,
 }
 
@@ -90,6 +96,7 @@ struct Search {
     at: Option<usize>,
     /// The text from before the search, restored on Esc.
     draft: String,
+    draft_pasted: bool,
     failed: bool,
 }
 
@@ -146,6 +153,8 @@ impl Editor {
             goal: None,
             width: Cell::new(usize::MAX),
             pastes: Vec::new(),
+            paste_tainted: false,
+            draft_pasted: false,
             keys: super::keys::current(),
         }
     }
@@ -349,6 +358,7 @@ impl Editor {
     /// shows as a `[Pasted text #N, M lines]` placeholder until it is sent.
     pub fn paste(&mut self, text: &str) {
         self.empty_ctrl_c = false;
+        self.paste_tainted = true;
         let before = (self.lines.clone(), self.pos());
         if let Some((a, b)) = self.selection() {
             self.remove(a, b);
@@ -392,11 +402,13 @@ impl Editor {
     pub fn remove_token(&mut self, token: &str) {
         let text = self.text();
         if text.contains(token) {
+            let pasted = self.paste_tainted;
             self.set_text(
                 text.replace(&format!("{token} "), "")
                     .replace(token, "")
                     .trim_end(),
             );
+            self.paste_tainted = pasted;
         }
     }
 
@@ -437,6 +449,8 @@ impl Editor {
         self.empty_ctrl_c = false;
         self.anchor = None;
         self.goal = None;
+        self.paste_tainted = false;
+        self.draft_pasted = false;
     }
     pub fn is_empty(&self) -> bool {
         self.lines.iter().all(String::is_empty) && self.lines.len() == 1
@@ -848,18 +862,20 @@ impl Editor {
         if text.trim().is_empty() {
             return Action::None;
         }
+        let pasted = self.paste_tainted;
         self.set_text("");
         self.pastes.clear();
         if follow_up {
-            Action::FollowUp(text)
+            Action::FollowUp(text, pasted)
         } else {
-            Action::Submit(text)
+            Action::Submit(text, pasted)
         }
     }
     fn recall(&mut self, older: bool) {
         let next = match (older, self.browsing) {
             (true, None) if !self.history.is_empty() => {
                 self.draft = self.text();
+                self.draft_pasted = self.paste_tainted;
                 Some(self.history.len() - 1)
             }
             (true, Some(i)) => Some(i.saturating_sub(1)),
@@ -868,7 +884,10 @@ impl Editor {
             _ => return,
         };
         let text = next.map_or_else(|| self.draft.clone(), |i| self.history[i].clone());
+        let draft_pasted = self.draft_pasted;
         self.set_text(&text);
+        self.draft_pasted = draft_pasted;
+        self.paste_tainted = next.is_none() && draft_pasted;
         self.browsing = next;
     }
     /// Ctrl+R starts (or steps) a reverse history search; typing refines it,
@@ -881,6 +900,7 @@ impl Editor {
                     query: String::new(),
                     at: None,
                     draft: self.text(),
+                    draft_pasted: self.paste_tainted,
                     failed: false,
                 });
                 return Some(Action::None);
@@ -899,8 +919,10 @@ impl Editor {
             }
             KeyCode::Esc | KeyCode::Char('c' | 'g') if key.code == KeyCode::Esc || ctrl => {
                 let draft = std::mem::take(&mut search.draft);
+                let pasted = search.draft_pasted;
                 self.search = None;
                 self.set_text(&draft);
+                self.paste_tainted = pasted;
                 return Some(Action::None);
             }
             _ => {
@@ -1154,7 +1176,10 @@ mod tests {
         assert_eq!(plain(&mut e, Enter), Action::None);
         assert_eq!(e.text(), "hello\ntail");
         assert_eq!((e.row, e.col), (1, 0));
-        assert_eq!(plain(&mut e, Enter), Action::Submit("hello\ntail".into()));
+        assert_eq!(
+            plain(&mut e, Enter),
+            Action::Submit("hello\ntail".into(), false)
+        );
         assert!(e.is_empty());
         assert!(e.history.is_empty());
         e.set_text("a\\");
@@ -1166,7 +1191,7 @@ mod tests {
         assert_eq!(e.text(), "a\n\n\n\n");
         assert_eq!(
             e.handle_key(KeyEvent::new(Enter, M::ALT), true),
-            Action::FollowUp("a\n\n\n\n".into())
+            Action::FollowUp("a\n\n\n\n".into(), false)
         );
         assert!(e.is_empty());
         assert_eq!(
@@ -1182,7 +1207,7 @@ mod tests {
         e.set_text("busy");
         assert_eq!(
             e.handle_key(KeyEvent::new(Enter, M::NONE), true),
-            Action::Submit("busy".into())
+            Action::Submit("busy".into(), false)
         );
     }
 
@@ -1243,7 +1268,7 @@ mod tests {
         ctrl(&mut e, 'r');
         plain(&mut e, Char('l'));
         plain(&mut e, Char('s'));
-        assert_eq!(plain(&mut e, Enter), Action::Submit("ls -la".into()));
+        assert_eq!(plain(&mut e, Enter), Action::Submit("ls -la".into(), false));
         assert!(e.search_status().is_none());
     }
 
@@ -1576,7 +1601,7 @@ mod tests {
         e.set_text("next");
         assert_eq!(
             e.handle_key(KeyEvent::new(Enter, M::ALT), true),
-            Action::FollowUp("next".into())
+            Action::FollowUp("next".into(), false)
         );
     }
 
@@ -1646,7 +1671,10 @@ mod tests {
         plain(&mut e, Backspace);
         assert_eq!(e.text(), "see ");
         ctrl(&mut e, '_');
-        assert_eq!(plain(&mut e, Enter), Action::Submit(format!("see {long}")));
+        assert_eq!(
+            plain(&mut e, Enter),
+            Action::Submit(format!("see {long}"), true)
+        );
         e.paste(&"z".repeat(1001));
         assert_eq!(e.text(), "[Pasted text #1, 1 line]");
         // A typed lookalike isn't a placeholder.
