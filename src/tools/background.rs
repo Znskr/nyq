@@ -39,6 +39,11 @@ const DEFAULT_OUTPUT_CAP: usize = BUF_CAP * DEFAULT_MAX_LIVE;
 const COMMAND_KEEP: usize = 4096;
 /// A finished process whose output has all been read is dropped after this.
 const DONE_KEEP: Duration = Duration::from_secs(60);
+/// Memory-pressure eviction keeps at least this tail of each process's output.
+/// The per-entry minimum makes the aggregate output cap soft by at most
+/// `max_entries * OUTPUT_TAIL_KEEP`, but prevents a noisy producer from
+/// erasing every byte of a small victim.
+const OUTPUT_TAIL_KEEP: usize = 4096;
 /// A finished process nobody reads is still reaped, just more slowly, so the
 /// table cannot accrete dead entries for the lifetime of a long session.
 const DONE_UNREAD_KEEP: Duration = Duration::from_secs(10 * 60);
@@ -179,6 +184,26 @@ impl OutputRing {
         }
         self.release_sparse_storage();
         n
+    }
+
+    /// Compact the backing storage to approximately the live byte count. This
+    /// is stronger than sparse-release heuristic: budget eviction must return
+    /// memory, not merely advance the logical head.
+    fn compact_to_fit(&mut self) {
+        if self.len == 0 {
+            self.head = 0;
+            self.storage = Vec::new();
+            return;
+        }
+        let new_capacity = self.len.next_power_of_two().max(64).min(self.capacity);
+        if new_capacity >= self.storage.len() {
+            return;
+        }
+        let bytes = self.bytes();
+        let mut storage = vec![0; new_capacity];
+        storage[..self.len].copy_from_slice(&bytes);
+        self.storage = storage;
+        self.head = 0;
     }
 
     /// Ordered newest view of the retained bytes. Callers need owned bytes:
@@ -444,9 +469,11 @@ fn evict_finished_for_entry_budget(table: &mut Table, limits: Limits) {
     }
 }
 
-fn drop_whole_buffer(p: &mut Proc) {
-    let len = p.buf.len();
-    p.drop_front(len);
+fn evict_buffer_preserving_tail(p: &mut Proc) {
+    let keep = OUTPUT_TAIL_KEEP.min(p.buf.len());
+    let drop = p.buf.len() - keep;
+    p.drop_front(drop);
+    p.buf.compact_to_fit();
 }
 
 /// Enforce the table-wide retained-output budget. Already-read bytes are
@@ -455,26 +482,27 @@ fn drop_whole_buffer(p: &mut Proc) {
 /// remaining pressure is taken from the largest running rings because those
 /// processes are still producing output. Finished unread output is the fallback
 /// once running output cannot satisfy the budget. Memory-pressure eviction
-/// drops a whole sparse buffer so the allocation is actually released rather
-/// than merely reducing its logical fill. Base/read accounting reports the
-/// resulting gap.
+/// keeps the minimum tail but compacts the allocation so memory is actually
+/// released. Base/read accounting reports the resulting gap honestly.
 fn trim_output_budget_with_offender(table: &mut Table, limits: Limits, offender: Option<u32>) {
     for p in &mut table.procs {
         p.discard_read_prefix();
     }
+    let mut exhausted = Vec::new();
     while table.output_bytes() > limits.max_output_bytes {
+        let available = |p: &&Proc| !p.buf.is_empty() && !exhausted.contains(&p.id);
         let offender_index = offender.and_then(|id| {
             table
                 .procs
                 .iter()
-                .position(|p| p.id == id && !p.buf.is_empty())
+                .position(|p| p.id == id && available(&p))
         });
         let index = offender_index.or_else(|| {
             table
                 .procs
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.state == State::Running && !p.buf.is_empty())
+                .filter(|(_, p)| p.state == State::Running && available(p))
                 .max_by_key(|(_, p)| p.buf.allocated_bytes())
                 .map(|(i, _)| i)
         });
@@ -483,14 +511,19 @@ fn trim_output_budget_with_offender(table: &mut Table, limits: Limits, offender:
                 .procs
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| !p.buf.is_empty())
+                .filter(|(_, p)| available(p))
                 .max_by_key(|(_, p)| p.buf.allocated_bytes())
                 .map(|(i, _)| i)
         });
         let Some(index) = index else {
             break;
         };
-        drop_whole_buffer(&mut table.procs[index]);
+        let id = table.procs[index].id;
+        let before = table.output_bytes();
+        evict_buffer_preserving_tail(&mut table.procs[index]);
+        if table.output_bytes() == before {
+            exhausted.push(id);
+        }
     }
 }
 
@@ -1738,9 +1771,11 @@ mod retain {
 
     #[test]
     fn output_budget_evicts_read_bytes_before_unread_bytes() {
-        let mut read_proc = proc("read", None, "abcdef", 6);
+        let read_text = "r".repeat(5000);
+        let unread_text = "u".repeat(5000);
+        let mut read_proc = proc("read", None, &read_text, 5000);
         read_proc.state = State::Exited(None);
-        let mut unread_proc = proc("unread", None, "123456", 0);
+        let mut unread_proc = proc("unread", None, &unread_text, 0);
         unread_proc.id = 2;
         unread_proc.state = State::Running;
         let mut table = Table {
@@ -1752,12 +1787,12 @@ mod retain {
             Limits {
                 max_live: 10,
                 max_entries: 10,
-                max_output_bytes: 64,
+                max_output_bytes: 5000,
             },
         );
         assert_eq!(table.procs[0].buf.len(), 0);
         assert_eq!(table.procs[0].buf.allocated_bytes(), 0);
-        assert_eq!(table.procs[1].bytes(), b"123456");
+        assert_eq!(table.procs[1].bytes(), unread_text.as_bytes());
 
         trim_output_budget(
             &mut table,
@@ -1767,16 +1802,22 @@ mod retain {
                 max_output_bytes: 1,
             },
         );
-        assert_eq!(table.output_bytes(), 0);
-        assert_eq!(table.procs[1].buf.len(), 0);
-        assert_eq!(table.procs[1].base, 6);
+        assert_eq!(table.procs[1].buf.len(), OUTPUT_TAIL_KEEP);
+        assert_eq!(table.procs[1].base, 5000 - OUTPUT_TAIL_KEEP as u64);
+        assert_eq!(table.procs[1].buf.allocated_bytes(), OUTPUT_TAIL_KEEP);
+        assert!(
+            table.output_bytes() > 1,
+            "the minimum tail is preserved even when the configured budget cannot fit it"
+        );
     }
 
     #[test]
     fn output_budget_evicts_running_buffers_before_finished_unread_output() {
-        let mut dead = proc("dead", Some(Instant::now()), "abcdef", 0);
+        let dead_text = "d".repeat(5000);
+        let running_text = "r".repeat(5000);
+        let mut dead = proc("dead", Some(Instant::now()), &dead_text, 0);
         dead.state = State::Exited(None);
-        let mut running = proc("running", None, "123456", 0);
+        let mut running = proc("running", None, &running_text, 0);
         running.id = 2;
         running.state = State::Running;
         let mut table = Table {
@@ -1788,21 +1829,20 @@ mod retain {
             Limits {
                 max_live: 10,
                 max_entries: 10,
-                max_output_bytes: 64,
+                max_output_bytes: 9096,
             },
         );
-        assert_eq!(table.procs[0].bytes(), b"abcdef");
-        assert_eq!(table.procs[1].buf.len(), 0);
-        assert_eq!(table.procs[1].buf.allocated_bytes(), 0);
-        assert_eq!(table.procs[1].base, 6);
-        assert!(table.output_bytes() <= 64);
+        assert_eq!(table.procs[0].bytes(), dead_text.as_bytes());
+        assert_eq!(table.procs[1].buf.len(), OUTPUT_TAIL_KEEP);
+        assert_eq!(table.procs[1].buf.allocated_bytes(), OUTPUT_TAIL_KEEP);
+        assert_eq!(table.procs[1].base, 5000 - OUTPUT_TAIL_KEEP as u64);
+        assert!(table.output_bytes() <= 9096);
     }
 
     #[test]
-    fn output_budget_keeps_finished_victim_ahead_of_multiple_noisy_running_processes() {
-        let victim_bytes = "v".repeat(2048);
-        let noisy_bytes = "n".repeat(1024);
-        let mut victim = proc("finished victim", Some(Instant::now()), &victim_bytes, 0);
+    fn output_budget_preserves_a_small_victims_tail() {
+        let noisy_bytes = "n".repeat(5000);
+        let mut victim = proc("finished victim", Some(Instant::now()), "v", 0);
         victim.state = State::Exited(None);
         let mut noisy_one = proc("noisy one", None, &noisy_bytes, 0);
         noisy_one.id = 2;
@@ -1822,33 +1862,26 @@ mod retain {
                 max_output_bytes: 2048,
             },
         );
-        assert_eq!(table.procs[0].bytes(), victim_bytes.as_bytes());
-        assert_eq!(table.procs[1].buf.len(), 0);
-        assert_eq!(table.procs[2].buf.len(), 0);
-        assert_eq!(table.output_bytes(), 2048);
-
-        trim_output_budget(
-            &mut table,
-            Limits {
-                max_live: 10,
-                max_entries: 10,
-                max_output_bytes: 1,
-            },
+        assert_eq!(table.procs[0].bytes(), b"v");
+        assert_eq!(table.procs[1].buf.len(), OUTPUT_TAIL_KEEP);
+        assert_eq!(table.procs[2].buf.len(), OUTPUT_TAIL_KEEP);
+        assert!(
+            table.output_bytes() > 2048,
+            "preserving every minimum tail can exceed a too-small configured cap"
         );
-        assert_eq!(table.procs[0].buf.len(), 0);
-        assert_eq!(table.output_bytes(), 0);
     }
 
     #[test]
     fn output_budget_trims_the_pushing_offender_first() {
         let victim_bytes = "v".repeat(2048);
         let quiet_bytes = "q".repeat(2048);
+        let offender_bytes = "x".repeat(5000);
         let mut victim = proc("finished victim", Some(Instant::now()), &victim_bytes, 0);
         victim.state = State::Exited(None);
         let mut quiet = proc("quiet running", None, &quiet_bytes, 0);
         quiet.id = 2;
         quiet.state = State::Running;
-        let mut offender = proc("offender", None, "x", 0);
+        let mut offender = proc("offender", None, &offender_bytes, 0);
         offender.id = 3;
         offender.state = State::Running;
         let mut table = Table {
@@ -1860,15 +1893,15 @@ mod retain {
             Limits {
                 max_live: 10,
                 max_entries: 10,
-                max_output_bytes: 4096,
+                max_output_bytes: 8192,
             },
             Some(3),
         );
         assert_eq!(table.procs[0].bytes(), victim_bytes.as_bytes());
         assert_eq!(table.procs[1].bytes(), quiet_bytes.as_bytes());
-        assert_eq!(table.procs[2].buf.len(), 0);
-        assert_eq!(table.procs[2].base, 1);
-        assert!(table.output_bytes() <= 4096);
+        assert_eq!(table.procs[2].buf.len(), OUTPUT_TAIL_KEEP);
+        assert_eq!(table.procs[2].base, 5000 - OUTPUT_TAIL_KEEP as u64);
+        assert!(table.output_bytes() <= 8192);
     }
 
     #[test]
