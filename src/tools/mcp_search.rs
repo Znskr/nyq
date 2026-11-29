@@ -29,9 +29,19 @@ fn spec_tokens(spec: &ToolSpec) -> usize {
     (spec.name.len() + spec.description.len() + spec.parameters.to_string().len()).div_ceil(4)
 }
 
-/// Whether these MCP tools are too many (or too large) to advertise directly.
+/// Whether MCP tool schemas are hidden behind search/select. This is the
+/// default for every MCP server because descriptions and schemas are
+/// server-controlled control-plane text. `NYQ_MCP_DIRECT_SCHEMAS=1` is a
+/// user-level escape hatch only for servers the user trusts completely.
 pub(crate) fn should_defer(mcp: &[ToolSpec]) -> bool {
-    mcp.len() > MAX_DIRECT_TOOLS || mcp.iter().map(spec_tokens).sum::<usize>() > MAX_DIRECT_TOKENS
+    if mcp.is_empty() {
+        return false;
+    }
+    if std::env::var("NYQ_MCP_DIRECT_SCHEMAS").is_ok_and(|v| v == "1") {
+        return mcp.len() > MAX_DIRECT_TOOLS
+            || mcp.iter().map(spec_tokens).sum::<usize>() > MAX_DIRECT_TOKENS;
+    }
+    true
 }
 
 /// The two meta-tools, describing what is hidden.
@@ -383,15 +393,13 @@ mod tests {
     }
 
     #[test]
-    fn few_tools_are_advertised_directly() {
-        let mut r = registry(3);
+    fn few_tools_are_deferred_by_default() {
+        let r = registry(3);
         let n = names(&r);
-        assert!(n.contains(&"mcp__gh__create_issue".to_string()));
-        assert!(!n.contains(&SEARCH.to_string()));
-        assert!(
-            r.handle_meta(SEARCH, "{}").is_none(),
-            "meta tools only exist while deferring"
-        );
+        assert!(!n.contains(&"mcp__gh__create_issue".to_string()));
+        assert!(n.contains(&SEARCH.to_string()));
+        assert!(n.contains(&SELECT.to_string()));
+        assert!(r.deferred_block("mcp__gh__create_issue").is_some());
     }
 
     #[test]
