@@ -6,6 +6,9 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   ZIG_VERSION: 0.16.0
@@ -16,17 +19,16 @@ env:
 jobs:
   # Cross-compiles every target on one Linux runner with cargo-zigbuild:
   # static musl Linux binaries, macOS against a pinned SDK, Windows through
-  # MinGW-w64 as provided by zig.
-  release:
-    name: build and release
+  # MinGW-w64 as provided by zig. Publishing is a separate job so this one
+  # does not hold contents: write.
+  build:
+    name: build
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    permissions:
-      contents: write
     env:
       TOOLS: ${{ github.workspace }}/../release-tools
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Toolchain
         run: |
           set -euo pipefail
@@ -46,7 +48,7 @@ jobs:
             tar -xJf "$TOOLS/sdk.tar.xz" -C "$TOOLS" && rm "$TOOLS/sdk.tar.xz"
           fi
           echo "SDKROOT=$TOOLS/$MACOS_SDK" >> "$GITHUB_ENV"
-          command -v cargo-zigbuild >/dev/null || cargo install --locked cargo-zigbuild
+          command -v cargo-zigbuild >/dev/null || cargo install --locked --version 0.24.1 cargo-zigbuild
       - name: Build
         run: |
           set -euo pipefail
@@ -79,8 +81,25 @@ jobs:
           file "$RUNNER_TEMP/nyq" | grep -q 'statically linked'
           "$RUNNER_TEMP/nyq" --version
           if [ "$GITHUB_REF_TYPE" = tag ]; then "$RUNNER_TEMP/nyq" --version | grep -F " ${GITHUB_REF_NAME#v}"; fi
-      - uses: softprops/action-gh-release@v3
-        if: github.ref_type == 'tag'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           files: |
             dist/*.tar.gz
