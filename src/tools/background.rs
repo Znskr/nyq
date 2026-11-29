@@ -243,6 +243,7 @@ struct Proc {
     network_latch: Arc<std::sync::atomic::AtomicBool>,
     pid: u32,
     job: Option<Arc<WinJob>>,
+    containment: Option<crate::sandbox::NetworkContainment>,
     kill_requested: bool,
     buf: OutputRing,
     /// Absolute offset of the ring buffer's front byte (bytes dropped from
@@ -608,7 +609,8 @@ pub(crate) fn start_with_latch(
     let id = t
         .allocate_id()
         .ok_or_else(|| "background process ids are exhausted".to_string())?;
-    let (mut child, job) = spawn(command, cwd, sandbox, interactive).map_err(|e| e.to_string())?;
+    let (mut child, job, containment) =
+        spawn(command, cwd, sandbox, interactive, Some(&network_latch)).map_err(|e| e.to_string())?;
     let pid = child.id().unwrap_or(0);
     let job = job.map(Arc::new);
     let stdin = child
@@ -628,6 +630,7 @@ pub(crate) fn start_with_latch(
         network_latch,
         pid,
         job: job.clone(),
+        containment,
         kill_requested: false,
         buf: OutputRing::new(BUF_CAP),
         base: 0,
@@ -694,6 +697,8 @@ pub(crate) async fn revoke_network_enabled(
             .map(|p| p.id)
             .collect()
     };
+    #[cfg(target_os = "linux")]
+    crate::sandbox::revoke_network_containments(network_latch);
     for id in &ids {
         push_output(
             *id,
@@ -744,14 +749,15 @@ pub(crate) fn read_new(id: u32) -> Result<String, String> {
 
 /// Stop process `id` (TERM, then KILL after a grace period).
 pub(crate) async fn kill(id: u32) -> Result<String, String> {
-    let (pid, job) = with_proc(id, |p| {
+    let (pid, job, containment) = with_proc(id, |p| {
         if p.state != State::Running {
             return Err(format!("process {id} is not running ({})", p.status()));
         }
         p.kill_requested = true;
-        Ok((p.pid, p.job.clone()))
+        Ok((p.pid, p.job.clone(), p.containment.take()))
     })
     .ok_or_else(|| format!("no background process with id {id}"))??;
+    drop(containment);
     kill_group(pid, "TERM", job.as_deref());
     let running = || with_proc(id, |p| p.state == State::Running).unwrap_or(false);
     let deadline = Instant::now() + GRACE;

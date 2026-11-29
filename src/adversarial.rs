@@ -35,6 +35,7 @@ pub(crate) async fn run(args: &[std::ffi::OsString]) -> Result<()> {
         "env-scrub" => env_scrub(&text[1..]),
         "bash-exact-rule" => bash_exact_rule(&text[1..]),
         "typed-check" => typed_check(&text[1..]).await,
+        "contained-revoke" => contained_revoke(&text[1..]).await,
         other => bail!("unknown adversarial test command `{other}`"),
     }
 }
@@ -178,6 +179,39 @@ async fn typed_check(args: &[String]) -> Result<()> {
         })
     );
     Ok(())
+}
+
+
+#[cfg(target_os = "linux")]
+async fn contained_revoke(args: &[String]) -> Result<()> {
+    if args.len() != 2 {
+        bail!("usage: nyq __adversarial contained-revoke CWD SCRIPT");
+    }
+    let latch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let containment = crate::sandbox::prepare_network_containment(latch.clone())?;
+    let policy = crate::sandbox::Policy {
+        network: true,
+        ..Default::default()
+    };
+    let mut cmd = crate::sandbox::shell_command_with_containment(
+        &policy,
+        Path::new(&args[0]),
+        &args[1],
+        Some(containment.path()),
+    )?;
+    let mut child = cmd.spawn()?;
+    let status = child.wait().await?;
+    anyhow::ensure!(status.success(), "contained setup command failed: {status}");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let killed = crate::sandbox::revoke_network_containments(&latch);
+    drop(containment);
+    println!("{}", json!({"killed": killed}));
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn contained_revoke(_args: &[String]) -> Result<()> {
+    bail!("cgroup containment is Linux-only")
 }
 
 fn web_scope(args: &[String]) -> Result<()> {

@@ -237,6 +237,7 @@ impl Tool for Bash {
             store,
             exact_exec,
             mediated_push,
+            Some(ctx.network_latch.clone()),
         )
         .await
     }
@@ -251,7 +252,28 @@ pub(crate) async fn run_shell(
     cancel: &tokio_util::sync::CancellationToken,
     timeout: Option<Duration>,
 ) -> ToolOutput {
-    run_command(command, cwd, sandbox, cancel, timeout, None, None).await
+    run_command(command, cwd, sandbox, cancel, timeout, None, None, None).await
+}
+
+pub(crate) async fn run_shell_with_latch(
+    command: &str,
+    cwd: &std::path::Path,
+    sandbox: &crate::sandbox::Policy,
+    cancel: &tokio_util::sync::CancellationToken,
+    timeout: Option<Duration>,
+    network_latch: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> ToolOutput {
+    run_command(
+        command,
+        cwd,
+        sandbox,
+        cancel,
+        timeout,
+        None,
+        None,
+        Some(network_latch),
+    )
+    .await
 }
 
 async fn run_command(
@@ -262,8 +284,9 @@ async fn run_command(
     timeout: Option<Duration>,
     store: Option<(std::path::PathBuf, String)>,
     exact_exec: Option<crate::agent::BashExactExec>,
+    network_latch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> ToolOutput {
-    run_command_full(command, cwd, sandbox, cancel, timeout, store, exact_exec, None).await
+    run_command_full(command, cwd, sandbox, cancel, timeout, store, exact_exec, None, network_latch).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -276,6 +299,7 @@ async fn run_command_full(
     store: Option<(std::path::PathBuf, String)>,
     exact_exec: Option<crate::agent::BashExactExec>,
     mediated_push: Option<crate::gitpush::PushExecution>,
+    network_latch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> ToolOutput {
     if let Some(error) = ci_network_git_block(command) {
         return ToolOutput::err(error);
@@ -285,16 +309,17 @@ async fn run_command_full(
     let mut git_guard = crate::sandbox::GitLinkGuard::watch(sandbox, cwd);
     let upstream_write = mediated_push.as_ref().and_then(|exec| exec.upstream.clone());
     let spawned = match (exact_exec, mediated_push) {
-        (None, Some(exec)) => spawn_push_execution(exec, cwd),
-        (Some(exec), None) => spawn_argv(exec, cwd, sandbox),
-        (None, None) => spawn(command, cwd, sandbox, false),
+        (None, Some(exec)) => spawn_push_execution(exec, cwd).map(|(child, job)| (child, job, None)),
+        (Some(exec), None) => spawn_argv(exec, cwd, sandbox, network_latch.as_ref()),
+        (None, None) => spawn(command, cwd, sandbox, false, network_latch.as_ref()),
         (Some(_), Some(_)) => unreachable!("exact and mediated execution are mutually exclusive"),
     };
     let child = match spawned {
-        Ok((child, job)) => (child, job),
+        Ok((child, job, containment)) => (child, job, containment),
         Err(e) => return ToolOutput::err(format!("bash: {e}")),
     };
     let job = child.1;
+    let _containment = child.2;
     let mut child = child.0;
     let pid = child.id().unwrap_or(0);
 
@@ -656,14 +681,53 @@ fn spawn_configured(mut cmd: tokio::process::Command, stdin: bool) -> io::Result
     }
 }
 
+type Spawned = (
+    Child,
+    Option<WinJob>,
+    Option<crate::sandbox::NetworkContainment>,
+);
+
+fn network_containment(
+    sandbox: &crate::sandbox::Policy,
+    network_latch: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> io::Result<Option<crate::sandbox::NetworkContainment>> {
+    #[cfg(target_os = "linux")]
+    {
+        if sandbox.network && sandbox.mode != crate::sandbox::Mode::Off {
+            if let Some(latch) = network_latch {
+                if std::env::var_os("NYQ_ALLOW_UNCONTAINED_NETWORK").is_none() {
+                    return crate::sandbox::prepare_network_containment(latch.clone())
+                        .map(Some)
+                        .map_err(|e| {
+                            io::Error::other(format!(
+                                "cannot contain this network-enabled command in a cgroup ({e}); refusing to run it uncontained. Set NYQ_ALLOW_UNCONTAINED_NETWORK=1 to accept the documented detached-descendant gap"
+                            ))
+                        });
+                }
+            }
+        }
+    }
+    let _ = (sandbox, network_latch);
+    Ok(None)
+}
+
 pub(super) fn spawn(
     command: &str,
     cwd: &std::path::Path,
     sandbox: &crate::sandbox::Policy,
     stdin: bool,
-) -> io::Result<(Child, Option<WinJob>)> {
-    let cmd = crate::sandbox::shell_command(sandbox, cwd, command).map_err(io::Error::other)?;
-    spawn_configured(cmd, stdin)
+    network_latch: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> io::Result<Spawned> {
+    let containment = network_containment(sandbox, network_latch)?;
+    let cmd = crate::sandbox::shell_command_with_containment(
+        sandbox,
+        cwd,
+        command,
+        containment.as_ref().map(|c| c.path()),
+    )
+    .map_err(io::Error::other)?;
+    let (child, job) = spawn_configured(cmd, stdin)?;
+    Ok((child, job, containment))
 }
 
 #[cfg(target_os = "linux")]
@@ -737,12 +801,20 @@ fn spawn_argv(
     exec: crate::agent::BashExactExec,
     cwd: &std::path::Path,
     sandbox: &crate::sandbox::Policy,
-) -> io::Result<(Child, Option<WinJob>)> {
+    network_latch: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> io::Result<Spawned> {
+    let containment = network_containment(sandbox, network_latch)?;
     let (argv, pinned_files) = fd_pinned_argv(&exec)?;
-    let cmd = crate::sandbox::direct_command(sandbox, cwd, &argv).map_err(io::Error::other)?;
+    let cmd = crate::sandbox::direct_command(
+        sandbox,
+        cwd,
+        &argv,
+        containment.as_ref().map(|c| c.path()),
+    )
+    .map_err(io::Error::other)?;
     let spawned = spawn_configured(cmd, false);
     drop(pinned_files);
-    spawned
+    spawned.map(|(child, job)| (child, job, containment))
 }
 
 async fn pump<R: tokio::io::AsyncRead + Unpin>(

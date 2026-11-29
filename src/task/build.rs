@@ -119,12 +119,13 @@ impl ShellRunner {
 impl CommandRunner for ShellRunner {
     async fn run(&self, spec: &CommandSpec) -> CommandOutput {
         let policy = self.effective_policy();
-        let out = crate::tools::run_shell(
+        let out = crate::tools::run_shell_with_latch(
             &spec.command,
             &spec.cwd,
             &policy,
             &spec.cancel,
             Some(spec.timeout),
+            self.network_latch.clone(),
         )
         .await;
         from_tool_output(out.content, out.is_error)

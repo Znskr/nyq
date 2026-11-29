@@ -1426,6 +1426,19 @@ pub fn shell_command(
     cwd: &Path,
     script: &str,
 ) -> anyhow::Result<tokio::process::Command> {
+    shell_command_with_containment(policy, cwd, script, None)
+}
+
+/// [`shell_command`], with an optional Linux cgroup the helper joins before
+/// any user-controlled code can run. The cgroup is the revocation unit for
+/// network-enabled commands; filesystem sandboxing then prevents the command
+/// from writing itself back out through cgroupfs.
+pub(crate) fn shell_command_with_containment(
+    policy: &Policy,
+    cwd: &Path,
+    script: &str,
+    containment: Option<&Path>,
+) -> anyhow::Result<tokio::process::Command> {
     // CI's repo-credential boundary is part of the profile, not an opt-in a
     // caller may accidentally drop while constructing a policy by hand.
     let effective;
@@ -1443,7 +1456,7 @@ pub fn shell_command(
     let argv = shell(script);
     let argv = match policy.mode {
         Mode::Off => argv,
-        _ => wrap(policy, cwd, argv)?,
+        _ => wrap(policy, cwd, argv, containment)?,
     };
     let mut c = shell_process(&argv);
     c.current_dir(cwd);
@@ -1460,10 +1473,11 @@ pub fn shell_command(
 /// A direct argv command running in `cwd`, confined according to the policy.
 /// Unlike [`shell_command`], argv[0] is the executable actually spawned; no
 /// shell PATH lookup or shell re-parsing takes place.
-pub fn direct_command(
+pub(crate) fn direct_command(
     policy: &Policy,
     cwd: &Path,
     argv: &[String],
+    containment: Option<&Path>,
 ) -> anyhow::Result<tokio::process::Command> {
     if argv.is_empty() || argv[0].is_empty() {
         anyhow::bail!("direct execution needs a non-empty argv");
@@ -1482,7 +1496,7 @@ pub fn direct_command(
     };
     let argv = match policy.mode {
         Mode::Off => argv.to_vec(),
-        _ => wrap(policy, cwd, argv.to_vec())?,
+        _ => wrap(policy, cwd, argv.to_vec(), containment)?,
     };
     let mut c = shell_process(&argv);
     c.current_dir(cwd);
@@ -1527,7 +1541,12 @@ fn trusted_helper(current: &Path, override_path: Option<&Path>) -> anyhow::Resul
 }
 
 #[cfg(target_os = "linux")]
-fn wrap(policy: &Policy, cwd: &Path, argv: Vec<String>) -> anyhow::Result<Vec<String>> {
+fn wrap(
+    policy: &Policy,
+    cwd: &Path,
+    argv: Vec<String>,
+    containment: Option<&Path>,
+) -> anyhow::Result<Vec<String>> {
     let current = std::env::current_exe()?;
     let over = std::env::var_os("NYQ_SANDBOX_HELPER").map(PathBuf::from);
     let exe = trusted_helper(&current, over.as_deref())?;
@@ -1536,11 +1555,17 @@ fn wrap(policy: &Policy, cwd: &Path, argv: Vec<String>) -> anyhow::Result<Vec<St
         &writable_roots(policy, cwd),
         policy,
         argv,
+        containment,
     ))
 }
 
 #[cfg(target_os = "macos")]
-fn wrap(policy: &Policy, cwd: &Path, argv: Vec<String>) -> anyhow::Result<Vec<String>> {
+fn wrap(
+    policy: &Policy,
+    cwd: &Path,
+    argv: Vec<String>,
+    _containment: Option<&Path>,
+) -> anyhow::Result<Vec<String>> {
     let writable = writable_roots(policy, cwd);
     let discovered = if policy.git_writable && !policy.hide_git_credentials {
         GitTargets::default()
@@ -1578,7 +1603,12 @@ fn wrap(policy: &Policy, cwd: &Path, argv: Vec<String>) -> anyhow::Result<Vec<St
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn wrap(_policy: &Policy, _cwd: &Path, _argv: Vec<String>) -> anyhow::Result<Vec<String>> {
+fn wrap(
+    _policy: &Policy,
+    _cwd: &Path,
+    _argv: Vec<String>,
+    _containment: Option<&Path>,
+) -> anyhow::Result<Vec<String>> {
     anyhow::bail!("sandboxing is not supported on this platform")
 }
 
@@ -2071,6 +2101,18 @@ pub fn describe(policy: &Policy) -> String {
     format!("sandbox: {mode} · {net} · {level} ({engine})")
 }
 
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::containment::{prepare_network_containment, revoke_network_containments, NetworkContainment};
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct NetworkContainment;
+#[cfg(not(target_os = "linux"))]
+impl NetworkContainment {
+    pub fn path(&self) -> &std::path::Path {
+        std::path::Path::new("")
+    }
+}
+
 /// Apply the policy encoded in `args` to this process, then exec the command.
 pub fn helper_main(args: Vec<String>) -> ! {
     #[cfg(target_os = "linux")]
@@ -2112,8 +2154,13 @@ mod linux {
         writable: &[PathBuf],
         policy: &super::Policy,
         argv: Vec<String>,
+        containment: Option<&Path>,
     ) -> Vec<String> {
         let mut v = vec![exe.display().to_string(), super::HELPER_ARG.into()];
+        if let Some(path) = containment {
+            v.push("--cgroup".into());
+            v.push(path.display().to_string());
+        }
         if policy.network {
             v.push("--net".into());
         }
@@ -2157,6 +2204,8 @@ mod linux {
         pub hide_git_credentials: bool,
         /// Probe mode: apply `.git` protection, report, and exit.
         pub git_probe: bool,
+        /// cgroup v2 revocation unit the helper joins before spawning the command.
+        pub cgroup: Option<PathBuf>,
         pub argv: Vec<String>,
     }
 
@@ -2172,6 +2221,7 @@ mod linux {
             expose_credentials: false,
             hide_git_credentials: false,
             git_probe: false,
+            cgroup: None,
             argv: Vec::new(),
         };
         let mut it = args.iter();
@@ -2184,6 +2234,9 @@ mod linux {
                 "--expose-credentials" => spec.expose_credentials = true,
                 "--hide-git-credentials" => spec.hide_git_credentials = true,
                 "--git-probe" => spec.git_probe = true,
+                "--cgroup" => {
+                    spec.cgroup = Some(PathBuf::from(it.next().ok_or("--cgroup needs a path")?))
+                }
                 "--write" => spec
                     .writable
                     .push(PathBuf::from(it.next().ok_or("--write needs a path")?)),
@@ -2225,6 +2278,9 @@ mod linux {
             std::process::exit(126)
         };
         let spec = parse(&args).unwrap_or_else(|e| fail(e));
+        if let Some(path) = &spec.cgroup {
+            join_cgroup(path).unwrap_or_else(|e| fail(e));
+        }
         if spec.git_probe {
             // Used by `status()` to learn whether the mount-based `.git`
             // protection really applies here: prints a marker and exits
@@ -2342,6 +2398,170 @@ mod linux {
                 std::process::exit(1);
             }
         }
+    }
+
+
+    /// cgroup v2 network-revocation units. Every unit is created below nyq's
+    /// own delegated cgroup and is joined by the trusted helper before user
+    /// code starts. Landlock then prevents that code from moving itself out
+    /// through cgroupfs. Killing the unit catches descendants irrespective of
+    /// later setsid/setpgid calls.
+    pub mod containment {
+        use std::path::{Path, PathBuf};
+        use std::sync::{Arc, LazyLock, Mutex};
+
+        struct Entry {
+            id: u64,
+            path: PathBuf,
+            latch: Arc<std::sync::atomic::AtomicBool>,
+            retired: bool,
+        }
+
+        static ENTRIES: LazyLock<Mutex<Vec<Entry>>> = LazyLock::new(Default::default);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+        /// A live unit. Dropping it kills any descendants still inside; this
+        /// deliberately makes network authority coterminous with the command
+        /// rather than with detached children it may have spawned.
+        pub struct NetworkContainment {
+            id: u64,
+            path: PathBuf,
+            finished: bool,
+        }
+
+        impl NetworkContainment {
+            pub fn path(&self) -> &Path {
+                &self.path
+            }
+
+            fn finish(&mut self) {
+                if self.finished {
+                    return;
+                }
+                self.finished = true;
+                kill_path(&self.path);
+                retire(self.id);
+            }
+        }
+
+        impl Drop for NetworkContainment {
+            fn drop(&mut self) {
+                self.finish();
+            }
+        }
+
+        fn entries() -> std::sync::MutexGuard<'static, Vec<Entry>> {
+            ENTRIES.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn current_cgroup() -> std::io::Result<PathBuf> {
+            let text = std::fs::read_to_string("/proc/self/cgroup")?;
+            let Some(path) = text.lines().find_map(|line| {
+                let mut parts = line.splitn(3, ':');
+                (parts.next() == Some("0") && parts.next() == Some(""))
+                    .then(|| parts.next().unwrap_or("/"))
+            }) else {
+                return Err(std::io::Error::other("no cgroup v2 entry in /proc/self/cgroup"));
+            };
+            if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+                return Err(std::io::Error::other("cgroup v2 is not mounted at /sys/fs/cgroup"));
+            }
+            Ok(Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
+        }
+
+        fn empty(path: &Path) -> bool {
+            std::fs::read_to_string(path.join("cgroup.procs"))
+                .map(|p| p.trim().is_empty())
+                .unwrap_or(true)
+        }
+
+        fn prune() {
+            let mut entries = entries();
+            entries.retain(|entry| {
+                if !entry.retired {
+                    return true;
+                }
+                if entry.path.exists() && !empty(&entry.path) {
+                    return true;
+                }
+                if entry.path.exists() {
+                    let _ = std::fs::remove_dir(&entry.path);
+                }
+                !entry.path.exists()
+            });
+        }
+
+        fn retire(id: u64) {
+            let mut entries = entries();
+            if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
+                entry.retired = true;
+            }
+            drop(entries);
+            prune();
+        }
+
+        fn kill_path(path: &Path) {
+            let _ = std::fs::write(path.join("cgroup.kill"), "1");
+        }
+
+        /// Create and register a unit. Failure must close the command path:
+        /// without this unit a detached descendant cannot be revoked reliably.
+        pub fn prepare(
+            latch: Arc<std::sync::atomic::AtomicBool>,
+        ) -> std::io::Result<NetworkContainment> {
+            prune();
+            let parent = current_cgroup()?;
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let path = parent.join(format!("nyq-net-{}-{id}", std::process::id()));
+            std::fs::create_dir(&path)?;
+            if !path.join("cgroup.kill").exists() {
+                let _ = std::fs::remove_dir(&path);
+                return Err(std::io::Error::other(
+                    "cgroup.kill is unavailable; cannot contain network-enabled commands",
+                ));
+            }
+            entries().push(Entry {
+                id,
+                path: path.clone(),
+                latch,
+                retired: false,
+            });
+            Ok(NetworkContainment {
+                id,
+                path,
+                finished: false,
+            })
+        }
+
+        pub use self::{prepare as prepare_network_containment, revoke as revoke_network_containments};
+
+        /// Kill every live unit owned by this trust context. Returns how many
+        /// units were signaled, including foreground verifier/validator units
+        /// that are not in the user-visible background-process table.
+        pub fn revoke(latch: &Arc<std::sync::atomic::AtomicBool>) -> usize {
+            prune();
+            let mut killed = 0;
+            {
+                let mut entries = entries();
+                for entry in entries.iter_mut().filter(|entry| {
+                    !entry.retired && Arc::ptr_eq(&entry.latch, latch)
+                }) {
+                    kill_path(&entry.path);
+                    entry.retired = true;
+                    killed += 1;
+                }
+            }
+            prune();
+            killed
+        }
+    }
+
+    fn join_cgroup(path: &Path) -> Result<(), String> {
+        std::fs::write(
+            path.join("cgroup.procs"),
+            std::process::id().to_string(),
+        )
+        .map_err(|e| format!("join cgroup {}: {e}", path.display()))
     }
 
     /// seccomp-bpf that makes `socket()` fail with EACCES for AF_INET,

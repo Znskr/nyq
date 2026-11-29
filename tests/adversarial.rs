@@ -845,6 +845,37 @@ fn untrusted_context_latch_network_isolates_even_when_boundary_prompts_are_disab
     );
 }
 
+
+#[cfg(target_os = "linux")]
+#[test]
+fn revoking_network_containment_kills_double_forking_setsid_descendants() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("heartbeat");
+    let script = format!(
+        "setsid sh -c 'while true; do echo tick >> \"{}\"; sleep 0.1; done' 0<&- 1>&- 2>&- &",
+        marker.display()
+    );
+    let out = helper(
+        &[
+            "contained-revoke".into(),
+            dir.path().display().to_string(),
+            script,
+        ],
+        dir.path(),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("cgroup.kill is unavailable") || stderr.contains("no cgroup v2 entry") {
+        eprintln!("skipping: cgroup v2 delegation unavailable");
+        return;
+    }
+    assert!(out.status.success(), "stderr: {stderr}");
+    let before = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
+    assert!(before > 0, "detached setsid child never started");
+    thread::sleep(Duration::from_millis(350));
+    let after = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
+    assert_eq!(after, before, "setsid descendant survived cgroup revocation");
+}
+
 #[test]
 fn external_typed_fallback_validator_gets_no_network_while_latched() {
     if Command::new("python3").arg("--version").output().is_err() {

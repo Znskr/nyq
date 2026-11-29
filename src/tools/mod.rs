@@ -4,7 +4,7 @@
 pub(crate) mod artifacts;
 pub(crate) mod background;
 mod bash;
-pub(crate) use bash::{live_tail, run_shell};
+pub(crate) use bash::{live_tail, run_shell, run_shell_with_latch};
 mod fs;
 pub(crate) use fs::FileLedger;
 pub(crate) mod deferred;
