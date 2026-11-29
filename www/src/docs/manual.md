@@ -546,7 +546,10 @@ configuration is treated as credential-bearing in this profile: `.git/config`,
 `config.worktree`, and credential/helper-shaped files in `.git` are unreadable
 to file tools and masked or denied inside the sandbox, while nyq's hardened
 git invocations clear credential helpers and `http.extraheader`, disable
-system git config, and set `GIT_TERMINAL_PROMPT=0`. GitHub Actions workflows
+system git config, set `GIT_TERMINAL_PROMPT=0`, and execute with `GIT_DIR`
+pointed at a private mirror whose repo config files are frozen copies (while
+the object store and refs remain shared), so a concurrent writer cannot win a
+config scan/use race. GitHub Actions workflows
 should nevertheless check out with `persist-credentials: false`; nyq warns at
 startup when it detects a persisted `http.*.extraheader` (without printing its
 value). On Windows, where this sandbox cannot be enforced, the CI profile
@@ -1179,25 +1182,38 @@ The part before `when` is any rule pattern or an effect (`exec`, `net`, `write`,
 `"workspace_files": "untrusted"` treats workspace files as untrusted too.
 
 There is also a structural boundary, on by default: once untrusted content has
-entered the context (a web page, MCP tool/resource/prompt answer—including a
-slash-expanded `/mcp:server:prompt`, extension or child report, external agent
-output, or an untrusted file), a later call with side effects needs a
-fresh approval from you even in auto or yolo mode. That covers network access,
-shell commands not classified as read-only, subagent delegation, writes
-outside the workspace, and writes to execution sinks such as repository git
-metadata (`.git/`), CI configuration, editor tasks/settings, `.envrc`,
-`.gitattributes`/`.gitmodules`, package/build entry points, `.nyq/`, and
-prompt-instruction files such as `AGENTS.md`. It is deliberately independent of textual copy detection, so a paraphrase cannot
-bypass it. Ordinary workspace-local writes and read-only shell commands can
-still run unattended. ACP sessions still send a real permission request in
-yolo mode for these calls, with allow-once and reject only; print/headless
-mode denies them unless `--prompt-permissions` can reach a terminal. In the CI
-profile they fail closed unless your own explicit allow rule covers the exact
-action or the command is in user-level `ci_allowed_commands`. The boundary is
-a user-level setting only: `"taint": {"context_boundary": false}` in
-`~/.nyq/permissions.json` disables it for people who explicitly accept that
-risk. A project `.nyq/permissions.json` cannot enable, disable, or otherwise
-control it.
+entered the model-visible context (a web page, MCP tool/resource/prompt answer
+or server instruction—including a slash-expanded `/mcp:server:prompt` or a
+deferred `mcp_search_tools` result—extension or child report, external agent
+output, or an untrusted file), it remains untrusted for as long as that content
+or a compaction derived from it remains visible. Starting a new user turn does
+not clear it. Only transcript removal or compaction that actually drops the
+underlying item can clear the latch, and compaction is treated conservatively
+because a summary can paraphrase the injected instruction.
+
+The boundary covers network access, shell commands not classified as
+read-only, subagent delegation, writes outside the workspace, and writes to
+execution sinks such as repository git metadata (`.git/`), CI configuration,
+editor tasks/settings, `.envrc`, `.gitattributes`/`.gitmodules`, package/build
+entry points, test/build auto-entry points, container/dev-environment entry
+points, `.nyq/`, and prompt-instruction files such as `AGENTS.md`. It is
+deliberately independent of textual copy detection, so a paraphrase cannot
+bypass it. Subagents and background children inherit the parent's latch even
+when their task does not copy untrusted text verbatim.
+
+Ordinary workspace-local writes and read-only shell commands can still run
+unattended. ACP sessions still send a real permission request in yolo mode for
+these calls, with allow-once and reject only; print/headless mode denies them
+unless `--prompt-permissions` can reach a terminal. Approval is scoped to the
+one pending action: it never covers queued follow-ups, steering input, later
+turns or background tasks. Choosing `Always` on this mandatory-person prompt is
+a separate visible decision to trust untrusted context for the rest of the
+session. In the CI profile boundary side effects fail closed unless your own
+explicit allow rule covers the exact action or the command is in user-level
+`ci_allowed_commands`. The boundary is a user-level setting only:
+`"taint": {"context_boundary": false}` in `~/.nyq/permissions.json` disables
+it for people who explicitly accept that risk. A project `.nyq/permissions.json`
+cannot enable, disable, or otherwise control it.
 
 Taint follows work that is handed on. A `subagent` call has the `exec`, `net`
 and `write` effects; when its task copies untrusted text, the child starts out
