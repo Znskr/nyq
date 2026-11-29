@@ -1,6 +1,6 @@
 nyq is a small coding agent for your terminal. It reads your code, runs your
-tests and edits files, using the nyq Pro, ChatGPT or Grok plan you already pay
-for, an Anthropic or OpenAI key, or a local model. Shell commands run in a
+tests and edits files, using a nyq Pro subscription, an Anthropic, DeepSeek,
+OpenCode, xAI or OpenAI-compatible API key, or a local model. Shell commands run in a
 sandbox, and you choose how much it may do without asking.
 
 ## Install
@@ -13,7 +13,7 @@ The installer picks the build for your machine from the latest
 [release](https://github.com/Znskr/nyq/releases), verifies it against the release's
 `SHA256SUMS` and installs it to `~/.local/bin`. `NYQ_VERSION=0.0.1` pins a version and
 `NYQ_INSTALL_DIR` picks another directory. Then run `nyq`, or `nyq login` to sign in
-with a ChatGPT subscription (see [Pick a model](#pick-a-model)).
+to nyq Pro (see [Pick a model](#pick-a-model)).
 
 Prebuilt binaries cover Linux (static musl builds: no particular glibc needed) and
 macOS on x86_64 and arm64, plus Windows on x86_64. On Windows, install from PowerShell:
@@ -44,34 +44,24 @@ cargo build --profile lean --no-default-features --features tls-native
 
 ## Pick a model
 
-**ChatGPT subscription (Codex backend).** Run `nyq login` to sign in through your
-browser; nyq stores the login in `~/.nyq/chatgpt-auth.json` (mode 0600) and refreshes
-it itself. The sign-in listens on `localhost:1455` (`1457` when that port is busy)
-and always prints its URL; `NYQ_NO_OPEN_BROWSER=1` skips launching the browser
-(for SSH or headless machines). If you use the codex CLI, nyq can also borrow its login
-(`~/.codex/auth.json`, read-only) while that is valid. `NYQ_CODEX_AUTH`
-points at a specific file. The default Codex model is `gpt-6-sol`; pick another
-with `/model` (remembered) or `--model`.
+nyq Pro is the only sign-in nyq offers. Every other provider is configured with
+its API key environment variable (or, for a named compatible endpoint, `/setup` →
+**Connections**); `nyq login` refuses any other name. nyq does not read the
+OpenCode CLI's login, nor keys that older versions stored in `~/.nyq/auth.json`
+for other services, and the ChatGPT (Codex) and Grok subscription sign-ins are
+gone: `--provider codex` or `grok` is an unknown provider. `nyq logout` deletes what
+those older sign-ins left behind (`chatgpt-auth.json`, `grok-auth.json` and their
+`auth.json` keys).
 
-**Grok subscription (SuperGrok / X Premium).** Run `nyq login grok` to sign in
-through your browser. nyq prints the sign-in URL and opens it unless
-`NYQ_NO_OPEN_BROWSER` is set; if the browser does not come back, paste the
-authorization code and press Enter. The login is stored in
-`~/.nyq/grok-auth.json` (mode 0600), refreshed automatically, and revoked on
-`nyq logout grok`. Chat goes to `https://cli-chat-proxy.grok.com/v1/responses`.
-Model names, reasoning efforts and context windows come from that proxy. This
-is separate from an xAI API key (`XAI_API_KEY` or `nyq login xai`). The default
-model is `grok-4`.
-
-**nyq Pro (Zalthar subscription, $10/month).** Run `nyq login zalthar` to sign
-in through your browser: nyq listens on a loopback port for the callback,
+**nyq Pro (Zalthar subscription, $10/month).** Run `nyq login` (or `nyq login
+zalthar`; aliases `nyq-pro`, `nyqpro`) to sign in through your browser: nyq listens on a loopback port for the callback,
 checks the sign-in's `state` and finishes a PKCE exchange. The sign-in URL is
 always printed; `--no-browser` (or `NYQ_NO_OPEN_BROWSER`) skips launching the
-browser, and the flow gives up after five minutes. `nyq login zalthar
---api-key` pastes a key instead: it is checked against
+browser, and the flow gives up after five minutes. `nyq login --api-key`
+pastes a key instead: it is checked against
 `GET {api}/api/cli/whoami` and refused keys are not saved. The sign-in stores a
 Zalthar API key plus the org, endpoint and default-model details in
-`~/.nyq/auth.json` (mode 0600); `nyq logout zalthar` removes them, and
+`~/.nyq/auth.json` (mode 0600); `nyq logout` removes them, and
 `ZALTHAR_API_KEY` stands in when it is set. Chat goes to
 `https://api.zalthar.com/v1`, an OpenAI-compatible gateway
 (`NYQ_ZALTHAR_BASE_URL` overrides it; `NYQ_ZALTHAR_APP_URL` and
@@ -86,10 +76,9 @@ window is spent the gateway answers `plan_quota_exceeded` with a reset time; nyq
 reports that instead of retrying. `nyq setup` shows the plan and how much of
 each window is left.
 
-**Anthropic API, or any Anthropic-compatible endpoint.** Set `ANTHROPIC_API_KEY`
-or run `nyq login anthropic` (alias `claude`), then `--provider anthropic` or
-`nyq provider anthropic`. The key is checked against `GET /v1/models` (with
-`x-api-key` and `anthropic-version`) before it is saved. Chat uses the Messages API:
+**Anthropic API, or any Anthropic-compatible endpoint.** Set `ANTHROPIC_API_KEY`,
+then `--provider anthropic` (alias `claude`) or `nyq provider anthropic`. Chat
+uses the Messages API:
 streaming, tool use, image input, prompt caching (breakpoints on the system prompt,
 the newest message and the previous user turn; cache reads and writes are counted
 and priced), and thinking. Models that think adaptively (Claude 4.6 and later) get
@@ -110,13 +99,11 @@ nyq --provider anthropic
 any Anthropic-compatible endpoint: DeepSeek, Kimi (Moonshot), MiniMax, z.ai, a
 LiteLLM proxy, or a local gateway. Endpoints without a Models API fall back to the
 models.dev catalog of the vendor (picked from the host) plus the configured model.
-Key precedence: `ANTHROPIC_API_KEY`, then `ANTHROPIC_AUTH_TOKEN`, then the key from
-`nyq login anthropic`. nyq uses API keys and compatible endpoints only: it does not
+Key precedence: `ANTHROPIC_API_KEY`, then `ANTHROPIC_AUTH_TOKEN`. nyq uses API keys and compatible endpoints only: it does not
 sign in with Claude Pro/Max subscriptions, because Anthropic's terms do not allow
 third-party tools to use consumer subscriptions.
 
-**DeepSeek API.** Run `nyq login deepseek` (or set `DEEPSEEK_API_KEY`), then
-`--provider deepseek`. This native provider speaks DeepSeek's Messages API with its
+**DeepSeek API.** Set `DEEPSEEK_API_KEY`, then `--provider deepseek`. This native provider speaks DeepSeek's Messages API with its
 extensions: reasoning effort `off`, `low`, `high` (default) or `max`; models that
 support it get system-prompt and tool-list changes appended in the history, so the
 cached prefix survives; and DeepSeek's own cache-hit counters show in usage. The
@@ -138,29 +125,24 @@ export NYQ_API_KEY=sk-...                       # if the endpoint needs one
 
 …or put `base_url`, `model`, `api_key` in `~/.nyq/model.json`.
 
-**OpenCode Go / OpenCode Zen, xAI, Anthropic** (API keys):
+**nyq Pro, OpenCode Go / OpenCode Zen, xAI, Anthropic** (keys):
 
 | Provider | Key | Endpoint |
 |---|---|---|
-| `zalthar` (aliases `nyq-pro`, `nyqpro`) | `nyq login zalthar` (browser, or `--api-key`), or `ZALTHAR_API_KEY` | `https://api.zalthar.com/v1` (OpenAI-compatible); `NYQ_ZALTHAR_BASE_URL` |
-| `anthropic` (alias `claude`) | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` (bearer), or `nyq login anthropic` | `https://api.anthropic.com/v1` (Messages API); `ANTHROPIC_BASE_URL` / `NYQ_ANTHROPIC_BASE_URL` |
-| `opencode-go` | `OPENCODE_API_KEY`, the OpenCode CLI's login, or `nyq login opencode-go` | `https://opencode.ai/zen/go/v1` |
-| `opencode` (Zen) | `OPENCODE_API_KEY`, the OpenCode CLI's login, or `nyq login opencode` | `https://opencode.ai/zen/v1` |
-| `xai` | `XAI_API_KEY` or `nyq login xai` | `https://api.x.ai/v1` (Responses API) |
+| `zalthar` (aliases `nyq-pro`, `nyqpro`) | `nyq login` (browser, or `--api-key`), or `ZALTHAR_API_KEY` | `https://api.zalthar.com/v1` (OpenAI-compatible); `NYQ_ZALTHAR_BASE_URL` |
+| `anthropic` (alias `claude`) | `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` (bearer) | `https://api.anthropic.com/v1` (Messages API); `ANTHROPIC_BASE_URL` / `NYQ_ANTHROPIC_BASE_URL` |
+| `opencode-go` | `OPENCODE_API_KEY` | `https://opencode.ai/zen/go/v1` |
+| `opencode` (Zen) | `OPENCODE_API_KEY` | `https://opencode.ai/zen/v1` |
+| `xai` | `XAI_API_KEY` | `https://api.x.ai/v1` (Responses API) |
 
-`nyq login <provider>` asks for the key (hidden input; piping it in works too), checks
-it with the provider (its models list), and
-refuses a key the provider rejects (HTTP 401/403). If the check cannot be made
-(offline), the key is saved with a warning. Keys are stored in
-`~/.nyq/auth.json` (mode 0600); `nyq logout <provider>` removes one (`nyq logout` alone removes every sign-in nyq stored). The OpenCode CLI's login is read from `~/.local/share/opencode/auth.json` (also
-`$XDG_DATA_HOME`, and `~/Library/Application Support/opencode` on macOS). OpenCode
+Keys come from the environment only; set them before starting nyq. OpenCode
 serves each model over its own protocol: models.dev says which, so OpenAI models use
 the Responses API, Claude-style models the Anthropic Messages API, and the rest chat
 completions. Model names, context sizes, reasoning efforts and prices come from
 models.dev, refreshed at most daily into `~/.nyq/models.json` (falling back to the
 OpenCode CLI's cache). Every provider with a key gets its own tab in the model switcher.
 
-`--provider codex|grok|zalthar|anthropic|openai|ollama|opencode-go|opencode|xai` and `--model NAME`
+`--provider zalthar|anthropic|deepseek|openai|ollama|opencode-go|opencode|xai` and `--model NAME`
 override the choice. `NYQ_HOME` relocates `~/.nyq`. Switching with `/model` keeps the
 conversation; when the new model belongs to a different provider and context exists,
 nyq prints a visible notice that the retained context will be sent to that provider on
@@ -177,8 +159,9 @@ says when the plan window resets. Errors with a JSON body read like
 
 ### Add a compatible provider (no config editing)
 
-Run `nyq login custom`, or use `/login` → **Add compatible provider** (also in
-`/setup` → **Connections** and `nyq setup`). The guided flow asks for:
+Use `/setup` → **Connections** → **Add compatible provider** (or the same entry in
+`nyq setup` on a terminal). A compatible provider is configuration, not a login:
+`nyq login custom` is refused. The guided flow asks for:
 
 1. **OpenAI-compatible** (Chat Completions) or **Anthropic-compatible** (Messages).
 2. A unique provider id, such as `work-gateway`, and its base URL including the API
@@ -194,9 +177,9 @@ appear in `/model`, including the saved model when discovery is unavailable.
 Use `nyq provider work-gateway` to make it the default, choose it in `/setup` →
 **Model provider**, or pass `--provider work-gateway` for one run.
 
-`nyq login work-gateway` (or `/login work-gateway`) safely replaces only its key;
-`nyq logout work-gateway` removes only the key, keeping the endpoint and model.
-Remove the entire configuration through `/setup` → **Connections** → the provider
+`/setup` → **Connections** → the provider safely replaces only its key, or signs
+out (removes only the key, keeping the endpoint and model); `nyq logout` leaves
+compatible providers alone. Remove the entire configuration through `/setup` → **Connections** → the provider
 → **Remove provider configuration**, or **Remove a compatible provider** in
 `nyq setup`; removal requires confirmation. Custom endpoints never borrow a
 built-in provider's environment key.
@@ -205,11 +188,11 @@ built-in provider's environment key.
 
 | Command | |
 |---|---|
-| `/login [provider]` | ChatGPT, nyq Pro or Grok browser sign-in (paste the code if the browser does not return), or an API key typed into a masked prompt (never echoed or kept in history); without a provider, a menu |
-| `/logout [provider]` | forget nyq's stored sign-in (a menu of the stored ones without a provider) |
-| `/setup` | connections (sign in, add compatible provider, replace a key, sign out or remove a custom endpoint), model provider, model, credential source |
-| `nyq provider [NAME]` | set the default provider (`settings.toml` `provider` plus `last-model.json`, so the next start uses it); aliases `chatgpt`, `claude`, `zen`, `go` work. `grok` is the Grok subscription, not the xAI API key |
-| `nyq setup` | connections and the default; on a terminal, add/remove compatible providers, sign in/out or choose the default |
+| `nyq login [zalthar]`, `/login` | nyq Pro browser sign-in, the only sign-in (`--no-browser` prints the URL, `--api-key` reads a key from a hidden prompt or stdin); any other name is refused |
+| `nyq logout [zalthar]`, `/logout` | sign out of nyq Pro; without a name also delete what older versions stored for removed sign-ins |
+| `/setup` | connections (sign in to nyq Pro, add a compatible provider, replace its key, sign it out or remove it; how to configure the others), model provider, model, credential source |
+| `nyq provider [NAME]` | set the default provider (`settings.toml` `provider` plus `last-model.json`, so the next start uses it); aliases `nyq-pro`, `claude`, `zen`, `go` work |
+| `nyq setup` | connections and the default; on a terminal, sign in to nyq Pro, add/remove compatible providers, sign out or choose the default |
 | `nyq permissions [--json]` | the permission mode and the allow/ask/deny rules |
 
 ### Local models (Ollama)
@@ -241,10 +224,8 @@ nyq workspace               # list additional workspace directories
 nyq workspace add ../other  # remember another directory for this folder
 nyq --add-dir ../other      # add a directory for this run only
 nyq --no-additional-dirs    # ignore directories saved for this folder
-nyq login                   # sign in with your ChatGPT subscription
-nyq login zalthar           # sign in with nyq Pro (--no-browser prints the URL, --api-key pastes a key)
-nyq login grok              # sign in with a Grok subscription (SuperGrok / X Premium)
-nyq login anthropic         # store an API key (anthropic, opencode-go, opencode, xai)
+nyq login                   # sign in to nyq Pro (--no-browser prints the URL, --api-key pastes a key)
+nyq logout                  # sign out of nyq Pro
 ```
 
 Flags that work with every command:
@@ -297,7 +278,7 @@ The input always accepts text, even while nyq is working:
 | `Alt+Enter` | while working, queue a **follow-up** (runs when the current task is done) |
 | `Alt+↑` | pull the newest queued message back into the input to edit; press again for the next |
 | `Esc` | interrupt (queued messages return to the input); when idle, `Esc` twice clears the input |
-| `Ctrl+L` or `/model` | **model switcher**: every model from your Codex login, Grok subscription (when signed in), local Ollama, the configured OpenAI-compatible endpoint and each hosted provider with a key; `Tab` switches provider tab, type to filter (words, or letters in order: `gpt55`) |
+| `Ctrl+L` or `/model` | **model switcher**: every model from nyq Pro (when signed in), local Ollama, the configured OpenAI-compatible endpoint, each hosted provider with a key and each saved compatible provider; `Tab` switches provider tab, type to filter (words, or letters in order: `gpt55`) |
 | `/model ID\|QUERY [effort] [fast\|normal]` | switch directly: an exact id (`gpt-5.5`, `opencode/claude-sonnet-5`) or the only model matching a search; several matches open the switcher filtered by it. The effort and fast mode are checked against what the model offers (`/model gpt-5.5 high fast`). An id no provider lists is set on the current provider |
 | `/effort` or `/thinking` | open the reasoning-effort picker; without a terminal, show the current level, supported values and direct usage |
 | `/effort LEVEL` or `/thinking LEVEL` | set and remember a supported reasoning effort (case-insensitive), or `auto` for the model default; unsupported values leave the current level unchanged |
@@ -594,9 +575,9 @@ shows both lists.
 | Setting | Values | |
 |---|---|---|
 | Model, reasoning effort | | the effort is also the default for new sessions |
-| Fast mode (`/fast`) | on/off | Codex priority processing (`service_tier: "priority"`) for models whose listing offers it; shown as `fast` in the status line |
+| Fast mode (`/fast`) | on/off | faster inference for models that offer it; shown as `fast` in the status line |
 | Permission mode | ask/auto/yolo | ask prompts, auto lets a classifier decide, yolo never asks. Also `--permission-mode` and `/permissions`. Shown on the status line. A saved `yolo` applies only to interactive sessions; print/piped runs and ACP need an explicit flag or `NYQ_PERMISSION_MODE=yolo` |
-| Classifier model (`classifier_model`) | auto, or a listed model | the model that reviews calls in auto mode; `auto` uses a Codex mini model on Codex, else the session model. Any id can be set in `settings.toml` |
+| Classifier model (`classifier_model`) | auto, or a listed model | the model that reviews calls in auto mode; `auto` uses the session model. Any id can be set in `settings.toml` |
 | Default sandbox | workspace-write/read-only/off | used when `--sandbox` isn't given, from the next start |
 | Auto-compact at | off, 50–90% | share of the context window that triggers compaction |
 | Sound level (`/sound [on\|off\|max]`) | off/on/max | a system chime (macOS sounds, or the freedesktop theme via `paplay` in a local desktop session; otherwise the terminal bell) when a long turn ends or nyq waits for an approval or answer, which also always rings the bell; `max` sounds after every turn |
@@ -754,8 +735,7 @@ hint), `bash`, `view_image`, `web_fetch` (public URLs only, connected
 directly with no HTTP proxy; private and local addresses are blocked; marked as untrusted
 content and reused for 15 minutes within a session; PDFs, images and other non-text
 responses up to 50 MB are saved under `~/.nyq/artifacts/<session>/` and the model gets
-the path, plus the image itself for PNG/JPEG/GIF/WebP), `web_search` (Codex's native search,
-DuckDuckGo otherwise, with optional allowed/blocked domains), `subagent` (delegates a
+the path, plus the image itself for PNG/JPEG/GIF/WebP), `web_search` (DuckDuckGo, with optional allowed/blocked domains), `subagent` (delegates a
 self-contained task to a fresh agent: read-only `explore`, or `general` after approval),
 `skill`, `install_skill`, `session_search` (searches the current saved conversation,
 including parts compacted into a summary; other sessions, stored large results and
@@ -1126,9 +1106,7 @@ never covers writes under `.git` or outside the workspace, nor reads outside
 the workspace — those still ask — unless it is a path-scoped rule naming them.
 
 `auto` forks the session's provider. The classifier model is `classifier_model`
-in `settings.toml` (also **Classifier model** in `/settings`); unset (`auto`), it is
-a mini model from the live Codex catalog on Codex, and the session model
-elsewhere. The
+in `settings.toml` (also **Classifier model** in `/settings`); unset (`auto`), it is the session model. The
 classifier sees the tool call (for `write_file`/`edit_file`: the path, whether
 the file existed, lines added and removed and the start of the diff; for MCP
 tools also the tool's input schema), recent tool results and your request, and
@@ -1720,7 +1698,7 @@ that isn't enough asks the model to summarize the oldest messages while the newe
 stay verbatim. The summary keeps the intent log, the task's goal and schema, and the
 latest build state. A request the provider rejects as too long compacts and retries
 once, and compaction never switches itself off. `/compact` summarizes on demand. The
-window defaults to 272k tokens for Codex and 128k otherwise; set
+window defaults to the model's listed context window, else 128k (32k for Ollama); set
 `NYQ_CONTEXT_WINDOW` to match your model (0 disables automatic compaction).
 Resumed sessions start from the latest summary, with the working set and intents
 restored.
@@ -1841,8 +1819,8 @@ model's share of tokens; the default is 30 days, and `/usage session` totals thi
 conversation.
 Costs are estimates using local models.dev data in `~/.nyq/models.json` or
 `~/.cache/opencode/models.json`, then a small built-in OpenAI pricing table.
-Unknown pricing is reported separately; Codex, Grok and nyq Pro subscription
-requests show **subscription**, with no dollar cost. Cached input is included in input totals and
+Unknown pricing is reported separately; nyq Pro subscription requests (and
+those of the former Codex and Grok sign-ins) show **subscription**, with no dollar cost. Cached input is included in input totals and
 priced separately; Anthropic prompt-cache writes are priced at the catalog's
 cache-write rate, and reasoning tokens (part of output) are shown when the provider
 reports them. The log drops records older than 35 days once it grows past 8 MB, and
@@ -1904,7 +1882,7 @@ a larger SKILL.md or skill resource is not loaded), `skill_chunk_bytes` (32 KiB;
 the offset to continue from).
 
 Provider streams (OpenAI-compatible chat, Responses, Anthropic-compatible messages,
-and the Codex, Grok, and Zalthar paths that use them) stop when a response exceeds
+and the Zalthar path that uses them) stop when a response exceeds
 a budget, so a broken or hostile endpoint cannot grow memory without bound or hold
 a turn open. Defaults sit far above normal model output. Set them in
 `~/.nyq/settings.toml` or a profile; a project file cannot:

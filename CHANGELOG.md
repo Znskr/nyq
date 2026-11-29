@@ -9,10 +9,20 @@ graph, scripts). Old sessions, settings and permission files keep loading.
 
 ### Models
 
-- **nyq Pro (Zalthar subscription).** `nyq login zalthar` signs in through the
+- **Sign-in is nyq Pro only.** `nyq login` (and `/login`) signs in to nyq Pro
+  and nothing else; the ChatGPT (Codex) and Grok subscription sign-ins and
+  their `codex` and `grok` providers are gone, as are `nyq login
+  anthropic|deepseek|opencode-go|opencode|xai|custom`. Other providers are
+  configured with their API key environment variable (`ANTHROPIC_API_KEY`,
+  `DEEPSEEK_API_KEY`, `OPENCODE_API_KEY`, `XAI_API_KEY`, or `NYQ_BASE_URL`,
+  `NYQ_MODEL` and `NYQ_API_KEY`) or /setup → Connections → Add compatible
+  provider. nyq no longer reads the OpenCode CLI's login or keys older versions
+  stored in `auth.json` for those services; `nyq logout` deletes them along
+  with leftover `chatgpt-auth.json` and `grok-auth.json` files.
+- **nyq Pro (Zalthar subscription).** `nyq login` signs in through the
   browser (loopback callback, state and PKCE; `--no-browser` prints the URL,
   `--api-key` pastes a key checked against `/api/cli/whoami`), stores the key
-  and account details in `auth.json`, and `nyq logout zalthar` removes them.
+  and account details in `auth.json`, and `nyq logout` removes them.
   The `zalthar` provider (`--provider zalthar`, aliases `nyq-pro`, `nyqpro`)
   talks to the OpenAI-compatible gateway at `api.zalthar.com/v1` with the
   plan's default model, `nyq-pro/deepseek-flash` (DeepSeek Flash V4.1, 1M
@@ -20,8 +30,7 @@ graph, scripts). Old sessions, settings and permission files keep loading.
   as subscription requests with no per-token cost; a `plan_quota_exceeded`
   429 is never retried and reports when the window resets. `nyq setup` shows
   the plan and remaining window quotas from whoami.
-- **Native DeepSeek provider.** `nyq login deepseek` or `DEEPSEEK_API_KEY`, then
-  `--provider deepseek`. It speaks DeepSeek's Messages API with its extensions:
+- **Native DeepSeek provider.** `DEEPSEEK_API_KEY`, then `--provider deepseek`. It speaks DeepSeek's Messages API with its extensions:
   reasoning effort `off|low|high|max`, in-history system prompt updates and
   mid-conversation tool changes that keep the cached prefix, and DeepSeek's own
   cache usage counters.

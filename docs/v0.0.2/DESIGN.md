@@ -60,7 +60,7 @@ Most harnesses have only the inner loop: the model calls tools until it stops ta
 crates/
   flowie-kernel     events, log store, reducers, call journal, seam registry, profiles
   flowie-model      Item, Request/Response, Provider trait, adapters (anthropic, responses,
-                    chat-completions, deepseek, codex, local), pricing, tokenizer
+                    chat-completions, deepseek, zalthar, local), pricing, tokenizer
   flowie-tools      Tool trait, registry, builtin tools, spill store, PTC runtime
   flowie-safety     sandbox backends, policy rules, command_effect, classifier, taint
   flowie-context    working set, outline extraction (tree-sitter), assembler, compactor
@@ -464,7 +464,7 @@ In dsh, every plugin is Cordis code inside the same process. flowie instead keep
 - **Reasoning.** Signed or encrypted reasoning is replayed unchanged to the same provider family and dropped when switching providers (nyq). Interleaved passback is used where the model was trained for it (DeepSeek V4, Anthropic).
 - **Caching.** Anthropic gets three breakpoints (system, previous user message, last message). OpenAI and DeepSeek rely on a stable prefix plus a conversation id.
 - **Tiers.** `Low`, `Medium` and `High` map to models per profile (promptyped). The classifier and syntax repair use `Low`; judges and diagnosis use `High`.
-- **Adapters:** Anthropic Messages, OpenAI Responses, Chat Completions (with a configurable reasoning field), DeepSeek (native wire extensions; the session-log upload is left out), the Codex and Grok subscription logins (from nyq), and local models (llama.cpp, Ollama, vLLM) with `tool_mode: text`, which turns on the §4.1 text protocol and syntax repair.
+- **Adapters:** Anthropic Messages, OpenAI Responses, Chat Completions (with a configurable reasoning field), DeepSeek (native wire extensions; the session-log upload is left out), the nyq Pro (Zalthar) gateway, the only sign-in (from nyq), and local models (llama.cpp, Ollama, vLLM) with `tool_mode: text`, which turns on the §4.1 text protocol and syntax repair.
 
 ---
 

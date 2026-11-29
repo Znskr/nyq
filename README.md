@@ -1,8 +1,9 @@
 # nyq
 
-A small, friendly coding agent for your terminal. Use the nyq Pro, ChatGPT or
-Grok plan you already pay for, an Anthropic or OpenAI key, or a local model,
-with sandboxed shell commands.
+A small, friendly coding agent for your terminal. Sign in to nyq Pro with
+`nyq login`, or bring an Anthropic, DeepSeek, OpenCode, xAI or OpenAI-compatible
+API key (set in its environment variable), or a local model, with sandboxed
+shell commands.
 
 **Docs:** [nyq.zalthar.com/docs](https://nyq.zalthar.com/docs) ·
 **Changes:** [CHANGELOG.md](CHANGELOG.md)

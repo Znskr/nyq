@@ -2,15 +2,15 @@
 export const faq: { q: string; a: string }[] = [
   {
     q: "Is nyq free?",
-    a: "Yes. nyq is open source under the GNU AGPL v3. You pay your model provider through the subscription or API key you already have, and local models through Ollama cost nothing.",
+    a: "Yes. nyq is open source under the GNU AGPL v3. You pay for a nyq Pro subscription or your model provider's API key, and local models through Ollama cost nothing.",
   },
   {
     q: "What is nyq Pro?",
-    a: "A $10/month Zalthar subscription that bundles the model with nyq: DeepSeek Flash V4.1 at roughly 1000 tokens a second with a 1M token context, served through an OpenAI compatible endpoint. Sign in with nyq login zalthar; plan usage counts against generous request and token windows instead of a per token price.",
+    a: "A $10/month Zalthar subscription that bundles the model with nyq: DeepSeek Flash V4.1 at roughly 1000 tokens a second with a 1M token context, served through an OpenAI compatible endpoint. Sign in with nyq login, the only sign in nyq offers; plan usage counts against generous request and token windows instead of a per token price.",
   },
   {
     q: "Which models and providers does it support?",
-    a: "nyq Pro (DeepSeek Flash V4.1, via nyq login zalthar), ChatGPT subscriptions (the Codex backend), Grok subscriptions (SuperGrok and X Premium), the Anthropic API and Anthropic compatible endpoints such as DeepSeek or Kimi, the xAI API, OpenCode Zen and OpenCode Go, and any OpenAI compatible API, including OpenAI, OpenRouter, vLLM, llama.cpp and Ollama.",
+    a: "nyq Pro (DeepSeek Flash V4.1, via nyq login), plus API keys set in their environment variables: the Anthropic API and Anthropic compatible endpoints such as Kimi, the DeepSeek API, the xAI API, OpenCode Zen and OpenCode Go, and any OpenAI compatible API, including OpenAI, OpenRouter, vLLM, llama.cpp and Ollama.",
   },
   {
     q: "Can I use my Claude Pro or Max subscription?",
@@ -26,7 +26,7 @@ export const faq: { q: string; a: string }[] = [
   },
   {
     q: "Where are my keys stored?",
-    a: "In ~/.nyq on your machine, in files only your user can read (mode 0600). nyq logout removes every sign in it stored.",
+    a: "Your nyq Pro sign in is in ~/.nyq on your machine, in a file only your user can read (mode 0600); other providers' keys stay in your environment. nyq logout removes the sign in.",
   },
   {
     q: "Does it work inside my editor?",
