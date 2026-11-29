@@ -45,6 +45,9 @@ fn static_pins() -> Vec<String> {
         "core.quotepath=off".to_string(),
         format!("core.attributesFile={null}"),
         "credential.helper=".to_string(),
+        // HTTP transport treats an empty extraheader entry as a list reset.
+        // (`git config --get-all` still shows the earlier entries; transport
+        // behavior is what matters and is covered by a real HTTP regression.)
         "http.extraheader=".to_string(),
         "diff.external=".to_string(),
         "diff.noprefix=false".to_string(),
@@ -263,4 +266,59 @@ mod tests {
         assert!(env.iter().any(|(k, v)| *k == "GIT_TERMINAL_PROMPT" && v == "0"));
         assert!(base_args(dir.path(), RepoPolicy::Required).is_err());
     }
+    #[test]
+    fn empty_extraheader_pins_reset_real_http_transport_headers() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+            }
+            let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
+            tx.send(request).unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        let url = format!("http://127.0.0.1:{port}/repo");
+        std::fs::write(
+            dir.path().join(".git/config"),
+            format!(
+                "[http]\n\textraheader = X-Test: generic\n[http \"{url}\"]\n\textraheader = X-Scoped: scoped\n"
+            ),
+        )
+        .unwrap();
+
+        let mut cmd = std_command(dir.path(), RepoPolicy::Required).unwrap();
+        let out = cmd.args(["ls-remote", &url]).output().unwrap();
+        assert!(!out.status.success(), "the fake HTTP endpoint is not a git remote");
+        let request = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("git did not make an HTTP request");
+        let head = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        assert!(head.starts_with("get /repo/info/refs"), "{head}");
+        assert!(!head.contains("x-test:"), "{head}");
+        assert!(!head.contains("x-scoped:"), "{head}");
+    }
+
 }
