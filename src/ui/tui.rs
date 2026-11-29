@@ -3552,6 +3552,11 @@ fn modal_blocks_editor(s: &Screen) -> bool {
 }
 
 fn insert_untrusted(s: &mut Screen, text: Option<String>) {
+    if shield_open(s) {
+        s.hint = Some("Input ignored; press again to confirm.".into());
+        s.redraw();
+        return;
+    }
     let Some(text) = text else {
         return;
     };
@@ -3757,11 +3762,10 @@ impl Tui {
                         continue;
                     }
                     let Some(batch) = batch else {
-                        if gate
-                            .held_until()
-                            .is_some_and(|until| Instant::now() >= until)
-                        {
-                            if let Some(key) = gate.release(Instant::now()) {
+                        let now = Instant::now();
+                        gate.settle(now);
+                        if gate.held_until().is_some_and(|until| now >= until) {
+                            if let Some(key) = gate.release(now) {
                                 let mut s = lock(&screen);
                                 if s.secret.is_none() {
                                     if let Some(text) = crate::record_tape::key_text(&key) {
@@ -4452,6 +4456,10 @@ mod tests {
             "a burst approved without bracketed paste"
         );
         assert!(s.approval.is_some());
+        assert_eq!(
+            s.hint.as_deref(),
+            Some("Input ignored; press again to confirm.")
+        );
         assert!(gate.release(base + Duration::from_secs(2)).is_none());
     }
 

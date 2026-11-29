@@ -105,6 +105,21 @@ impl Gate {
         }
     }
 
+    /// Clear a type-ahead latch after the input buffer has been quiet. The
+    /// latch is not permanent: it only covers the burst/drip already in flight,
+    /// so a key the user deliberately presses after that quiet pause is read
+    /// as a fresh confirmation attempt. An open paste tail never ends this way.
+    pub fn settle(&mut self, now: Instant) {
+        if self.latched
+            && !self.paste_tail
+            && self
+                .last_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= DELIBERATE_HOLD)
+        {
+            self.latched = false;
+        }
+    }
+
     /// Deliver a held approval key once the drip window has passed with the
     /// buffer still quiet. Returns nothing if another event latched the prompt
     /// or a paste tail is still open.
@@ -318,6 +333,31 @@ mod tests {
         assert!(matches!(held, Decision::Hold { .. }));
         let now = base + Duration::from_millis(40) + DELIBERATE_HOLD;
         assert_eq!(gate.release(now).unwrap().code, KeyCode::Char('y'));
+    }
+
+    #[test]
+    fn a_type_ahead_latch_clears_after_the_buffer_drains() {
+        let mut gate = Gate::new();
+        let base = Instant::now();
+        gate.arm(base);
+        assert!(matches!(
+            gate.push(at(base, 20, 0), Incoming::Key(key('y')), true),
+            Decision::Hold { .. }
+        ));
+        assert!(matches!(
+            gate.push(at(base, 100, 0), Incoming::Key(key('e')), true),
+            Decision::Paste { .. }
+        ));
+        assert!(gate.release(base + Duration::from_millis(500)).is_none());
+        gate.settle(base + Duration::from_millis(100) + DELIBERATE_HOLD);
+        assert!(matches!(
+            gate.push(at(base, 500, 0), Incoming::Key(key('y')), true),
+            Decision::Hold { .. }
+        ));
+        assert_eq!(
+            gate.release(base + Duration::from_millis(500) + DELIBERATE_HOLD),
+            Some(key('y'))
+        );
     }
 
     #[test]
