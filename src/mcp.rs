@@ -769,6 +769,28 @@ pub(crate) fn effective_project_entry_digest(
     Ok(effective_config_digest(home, &cfg, &key))
 }
 
+fn keyed_secret_state(key: &[u8], domain: &str, value: &[u8]) -> String {
+    let mut body = Vec::with_capacity(domain.len() + value.len() + 1);
+    body.extend_from_slice(domain.as_bytes());
+    body.push(0);
+    body.extend_from_slice(value);
+    crate::grants::hex(&crate::grants::hmac_sha256(key, &body))
+}
+
+fn secret_presence_json(key: &[u8], domain: &str, value: Option<Vec<u8>>) -> serde_json::Value {
+    match value {
+        Some(bytes) => serde_json::json!({
+            "present": true,
+            "digest": keyed_secret_state(key, domain, &bytes),
+        }),
+        None => serde_json::json!({ "present": false }),
+    }
+}
+
+fn timeout_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 fn effective_config_digest(home: &Path, cfg: &ServerConfig, key: &[u8]) -> String {
     let transport = match &cfg.transport {
         Transport::Stdio { command, args, env, cwd } => serde_json::json!({
@@ -785,18 +807,45 @@ fn effective_config_digest(home: &Path, cfg: &ServerConfig, key: &[u8]) -> Strin
     let credential = canonical_endpoint(&cfg.transport)
         .ok()
         .and_then(|endpoint| credential_path(home, &cfg.name, &endpoint).ok())
-        .and_then(|path| std::fs::read_to_string(path).ok());
+        .and_then(|path| std::fs::read(path).ok())
+        .map(|bytes| secret_presence_json(key, "nyq/mcp-credential-file-v1", Some(bytes)))
+        .unwrap_or_else(|| secret_presence_json(key, "nyq/mcp-credential-file-v1", None));
+    let client_secret = cfg
+        .options
+        .oauth
+        .client_secret_env
+        .as_ref()
+        .map(|name| {
+            std::env::var_os(name)
+                .map(|value| {
+                    secret_presence_json(
+                        key,
+                        "nyq/mcp-oauth-client-secret-v1",
+                        Some(value.as_encoded_bytes().to_vec()),
+                    )
+                })
+                .unwrap_or_else(|| secret_presence_json(key, "nyq/mcp-oauth-client-secret-v1", None))
+        });
     let value = serde_json::json!({
+        "name": cfg.name,
         "transport": transport,
         "scope": scope,
+        "options": {
+            "enabled": cfg.options.enabled,
+            "required": cfg.options.required,
+            "startup_timeout_ms": timeout_millis(cfg.options.startup_timeout),
+            "operation_timeout_ms": timeout_millis(cfg.options.operation_timeout),
+            "restart_limit": cfg.options.restart_limit,
+        },
         "oauth": {
             "client_id": cfg.options.oauth.client_id,
             "client_secret_env": cfg.options.oauth.client_secret_env,
+            "client_secret": client_secret,
             "scopes": cfg.options.oauth.scopes,
             "credential": credential,
         }
     });
-    let body = format!("nyq/mcp-trust-v1\n{}", crate::agent::canonical_json(&value));
+    let body = format!("nyq/mcp-trust-v2\n{}", crate::agent::canonical_json(&value));
     crate::grants::hex(&crate::grants::hmac_sha256(key, body.as_bytes()))
 }
 
@@ -2568,6 +2617,76 @@ mod tests {
         let cred_two = mgr.trust_digest_with_key(&cfg, &key);
         assert_ne!(no_cred, cred_one);
         assert_ne!(cred_one, cred_two);
+    }
+
+    #[test]
+    fn trust_digest_commits_oauth_secret_value_and_startup_options() {
+        let home = tempfile::tempdir().unwrap();
+        let mgr = McpManager::new(home.path().into());
+        let key = [9u8; 32];
+        let mut cfg = ServerConfig::new(
+            "docs",
+            Transport::Stdio {
+                command: "server".into(),
+                args: vec!["--flag".into()],
+                env: BTreeMap::new(),
+                cwd: Some("/tmp/work".into()),
+            },
+            Scope::Project,
+        );
+        let base = mgr.trust_digest_with_key(&cfg, &key);
+        let mut changed = cfg.clone();
+        changed.options.enabled = !changed.options.enabled;
+        assert_ne!(base, mgr.trust_digest_with_key(&changed, &key));
+        let mut changed = cfg.clone();
+        changed.options.required = !changed.options.required;
+        assert_ne!(base, mgr.trust_digest_with_key(&changed, &key));
+        let mut changed = cfg.clone();
+        changed.options.startup_timeout += Duration::from_millis(1);
+        assert_ne!(base, mgr.trust_digest_with_key(&changed, &key));
+        let mut changed = cfg.clone();
+        changed.options.operation_timeout += Duration::from_millis(1);
+        assert_ne!(base, mgr.trust_digest_with_key(&changed, &key));
+        let mut changed = cfg.clone();
+        changed.options.restart_limit += 1;
+        assert_ne!(base, mgr.trust_digest_with_key(&changed, &key));
+
+        let mut changed = cfg.clone();
+        changed.transport = Transport::Stdio {
+            command: "server".into(),
+            args: vec!["--other".into()],
+            env: BTreeMap::new(),
+            cwd: Some("/tmp/work".into()),
+        };
+        assert_ne!(base, mgr.trust_digest_with_key(&changed, &key));
+        let mut changed = cfg.clone();
+        changed.transport = Transport::Stdio {
+            command: "server".into(),
+            args: vec!["--flag".into()],
+            env: BTreeMap::new(),
+            cwd: Some("/tmp/other".into()),
+        };
+        assert_ne!(base, mgr.trust_digest_with_key(&changed, &key));
+
+        let var = format!("NYQ_TEST_MCP_CLIENT_SECRET_{}", std::process::id());
+        std::env::remove_var(&var);
+        cfg.options.oauth.client_id = Some("client".into());
+        cfg.options.oauth.client_secret_env = Some(var.clone());
+        let absent = mgr.trust_digest_with_key(&cfg, &key);
+        std::env::set_var(&var, "first-oauth-secret");
+        let first = mgr.trust_digest_with_key(&cfg, &key);
+        std::env::set_var(&var, "second-oauth-secret");
+        let second = mgr.trust_digest_with_key(&cfg, &key);
+        std::env::remove_var(&var);
+        assert_ne!(absent, first);
+        assert_ne!(first, second);
+        assert_eq!(absent, mgr.trust_digest_with_key(&cfg, &key));
+        for digest in [&first, &second] {
+            assert_eq!(digest.len(), 64);
+            assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(!digest.contains("first-oauth-secret"));
+            assert!(!digest.contains("second-oauth-secret"));
+        }
     }
 
     #[test]

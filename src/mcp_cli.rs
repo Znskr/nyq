@@ -823,6 +823,42 @@ mod tests {
     }
 
     #[test]
+    fn project_trust_tracks_oauth_secret_and_enabled_without_storing_secret() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let (h, p) = (home.path(), project.path());
+        let var = "NYQ_R51_TEST_MCP_CLIENT_SECRET";
+        let write_config = |enabled: bool| {
+            std::fs::write(
+                p.join(".mcp.json"),
+                format!(
+                    r#"{{"mcpServers":{{"a":{{"type":"http","url":"https://example.com/mcp","enabled":{enabled},"oauth":{{"client_id":"cid","client_secret_env":"{var}"}}}}}}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        std::env::set_var(var, "first-client-secret");
+        write_config(false);
+        trust(h, p, TrustAction::Approve { name: "a".into() }).unwrap();
+        assert_eq!(trusted_project(h, p), HashSet::from(["a".to_string()]));
+
+        std::env::set_var(var, "second-client-secret");
+        assert!(trusted_project(h, p).is_empty());
+        std::env::set_var(var, "first-client-secret");
+        assert_eq!(trusted_project(h, p), HashSet::from(["a".to_string()]));
+
+        write_config(true);
+        assert!(trusted_project(h, p).is_empty());
+        write_config(false);
+        assert_eq!(trusted_project(h, p), HashSet::from(["a".to_string()]));
+
+        let stored = std::fs::read_to_string(h.join("trusted-mcp.json")).unwrap();
+        assert!(!stored.contains("first-client-secret"));
+        assert!(!stored.contains("second-client-secret"));
+        std::env::remove_var(var);
+    }
+
+    #[test]
     fn project_trust_follows_config_hash() {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
