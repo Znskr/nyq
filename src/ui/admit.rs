@@ -4,7 +4,11 @@
 //! before the screen lock, so a redraw cannot look like a gap in the input.
 //! A bracketed-paste end is not a boundary: crossterm stops a paste at an
 //! embedded end marker, and the tail stays paste across any later gap until
-//! the user presses a modifier chord on an empty buffer.
+//! the user presses a modifier chord on an empty buffer. A burst on a
+//! terminal that never emits paste events latches the same way. Quiet time
+//! does not end that latch: a paste split by a stall would otherwise arrive
+//! as a lone confirmation. The latch stays for the life of the modal. A lone
+//! Ctrl or Alt chord is the signal that ends it.
 
 use std::time::{Duration, Instant};
 
@@ -105,20 +109,14 @@ impl Gate {
         }
     }
 
-    /// Clear a type-ahead latch after the input buffer has been quiet. The
-    /// latch is not permanent: it only covers the burst/drip already in flight,
-    /// so a key the user deliberately presses after that quiet pause is read
-    /// as a fresh confirmation attempt. An open paste tail never ends this way.
-    pub fn settle(&mut self, now: Instant) {
-        if self.latched
-            && !self.paste_tail
-            && self
-                .last_at
-                .is_some_and(|at| now.saturating_duration_since(at) >= DELIBERATE_HOLD)
-        {
-            self.latched = false;
-        }
-    }
+    /// The input buffer has been quiet since the last byte.
+    ///
+    /// Quiet time does not clear the burst latch or a paste tail. A stall
+    /// longer than [`DELIBERATE_HOLD`] is how a paste arrives in two pieces
+    /// on a terminal that has no bracketed paste, and the trailing `y` would
+    /// approve if the latch ended here. The latch stays for the life of the
+    /// modal. A lone Ctrl or Alt chord ends it.
+    pub fn settle(&mut self, _now: Instant) {}
 
     /// Deliver a held approval key once the drip window has passed with the
     /// buffer still quiet. Returns nothing if another event latched the prompt
@@ -336,7 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn a_type_ahead_latch_clears_after_the_buffer_drains() {
+    fn a_quiet_gap_does_not_end_a_burst_latch() {
         let mut gate = Gate::new();
         let base = Instant::now();
         gate.arm(base);
@@ -350,14 +348,65 @@ mod tests {
         ));
         assert!(gate.release(base + Duration::from_millis(500)).is_none());
         gate.settle(base + Duration::from_millis(100) + DELIBERATE_HOLD);
-        assert!(matches!(
-            gate.push(at(base, 500, 0), Incoming::Key(key('y')), true),
-            Decision::Hold { .. }
-        ));
-        assert_eq!(
-            gate.release(base + Duration::from_millis(500) + DELIBERATE_HOLD),
-            Some(key('y'))
+        assert!(
+            matches!(
+                gate.push(at(base, 500, 0), Incoming::Key(key('y')), true),
+                Decision::Paste { .. }
+            ),
+            "a lone y after a quiet gap approved a latched prompt"
         );
+        assert!(gate
+            .release(base + Duration::from_millis(500) + DELIBERATE_HOLD)
+            .is_none());
+    }
+
+    /// A paste with no bracketed-paste markers: a burst, a stall, then the
+    /// trailing confirmation key by itself. The stall is not a new gesture.
+    #[test]
+    fn a_paste_split_by_a_gap_does_not_approve() {
+        let mut gate = Gate::new();
+        let base = Instant::now();
+        gate.arm(base);
+        for (i, ch) in ['r', 'm', ' ', '-', 'r', 'f'].into_iter().enumerate() {
+            let decision = gate.push(at(base, i as u64, 1), Incoming::Key(key(ch)), true);
+            assert!(matches!(decision, Decision::Paste { .. }));
+        }
+        let gap = DELIBERATE_HOLD + Duration::from_millis(50);
+        gate.settle(base + gap);
+        let yes = gate.push(
+            Stamp {
+                at: base + gap + Duration::from_millis(20),
+                pending: 0,
+            },
+            Incoming::Key(key('y')),
+            true,
+        );
+        assert!(
+            matches!(yes, Decision::Paste { .. }),
+            "a y split off a paste by a gap was a confirmation"
+        );
+        assert!(gate.release(base + gap + DELIBERATE_HOLD).is_none());
+        // A lone modifier is not something that paste emits. It ends the latch,
+        // and the next lone confirmation key can then be held.
+        let alt = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
+        let chord = gate.push(
+            Stamp {
+                at: base + gap + Duration::from_millis(40),
+                pending: 0,
+            },
+            Incoming::Key(alt),
+            true,
+        );
+        assert!(matches!(chord, Decision::Live(_)));
+        let held = gate.push(
+            Stamp {
+                at: base + gap + Duration::from_millis(80),
+                pending: 0,
+            },
+            Incoming::Key(key('y')),
+            true,
+        );
+        assert!(matches!(held, Decision::Hold { .. }));
     }
 
     #[test]

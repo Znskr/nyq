@@ -3553,7 +3553,7 @@ fn modal_blocks_editor(s: &Screen) -> bool {
 
 fn insert_untrusted(s: &mut Screen, text: Option<String>) {
     if shield_open(s) {
-        s.hint = Some("Input ignored; press again to confirm.".into());
+        s.hint = Some("Input ignored. Press Alt or Ctrl, then confirm.".into());
         s.redraw();
         return;
     }
@@ -3763,6 +3763,7 @@ impl Tui {
                     }
                     let Some(batch) = batch else {
                         let now = Instant::now();
+                        // A quiet poll does not end a burst latch. See `admit::Gate::settle`.
                         gate.settle(now);
                         if gate.held_until().is_some_and(|until| now >= until) {
                             if let Some(key) = gate.release(now) {
@@ -4458,9 +4459,58 @@ mod tests {
         assert!(s.approval.is_some());
         assert_eq!(
             s.hint.as_deref(),
-            Some("Input ignored; press again to confirm.")
+            Some("Input ignored. Press Alt or Ctrl, then confirm.")
         );
         assert!(gate.release(base + Duration::from_secs(2)).is_none());
+    }
+
+    #[test]
+    fn a_paste_split_by_a_gap_does_not_approve() {
+        let mut s = screen();
+        let mut gate = crate::ui::admit::Gate::new();
+        let (tx, mut rx) = oneshot::channel();
+        s.approval = Some(pending_approval(tx, None));
+        let base = Instant::now();
+        armed(&mut s, &mut gate, base);
+        let (commands, _rx) = mpsc::unbounded_channel();
+        let burst = ['r', 'm', '\n']
+            .into_iter()
+            .map(|c| {
+                let code = if c == '\n' {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Char(c)
+                };
+                Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+            })
+            .collect();
+        feed_keys(
+            &mut s,
+            &mut gate,
+            base + Duration::from_millis(5),
+            burst,
+            &commands,
+        );
+        let gap = base + Duration::from_millis(5) + crate::ui::admit::DELIBERATE_HOLD;
+        gate.settle(gap);
+        feed_keys(
+            &mut s,
+            &mut gate,
+            gap + Duration::from_millis(30),
+            vec![Event::Key(KeyEvent::new(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+            ))],
+            &commands,
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a y split off a paste by a gap approved"
+        );
+        assert!(s.approval.is_some());
+        assert!(gate
+            .release(gap + crate::ui::admit::DELIBERATE_HOLD)
+            .is_none());
     }
 
     #[test]
