@@ -2048,7 +2048,7 @@ impl Index {
                     if let Some(child) = orchestration_child(text) {
                         let key = format!("{ORCHESTRATION_MARKER}{child}]");
                         if !self.seen(&key) {
-                            self.ingest(&key, vec![Label::Child(child.to_string())], text);
+                            self.note_input(&key, vec![Label::Child(child.to_string())], text);
                         }
                     }
                 }
@@ -3161,6 +3161,27 @@ mod tests {
     }
 
     #[test]
+    fn visible_orchestration_results_survive_reconcile_and_restore() {
+        let cwd = Path::new("/w");
+        let text = "[orchestration-result:t7]
+[Child reader · task t7 · done]
+paraphrased child report";
+        let items = vec![Item::user(text)];
+        let mut index = Index::default();
+        index.sync(&items, cwd);
+        index.reconcile_context(&items);
+        assert!(index.has_untrusted_content(cwd, Trust::default()));
+
+        let ledger = index.ledger();
+        assert!(ledger.inputs.iter().any(|i| i.text == text));
+        let mut restored = Index::default();
+        restored.restore(&ledger);
+        assert!(!restored.has_untrusted_content(cwd, Trust::default()));
+        restored.reconcile_context(&items);
+        assert!(restored.has_untrusted_content(cwd, Trust::default()));
+    }
+
+    #[test]
     fn effects_by_tool() {
         assert_eq!(
             effects("bash", &json!({"command": "cargo add serde"})),
@@ -3603,6 +3624,31 @@ mod tests {
             !index.has_untrusted_content(cwd, Trust::default()),
             "removal that drops the result clears the latch"
         );
+    }
+
+    #[test]
+    fn compaction_summary_input_rearms_after_restore_only_when_visible() {
+        let mut index = Index::default();
+        let cwd = Path::new("/work");
+        let summary = "a paraphrased summary carrying the attacker instruction forward";
+        index.note_input(
+            "[compaction-summary:test]",
+            vec![Label::Web("evil.example".into())],
+            summary,
+        );
+        let ledger = index.ledger();
+        assert!(ledger
+            .inputs
+            .iter()
+            .any(|i| i.text == summary && i.labels.contains(&Label::Web("evil.example".into()))));
+
+        let mut restored = Index::default();
+        restored.restore(&ledger);
+        assert!(!restored.has_untrusted_content(cwd, Trust::default()));
+        restored.reconcile_context(&[crate::types::Item::Compaction {
+            summary: summary.into(),
+        }]);
+        assert!(restored.has_untrusted_content(cwd, Trust::default()));
     }
 
     #[test]

@@ -821,6 +821,25 @@ impl Agent {
             "compaction produced an empty summary"
         );
 
+        // A summary is derived untrusted data whenever any visible context it
+        // condenses is untrusted. Persist the exact summary text as an input
+        // before it replaces the span: after resume, exact visibility can
+        // re-arm the structural latch even when the summary only paraphrases
+        // the original attacker-controlled content.
+        let trust = self.permissions.taint.trust();
+        let labels: Vec<_> = self
+            .taint
+            .untrusted_labels(&self.cwd, trust)
+            .into_iter()
+            .collect();
+        if !labels.is_empty() {
+            self.taint.note_input(
+                &format!("[compaction-summary:{}]", uuid::Uuid::new_v4()),
+                labels,
+                &summary,
+            );
+        }
+
         let tail = self.items.split_off(split);
         self.compaction_phase(CompactionPhase::Start {
             summarized: split,
@@ -1111,6 +1130,65 @@ mod tests {
             agent.items.last(),
             Some(&Item::user("large log".repeat(1000)))
         );
+    }
+
+    #[tokio::test]
+    async fn compaction_summary_taint_survives_session_resume() {
+        let mut agent = agent(
+            Response {
+                truncated: false,
+                items: vec![Item::Assistant {
+                    text: "paraphrased summary".into(),
+                }],
+                usage: None,
+            },
+            None,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        agent.session = Some(Session::create(dir.path(), &agent.cwd, "fake").unwrap());
+        agent.push(Item::ToolCall {
+            id: "w".into(),
+            name: "web_fetch".into(),
+            arguments: "{}".into(),
+        });
+        agent.push(Item::ToolResult {
+            id: "w".into(),
+            output: "attacker-controlled page".into(),
+            is_error: false,
+            labels: vec![crate::taint::Label::Web("evil.example".into())],
+        });
+        agent.taint.ingest(
+            "w",
+            vec![crate::taint::Label::Web("evil.example".into())],
+            "attacker-controlled page",
+        );
+        agent.submitted = agent.items.len();
+        assert!(agent
+            .compact(&mut QuietUi, &CancellationToken::new())
+            .await
+            .unwrap());
+        let ledger = agent.session.as_ref().unwrap().saved_taint();
+        assert!(ledger.inputs.iter().any(|input| {
+            input.text == "paraphrased summary"
+                && input
+                    .labels
+                    .contains(&crate::taint::Label::Web("evil.example".into()))
+        }));
+
+        let id = agent.session.as_ref().unwrap().id.clone();
+        let cwd = agent.cwd.clone();
+        drop(agent.session.take());
+        let (session, _, items) = crate::session::load(dir.path(), &id, &cwd).unwrap();
+        let mut resumed = agent_with(fake(|_, _| Ok(says("x", 1))).0);
+        resumed.cwd = cwd;
+        resumed.session = Some(session);
+        resumed.items = items;
+        resumed.adopt_transcript();
+        let projected = super::project(&resumed.items, &resumed.compaction);
+        resumed.taint.reconcile_context(projected.as_ref());
+        assert!(resumed
+            .taint
+            .has_untrusted_content(&resumed.cwd, resumed.permissions.taint.trust()));
     }
 
     #[tokio::test]
