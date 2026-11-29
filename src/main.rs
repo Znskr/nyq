@@ -11,6 +11,7 @@ mod commands;
 mod config;
 mod diagnostics;
 mod doctor;
+mod envscrub;
 mod export;
 mod extensions;
 mod external_agent;
@@ -279,7 +280,9 @@ async fn run() -> Result<()> {
     let set_applied = settings::apply_set(&mut user_settings, &cli.set)?;
     settings::note_cli_overrides(set_applied);
     let color_warnings = ui::theme::set_colors(&user_settings.theme_colors);
+    let trust_repo = cli.trust_repo || user_settings.ci_trust_repo;
     settings::install(user_settings);
+    prompt::configure_ci_instructions(profiles::is_ci(), trust_repo);
     for w in settings_warnings.into_iter().chain(color_warnings) {
         ui::error(&w);
     }
@@ -1208,23 +1211,46 @@ fn sync_footer(tui: &Tui, agent: &Agent, current: Option<&models::ModelChoice>) 
 
 /// The requested sandbox, or by default workspace-write when this system
 /// supports it (falling back to off with a warning when it doesn't).
+///
+/// `--profile ci` does not fall back. A pull-request checkout plus an
+/// unconfined shell is the outcome the profile exists to avoid. `--no-sandbox`
+/// is the acknowledgement that commands may run with full permissions.
 fn sandbox_policy(cli: &Cli) -> Result<sandbox::Policy> {
+    if cli.no_sandbox && matches!(cli.sandbox, Some(mode) if mode != sandbox::Mode::Off) {
+        anyhow::bail!("--no-sandbox cannot be combined with --sandbox");
+    }
+    let acknowledged = cli.no_sandbox || cli.sandbox == Some(sandbox::Mode::Off);
     let mut policy = sandbox::Policy {
-        mode: settings::sandbox_mode_or(cli.sandbox),
+        mode: if cli.no_sandbox {
+            sandbox::Mode::Off
+        } else {
+            settings::sandbox_mode_or(cli.sandbox)
+        },
         network: cli.allow_network,
         writable: Vec::new(),
         ..Default::default()
     };
     if let Err(e) = sandbox::check(&policy) {
-        if cli.sandbox.is_some() {
-            anyhow::bail!(
-                "sandbox unavailable: {e} (use --sandbox off to run commands unconfined)"
-            );
+        match sandbox::unavailable_action(cli.sandbox.is_some(), profiles::is_ci(), acknowledged) {
+            sandbox::SandboxUnavailable::FailClosed
+                if profiles::is_ci() && cli.sandbox.is_none() =>
+            {
+                anyhow::bail!(
+                    "sandbox unavailable: {e}. The CI profile refuses to run unconfined; pass --no-sandbox to acknowledge that shell commands will run with full permissions"
+                );
+            }
+            sandbox::SandboxUnavailable::FailClosed => {
+                anyhow::bail!(
+                    "sandbox unavailable: {e} (use --sandbox off or --no-sandbox to run commands unconfined)"
+                );
+            }
+            sandbox::SandboxUnavailable::WarnAndDisable => {
+                ui::error(&format!(
+                    "sandbox unavailable ({e}); shell commands will run unconfined"
+                ));
+                policy.mode = sandbox::Mode::Off;
+            }
         }
-        ui::error(&format!(
-            "sandbox unavailable ({e}); shell commands will run unconfined"
-        ));
-        policy.mode = sandbox::Mode::Off;
     }
     Ok(policy)
 }

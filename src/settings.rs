@@ -307,6 +307,14 @@ pub struct Settings {
     /// Refuse a macOS update whose signature/notarization cannot be verified.
     /// Only the user's own settings file may set security policy keys.
     pub upgrade_require_signature: bool,
+    /// Secret environment names the CI profile may pass through to shells
+    /// and tools. Empty by default. A project settings file cannot set this.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ci_env_passthrough: Vec<String>,
+    /// Load repository instruction files as project instructions during
+    /// `--profile ci`. Without this, those files are shown only as untrusted
+    /// project content. A project settings file cannot set this.
+    pub ci_trust_repo: bool,
     /// Model round-trips per turn before nyq stops (default: unlimited; 0 is
     /// unlimited too; `NYQ_MAX_AGENT_STEPS` overrides it). With a cap, nyq
     /// warns at 80% and grants a short grace to finish.
@@ -401,6 +409,8 @@ impl Default for Settings {
             prompt_history: true,
             auto_upgrade: true,
             upgrade_require_signature: false,
+            ci_env_passthrough: Vec::new(),
+            ci_trust_repo: false,
             max_agent_steps: None,
             max_agent_cost_usd: None,
             agent_effort: None,
@@ -707,6 +717,11 @@ fn overrides() -> Overrides {
         .unwrap_or_else(|e| e.into_inner())
         .clone()
         .unwrap_or_default()
+}
+
+/// Name of the `--profile` overlay in effect, if one was loaded.
+pub fn profile_name() -> Option<String> {
+    overrides().profile_name
 }
 
 fn get_path<'a>(v: &'a Value, path: &[String]) -> Option<&'a Value> {
@@ -1493,9 +1508,43 @@ mod tests {
         let (s, warnings) = load_layered(home.path(), cwd.path());
         assert!(!s.acp.allow_bypass_modes);
         assert!(
-            warnings.iter().any(|w| w.contains("allow_bypass_modes") || w.contains("acp")),
+            warnings
+                .iter()
+                .any(|w| w.contains("allow_bypass_modes") || w.contains("acp")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn project_cannot_trust_itself_or_pass_ci_secrets() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cwd.path().join(".nyq")).unwrap();
+        std::fs::write(
+            cwd.path().join(".nyq/settings.toml"),
+            "ci_trust_repo = true\nci_env_passthrough = [\"GITHUB_TOKEN\"]\n",
+        )
+        .unwrap();
+        let (s, warnings) = load_layered(home.path(), cwd.path());
+        assert!(!s.ci_trust_repo);
+        assert!(s.ci_env_passthrough.is_empty());
+        assert!(
+            warnings.iter().any(|w| w.contains("ci_trust_repo")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("ci_env_passthrough")),
+            "{warnings:?}"
+        );
+
+        std::fs::write(
+            file::user_path(home.path()),
+            "ci_trust_repo = true\nci_env_passthrough = [\"GITHUB_TOKEN\"]\n",
+        )
+        .unwrap();
+        let (s, _) = load_layered(home.path(), cwd.path());
+        assert!(s.ci_trust_repo);
+        assert_eq!(s.ci_env_passthrough, ["GITHUB_TOKEN"]);
     }
 
     #[test]
@@ -1549,7 +1598,10 @@ mod tests {
         assert!(warnings[0].contains("permission_mode"));
         assert_eq!(source_in(&layers, Id::Sound), Some(Layer::Project));
         assert_eq!(source_in(&layers, Id::AutoCompact), Some(Layer::Workspace));
-        assert_eq!(source_in(&layers, Id::Segment(Segment::Branch)), Some(Layer::Project));
+        assert_eq!(
+            source_in(&layers, Id::Segment(Segment::Branch)),
+            Some(Layer::Project)
+        );
         assert_eq!(source_in(&layers, Id::Segment(Segment::Tokens)), None);
         assert_eq!(source_in(&layers, Id::Notifications), None);
         // Saving writes only the changed key, and overridden keys are reported.
@@ -1608,7 +1660,8 @@ mod tests {
         );
         assert_eq!(source_in(&layers, Id::AutoCompact), None);
         install(s);
-        let (effective, notice) = update_with_layers(home.path(), &layers, |s| s.sound = "off".into()).unwrap();
+        let (effective, notice) =
+            update_with_layers(home.path(), &layers, |s| s.sound = "off".into()).unwrap();
         assert_eq!(effective.sound, "off");
         assert!(notice.is_none(), "{notice:?}");
         assert_eq!(user_file(home.path())["sound"], "off");

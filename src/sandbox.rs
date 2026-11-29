@@ -347,26 +347,46 @@ fn credential_paths_with(
         }
     }
     let env = |name: &str| getenv(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if let Some(p) = env("AWS_SHARED_CREDENTIALS_FILE") { push(p); }
-    if let Some(p) = env("AWS_CONFIG_FILE") { push(p); }
+    if let Some(p) = env("AWS_SHARED_CREDENTIALS_FILE") {
+        push(p);
+    }
+    if let Some(p) = env("AWS_CONFIG_FILE") {
+        push(p);
+    }
     if let Some(paths) = getenv("KUBECONFIG").filter(|v| !v.is_empty()) {
         for p in std::env::split_paths(&paths) {
-            if !p.as_os_str().is_empty() { push(p); }
+            if !p.as_os_str().is_empty() {
+                push(p);
+            }
         }
     }
-    if let Some(p) = env("DOCKER_CONFIG") { push(p.join("config.json")); }
-    if let Some(p) = env("GNUPGHOME") { push(p); }
-    if let Some(p) = env("CLOUDSDK_CONFIG") { push(p); }
+    if let Some(p) = env("DOCKER_CONFIG") {
+        push(p.join("config.json"));
+    }
+    if let Some(p) = env("GNUPGHOME") {
+        push(p);
+    }
+    if let Some(p) = env("CLOUDSDK_CONFIG") {
+        push(p);
+    }
     if let Some(p) = env("GH_CONFIG_DIR") {
         push(p);
     } else if let Some(xdg) = env("XDG_CONFIG_HOME") {
         push(xdg.join("gh"));
     } else {
-        for home in homes { push(home.join(".config/gh")); }
+        for home in homes {
+            push(home.join(".config/gh"));
+        }
     }
-    if let Some(p) = env("NETRC") { push(p); }
-    if let Some(p) = env("GIT_CONFIG_GLOBAL") { push(p); }
-    if let Some(p) = env("SSH_AUTH_SOCK") { push(p); }
+    if let Some(p) = env("NETRC") {
+        push(p);
+    }
+    if let Some(p) = env("GIT_CONFIG_GLOBAL") {
+        push(p);
+    }
+    if let Some(p) = env("SSH_AUTH_SOCK") {
+        push(p);
+    }
     // nyq's profile holds provider credentials, sessions and settings. It is
     // `$NYQ_HOME` when overridden, otherwise ~/.nyq.
     push(crate::config::home());
@@ -1051,7 +1071,8 @@ fn windows_bash(
         .filter_map(|dir| crate::winpath::canonicalize(dir.join("bash.exe")).ok())
         .find(|p| {
             let under_system = system_root.is_some_and(|root| {
-                let root = crate::winpath::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+                let root =
+                    crate::winpath::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
                 p.to_string_lossy().to_lowercase().starts_with(&format!(
                     "{}{}",
                     root.to_string_lossy().to_lowercase(),
@@ -1107,6 +1128,10 @@ pub fn shell_command(
     };
     let mut c = shell_process(&argv);
     c.current_dir(cwd);
+    if crate::envscrub::enabled() {
+        // The helper process and the shell it spawns both inherit this set.
+        crate::envscrub::apply(&mut c, &crate::envscrub::passthrough());
+    }
     Ok(c)
 }
 
@@ -1128,7 +1153,8 @@ fn shell_process(argv: &[String]) -> tokio::process::Command {
 #[cfg(any(target_os = "linux", test))]
 fn trusted_helper(current: &Path, override_path: Option<&Path>) -> anyhow::Result<PathBuf> {
     if let Some(over) = override_path {
-        let current_real = crate::winpath::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
+        let current_real =
+            crate::winpath::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
         let over_real = crate::winpath::canonicalize(over).unwrap_or_else(|_| over.to_path_buf());
         if current_real != over_real {
             anyhow::bail!(
@@ -1288,6 +1314,35 @@ fn seatbelt_profile_with_credentials(
         s.push_str(")\n");
     }
     s
+}
+
+/// What to do when the requested sandbox cannot be enforced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxUnavailable {
+    /// Refuse to start. An explicit `--sandbox` mode, or `--profile ci`
+    /// without `--no-sandbox`, takes this path.
+    FailClosed,
+    /// Warn and run unconfined. The interactive default on a platform with
+    /// no sandbox.
+    WarnAndDisable,
+}
+
+/// `cli_requested` is true when `--sandbox` was passed (any mode).
+/// `ci_profile` is `--profile ci`. `acknowledged` is `--no-sandbox` or
+/// `--sandbox off`: the user named unconfined execution.
+pub fn unavailable_action(
+    cli_requested: bool,
+    ci_profile: bool,
+    acknowledged: bool,
+) -> SandboxUnavailable {
+    if acknowledged {
+        return SandboxUnavailable::WarnAndDisable;
+    }
+    if cli_requested || ci_profile {
+        SandboxUnavailable::FailClosed
+    } else {
+        SandboxUnavailable::WarnAndDisable
+    }
 }
 
 /// Error if the policy can't be enforced on this system.
@@ -2145,10 +2200,8 @@ mod linux {
             let staging = if existing.is_empty() {
                 None
             } else {
-                let dir = std::env::temp_dir().join(format!(
-                    "nyq-credential-mask-{}",
-                    std::process::id()
-                ));
+                let dir = std::env::temp_dir()
+                    .join(format!("nyq-credential-mask-{}", std::process::id()));
                 std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
                 Some(dir)
             };
@@ -2316,6 +2369,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ci_profile_fails_closed_when_the_sandbox_is_unavailable() {
+        use super::SandboxUnavailable::*;
+        assert_eq!(unavailable_action(false, true, false), FailClosed);
+        assert_eq!(unavailable_action(true, false, false), FailClosed);
+        assert_eq!(unavailable_action(true, true, false), FailClosed);
+        assert_eq!(unavailable_action(false, true, true), WarnAndDisable);
+        assert_eq!(unavailable_action(false, false, false), WarnAndDisable);
+        assert_eq!(unavailable_action(true, false, true), WarnAndDisable);
+    }
+
+    #[test]
     fn windows_bash_skips_system_launcher() {
         let dir = tempfile::tempdir().unwrap();
         let system = dir.path().join("Windows");
@@ -2443,7 +2507,10 @@ mod tests {
                 PathBuf::from("/private/var/credential-target/ssh"),
             ],
         );
-        assert!(profile.contains(r#"(literal "/Users/u/.ssh")"#), "{profile}");
+        assert!(
+            profile.contains(r#"(literal "/Users/u/.ssh")"#),
+            "{profile}"
+        );
         assert!(
             profile.contains(r#"(literal "/private/var/credential-target/ssh")"#),
             "{profile}"
@@ -2903,9 +2970,15 @@ mod tests {
         let getenv = |name: &str| map.get(name).cloned();
         let paths = credential_paths_with(&[effective.clone(), passwd.clone()], &getenv);
 
-        assert!(paths.contains(&effective.join(".ssh")), "missing link spelling");
+        assert!(
+            paths.contains(&effective.join(".ssh")),
+            "missing link spelling"
+        );
         assert!(paths.contains(&target), "missing canonical .ssh target");
-        assert!(paths.contains(&passwd.join(".aws")), "missing passwd-home store");
+        assert!(
+            paths.contains(&passwd.join(".aws")),
+            "missing passwd-home store"
+        );
         for (_, leaf) in values {
             let expected = if leaf == "docker" {
                 t.path().join(leaf).join("config.json")

@@ -69,9 +69,18 @@ pub struct Cli {
     /// Confine shell commands the model runs [default: workspace-write where supported].
     #[arg(long, value_enum, global = true)]
     pub sandbox: Option<sandbox::Mode>,
+    /// Run shell commands with no sandbox. Required to acknowledge that
+    /// `--profile ci` may run unconfined when the sandbox cannot be enforced.
+    #[arg(long, global = true)]
+    pub no_sandbox: bool,
     /// Allow network access from sandboxed shell commands.
     #[arg(long, global = true)]
     pub allow_network: bool,
+    /// In `--profile ci`, load repository instruction files as project
+    /// instructions. Without this flag they are shown only as untrusted
+    /// project content. `ci_trust_repo` in your own settings is the same opt-in.
+    #[arg(long, global = true)]
+    pub trust_repo: bool,
     /// Add a workspace directory for this run. Repeatable.
     #[arg(long = "add-dir", value_name = "PATH", global = true)]
     pub add_dir: Vec<PathBuf>,
@@ -616,6 +625,7 @@ impl Ctx<'_> {
             yolo: permission_mode.is_yolo(),
             permission_mode,
             sandbox: self.cli.sandbox,
+            no_sandbox: self.cli.no_sandbox,
             allow_network: self.cli.allow_network,
             model: self.cli.model.clone(),
             provider: self.cli.provider.clone(),

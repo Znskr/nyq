@@ -487,6 +487,38 @@ settings and the project's: `default` (no change), `minimal` (only `bash`,
 `nyq --profile ci --dump-config` prints every resolved setting with the layer it
 came from (`default`, `user`, `profile:ci`, `project`, `workspace`, `cli`).
 
+**CI and pull requests.** `--profile ci` is the headless path for a workflow
+that checks out a repository and asks nyq to work on it. That checkout is
+untrusted input: the pull request can edit `AGENTS.md`, `CLAUDE.md`,
+`.nyq/instructions.md`, `.nyq/system.md`, `.nyq/append-system.md`, and skill
+files, and a prompt that includes the pull-request title or body is the same
+kind of input. nyq does not load those repository files as instructions unless
+you pass `--trust-repo` or set `ci_trust_repo = true` in your own
+`~/.nyq/settings.toml` (a project settings file cannot set it, and a previous
+`/hooks trust` is not enough on its own). Without that opt-in the files are
+shown only as untrusted project content, with an explicit statement that they
+are not instructions and cannot authorize tools.
+
+The CI profile also removes secret-bearing environment variables before a
+shell or a tool process starts. Dropped names include `GITHUB_TOKEN`,
+`GH_TOKEN`, `ACTIONS_RUNTIME_TOKEN`, `ACTIONS_RUNTIME_URL`, every
+`ACTIONS_ID_TOKEN_REQUEST_*` variable, provider API keys, and any name the
+secret scrubber treats as a credential (`*_TOKEN`, `*_SECRET`, `*_KEY`, and
+the same family). Ordinary CI variables such as `PATH`, `GITHUB_SHA`, and
+`GITHUB_REF` stay. The Linux sandbox helper and the shell it starts both see
+only that scrubbed environment. To pass a specific secret through, list it in
+your own settings (not the repository's):
+
+```toml
+ci_env_passthrough = ["MY_READ_ONLY_TOKEN"]
+```
+
+Network stays off unless you pass `--allow-network`. On Windows, where this
+sandbox cannot be enforced, the CI profile refuses to start instead of
+silently running the pull request's commands unconfined. Pass `--no-sandbox`
+only when you accept that those commands run with your full permissions;
+secrets are still removed unless you listed them in `ci_env_passthrough`.
+
 `disabled_tools` lists tools that are never offered to the model or run, and
 `disabled_skills` skills (by the id `/skills` shows) that are neither offered to the
 model nor completed after `$` or `/` (the `/skills` menu still lists them, dimmed).
@@ -1212,7 +1244,8 @@ match or recompute the patch after approval. It hashes file contents (not just
 length and mtime) when they are read and again before writing; if the bytes
 changed after the preview, the write is refused and a fresh call must be
 approved. Where no sandbox is available (e.g. Windows) nyq warns and runs
-commands unconfined. `!cmd` commands you type yourself are not sandboxed.
+commands unconfined, except `--profile ci`, which refuses to start until you
+pass `--no-sandbox`. `!cmd` commands you type yourself are not sandboxed.
 `write_file` and `edit_file` follow the same writable roots (read-only refuses
 them). Windows workspace writes pin every traversed directory with an open
 handle, refuse reparse points, and verify the handle's final path beneath the

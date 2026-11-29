@@ -1,4 +1,9 @@
 # Headless CI runs: no approvals, confined sandbox, verification required.
+# The checkout is untrusted input (a pull request can edit it). Repository
+# instruction files are shown as untrusted content unless the user passes
+# --trust-repo or sets ci_trust_repo in their own settings. Secret
+# environment variables are removed from shells and tools; exceptions go in
+# ci_env_passthrough in the user's settings, not the repository's.
 headless = true
 permission_mode = "yolo"
 sandbox = "workspace-write"

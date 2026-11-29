@@ -108,6 +108,12 @@ pub fn feature(name: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// The built-in `ci` profile. Scrubbing and untrusted instruction handling
+/// key off the profile name, not a setting a repository file could flip.
+pub fn is_ci() -> bool {
+    crate::settings::profile_name().as_deref() == Some("ci")
+}
+
 /// `headless = true` in a profile makes the session run in print mode.
 pub fn headless() -> bool {
     crate::settings::current()

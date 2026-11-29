@@ -9,12 +9,13 @@ use regex::Regex;
 
 const MASK: &str = "[redacted]";
 
+/// A variable name counts as sensitive when a secret keyword fills a
+/// `_`-separated segment: `DB_PASS`, `client_secret` and
+/// `AWS_SECRET_ACCESS_KEY` match; `monkey` and `keyboard` do not (the
+/// keyword is not a whole segment).
+const NAME: &str = r"(?:[A-Za-z0-9]+_)*(?:API_?KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PRIVATE_?KEY|ACCESS_?KEY|SSH_?KEY|CLIENT_?SECRET|DSN|JWT|MNEMONIC|SEED(?:_?PHRASE)?|KEY)(?:_[A-Za-z0-9]+)*";
+
 static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
-    // A variable name counts as sensitive when a secret keyword fills a
-    // `_`-separated segment: `DB_PASS`, `client_secret` and
-    // `AWS_SECRET_ACCESS_KEY` match; `monkey` and `keyboard` do not (the
-    // keyword is not a whole segment).
-    const NAME: &str = r"(?:[A-Za-z0-9]+_)*(?:API_?KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PRIVATE_?KEY|ACCESS_?KEY|SSH_?KEY|CLIENT_?SECRET|DSN|JWT|MNEMONIC|SEED(?:_?PHRASE)?|KEY)(?:_[A-Za-z0-9]+)*";
     let literals: [(&str, &str); 14] = [
         // PEM private key blocks.
         (
@@ -314,6 +315,14 @@ fn boundary_ceil(s: &str, mut i: usize) -> usize {
         i += 1;
     }
     i
+}
+
+/// True when `name` is entirely a secret-bearing environment variable name
+/// under the same segment rules as the assignment scrubber.
+pub(crate) fn env_name_is_secret(name: &str) -> bool {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!("(?i)^{NAME}$")).expect("env name pattern"));
+    RE.is_match(name)
 }
 
 /// `text` with credentials replaced by `[redacted]`.

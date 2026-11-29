@@ -1,0 +1,204 @@
+//! Environment passed to shells and tool processes under `--profile ci`.
+//!
+//! A pull request can put instructions in the checkout. Those instructions
+//! must not be able to read CI credentials out of the ambient environment.
+//! Ordinary names (`PATH`, `GITHUB_SHA`) stay. Secret-bearing names are
+//! removed unless the user listed them in `ci_env_passthrough`.
+
+use std::ffi::{OsStr, OsString};
+
+/// Names the secret-segment scrubber does not catch on its own, but that
+/// CI runtimes and this process use as credentials.
+const EXPLICIT: &[&str] = &[
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "NYQ_CODEX_AUTH",
+    "NPM_TOKEN",
+    "NODE_AUTH_TOKEN",
+    "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_RUNTIME_URL",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_SECURITY_TOKEN",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "ZALTHAR_API_KEY",
+    "OPENCODE_API_KEY",
+    "XAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "DEEPSEEK_API_KEY",
+    "NYQ_API_KEY",
+    "OPENAI_API_KEY",
+];
+
+/// `--profile ci` is the run that checks out untrusted pull-request content
+/// next to CI credentials. Scrubbing is tied to that profile name so a
+/// repository settings file cannot turn it off.
+pub(crate) fn enabled() -> bool {
+    crate::profiles::is_ci()
+}
+
+/// User-configured names that survive the scrub. A project settings file
+/// cannot set this list.
+pub(crate) fn passthrough() -> Vec<String> {
+    crate::settings::current().ci_env_passthrough
+}
+
+fn names_equal(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// True when `name` must not be inherited by a CI shell or tool process.
+pub(crate) fn denied(name: &str) -> bool {
+    if crate::tools::redact::env_name_is_secret(name) {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    EXPLICIT.iter().any(|exact| *exact == upper) || upper.starts_with("ACTIONS_ID_TOKEN_REQUEST_")
+}
+
+/// Drop secret-bearing variables. `passthrough` is the only way a denied
+/// name is kept. Names that are not valid Unicode are dropped: they cannot
+/// be matched against the allow list.
+pub(crate) fn scrub(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    passthrough: &[String],
+) -> Vec<(OsString, OsString)> {
+    vars.into_iter()
+        .filter(|(name, _)| keep(name, passthrough))
+        .collect()
+}
+
+fn keep(name: &OsStr, passthrough: &[String]) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    if passthrough.iter().any(|allowed| names_equal(allowed, name)) {
+        return true;
+    }
+    !denied(name)
+}
+
+/// Replace a process command's environment with the scrubbed parent
+/// environment. The Linux sandbox helper is this command's child and starts
+/// the shell as its own child, so both inherit the scrubbed set and neither
+/// sees the original ambient secrets.
+pub(crate) fn apply(cmd: &mut tokio::process::Command, passthrough: &[String]) {
+    let kept = scrub(std::env::vars_os(), passthrough);
+    cmd.env_clear();
+    cmd.envs(kept);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(vars: Vec<(&str, &str)>, pass: &[&str]) -> Vec<String> {
+        let owned: Vec<(OsString, OsString)> = vars
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect();
+        let pass: Vec<String> = pass.iter().map(|s| (*s).to_string()).collect();
+        scrub(owned, &pass)
+            .into_iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn ci_scrub_drops_tokens_and_keeps_ordinary_names() {
+        let kept = names(
+            vec![
+                ("PATH", "/usr/bin"),
+                ("HOME", "/home/ci"),
+                ("CI", "true"),
+                ("GITHUB_SHA", "abc"),
+                ("GITHUB_REF", "refs/pull/1/merge"),
+                ("GITHUB_REPOSITORY", "org/repo"),
+                ("ACTIONS_STEP_DEBUG", "false"),
+                ("GITHUB_TOKEN", "ghs_secret"),
+                ("GH_TOKEN", "ghp_secret"),
+                ("ACTIONS_RUNTIME_TOKEN", "rt"),
+                ("ACTIONS_RUNTIME_URL", "https://runtime.example"),
+                ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "oidc"),
+                ("ACTIONS_ID_TOKEN_REQUEST_URL", "https://oidc.example"),
+                ("OPENAI_API_KEY", "sk-test"),
+                ("ANTHROPIC_API_KEY", "sk-ant"),
+                ("NYQ_CODEX_AUTH", "/tmp/auth.json"),
+                ("AWS_SECRET_ACCESS_KEY", "secret"),
+                ("AWS_ACCESS_KEY_ID", "AKIA"),
+                ("AWS_SESSION_TOKEN", "sess"),
+                ("NPM_TOKEN", "npm"),
+                ("NODE_AUTH_TOKEN", "node"),
+                ("MY_CUSTOM_SECRET", "x"),
+                ("DATABASE_PASSWORD", "pw"),
+                ("keyboard", "not-a-secret-name"),
+            ],
+            &[],
+        );
+        for stay in [
+            "PATH",
+            "HOME",
+            "CI",
+            "GITHUB_SHA",
+            "GITHUB_REF",
+            "GITHUB_REPOSITORY",
+            "ACTIONS_STEP_DEBUG",
+            "keyboard",
+        ] {
+            assert!(kept.iter().any(|n| n == stay), "{stay} dropped: {kept:?}");
+        }
+        for gone in [
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "ACTIONS_RUNTIME_TOKEN",
+            "ACTIONS_RUNTIME_URL",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "NYQ_CODEX_AUTH",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SESSION_TOKEN",
+            "NPM_TOKEN",
+            "NODE_AUTH_TOKEN",
+            "MY_CUSTOM_SECRET",
+            "DATABASE_PASSWORD",
+        ] {
+            assert!(!kept.iter().any(|n| n == gone), "{gone} kept: {kept:?}");
+        }
+    }
+
+    #[test]
+    fn passthrough_is_the_only_way_to_keep_a_secret() {
+        let kept = names(
+            vec![
+                ("GITHUB_TOKEN", "ghs"),
+                ("OPENAI_API_KEY", "sk"),
+                ("PATH", "/bin"),
+            ],
+            &["GITHUB_TOKEN"],
+        );
+        assert!(kept.iter().any(|n| n == "GITHUB_TOKEN"));
+        assert!(kept.iter().any(|n| n == "PATH"));
+        assert!(!kept.iter().any(|n| n == "OPENAI_API_KEY"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_names_are_dropped() {
+        use std::os::unix::ffi::OsStringExt;
+        let vars = vec![(OsString::from_vec(vec![0xff, 0xfe]), OsString::from("x"))];
+        assert!(scrub(vars, &[]).is_empty());
+    }
+}

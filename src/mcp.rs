@@ -119,6 +119,9 @@ fn sensitive_inherited_env(name: &std::ffi::OsStr) -> bool {
 pub(crate) fn scrub_inherited_env(
     vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    if crate::envscrub::enabled() {
+        return crate::envscrub::scrub(vars, &crate::envscrub::passthrough());
+    }
     vars.into_iter()
         .filter(|(name, _)| !sensitive_inherited_env(name))
         .collect()

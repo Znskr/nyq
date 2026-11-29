@@ -35,6 +35,9 @@ pub struct Options {
     /// Used when `yolo` is false. `--yolo` still forces yolo.
     pub permission_mode: crate::permissions::Mode,
     pub sandbox: Option<sandbox::Mode>,
+    /// `--no-sandbox`: acknowledge unconfined commands. The CI profile
+    /// requires this when the sandbox cannot be enforced.
+    pub no_sandbox: bool,
     pub allow_network: bool,
     pub model: Option<String>,
     pub provider: Option<String>,
@@ -101,22 +104,45 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
 /// The requested sandbox, or the saved setting where supported (else off, with
 /// a warning on stderr). Mirrors the interactive mode.
 fn sandbox_policy(opts: &Options) -> anyhow::Result<sandbox::Policy> {
+    if opts.no_sandbox && matches!(opts.sandbox, Some(mode) if mode != sandbox::Mode::Off) {
+        anyhow::bail!("--no-sandbox cannot be combined with --sandbox");
+    }
+    let acknowledged = opts.no_sandbox || opts.sandbox == Some(sandbox::Mode::Off);
     let mut policy = sandbox::Policy {
-        mode: settings::sandbox_mode_or(opts.sandbox),
+        mode: if opts.no_sandbox {
+            sandbox::Mode::Off
+        } else {
+            settings::sandbox_mode_or(opts.sandbox)
+        },
         network: opts.allow_network,
         writable: Vec::new(),
         ..Default::default()
     };
     if let Err(e) = sandbox::check(&policy) {
-        if opts.sandbox.is_some() {
-            anyhow::bail!(
-                "sandbox unavailable: {e} (use --sandbox off to run commands unconfined)"
-            );
+        match sandbox::unavailable_action(
+            opts.sandbox.is_some(),
+            crate::profiles::is_ci(),
+            acknowledged,
+        ) {
+            sandbox::SandboxUnavailable::FailClosed
+                if crate::profiles::is_ci() && opts.sandbox.is_none() =>
+            {
+                anyhow::bail!(
+                    "sandbox unavailable: {e}. The CI profile refuses to run unconfined; pass --no-sandbox to acknowledge that shell commands will run with full permissions"
+                );
+            }
+            sandbox::SandboxUnavailable::FailClosed => {
+                anyhow::bail!(
+                    "sandbox unavailable: {e} (use --sandbox off or --no-sandbox to run commands unconfined)"
+                );
+            }
+            sandbox::SandboxUnavailable::WarnAndDisable => {
+                warn(format!(
+                    "sandbox unavailable ({e}); shell commands will run unconfined"
+                ));
+                policy.mode = sandbox::Mode::Off;
+            }
         }
-        warn(format!(
-            "sandbox unavailable ({e}); shell commands will run unconfined"
-        ));
-        policy.mode = sandbox::Mode::Off;
     }
     Ok(policy)
 }
@@ -663,8 +689,7 @@ async fn open(
         for server in client_servers {
             match server_config(server, &cwd) {
                 Ok(cfg) => {
-                    if !editor_server_allowed(cx, &session_id, &state.home, &cwd, &cfg).await
-                    {
+                    if !editor_server_allowed(cx, &session_id, &state.home, &cwd, &cfg).await {
                         notice(
                             cx,
                             &session_id,
@@ -2232,25 +2257,21 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let cwd = work.path().to_path_buf();
         let seen = Arc::new(Mutex::new(Seen::default()));
-        let refused = as_client(
-            h.client,
-            seen,
-            async move |cx: ConnectionTo<sdk::Agent>| {
-                cx.send_request(acp::InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let created = cx
-                    .send_request(acp::NewSessionRequest::new(cwd))
-                    .block_task()
-                    .await?;
-                let req = acp::SetSessionModeRequest::new(
-                    created.session_id,
-                    acp::SessionModeId::new("yolo"),
-                );
-                let refused = cx.send_request(req).block_task().await.is_err();
-                Ok(refused)
-            },
-        )
+        let refused = as_client(h.client, seen, async move |cx: ConnectionTo<sdk::Agent>| {
+            cx.send_request(acp::InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let created = cx
+                .send_request(acp::NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            let req = acp::SetSessionModeRequest::new(
+                created.session_id,
+                acp::SessionModeId::new("yolo"),
+            );
+            let refused = cx.send_request(req).block_task().await.is_err();
+            Ok(refused)
+        })
         .await;
         settings::install(previous);
         assert!(refused, "the editor switched to yolo");
