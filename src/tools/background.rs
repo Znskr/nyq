@@ -21,9 +21,21 @@ use super::{Registry, Tool, ToolCtx, ToolOutput};
 use crate::types::ToolSpec;
 
 /// Output kept per process; older bytes are dropped (and reported as such).
+/// Storage is a fixed-capacity ring: writes append at the write position and
+/// eviction moves the read position without copying the surviving bytes.
 const BUF_CAP: usize = 1024 * 1024;
+/// Running processes accepted by default. `NYQ_BACKGROUND_MAX_PROCS` overrides
+/// this for operators who need a smaller or larger fixed process budget.
+const DEFAULT_MAX_LIVE: usize = 16;
+/// Retained output across the whole table. The default matches the worst case
+/// of the per-process and process-count caps; operators can lower it with
+/// `NYQ_BACKGROUND_MAX_OUTPUT_BYTES`.
+const DEFAULT_OUTPUT_CAP: usize = BUF_CAP * DEFAULT_MAX_LIVE;
 /// A finished process whose output has all been read is dropped after this.
 const DONE_KEEP: Duration = Duration::from_secs(60);
+/// A finished process nobody reads is still reaped, just more slowly, so the
+/// table cannot accrete dead entries for the lifetime of a long session.
+const DONE_UNREAD_KEEP: Duration = Duration::from_secs(10 * 60);
 const WAIT_DEFAULT: u64 = 30;
 const WAIT_MAX: u64 = 600;
 const POLL: Duration = Duration::from_millis(100);
@@ -37,6 +49,101 @@ enum State {
     Exited(Option<String>),
     Killed,
     Failed(String),
+}
+
+/// Fixed-capacity ring for one process's retained output. Once output
+/// allocates the backing storage, appends never copy or grow surviving bytes,
+/// and evicting old output is just a head-pointer move.
+struct OutputRing {
+    /// Backing storage allocated lazily on the first output byte and released
+    /// when eviction empties the ring. Its length is `capacity` while live.
+    storage: Vec<u8>,
+    capacity: usize,
+    head: usize,
+    len: usize,
+}
+
+impl OutputRing {
+    fn new(capacity: usize) -> Self {
+        Self {
+            storage: Vec::new(),
+            capacity,
+            head: 0,
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Append bytes, returning how many stream bytes were evicted or skipped
+    /// from the front. A chunk larger than the ring keeps only its tail.
+    fn push(&mut self, chunk: &[u8]) -> usize {
+        let capacity = self.capacity();
+        if capacity == 0 {
+            return chunk.len();
+        }
+        if self.storage.is_empty() && !chunk.is_empty() {
+            self.storage = vec![0; capacity];
+        }
+        if chunk.len() >= capacity {
+            let dropped = self.len + (chunk.len() - capacity);
+            self.storage.copy_from_slice(&chunk[chunk.len() - capacity..]);
+            self.head = 0;
+            self.len = capacity;
+            return dropped;
+        }
+        let overflow = (self.len + chunk.len()).saturating_sub(capacity);
+        if overflow > 0 {
+            self.head = (self.head + overflow) % capacity;
+            self.len -= overflow;
+        }
+        let mut at = (self.head + self.len) % capacity;
+        for byte in chunk {
+            self.storage[at] = *byte;
+            at = (at + 1) % capacity;
+        }
+        self.len += chunk.len();
+        overflow
+    }
+
+    fn drop_front(&mut self, n: usize) -> usize {
+        let n = n.min(self.len);
+        if n > 0 {
+            self.head = (self.head + n) % self.capacity();
+            self.len -= n;
+        }
+        if self.len == 0 {
+            self.head = 0;
+            self.storage = Vec::new();
+        }
+        n
+    }
+
+    /// Ordered newest view of the retained bytes. Callers need owned bytes:
+    /// the point of a ring is that the logical prefix can straddle the end of
+    /// its backing storage, so there is not always one contiguous slice.
+    fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.len);
+        for i in 0..self.len {
+            out.push(self.storage[(self.head + i) % self.capacity()]);
+        }
+        out
+    }
+
+    fn tail(&self, n: usize) -> Vec<u8> {
+        let keep = n.min(self.len);
+        self.bytes().split_off(self.len - keep)
+    }
 }
 
 struct Proc {
@@ -53,8 +160,9 @@ struct Proc {
     pid: u32,
     job: Option<Arc<WinJob>>,
     kill_requested: bool,
-    buf: Vec<u8>,
-    /// Absolute offset of `buf[0]` (bytes dropped from the front).
+    buf: OutputRing,
+    /// Absolute offset of the ring buffer's front byte (bytes dropped from
+    /// the front).
     base: u64,
     /// Absolute offset up to which `bash_output` has returned output.
     read: u64,
@@ -64,17 +172,35 @@ impl Proc {
     fn push(&mut self, chunk: &[u8]) {
         if self.url.is_none() {
             // Look a little before the chunk too, in case a URL was split.
-            let from = self.buf.len().saturating_sub(256);
-            let mut window = self.buf[from..].to_vec();
+            let mut window = self.buf.tail(256);
             window.extend_from_slice(chunk);
             self.url = server_url(&String::from_utf8_lossy(&window));
         }
-        self.buf.extend_from_slice(chunk);
-        if self.buf.len() > BUF_CAP {
-            let extra = self.buf.len() - BUF_CAP;
-            self.buf.drain(..extra);
-            self.base += extra as u64;
-        }
+        let dropped = self.buf.push(chunk);
+        self.base += dropped as u64;
+    }
+
+    /// Drop `n` bytes from the front of the ring, returning how many were
+    /// actually dropped. `base` is the absolute-stream accounting that lets a
+    /// later read explain the gap.
+    fn drop_front(&mut self, n: usize) -> usize {
+        let n = self.buf.drop_front(n);
+        self.base += n as u64;
+        n
+    }
+
+    /// Bytes already returned by `bash_output` do not need memory for the
+    /// unread-output contract. They are the first candidates when the global
+    /// output budget is tight. This advances `read` together with `base`, so
+    /// dropping them is not misreported as unread data loss.
+    fn discard_read_prefix(&mut self) -> usize {
+        let end = self.base + self.buf.len() as u64;
+        let read_len = self.read.clamp(self.base, end).saturating_sub(self.base) as usize;
+        self.drop_front(read_len)
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        self.buf.bytes()
     }
 
     fn runtime(&self) -> Duration {
@@ -109,10 +235,95 @@ impl Proc {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Limits {
+    max_live: usize,
+    max_output_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_live: DEFAULT_MAX_LIVE,
+            max_output_bytes: DEFAULT_OUTPUT_CAP,
+        }
+    }
+}
+
+fn positive_or(value: Option<String>, default: usize) -> usize {
+    value
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(default)
+}
+
+fn limits() -> Limits {
+    let defaults = Limits::default();
+    Limits {
+        max_live: positive_or(
+            std::env::var("NYQ_BACKGROUND_MAX_PROCS").ok(),
+            defaults.max_live,
+        ),
+        max_output_bytes: positive_or(
+            std::env::var("NYQ_BACKGROUND_MAX_OUTPUT_BYTES").ok(),
+            defaults.max_output_bytes,
+        ),
+    }
+}
+
 #[derive(Default)]
 struct Table {
     procs: Vec<Proc>,
     next: u32,
+}
+
+impl Table {
+    fn live(&self) -> usize {
+        self.procs
+            .iter()
+            .filter(|p| p.state == State::Running)
+            .count()
+    }
+
+    fn output_bytes(&self) -> usize {
+        self.procs.iter().map(|p| p.buf.len()).sum()
+    }
+
+    fn admission_error(&self, limits: Limits) -> Option<String> {
+        let live = self.live();
+        if live >= limits.max_live {
+            return Some(format!(
+                "background process limit reached ({live}/{} running). Stop one with kill_shell or wait for it to exit before starting another",
+                limits.max_live
+            ));
+        }
+        let output = self.output_bytes();
+        if output >= limits.max_output_bytes {
+            return Some(format!(
+                "background output memory limit reached ({output}/{} bytes across processes). Read output with bash_output, stop processes with kill_shell, or use /reset before starting another",
+                limits.max_output_bytes
+            ));
+        }
+        None
+    }
+
+    /// Allocate an id without ever reusing one still present in the table.
+    /// Zero is skipped so `0` remains visibly invalid in user-facing input.
+    fn allocate_id(&mut self) -> Option<u32> {
+        let start = self.next;
+        loop {
+            self.next = self.next.wrapping_add(1);
+            if self.next == start {
+                return None;
+            }
+            if self.next == 0 {
+                continue;
+            }
+            if !self.procs.iter().any(|p| p.id == self.next) {
+                return Some(self.next);
+            }
+        }
+    }
 }
 
 static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(Default::default);
@@ -122,24 +333,71 @@ fn table() -> std::sync::MutexGuard<'static, Table> {
 }
 
 fn with_proc<T>(id: u32, f: impl FnOnce(&mut Proc) -> T) -> Option<T> {
-    compact_finished(&mut table());
-    table().procs.iter_mut().find(|p| p.id == id).map(f)
+    let mut t = table();
+    compact_finished(&mut t);
+    t.procs.iter_mut().find(|p| p.id == id).map(f)
 }
 
 fn fully_read(p: &Proc) -> bool {
     p.read >= p.base + p.buf.len() as u64
 }
 
-fn finished_and_read(p: &Proc, now: Instant, keep: Duration) -> bool {
-    matches!(p.ended, Some(ended) if fully_read(p) && now.saturating_duration_since(ended) >= keep)
+fn reap_finished(p: &Proc, now: Instant) -> bool {
+    let Some(ended) = p.ended else {
+        return false;
+    };
+    let keep = if fully_read(p) {
+        DONE_KEEP
+    } else {
+        DONE_UNREAD_KEEP
+    };
+    now.saturating_duration_since(ended) >= keep
 }
 
-/// Drop processes that have exited, been fully read, and sat that way for a while.
+/// Drop dead entries after their bounded retention interval. Fully read
+/// entries go quickly; unread entries still go eventually rather than acting
+/// as permanent memory and table-entry storage.
 fn compact_finished(table: &mut Table) {
     let now = Instant::now();
-    table
-        .procs
-        .retain(|p| !finished_and_read(p, now, DONE_KEEP));
+    table.procs.retain(|p| !reap_finished(p, now));
+}
+
+/// Enforce the table-wide retained-output budget. Already-read bytes are
+/// evicted first because dropping them cannot violate the unread-output
+/// contract. If more space is needed, the largest buffers lose their oldest
+/// unread bytes and the normal base/read accounting reports that loss.
+fn trim_output_budget(table: &mut Table, limits: Limits) {
+    for p in &mut table.procs {
+        p.discard_read_prefix();
+    }
+    let mut over = table.output_bytes().saturating_sub(limits.max_output_bytes);
+    while over > 0 {
+        let Some(index) = table
+            .procs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.buf.is_empty())
+            .max_by_key(|(_, p)| p.buf.len())
+            .map(|(i, _)| i)
+        else {
+            break;
+        };
+        let len = table.procs[index].buf.len();
+        let dropped = table.procs[index].drop_front(over.min(len));
+        if dropped == 0 {
+            break;
+        }
+        over = over.saturating_sub(dropped);
+    }
+}
+
+fn push_output(id: u32, chunk: &[u8]) {
+    let mut t = table();
+    compact_finished(&mut t);
+    if let Some(p) = t.procs.iter_mut().find(|p| p.id == id) {
+        p.push(chunk);
+    }
+    trim_output_budget(&mut t, limits());
 }
 
 fn duration(d: Duration) -> String {
@@ -163,6 +421,20 @@ pub(crate) fn start(
     // task re-checks them after the process exits (or is killed) and Drop
     // covers a dropped task. Warnings land in the process output.
     let mut git_guard = crate::sandbox::GitLinkGuard::watch(sandbox, cwd);
+    // Admission and id allocation happen before the process exists. Holding
+    // this mutex across spawn keeps concurrent starts from racing past the
+    // live-process budget; spawn is synchronous and never calls back into
+    // this table.
+    let mut t = table();
+    compact_finished(&mut t);
+    let limits = limits();
+    trim_output_budget(&mut t, limits);
+    if let Some(error) = t.admission_error(limits) {
+        return Err(error);
+    }
+    let id = t
+        .allocate_id()
+        .ok_or_else(|| "background process ids are exhausted".to_string())?;
     let (mut child, job) = spawn(command, cwd, sandbox, interactive).map_err(|e| e.to_string())?;
     let pid = child.id().unwrap_or(0);
     let job = job.map(Arc::new);
@@ -170,29 +442,23 @@ pub(crate) fn start(
         .stdin
         .take()
         .map(|s| Arc::new(tokio::sync::Mutex::new(s)));
-    let id = {
-        let mut t = table();
-        compact_finished(&mut t);
-        t.next += 1;
-        let id = t.next;
-        t.procs.push(Proc {
-            id,
-            command: command.to_string(),
-            cwd: cwd.to_path_buf(),
-            url: None,
-            stdin,
-            started: Instant::now(),
-            ended: None,
-            state: State::Running,
-            pid,
-            job: job.clone(),
-            kill_requested: false,
-            buf: Vec::new(),
-            base: 0,
-            read: 0,
-        });
-        id
-    };
+    t.procs.push(Proc {
+        id,
+        command: command.to_string(),
+        cwd: cwd.to_path_buf(),
+        url: None,
+        stdin,
+        started: Instant::now(),
+        ended: None,
+        state: State::Running,
+        pid,
+        job: job.clone(),
+        kill_requested: false,
+        buf: OutputRing::new(BUF_CAP),
+        base: 0,
+        read: 0,
+    });
+    drop(t);
     let mut pumps = Vec::new();
     if let Some(out) = child.stdout.take() {
         pumps.push(tokio::spawn(pump(out, id)));
@@ -205,10 +471,10 @@ pub(crate) fn start(
         reap_leftovers(&mut child, pid, job.as_deref()).await;
         finish_pumps(pumps).await;
         let link_warnings = git_guard.finish();
+        for warning in &link_warnings {
+            push_output(id, format!("\n{warning}").as_bytes());
+        }
         with_proc(id, |p| {
-            for warning in &link_warnings {
-                p.push(format!("\n{warning}").as_bytes());
-            }
             p.ended = Some(Instant::now());
             p.stdin = None;
             p.state = match status {
@@ -227,7 +493,7 @@ async fn pump<R: tokio::io::AsyncRead + Unpin>(mut r: R, id: u32) {
         match r.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                with_proc(id, |p| p.push(&buf[..n]));
+                push_output(id, &buf[..n]);
             }
         }
     }
@@ -242,7 +508,8 @@ pub(crate) fn read_new(id: u32) -> Result<String, String> {
             p.read = p.base;
         }
         let from = (p.read - p.base) as usize;
-        let mut slice = &p.buf[from..];
+        let bytes = p.bytes();
+        let mut slice = &bytes[from..];
         if p.state == State::Running {
             // Hold back a multi-byte character that is still being written.
             if let Err(e) = std::str::from_utf8(slice) {
@@ -348,7 +615,8 @@ pub(crate) async fn wait(
     let reason = loop {
         let (running, matched) = with_proc(id, |p| {
             let from = p.read.saturating_sub(p.base) as usize;
-            let unread = String::from_utf8_lossy(&p.buf[from.min(p.buf.len())..]);
+            let bytes = p.bytes();
+            let unread = String::from_utf8_lossy(&bytes[from.min(bytes.len())..]);
             let matched = cond
                 .pattern
                 .as_ref()
@@ -508,7 +776,7 @@ fn server_url(text: &str) -> Option<String> {
 /// lines of output, and a detected server URL.
 fn log_lines(id: u32) -> Result<Vec<String>, String> {
     with_proc(id, |p| {
-        let text = strip_ansi(&String::from_utf8_lossy(&p.buf));
+        let text = strip_ansi(&String::from_utf8_lossy(&p.bytes()));
         let cmd: String = p
             .command
             .lines()
@@ -542,7 +810,7 @@ fn log_lines(id: u32) -> Result<Vec<String>, String> {
 /// The server URL process `id` printed, and whether it is still running.
 fn url_of(id: u32) -> Result<(String, bool), String> {
     with_proc(id, |p| {
-        let url = server_url(&strip_ansi(&String::from_utf8_lossy(&p.buf)));
+        let url = server_url(&strip_ansi(&String::from_utf8_lossy(&p.bytes())));
         url.map(|u| (u, p.state == State::Running))
             .ok_or_else(|| format!("process {id} has not printed a local server URL"))
     })
@@ -580,7 +848,7 @@ pub(crate) fn list_lines() -> Vec<String> {
                 .chars()
                 .take(80)
                 .collect();
-            let url = server_url(&strip_ansi(&String::from_utf8_lossy(&p.buf)))
+            let url = server_url(&strip_ansi(&String::from_utf8_lossy(&p.bytes())))
                 .map(|u| format!("  url: {u}"))
                 .unwrap_or_default();
             format!(
@@ -960,7 +1228,7 @@ mod tests {
             false,
         )
         .unwrap();
-        wait_until(id, |p| String::from_utf8_lossy(&p.buf).contains("one")).await;
+        wait_until(id, |p| String::from_utf8_lossy(&p.bytes()).contains("one")).await;
         let first = read_new(id).unwrap();
         assert!(first.contains("running for"), "{first}");
         assert!(first.contains("one") && !first.contains("two"), "{first}");
@@ -1219,6 +1487,12 @@ mod tests {
 mod retain {
     use super::*;
 
+    fn ring(text: &str) -> OutputRing {
+        let mut ring = OutputRing::new(BUF_CAP);
+        ring.push(text.as_bytes());
+        ring
+    }
+
     fn proc(command: &str, ended: Option<Instant>, buf: &str, read: u64) -> Proc {
         Proc {
             id: 1,
@@ -1232,24 +1506,124 @@ mod retain {
             pid: 1,
             job: None,
             kill_requested: false,
-            buf: buf.as_bytes().to_vec(),
+            buf: ring(buf),
             base: 0,
             read,
         }
     }
 
     #[test]
-    fn read_finished_processes_are_dropped_and_unread_ones_stay() {
+    fn finished_processes_are_reaped_whether_read_or_not() {
         let ended = Instant::now();
-        let later = ended + DONE_KEEP;
+        let read_later = ended + DONE_KEEP;
         let mut procs = vec![
             proc("done", Some(ended), "all", 3),
             proc("pending", Some(ended), "still here", 0),
             proc("live", None, "running", 0),
         ];
-        procs.retain(|p| !finished_and_read(p, later, DONE_KEEP));
+        procs.retain(|p| !reap_finished(p, read_later));
         let commands: Vec<_> = procs.iter().map(|p| p.command.as_str()).collect();
         assert_eq!(commands, ["pending", "live"]);
-        assert!(!finished_and_read(&procs[0], ended, DONE_KEEP));
+        assert!(!reap_finished(&procs[0], ended + DONE_KEEP));
+        assert!(reap_finished(&procs[0], ended + DONE_UNREAD_KEEP));
+    }
+
+    #[test]
+    fn output_ring_keeps_the_newest_bytes_in_order() {
+        let mut ring = OutputRing::new(5);
+        assert_eq!(ring.push(b"abcde"), 0);
+        assert_eq!(ring.push(b"fg"), 2);
+        assert_eq!(ring.bytes(), b"cdefg");
+        assert_eq!(ring.tail(3), b"efg");
+        assert_eq!(ring.drop_front(2), 2);
+        assert_eq!(ring.bytes(), b"efg");
+        assert_eq!(ring.push(b"123456789"), 7);
+        assert_eq!(ring.bytes(), b"56789");
+    }
+
+    #[test]
+    fn admission_refuses_live_count_and_output_budgets_clearly() {
+        let limits = Limits {
+            max_live: 2,
+            max_output_bytes: 100,
+        };
+        let mut table = Table::default();
+        let mut one = proc("one", None, "", 0);
+        one.id = 1;
+        one.state = State::Running;
+        let mut two = proc("two", None, "", 0);
+        two.id = 2;
+        two.state = State::Running;
+        table.procs.extend([one, two]);
+        let error = table.admission_error(limits).unwrap();
+        assert!(
+            error.contains("background process limit reached (2/2 running)")
+                && error.contains("kill_shell"),
+            "{error}"
+        );
+        table.procs[0].state = State::Exited(None);
+        assert!(table.admission_error(limits).is_none());
+
+        table.procs[0] = proc("output", None, "more than three bytes", 0);
+        let tight = Limits {
+            max_live: 10,
+            max_output_bytes: 3,
+        };
+        let error = table.admission_error(tight).unwrap();
+        assert!(
+            error.contains("background output memory limit reached")
+                && error.contains("across processes"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn output_budget_evicts_read_bytes_before_unread_bytes() {
+        let mut read_proc = proc("read", None, "abcdef", 6);
+        read_proc.state = State::Exited(None);
+        let mut unread_proc = proc("unread", None, "123456", 0);
+        unread_proc.id = 2;
+        unread_proc.state = State::Running;
+        let mut table = Table {
+            procs: vec![read_proc, unread_proc],
+            next: 2,
+        };
+        trim_output_budget(
+            &mut table,
+            Limits {
+                max_live: 10,
+                max_output_bytes: 6,
+            },
+        );
+        assert_eq!(table.procs[0].buf.len(), 0);
+        assert_eq!(table.procs[1].bytes(), b"123456");
+
+        trim_output_budget(
+            &mut table,
+            Limits {
+                max_live: 10,
+                max_output_bytes: 3,
+            },
+        );
+        assert_eq!(table.output_bytes(), 3);
+        assert_eq!(table.procs[1].bytes(), b"456");
+        assert_eq!(table.procs[1].base, 3);
+    }
+
+    #[test]
+    fn limits_and_ids_are_allocated_defensively() {
+        assert_eq!(positive_or(Some("7".into()), 3), 7);
+        assert_eq!(positive_or(Some("0".into()), 3), 3);
+        assert_eq!(positive_or(Some("junk".into()), 3), 3);
+        assert_eq!(positive_or(None, 3), 3);
+
+        let mut table = Table::default();
+        table.next = u32::MAX;
+        assert_eq!(table.allocate_id(), Some(1));
+        let mut one = proc("one", None, "", 0);
+        one.id = 1;
+        table.procs.push(one);
+        table.next = u32::MAX;
+        assert_eq!(table.allocate_id(), Some(2));
     }
 }
