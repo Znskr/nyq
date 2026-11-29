@@ -352,6 +352,14 @@ fn canonical_allow_path(rule: &str, home: &Path, cwd: &Path) -> Option<PathBuf> 
         .ok()
 }
 
+#[cfg(any(windows, test))]
+fn windows_file_transport_candidate(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("file://")
+        || lower.starts_with("\\\\")
+        || lower.len() > 2 && lower.as_bytes()[1] == b':' && matches!(lower.as_bytes()[2], b'/' | b'\\')
+}
+
 fn file_transport_allowed(path: &Path) -> bool {
     let home = crate::config::home();
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
@@ -367,6 +375,12 @@ pub(crate) async fn git_clone(url: &str, into: &Path) -> Result<()> {
         "git clone is disabled in the CI profile; set `ci_allow_network_git = true` in the user settings to allow it"
     );
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    #[cfg(windows)]
+    if windows_file_transport_candidate(url) {
+        bail!(
+            "git clone {url} uses the local file transport, which nyq does not allow on Windows: drive, UNC, verbatim and reparse-point spellings cannot yet be canonicalized strongly enough. Clone it with git directly or use a network remote."
+        );
+    }
     let local = canonical_local_git_path(url, &cwd);
     let allow_file = local.as_ref().is_some_and(|p| file_transport_allowed(p));
     if let Some(path) = local.as_ref().filter(|_| !allow_file) {
@@ -376,13 +390,27 @@ pub(crate) async fn git_clone(url: &str, into: &Path) -> Result<()> {
             crate::permissions::user_path(&crate::config::home()).display()
         );
     }
+    let source = if allow_file {
+        let approved = local.clone().unwrap();
+        // Re-verify immediately before constructing the child: the canonical
+        // spelling, not the caller's symlink-bearing URL, is what git opens.
+        let rechecked = crate::winpath::canonicalize(&approved)
+            .with_context(|| format!("re-checking {}", approved.display()))?;
+        anyhow::ensure!(
+            rechecked == approved,
+            "local git transport path changed after validation; refusing to clone"
+        );
+        approved.to_string_lossy().into_owned()
+    } else {
+        url.to_string()
+    };
     let mut cmd = crate::gitrun::tokio_command_file(&cwd, crate::gitrun::RepoPolicy::Skip, allow_file)?;
     cmd.args(["clone", "--depth", "1", "--quiet"])
         .arg(format!(
             "--upload-pack={}",
             crate::git_repo::hardened_upload_pack_command()
         ))
-        .args(["--", url])
+        .args(["--", &source])
         .arg(into)
         .kill_on_drop(true);
     let out = tokio::time::timeout(CLONE_TIMEOUT, cmd.output())
@@ -1028,6 +1056,19 @@ mod tests {
         let missing = format!("file://{}/missing", slash_path(t.path()));
         assert_eq!(canonical_local_git_path(&missing, t.path()), None);
         assert_eq!(canonical_local_git_path("file://%zz", t.path()), None);
+    }
+
+    #[test]
+    fn windows_file_transport_spellings_are_recognized_for_refusal() {
+        for url in [
+            r"file:///C:/repo",
+            r"C:\repo",
+            "C:/repo",
+            r"\\server\share\repo",
+        ] {
+            assert!(windows_file_transport_candidate(url), "{url}");
+        }
+        assert!(!windows_file_transport_candidate("https://example.com/repo.git"));
     }
 
     fn md(name: &str) -> String {
