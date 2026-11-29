@@ -1480,8 +1480,13 @@ By default schemas are deferred: the model first sees the search/select meta
 tools rather than every server schema, and a schema enters the session only
 after `mcp_search_tools`/`mcp_select_tool` selects it. Selection latches for
 the session and the schema is provenanced to its structured `(server, tool)`
-identity. Server instructions embedded in the system prompt, search results,
-tool/resource/prompt results and selected schemas are untrusted MCP input.
+identity. Selection and exact durable grants digest the complete model-visible
+registration tuple: raw server/tool name, title, description, input schema,
+output schema, annotations, icons and metadata. A description-only or output-
+schema-only replacement therefore requires fresh selection and reapproval even
+when the input schema is unchanged. Server instructions embedded in the system
+prompt, search results, tool/resource/prompt results and selected schemas are
+untrusted MCP input.
 `NYQ_MCP_DIRECT_SCHEMAS=1` is a user-level escape hatch only for servers you
 trust completely; with it, the old 40-tool / roughly-12k-token direct-advertising
 limits apply.

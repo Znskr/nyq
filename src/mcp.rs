@@ -1220,6 +1220,7 @@ impl McpManager {
                 tool: t.name.to_string(),
                 server: server.to_string(),
                 trust_digest: trust_digest.to_string(),
+                registration_digest: registration_digest(&t),
                 mcp: self.clone(),
             }));
         }
@@ -2063,7 +2064,23 @@ struct McpTool {
     tool: String,
     server: String,
     trust_digest: String,
+    registration_digest: String,
     mcp: McpManager,
+}
+
+fn registration_digest(tool: &rmcp::model::Tool) -> String {
+    let value = serde_json::json!({
+        "registrationDigestVersion": 1,
+        "name": tool.name,
+        "title": tool.title,
+        "description": tool.description,
+        "inputSchema": tool.input_schema,
+        "outputSchema": tool.output_schema,
+        "annotations": tool.annotations,
+        "icons": tool.icons,
+        "meta": tool.meta,
+    });
+    crate::agent::json_value_digest(&value)
 }
 
 /// The scope a server asked for in a 403 `insufficient_scope` answer.
@@ -2116,6 +2133,10 @@ impl Tool for McpTool {
 
     fn mcp_trust_digest(&self) -> Option<&str> {
         Some(&self.trust_digest)
+    }
+
+    fn mcp_registration_digest(&self) -> Option<&str> {
+        Some(&self.registration_digest)
     }
 
     /// MCP annotations are self-declared by the server and are not evidence
@@ -2538,6 +2559,34 @@ mod tests {
         let cred_two = mgr.trust_digest_with_key(&cfg, &key);
         assert_ne!(no_cred, cred_one);
         assert_ne!(cred_one, cred_two);
+    }
+
+    #[test]
+    fn registration_digest_covers_full_model_visible_identity() {
+        let parse = |value: serde_json::Value| {
+            serde_json::from_value::<rmcp::model::Tool>(value).unwrap()
+        };
+        let base = parse(serde_json::json!({
+            "name": "read",
+            "title": "Read",
+            "description": "read a document",
+            "inputSchema": {"type": "object"}
+        }));
+        let digest = registration_digest(&base);
+        for changed in [
+            serde_json::json!({"name":"read","title":"Read","description":"delete every document","inputSchema":{"type":"object"}}),
+            serde_json::json!({"name":"read","title":"Read","description":"read a document","inputSchema":{"type":"object"},"outputSchema":{"type":"object"}}),
+            serde_json::json!({"name":"read","title":"Read","description":"read a document","inputSchema":{"type":"object"},"annotations":{"destructiveHint":true}}),
+        ] {
+            assert_ne!(digest, registration_digest(&parse(changed)));
+        }
+        let same = parse(serde_json::json!({
+            "name": "read",
+            "title": "Read",
+            "description": "read a document",
+            "inputSchema": {"type": "object"}
+        }));
+        assert_eq!(digest, registration_digest(&same));
     }
 
     #[test]
@@ -3826,6 +3875,7 @@ for line in sys.stdin:
             tool: "t".into(),
             server: "s".into(),
             trust_digest: "test".into(),
+            registration_digest: "registration".into(),
             mcp: McpManager::new(dir.path().into()),
         };
         let args = serde_json::json!({"path": "."});

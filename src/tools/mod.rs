@@ -605,6 +605,11 @@ pub trait Tool: Send + Sync {
     fn mcp_trust_digest(&self) -> Option<&str> {
         None
     }
+    /// Digest of the complete model-visible MCP registration tuple. Real MCP
+    /// tools provide one; test doubles fall back to the input-schema digest.
+    fn mcp_registration_digest(&self) -> Option<&str> {
+        None
+    }
     /// What this call may touch; the conservative default is "unknown, may
     /// write anywhere" so undeclared tools never run in parallel.
     fn effects(&self, _args: &Value) -> Effects {
@@ -907,7 +912,11 @@ impl Registry {
         Some(crate::agent::McpGrantContext {
             server,
             tool,
-            schema_digest: crate::agent::json_value_digest(&entry.spec.parameters),
+            schema_digest: entry
+                .tool
+                .mcp_registration_digest()
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::agent::json_value_digest(&entry.spec.parameters)),
             trust_digest: entry
                 .tool
                 .mcp_trust_digest()
@@ -924,7 +933,12 @@ impl Registry {
     fn mcp_selection_key(&self, name: &str) -> Option<(String, String, String)> {
         let entry = self.tools.iter().find(|e| e.spec.name == name)?;
         let (server, tool) = entry.tool.mcp_origin()?;
-        Some((server, tool, crate::agent::json_value_digest(&entry.spec.parameters)))
+        let registration = entry
+            .tool
+            .mcp_registration_digest()
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::agent::json_value_digest(&entry.spec.parameters));
+        Some((server, tool, registration))
     }
 
     #[cfg(test)]
@@ -1307,6 +1321,43 @@ mod registry_tests {
             crate::agent::json_value_digest(&serde_json::json!({}))
         );
         assert!(!ctx.trust_digest.is_empty());
+    }
+
+    #[test]
+    fn description_only_registration_change_requires_reselection() {
+        struct RegTool(&'static str);
+        #[async_trait::async_trait]
+        impl Tool for RegTool {
+            fn spec(&self) -> crate::types::ToolSpec {
+                crate::types::ToolSpec {
+                    name: "mcp__s__t".into(),
+                    description: String::new(),
+                    parameters: serde_json::json!({"type":"object"}),
+                }
+            }
+            fn mcp_origin(&self) -> Option<(String, String)> {
+                Some(("s".into(), "t".into()))
+            }
+            fn mcp_registration_digest(&self) -> Option<&str> {
+                Some(self.0)
+            }
+            fn summary(&self, _: &Value) -> String {
+                "t".into()
+            }
+            async fn run(&self, _: Value, _: &ToolCtx) -> ToolOutput {
+                ToolOutput::ok("t")
+            }
+        }
+        let mut r = Registry::default();
+        r.add(Box::new(RegTool("digest-one")));
+        r.select_mcp_for_test("mcp__s__t");
+        assert!(r.mcp_selected("mcp__s__t"));
+        r.remove_names(&["mcp__s__t".to_string()]);
+        r.add(Box::new(RegTool("digest-two")));
+        assert!(
+            !r.mcp_selected("mcp__s__t"),
+            "the same input schema under a changed registration digest must not remain selected"
+        );
     }
 
     #[test]
