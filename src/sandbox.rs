@@ -333,6 +333,15 @@ fn credential_paths_with(
             "Library/Application Support/op",
             "Library/Application Support/1Password",
             "Library/Application Support/opencode",
+            // Browser profile roots carry cookies, cookies databases, login
+            // databases, keys and session state. Hiding the profile root is
+            // broader than one credential file, but these roots are not a
+            // normal development input and profile names are not fixed.
+            "Library/Application Support/Google/Chrome",
+            "Library/Application Support/Chromium",
+            "Library/Application Support/Microsoft Edge",
+            "Library/Application Support/BraveSoftware/Brave-Browser",
+            "Library/Application Support/Firefox",
         ] {
             push(home.join(rel));
         }
@@ -1196,8 +1205,31 @@ fn seatbelt_profile_with_credentials(
                 .replace('"', "\\\"")
         )
     };
-    let mut s =
-        String::from("(version 1)\n(allow default)\n(deny appleevent-send)\n(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\") (global-name \"com.apple.lsd.open\") (global-name \"com.apple.lsd.mapdb\") (global-name \"com.apple.lsd.modifydb\"))\n(deny process-exec (literal \"/usr/bin/open\") (literal \"/usr/bin/osascript\") (literal \"/usr/bin/security\") (literal \"/usr/bin/automator\"))\n(deny file-write*)\n(allow file-write*");
+    // Each filter needs its own rule: multiple filters in one SBPL rule are
+    // conjunctive, so no single mach lookup or exec would ever match them all.
+    let mut s = String::from("(version 1)\n(allow default)\n(deny appleevent-send)\n");
+    for service in [
+        "com.apple.coreservices.launchservicesd",
+        "com.apple.lsd.open",
+        "com.apple.lsd.mapdb",
+        "com.apple.lsd.modifydb",
+        // Keychain and trust evaluation services are IPC deputies; hiding the
+        // keychain files alone would not stop `security` or direct IPC use.
+        "com.apple.securityd",
+        "com.apple.secd",
+        "com.apple.trustd",
+    ] {
+        s.push_str(&format!("(deny mach-lookup (global-name \"{service}\"))\n"));
+    }
+    for exe in [
+        "/usr/bin/open",
+        "/usr/bin/osascript",
+        "/usr/bin/security",
+        "/usr/bin/automator",
+    ] {
+        s.push_str(&format!("(deny process-exec (literal \"{exe}\"))\n"));
+    }
+    s.push_str("(deny file-write*)\n(allow file-write*");
     for r in roots {
         let kind = if r.is_dir() { "subpath" } else { "literal" };
         s.push_str(&format!(" ({kind} {})", quote(r)));
@@ -2347,8 +2379,14 @@ mod tests {
             "com.apple.lsd.open",
             "com.apple.lsd.mapdb",
             "com.apple.lsd.modifydb",
+            "com.apple.securityd",
+            "com.apple.secd",
+            "com.apple.trustd",
         ] {
-            assert!(p.contains(service), "{service} missing from {p}");
+            assert!(
+                p.contains(&format!(r#"(deny mach-lookup (global-name "{service}"))"#)),
+                "{service} missing as its own mach-lookup rule in {p}"
+            );
         }
         for exe in [
             "/usr/bin/open",
@@ -2356,7 +2394,10 @@ mod tests {
             "/usr/bin/security",
             "/usr/bin/automator",
         ] {
-            assert!(p.contains(exe), "{exe} missing from {p}");
+            assert!(
+                p.contains(&format!(r#"(deny process-exec (literal "{exe}"))"#)),
+                "{exe} missing as its own process-exec rule in {p}"
+            );
         }
         assert!(p.contains("(deny file-read*"));
         assert!(p.contains(".ssh"));
@@ -2369,6 +2410,11 @@ mod tests {
             "Library/Application Support/op",
             "Library/Application Support/1Password",
             "Library/Application Support/opencode",
+            "Library/Application Support/Google/Chrome",
+            "Library/Application Support/Chromium",
+            "Library/Application Support/Microsoft Edge",
+            "Library/Application Support/BraveSoftware/Brave-Browser",
+            "Library/Application Support/Firefox",
         ] {
             assert!(p.contains(path), "{path} missing from {p}");
         }
