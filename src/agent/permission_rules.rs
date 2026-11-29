@@ -2076,55 +2076,91 @@ fn str_under_git(path: &str, cwd: &Path) -> bool {
 }
 
 /// `.git` is not the only write that later executes: CI workflows run on
-/// push with the repo's secrets, direnv runs `.envrc` on `cd`, VS Code
-/// runs `.vscode` task/launch config on open, Cargo reads
-/// `.cargo/config`, git reads `.gitattributes` filters and `.gitmodules`
-/// on checkout, npm reads `.npmrc`, a `rust-toolchain` file may name a
-/// local toolchain, and `.nyq/permissions.json` is the session's own
-/// rule set. `rel` is the path relative to the workspace root; matches
-/// at any depth so nested checkouts and sub-crates count.
+/// push with the repo's secrets, test/build tools import repository-selected
+/// hooks and build scripts, direnv runs `.envrc` on `cd`, editors run task
+/// configuration, package managers read repository-controlled manifests and
+/// rc files, and `.nyq/permissions.json` is the session's own rule set.
+///
+/// The table is data-driven glob matching over the workspace-relative path.
+/// Patterns are matched at the root and at any depth so nested checkouts and
+/// sub-crates count. Matching lowercases ASCII first; that is deliberately
+/// conservative on case-sensitive filesystems and correct on case-insensitive
+/// ones. It cannot distinguish ordinary source from code a later test may
+/// execute, so framework-specific auto-entry points are covered even though
+/// no finite list can make every source write safe.
+const EXECUTION_SINK_GLOBS: &[&str] = &[
+    // Existing CI/editor/session control surfaces.
+    ".github/workflows/**", "**/.github/workflows/**",
+    ".github/actions/**", "**/.github/actions/**",
+    ".gitea/workflows/**", "**/.gitea/workflows/**",
+    ".gitea/actions/**", "**/.gitea/actions/**",
+    ".forgejo/workflows/**", "**/.forgejo/workflows/**",
+    ".circleci/**", "**/.circleci/**",
+    ".vscode/**", "**/.vscode/**", ".idea/**", "**/.idea/**",
+    ".nyq/**", "**/.nyq/**",
+    ".cargo/config", "**/.cargo/config", ".cargo/config.toml", "**/.cargo/config.toml",
+    "jenkinsfile", "**/jenkinsfile", "makefile", "**/makefile",
+    "justfile", "**/justfile", "package.json", "**/package.json",
+    "agents.md", "**/agents.md", "azure-pipelines.yml", "**/azure-pipelines.yml",
+    "bitbucket-pipelines.yml", "**/bitbucket-pipelines.yml",
+    ".envrc", "**/.envrc", ".exrc", "**/.exrc", ".gdbinit", "**/.gdbinit",
+    ".lldbinit", "**/.lldbinit", ".gitlab-ci.yml", "**/.gitlab-ci.yml",
+    ".gitattributes", "**/.gitattributes", ".gitmodules", "**/.gitmodules",
+    ".npmrc", "**/.npmrc", "rust-toolchain", "**/rust-toolchain",
+    "rust-toolchain.toml", "**/rust-toolchain.toml",
+    // Python test/build entry points.
+    "conftest.py", "**/conftest.py", "pytest.ini", "**/pytest.ini",
+    "pyproject.toml", "**/pyproject.toml", "setup.py", "**/setup.py",
+    "setup.cfg", "**/setup.cfg", "tox.ini", "**/tox.ini", "noxfile.py", "**/noxfile.py",
+    // Rust build scripts, manifest-selected build dependencies/patches/sources,
+    // and lockfile-selected executable dependency code.
+    "build.rs", "**/build.rs", "cargo.toml", "**/cargo.toml", "cargo.lock", "**/cargo.lock",
+    // JavaScript package-manager execution and patch hooks.
+    ".yarnrc.yml", "**/.yarnrc.yml", ".yarn/**", "**/.yarn/**",
+    ".pnpmfile.cjs", "**/.pnpmfile.cjs",
+    // Containers and development environments.
+    ".devcontainer/**", "**/.devcontainer/**",
+    "docker-compose*.yml", "**/docker-compose*.yml",
+    "docker-compose*.yaml", "**/docker-compose*.yaml",
+    "dockerfile*", "**/dockerfile*",
+    // Git/task runners and hook managers.
+    "lefthook.yml", "**/lefthook.yml", ".husky/**", "**/.husky/**",
+    ".pre-commit-config.yaml", "**/.pre-commit-config.yaml",
+    ".pre-commit-config.yml", "**/.pre-commit-config.yml",
+    "taskfile.yml", "**/taskfile.yml", "taskfile.yaml", "**/taskfile.yaml",
+    // Go/Ruby/version-manager/Nix entry points. go.mod/go.sum are covered
+    // wholesale because replace directives select executable module code.
+    "go.mod", "**/go.mod", "go.sum", "**/go.sum",
+    "gemfile", "**/gemfile", "rakefile", "**/rakefile",
+    ".mise.toml", "**/.mise.toml", ".tool-versions", "**/.tool-versions",
+    "flake.nix", "**/flake.nix", "shell.nix", "**/shell.nix", "default.nix", "**/default.nix",
+];
+
+fn execution_sink_globs() -> &'static globset::GlobSet {
+    static GLOBS: std::sync::LazyLock<globset::GlobSet> = std::sync::LazyLock::new(|| {
+        let mut builder = globset::GlobSetBuilder::new();
+        for pattern in EXECUTION_SINK_GLOBS {
+            builder.add(
+                globset::GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .build()
+                    .expect("execution sink glob must compile"),
+            );
+        }
+        builder.build().expect("execution sink glob set must compile")
+    });
+    &GLOBS
+}
+
+/// `rel` is the path relative to the workspace root.
 fn elevated_write_sink(rel: &Path) -> bool {
-    let comps: Vec<String> = rel
+    let path = rel
         .components()
         .filter_map(|c| c.as_os_str().to_str())
         .map(str::to_ascii_lowercase)
-        .collect();
-    let last = comps.last().map_or("", String::as_str);
-    let under = |dir: &str| comps.iter().any(|c| c == dir);
-    let under2 = |a: &str, b: &str| comps.windows(2).any(|w| w[0] == a && w[1] == b);
-    [".github", ".gitea", ".forgejo"]
-        .iter()
-        .any(|d| under2(d, "workflows"))
-        || under2(".github", "actions")
-        || under2(".gitea", "actions")
-        || under(".circleci")
-        || under(".vscode")
-        || under(".husky")
-        || under(".idea")
-        || under(".nyq")
-        || under2(".cargo", "config")
-        || under2(".cargo", "config.toml")
-        || matches!(
-            last,
-            "jenkinsfile"
-                | "makefile"
-                | "justfile"
-                | "package.json"
-                | "agents.md"
-                | "azure-pipelines.yml"
-                | "bitbucket-pipelines.yml"
-                | ".envrc"
-                | ".exrc"
-                | ".gdbinit"
-                | ".lldbinit"
-                | ".gitlab-ci.yml"
-                | ".gitattributes"
-                | ".gitmodules"
-                | ".npmrc"
-                | ".pre-commit-config.yaml"
-                | "rust-toolchain"
-                | "rust-toolchain.toml"
-        )
+        .collect::<Vec<_>>()
+        .join("/");
+    !path.is_empty() && execution_sink_globs().is_match(path)
 }
 
 /// Whether writing `path` hits an [`elevated_write_sink`], checking the
@@ -3614,6 +3650,42 @@ mod tests {
             std::os::unix::fs::symlink("gitmeta/config", root.join("dangling")).unwrap();
             assert!(str_under_git("dangling", root));
             assert!(!file_grant_ok("dangling", root));
+        }
+    }
+
+    #[test]
+    fn execution_sink_table_covers_build_test_and_dev_entry_points() {
+        for sink in [
+            "conftest.py", "tests/conftest.py", "pytest.ini", "sub/pytest.ini",
+            "build.rs", "crates/x/build.rs", "Cargo.toml", "crates/x/Cargo.toml", "Cargo.lock",
+            "pyproject.toml", "setup.py", "setup.cfg", "tox.ini", "noxfile.py",
+            ".yarnrc.yml", ".yarn/releases/yarn.js", "sub/.yarn/plugins/x.cjs", ".pnpmfile.cjs",
+            ".devcontainer/devcontainer.json", "docker-compose.yml", "docker-compose.override.yml",
+            "sub/docker-compose.test.yml", "Dockerfile", "docker/Dockerfile.dev",
+            "lefthook.yml", ".husky/pre-commit", ".pre-commit-config.yaml",
+            "Taskfile.yml", "sub/Taskfile.yml",
+            "go.mod", "go.sum", "Gemfile", "Rakefile", ".mise.toml", ".tool-versions",
+            "flake.nix", "shell.nix", "default.nix",
+        ] {
+            assert!(
+                elevated_write_sink(Path::new(sink)),
+                "{sink} must be an execution sink"
+            );
+        }
+        for plain in [
+            "src/main.rs",
+            "tests/test_conftest.py",
+            "pyproject.toml.bak",
+            "cargo.toml.txt",
+            "compose.yml",
+            "docker-compose.yml.bak",
+            "go.mod.txt",
+            "src/default.nix.txt",
+        ] {
+            assert!(
+                !elevated_write_sink(Path::new(plain)),
+                "{plain} must remain an ordinary path"
+            );
         }
     }
 
