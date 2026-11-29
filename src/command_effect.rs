@@ -2416,4 +2416,49 @@ mod tests {
         }
     }
 
+
+    #[cfg(unix)]
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn lexer_matches_bin_sh_for_static_quoted_words(
+            argv in proptest::collection::vec("[a-zA-Z0-9 %*_~=+:,.$-]{0,24}", 0..7)
+        ) {
+            use proptest::{prop_assert_eq, prop_assert};
+            let quote = |w: &str| format!("'{w}'");
+            let words = argv.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
+            let script = format!("set -- {words}; printf '%s\\0' \"$@\"");
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&script)
+                .output()
+                .unwrap();
+            prop_assert!(out.status.success(), "sh failed: {}", String::from_utf8_lossy(&out.stderr));
+            let count_script = format!("set -- {words}; printf '%s' \"$#\"");
+            let count_out = std::process::Command::new("/bin/sh").arg("-c").arg(count_script).output().unwrap();
+            let count: usize = String::from_utf8(count_out.stdout).unwrap().parse().unwrap();
+            let mut sh_argv = Vec::new();
+            let mut pos = 0usize;
+            for _ in 0..count {
+                let nul = out.stdout[pos..].iter().position(|b| *b == 0).map(|i| pos + i).unwrap();
+                sh_argv.push(out.stdout[pos..nul].to_vec());
+                pos = nul + 1;
+            }
+            if count > 0 {
+                prop_assert_eq!(pos, out.stdout.len());
+            }
+            let lexed = lex(&words).unwrap_or_else(|| panic!("nyq lexer rejected {words:?}"));
+            let nyq: Option<Vec<String>> = lexed.into_iter().map(|t| match t {
+                Token::Word(w) if !w.dynamic => Some(w.text),
+                _ => None,
+            }).collect();
+            prop_assert!(nyq.is_some(), "nyq marked a single-quoted static word dynamic: {words:?}");
+            let nyq = nyq.unwrap();
+            prop_assert_eq!(nyq.len(), count);
+            prop_assert_eq!(nyq, argv);
+            prop_assert_eq!(sh_argv.len(), count);
+        }
+    }
+
 }

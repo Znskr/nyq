@@ -2846,6 +2846,7 @@ pub fn is_allowed_in(
 
 #[cfg(test)]
 mod tests {
+    use proptest::{prop_assert, prop_assert_eq};
     use super::*;
 
     #[test]
@@ -3925,6 +3926,71 @@ mod tests {
         assert!(git_push_matches(&fallback, "git push", repo));
         git(repo, &["config", "branch.main.merge", "refs/heads/other"]);
         assert!(!git_push_matches(&fallback, "git push", repo));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn workspace_confinement_property(
+            parts in proptest::collection::vec(
+                proptest::prop_oneof![
+                    5 => "[a-z0-9][a-z0-9_.-]{0,10}",
+                    2 => proptest::strategy::Just("..".to_string()),
+                    1 => proptest::strategy::Just(".".to_string()),
+                ],
+                0..8
+            ),
+            symlink_escape in proptest::bool::ANY
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let root = crate::winpath::canonicalize(dir.path()).unwrap();
+            #[cfg(unix)]
+            if symlink_escape {
+                let outside = tempfile::tempdir().unwrap();
+                std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+                prop_assert!(!inside(&root, "link/x"), "symlink escape must stay outside");
+            }
+            let text = parts.join("/");
+            let got = inside(&root, &text);
+            if let Some(full) = lexical(&root, &text) {
+                // Independently reproduce lexical confinement: after cancelling
+                // dotdot elements, the result may never have fewer components
+                // than the workspace root nor sit on a different prefix.
+                let expected = full.starts_with(&root);
+                prop_assert_eq!(got, expected, "path {:?} resolved to {:?}", text, full);
+            } else {
+                prop_assert!(!got);
+            }
+            // No generated input may panic or turn a parent traversal into an inside path.
+            if parts.iter().take_while(|p| *p == "..").count() > 0 {
+                let parented = format!("../{}", text);
+                prop_assert!(!inside(&root, &parented));
+            }
+        }
+
+        #[test]
+        fn exact_argv_matching_property(
+            argv in proptest::collection::vec("[a-zA-Z0-9%._:=+/-]{0,20}", 1..8),
+            mutate_at in proptest::option::of(0usize..8)
+        ) {
+            // Shell-quote every word with single quotes. The generated alphabet
+            // deliberately has no single quote/backslash/newline, so this is a
+            // exact static POSIX spelling and includes empty/space-free words.
+            let command = argv.iter().map(|w| format!("'{w}'")).collect::<Vec<_>>().join(" ");
+            let cwd = std::env::current_dir().unwrap();
+            let Some(rule) = bash_exact_rule_in(&command, &cwd) else {
+                // PATH resolution can legitimately reject invented program names.
+                return Ok(());
+            };
+            prop_assert!(bash_exact_matches_in(&rule, &command, &cwd));
+            if let Some(index) = mutate_at.filter(|i| *i < argv.len()) {
+                let mut changed = argv.clone();
+                changed[index].push('X');
+                let changed_command = changed.iter().map(|w| format!("'{w}'")).collect::<Vec<_>>().join(" ");
+                prop_assert!(!bash_exact_matches_in(&rule, &changed_command, &cwd));
+            }
+        }
     }
 
     #[test]

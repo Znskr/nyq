@@ -238,6 +238,7 @@ pub(crate) fn long_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::{prop_assert, prop_assert_eq};
     use super::*;
 
     #[test]
@@ -340,4 +341,29 @@ mod tests {
         assert!(normalize_spelling(r"dir\..\file").is_ok());
         assert!(normalize_spelling(r"dir\nul.txt").is_err());
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn windows_form_strings_validate_deterministically(
+            components in proptest::collection::vec("[A-Za-z0-9 .$:]{0,12}", 0..5),
+            unc in proptest::bool::ANY
+        ) {
+            let sep = if unc { "\\\\" } else { "\\" };
+            let input = if unc {
+                format!("\\\\server\\share{}{sep}", components.join(sep))
+            } else {
+                format!("C:{sep}{}{sep}", components.join(sep))
+            };
+            let first = normalize_spelling(&input);
+            let second = normalize_spelling(&input);
+            prop_assert_eq!(first.is_ok(), second.is_ok(), "{:?}", input);
+            if let (Ok(a), Ok(b)) = (first, second) {
+                prop_assert_eq!(a, b);
+                prop_assert!(validate_component("ordinary").is_ok());
+            }
+        }
+    }
+
 }

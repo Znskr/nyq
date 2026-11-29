@@ -532,14 +532,14 @@ commands—its conservative command prefix is listed in your own settings:
 ci_allowed_commands = ["cargo test", "cargo build", "npm run build"]
 ```
 
-Entries match the exact argv after shell quote removal. `cargo test` allows
+Entries match the exact argv after shell quote removal, and are also bound to the workspace and the executable the PATH lookup resolved at approval time. `cargo test` allows
 only `cargo test`: it does not allow unlisted flags, extra operands, or
 anything after `--`. To broaden an entry deliberately, write `*` yourself. A
 `*` inside a word matches text within that one argv word (for example
 `cargo test -- --test-threads=*`); a final standalone `*` matches any
 remaining argv tail (for example `cargo test -- *`). There is no implicit
 prefix matching. Shell control operators, substitutions, dynamic words, other
-glob characters and malformed quoting never match. On Windows these exact
+glob characters and malformed quoting never match. Such a grant covers the command and resolved executable, not the mutable behavior of repository scripts or project code those commands may run. On Windows these exact
 grants are refused when nyq can only use the `cmd` fallback rather than bash:
 `cmd` does not preserve the POSIX argv the entry matched, and nyq fails closed
 instead of executing a differently quoted command. A repository
@@ -1073,7 +1073,7 @@ A `general` subagent's own tool calls go through the same rules; those that need
 approval show the normal prompt with a `subagent · <description>` line above it,
 and "always" grants land in your session. In `-p` mode without `--yolo` they are denied.
 
-`web_fetch` follows only same-origin redirects. If a redirect crosses scheme,
+`web_fetch` follows only same-origin redirects, a same-host `http`→`https` upgrade, or an exact directional origin pair listed in user-level `web_redirect_allow` (for example `"https://example.com -> https://www.example.com"`). If another redirect crosses scheme,
 host or port, the fetch fails closed and names the target URL so it can be
 approved as a separate explicit fetch.
 
@@ -1225,9 +1225,9 @@ these calls, with allow-once and reject only; print/headless mode denies them
 unless `--prompt-permissions` can reach a terminal. Approval is scoped to the
 one pending action: it never covers queued follow-ups, steering input, later
 turns or background tasks. The mandatory-person prompt offers narrow durable approval first when the
-action can be scoped: exact shell argv (`bash:=v2:<JSON argv>`), an exact MCP
+action can be scoped: exact shell argv (`bash:=v3:<JSON binding>`), an exact MCP
 `(server, tool, arguments)` rule, an exact `web_search`/`subagent` argument
-rule, or a push rule bound to the exact argv plus the repository resolution
+rule, or a push rule bound to the resolved remote, rewritten push URL, refs and source object
 context (current `HEAD` and the repo-local remote/refspec configuration;
 changes ask again). Plain-terminal boundary prompts accept session-wide trust
 only when you type the full phrase `trust session`; `a`, `always`, `t` and
@@ -1486,7 +1486,7 @@ user-level `~/.nyq/permissions.json` (never a project file):
 { "git_file_protocol_allow": ["/exact/path/to/local/repo"] }
 ```
 
-The entry must exactly name the local repository path being cloned after
+On Windows the local file transport exception is refused outright. Elsewhere the entry must exactly name the local repository path being cloned after
 percent-decoding and canonical symlink resolution; nyq canonicalizes both the
 clone path and each allow entry and fails closed if either cannot be resolved.
 It permits the file transport only for that one clone invocation; it is not a
