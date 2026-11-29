@@ -97,6 +97,9 @@ pub(crate) struct RepoSafety {
     pub object_format: ObjectFormat,
     pub object_format_configured: bool,
     pub ignorecase: bool,
+    /// Repo-local entries are clean enough for a per-action push once URL
+    /// rewrite keys are allowed as target-resolution inputs.
+    pub push_entries_safe: bool,
     /// Hash of the exact repo-local config inputs this scan parsed.
     pub config_digest: String,
 }
@@ -876,6 +879,19 @@ fn gitmodules_entries_safe(parsed: &ParsedConfig, entries: &[Entry]) -> bool {
     })
 }
 
+fn url_rewrite_entry_safe(entry: &Entry) -> bool {
+    if entry.section != "url" || !matches!(entry.key.as_str(), "insteadof" | "pushinsteadof") {
+        return false;
+    }
+    let subsection = entry.subsection.as_deref().unwrap_or("");
+    let value = entry.value.as_deref().unwrap_or("");
+    !subsection.is_empty()
+        && !value.is_empty()
+        && !subsection.chars().any(char::is_control)
+        && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !value.starts_with('-')
+}
+
 fn entry_allowlisted(entry: &Entry, all: &[Entry]) -> bool {
     let section = entry.section.as_str();
     let key = entry.key.as_str();
@@ -894,7 +910,12 @@ fn entry_allowlisted(entry: &Entry, all: &[Entry]) -> bool {
                 _ => false,
             }
         }
-        "remote" => remote_entry_safe(entry),
+        "remote" => {
+            (entry.subsection.is_none()
+                && key == "pushdefault"
+                && value.is_some_and(valid_remote_name))
+                || remote_entry_safe(entry)
+        }
         "branch" => branch_entry_safe(entry),
         "submodule" => submodule_entry_safe(entry, !fetch_remote_names(all).is_empty()),
         "user" => {
@@ -1419,6 +1440,17 @@ pub(crate) fn config_safe(cwd: &Path, sub: &str) -> Option<RepoSafety> {
     Some(config)
 }
 
+/// Repo-local config clean enough for a per-action push. URL rewrites are
+/// allowed because resolution uses the final rewritten push URL; transport
+/// keys, helpers, includes and aliases remain fail-closed.
+pub(crate) fn push_safe(cwd: &Path) -> Option<RepoSafety> {
+    let config = inspect(cwd)?;
+    if config.bare || !config.push_entries_safe || config.aliases.contains("push") {
+        return None;
+    }
+    Some(config)
+}
+
 /// Config plus attribute safety for a subcommand that may refresh or compare
 /// worktree content.
 pub(crate) fn content_safe(cwd: &Path, sub: &str) -> Option<RepoSafety> {
@@ -1580,10 +1612,14 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         None => !gitmodules_read_error,
     };
     let risky = !entries_allowlisted(&entries) || !gitmodules_clean;
+    let push_entries_safe = entries
+        .iter()
+        .all(|entry| entry_allowlisted(entry, &entries) || url_rewrite_entry_safe(entry));
     Some(RepoSafety {
         remotes,
         aliases,
         risky,
+        push_entries_safe,
         remote_names,
         extraheader_subsections,
         filter_keys,

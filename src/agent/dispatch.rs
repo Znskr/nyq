@@ -1382,7 +1382,10 @@ parameters: {}",
         // A tainted task for an external agent, whose own calls nyq can't
         // check: only a person approves it, every time (no grant, allow rule,
         // yolo mode or classifier). Like any delegation it carries the taint.
+        let push_needs_person = name == "bash"
+            && command.as_deref().is_some_and(crate::gitpush::is_push_command);
         let needs_person = boundary_forced
+            || push_needs_person
             || (taint.is_tainted() && crate::taint::external_agent(name, &args).is_some());
         if needs_person && !matches!(decision, Decision::Deny(_)) {
             decision = Decision::Ask {
@@ -1404,6 +1407,17 @@ parameters: {}",
                 "Tainted: this call copies or follows untrusted content from {}.",
                 taint.names().join(", ")
             ));
+        }
+        // Push is never covered by a durable shell grant or mode. It asks once
+        // per action, shows the resolved semantic target, and execution compares
+        // a fresh resolution before rebuilding the pinned argv.
+        if name == "bash"
+            && command.as_deref().is_some_and(crate::gitpush::is_push_command)
+            && !matches!(decision, Decision::Deny(_))
+        {
+            decision = Decision::Ask {
+                forced: Some("git push requires per-action approval".into()),
+            };
         }
         // Any git invocation that can run without a fresh human approval —
         // session grant, persistent allow rule, yolo mode, or the read-only
@@ -1550,9 +1564,12 @@ parameters: {}",
                     policy_args
                         .get("command")
                         .and_then(serde_json::Value::as_str)
-                        .and_then(|cmd| {
-                            crate::agent::git_push_rule(cmd, &self.cwd)
-                                .or_else(|| crate::agent::bash_exact_rule(cmd))
+                        .and_then(crate::agent::bash_exact_rule)
+                        .filter(|_| {
+                            policy_args
+                                .get("command")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|cmd| !crate::gitpush::is_push_command(cmd))
                         })
                 } else {
                     grant_rule_in(name, &policy_args, &self.cwd, &self.sandbox.writable)

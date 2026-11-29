@@ -1099,6 +1099,8 @@ backticks, including `$'…'` and `$"…"` quoting); in `ask`/`deny` it also
 catches the words anywhere in the command (`ls; git push`, `sh -c 'git push'`) —
 best effort, the sandbox is the real boundary. Multi-action CLI grants capture the whole action path (`gh pr list`, `aws ec2 describe-instances`, `terraform workspace list`), not just the first namespace; a read-action grant never covers mutating verbs such as `merge`, `delete`, `apply`, `push`, `publish`, `deploy`, `rm`, `destroy`, `close`, `checkout`, `review`, or `comment`. For a CLI without an argv model, trailing flags always ask again — so no durable grant is offered when the approved invocation itself already uses them — and when no action verb is recognizable the complete positional command shape is the grant.
 
+Standalone `git push` is deliberately excluded from every durable shell grant, including broad `bash` rules and yolo-style unattended paths. It needs a person decision once for that action. The prompt resolves and displays the selected remote, final rewritten push URL, each source object and destination ref, force/delete state, and relevant push mode. Configured `remote.<name>.push` refspecs, `push.default` (`simple`, `current` and `upstream`), `remote.pushDefault`, upstream metadata and URL rewrites are resolved with git itself; unmodelled forms such as `push.default=matching`, helper-shaped transports, local file transport, transport-altering repo-local configuration and the Windows `cmd` shell fallback fail closed rather than approximating. The push that runs is not the model's shell string: nyq rebuilds it with internal git config/environment pins, the final push URL, the exact source object id and normalized refspecs. A fresh resolution must match the approved target exactly or nothing is pushed. Legacy `gitpush:v1:`/`gitpush:v2:` rules are inert.
+
 Path-scoped rules limit file tools to paths: `edit_file:src/**`,
 `write_file:docs/*.md`, `read_file:secrets/*`, `read:~/notes/**`,
 `edit:/tmp/scratch/**`. The part before `:` picks a category — `read_file`,
@@ -1227,9 +1229,8 @@ one pending action: it never covers queued follow-ups, steering input, later
 turns or background tasks. The mandatory-person prompt offers narrow durable approval first when the
 action can be scoped: exact shell argv (`bash:=v3:<JSON binding>`), an exact MCP
 `(server, tool, arguments)` rule, an exact `web_search`/`subagent` argument
-rule, or a push rule bound to the resolved remote, rewritten push URL, refs and source object
-context (current `HEAD` and the repo-local remote/refspec configuration;
-changes ask again). Plain-terminal boundary prompts accept session-wide trust
+rule. Push is the deliberate exception described above: it is never durable,
+even at this boundary. Plain-terminal boundary prompts accept session-wide trust
 only when you type the full phrase `trust session`; `a`, `always`, `t` and
 `trust` are rejected there with a corrective message. Saving that rule is a person-approved
 user-level grant and continues to apply while untrusted context is present.

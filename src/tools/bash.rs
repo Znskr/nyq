@@ -99,11 +99,29 @@ impl Tool for Bash {
         cmd.lines().next().unwrap_or("").chars().take(120).collect()
     }
 
-    fn preview(&self, args: &Value, _ctx: &ToolCtx) -> Option<String> {
-        args.get("command")
-            .and_then(Value::as_str)
-            .filter(|c| !c.is_empty())
-            .map(str::to_string)
+    fn preview(&self, args: &Value, ctx: &ToolCtx) -> Option<String> {
+        let command = args.get("command").and_then(Value::as_str)?;
+        if command.is_empty() {
+            return None;
+        }
+        if crate::gitpush::is_push_command(command) {
+            return match crate::gitpush::resolve(command, &ctx.cwd) {
+                Ok(plan) => {
+                    let display = plan.display();
+                    *ctx.approval_plan.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Box::new(crate::gitpush::PushApproval::Resolved(plan)));
+                    Some(format!("{command}\n\n{display}"))
+                }
+                Err(e) => {
+                    *ctx.approval_plan.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Box::new(crate::gitpush::PushApproval::Unresolved));
+                    Some(format!(
+                        "{command}\n\nThis push cannot be approved because its target cannot be resolved exactly: {e:#}"
+                    ))
+                }
+            };
+        }
+        Some(command.to_string())
     }
 
     fn handles_cancel(&self) -> bool {
@@ -121,6 +139,48 @@ impl Tool for Bash {
         if let Some(error) = ci_network_git_block(command) {
             return ToolOutput::err(error);
         }
+        let mut rebuilt_push = None;
+        if crate::gitpush::is_push_command(command) {
+            if args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+                return ToolOutput::err(
+                    "bash: git push runs only as the approved foreground action, not in the background process table",
+                );
+            }
+            let current = match crate::gitpush::resolve(command, &ctx.cwd) {
+                Ok(plan) => plan,
+                Err(e) => {
+                    return ToolOutput::err(format!(
+                        "bash: this push was not run because its target cannot be resolved exactly: {e:#}"
+                    ));
+                }
+            };
+            let shown = ctx
+                .approval_plan
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .and_then(|plan| plan.downcast::<crate::gitpush::PushApproval>().ok())
+                .map(|plan| *plan);
+            match shown {
+                Some(crate::gitpush::PushApproval::Resolved(shown)) if shown == current => {}
+                Some(crate::gitpush::PushApproval::Resolved(_)) => {
+                    return ToolOutput::err(
+                        "bash: the push target changed after approval, so nothing was pushed. Inspect the repository and make the push again.",
+                    );
+                }
+                Some(crate::gitpush::PushApproval::Unresolved) => {
+                    return ToolOutput::err(
+                        "bash: the approved push target was not resolvable, so nothing was pushed. Inspect the repository and make the push again.",
+                    );
+                }
+                None => {}
+            }
+            match current.hardened_shell_command() {
+                Ok(command) => rebuilt_push = Some(command),
+                Err(e) => return ToolOutput::err(format!("bash: {e:#}")),
+            }
+        }
+        let command = rebuilt_push.as_deref().unwrap_or(command);
         if args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
             let interactive = args
                 .get("interactive")
@@ -899,6 +959,38 @@ mod tests {
         // /dev/tty as a channel back to the user's terminal.
         let out = run(json!({"command": "echo terminal-write > /dev/tty"})).await;
         assert!(out.is_error, "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn push_target_change_after_the_approval_preview_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "a@example.invalid"]);
+        git(&["config", "user.name", "a"]);
+        std::fs::write(dir.path().join("x"), "one").unwrap();
+        git(&["add", "x"]);
+        git(&["commit", "-qm", "one"]);
+        git(&["remote", "add", "origin", "https://example.invalid/repo.git"]);
+
+        let ctx = make_ctx(dir.path(), &CancellationToken::new());
+        let args = json!({"command": "git push origin main"});
+        let preview = Bash.preview(&args, &ctx).unwrap();
+        assert!(preview.contains("resolved push target"), "{preview}");
+
+        std::fs::write(dir.path().join("x"), "two").unwrap();
+        git(&["add", "x"]);
+        git(&["commit", "-qm", "two"]);
+        let out = Bash.run(args, &ctx).await;
+        assert!(out.is_error);
+        assert!(out.content.contains("changed after approval"), "{}", out.content);
     }
 
     #[tokio::test]

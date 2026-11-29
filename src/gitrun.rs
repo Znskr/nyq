@@ -106,31 +106,40 @@ fn scrub_env_assignments() -> (Vec<OsString>, Vec<(&'static str, String)>) {
     (inherited_git_env_keys(), env_assignments())
 }
 
-fn apply_env_std(cmd: &mut std::process::Command) {
-    let (remove, assign) = scrub_env_assignments();
-    for key in remove {
-        cmd.env_remove(key);
+/// A hardened git invocation before its final arguments are appended.
+pub(crate) struct PreparedGit {
+    pub argv: Vec<OsString>,
+    pub env_remove: Vec<OsString>,
+    pub env: Vec<(&'static str, String)>,
+}
+
+impl PreparedGit {
+    pub fn apply_env_std(&self, cmd: &mut std::process::Command) {
+        for key in &self.env_remove {
+            cmd.env_remove(key);
+        }
+        for (key, value) in &self.env {
+            cmd.env(key, value);
+        }
     }
-    for (key, value) in assign {
-        cmd.env(key, value);
+
+    pub fn apply_env_tokio(&self, cmd: &mut tokio::process::Command) {
+        for key in &self.env_remove {
+            cmd.env_remove(key);
+        }
+        for (key, value) in &self.env {
+            cmd.env(key, value);
+        }
     }
 }
 
-fn apply_env_tokio(cmd: &mut tokio::process::Command) {
-    let (remove, assign) = scrub_env_assignments();
-    for key in remove {
-        cmd.env_remove(key);
-    }
-    for (key, value) in assign {
-        cmd.env(key, value);
-    }
+/// The hardened argv prefix and scrubbed environment for an internal git invocation.
+pub(crate) fn prepared(dir: &Path, policy: RepoPolicy) -> Result<PreparedGit> {
+    prepared_file(dir, policy, false)
 }
 
-fn base_args(dir: &Path, policy: RepoPolicy) -> Result<Vec<OsString>> {
-    base_args_file(dir, policy, false)
-}
-
-fn base_args_file(dir: &Path, policy: RepoPolicy, allow_file: bool) -> Result<Vec<OsString>> {
+/// [`prepared`] with a one-shot file-transport exception.
+pub(crate) fn prepared_file(dir: &Path, policy: RepoPolicy, allow_file: bool) -> Result<PreparedGit> {
     let inspected = if policy == RepoPolicy::Skip {
         None
     } else {
@@ -191,16 +200,18 @@ fn base_args_file(dir: &Path, policy: RepoPolicy, allow_file: bool) -> Result<Ve
             );
         }
     }
-    Ok(argv)
+    let (env_remove, env) = scrub_env_assignments();
+    Ok(PreparedGit { argv, env_remove, env })
 }
 
 /// A hardened synchronous git command. No stdin, stdout or stderr is attached
 /// by this helper beyond null stdin; callers choose capture/pass-through and
 /// remain responsible for rendering captured bytes safely.
 pub(crate) fn std_command(dir: &Path, policy: RepoPolicy) -> Result<std::process::Command> {
+    let prepared = prepared(dir, policy)?;
     let mut cmd = std::process::Command::new("git");
-    cmd.args(base_args(dir, policy)?);
-    apply_env_std(&mut cmd);
+    cmd.args(&prepared.argv);
+    prepared.apply_env_std(&mut cmd);
     cmd.stdin(Stdio::null());
     Ok(cmd)
 }
@@ -217,9 +228,10 @@ pub(crate) fn tokio_command_file(
     policy: RepoPolicy,
     allow_file: bool,
 ) -> Result<tokio::process::Command> {
+    let prepared = prepared_file(dir, policy, allow_file)?;
     let mut cmd = tokio::process::Command::new("git");
-    cmd.args(base_args_file(dir, policy, allow_file)?);
-    apply_env_tokio(&mut cmd);
+    cmd.args(&prepared.argv);
+    prepared.apply_env_tokio(&mut cmd);
     cmd.stdin(Stdio::null());
     Ok(cmd)
 }
@@ -227,6 +239,10 @@ pub(crate) fn tokio_command_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn base_args(dir: &Path, policy: RepoPolicy) -> Result<Vec<OsString>> {
+        Ok(prepared(dir, policy)?.argv)
+    }
 
     fn config_repo(config: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

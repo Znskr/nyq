@@ -664,15 +664,8 @@ impl Permissions {
         // ask/deny rules also catch the prefix inside chains and wrappers.
         let strict = action == Action::Allow;
         let hit = |p: &&String| {
-            let push_hit = p.starts_with("gitpush:v1:")
-                && strict
-                && tool == "bash"
-                && args
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|cmd| crate::agent::git_push_matches(p, cmd, cwd));
             conditional(p).is_none()
-                && (push_hit || path_rule_matches(p, tool, args, cwd, strict) || matches_with_exact(p, tool, args, strict, exact, cwd))
+                && (path_rule_matches(p, tool, args, cwd, strict) || matches_with_exact(p, tool, args, strict, exact, cwd))
         };
         if let Some(r) = user.iter().find(hit) {
             return Some(format!("{} {r}", action.as_str()));
@@ -1709,6 +1702,18 @@ fn resolve_removal(args: &[&str], entries: &[TrustEntry]) -> Result<TrustEntry, 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn legacy_gitpush_rules_never_match() {
+        let cwd = tempfile::tempdir().unwrap();
+        let args = json!({"command": "git push origin main"});
+        for rule in ["gitpush:v1:{}", "gitpush:v2:{}"] {
+            assert!(
+                !matches_with_exact(rule, "bash", &args, true, None, cwd.path()),
+                "{rule} must be inert"
+            );
+        }
+    }
 
     /// `apply_patch` is a file write whatever a probe of its effects says:
     /// edit rules cover the files its patch names, and read rules or read

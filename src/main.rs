@@ -18,6 +18,7 @@ mod external_agent;
 mod fileutil;
 mod git_repo;
 mod github;
+mod gitpush;
 mod gitrun;
 mod grants;
 mod hooks;

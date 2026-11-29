@@ -453,218 +453,6 @@ pub fn bash_prefix(cmd: &str) -> Option<String> {
 
 
 
-fn git_push_words(cmd: &str) -> Option<Vec<String>> {
-    let tokens = crate::command_effect::lex(cmd)?;
-    let mut words = Vec::new();
-    for token in tokens {
-        match token {
-            crate::command_effect::Token::Word(w) if !w.dynamic => words.push(w.text),
-            _ => return None,
-        }
-    }
-    if words.len() < 2 || program_base(&words[0]) != "git" {
-        return None;
-    }
-    let mut i = 1;
-    while i < words.len() {
-        match words[i].as_str() {
-            "push" => return Some(words),
-            "-C" => i += 2,
-            "--no-pager" | "-P" | "--no-optional-locks" => i += 1,
-            _ if words[i].starts_with("--git-dir") || words[i].starts_with("--work-tree") => return Some(words),
-            _ => return None,
-        }
-    }
-    None
-}
-
-fn git_query(cwd: &Path, args: &[&str]) -> Option<String> {
-    let mut c = std::process::Command::new("git");
-    c.current_dir(cwd)
-        .arg("--no-pager")
-        .arg("--no-optional-locks")
-        .args(args)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never")
-        .env("GIT_CONFIG_COUNT", "0");
-    for key in crate::command_effect::git_unset_keys() {
-        c.env_remove(key);
-    }
-    #[cfg(unix)]
-    c.env("GIT_CONFIG_GLOBAL", "/dev/null");
-    #[cfg(windows)]
-    c.env("GIT_CONFIG_GLOBAL", "NUL");
-    let out = c.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(out.stdout).ok()?;
-    let text = text.trim_end_matches(['\n', '\r']).to_string();
-    (!text.contains('\n') && !text.is_empty()).then_some(text)
-}
-
-fn git_config(cwd: &Path, key: &str) -> Option<String> {
-    git_query(cwd, &["config", "--get", key])
-}
-
-fn valid_remote_url(url: &str) -> bool {
-    if url.chars().any(char::is_control) || url.starts_with("ext::") || url.starts_with("file:") {
-        return false;
-    }
-    url.starts_with("https://")
-        || url.starts_with("http://")
-        || url.starts_with("ssh://")
-        || url.starts_with("git://")
-        || (url.contains('@') && url.contains(':') && !url.starts_with('/'))
-}
-
-fn normalize_branch_dest(expr: &str, cwd: &Path) -> Option<String> {
-    let full = git_query(cwd, &["rev-parse", "--symbolic-full-name", expr])?;
-    full.starts_with("refs/").then_some(full)
-}
-
-fn object_id(expr: &str, cwd: &Path) -> Option<String> {
-    let oid = git_query(cwd, &["rev-parse", "--verify", expr])?;
-    (oid.len() == 40 || oid.len() == 64)
-        .then(|| oid.bytes().all(|b| b.is_ascii_hexdigit()).then_some(oid))?
-}
-
-type ParsedPush = (PathBuf, Option<String>, Option<String>, Vec<String>);
-
-fn parse_push(words: &[String], cwd: &Path) -> Option<ParsedPush> {
-    let mut dir = cwd.to_path_buf();
-    let mut i = 1;
-    while i < words.len() {
-        match words[i].as_str() {
-            "push" => break,
-            "-C" => {
-                let part = words.get(i + 1)?;
-                dir = if Path::new(part).is_absolute() { PathBuf::from(part) } else { dir.join(part) };
-                i += 2;
-            }
-            "--no-pager" | "-P" | "--no-optional-locks" => i += 1,
-            // Repository-location overrides are deliberately unsupported rather
-            // than loosely matched; no exact grant is created for them.
-            _ if words[i].starts_with("--git-dir") || words[i].starts_with("--work-tree") => return None,
-            _ => return None,
-        }
-    }
-    if words.get(i)? != "push" {
-        return None;
-    }
-    let mut positional = Vec::new();
-    let mut options = Vec::new();
-    for arg in &words[i + 1..] {
-        match arg.as_str() {
-            "-f" | "--force" | "--force-if-includes" => {
-                options.push(if arg == "-f" { "--force".into() } else { arg.clone() });
-            }
-            "-u" | "--set-upstream" | "-q" | "--quiet" | "-v" | "--verbose" | "--atomic" | "--no-atomic" | "--ipv4" | "--ipv6" | "--progress" | "--no-progress" => {
-                options.push(if arg == "-u" { "--set-upstream".into() } else { arg.clone() });
-            }
-            _ if arg.starts_with('-') => return None,
-            _ => positional.push(arg.clone()),
-        }
-    }
-    if positional.len() > 2 {
-        return None;
-    }
-    options.sort();
-    options.dedup();
-    let remote = positional.first().cloned();
-    let refspec = positional.get(1).cloned();
-    Some((crate::winpath::canonicalize(&dir).ok()?, remote, refspec, options))
-}
-
-fn resolve_push(cmd: &str, cwd: &Path) -> Option<serde_json::Value> {
-    let words = git_push_words(cmd)?;
-    let (repo_cwd, remote_pos, refspec, options) = parse_push(&words, cwd)?;
-    let gitdir = git_query(&repo_cwd, &["rev-parse", "--absolute-git-dir"])?;
-    let branch_full = git_query(&repo_cwd, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
-    let branch_short = branch_full.strip_prefix("refs/heads/")?.to_string();
-
-    let remote = if let Some(remote) = remote_pos {
-        remote
-    } else if let Some(v) = git_config(&repo_cwd, "remote.pushDefault") {
-        v
-    } else if let Some(v) = git_config(&repo_cwd, &format!("branch.{branch_short}.remote")) {
-        v
-    } else {
-        "origin".into()
-    };
-    if remote.contains(['/', '\\', ':']) || remote.starts_with('-') {
-        return None;
-    }
-    let url = git_query(&repo_cwd, &["remote", "get-url", "--push", &remote])?;
-    if !valid_remote_url(&url) {
-        return None;
-    }
-
-    let mut force = options.iter().any(|o| o == "--force");
-    let (source_expr, source_oid, destination) = if let Some(spec) = refspec {
-        let mut spec = spec.as_str();
-        if let Some(rest) = spec.strip_prefix('+') {
-            force = true;
-            spec = rest;
-        }
-        if spec.contains('*') {
-            return None;
-        }
-        let (src, dst) = spec.split_once(':').unwrap_or((spec, ""));
-        if src.is_empty() && dst.is_empty() {
-            return None;
-        }
-        let oid = if src.is_empty() { String::new() } else { object_id(src, &repo_cwd)? };
-        let dest = if !dst.is_empty() {
-            dst.to_string()
-        } else if src == "HEAD" || src == "@" {
-            branch_full.clone()
-        } else {
-            normalize_branch_dest(src, &repo_cwd)?
-        };
-        if !dest.starts_with("refs/") || dest.contains("..") {
-            return None;
-        }
-        let source_norm = normalize_branch_dest(src, &repo_cwd).unwrap_or_else(|| src.to_string());
-        (source_norm, oid, dest)
-    } else {
-        // Fallback pushes are modelled only when upstream metadata resolves
-        // the actual destination. Other push.default modes fail closed.
-        let merge = git_config(&repo_cwd, &format!("branch.{branch_short}.merge"))?;
-        let upstream_remote = git_config(&repo_cwd, &format!("branch.{branch_short}.remote"))?;
-        if upstream_remote != remote {
-            return None;
-        }
-        let oid = object_id(&branch_full, &repo_cwd)?;
-        (branch_full.clone(), oid, merge)
-    };
-
-    Some(serde_json::json!({
-        "destination": destination,
-        "force": force,
-        "gitdir": gitdir,
-        "options": options,
-        "remote": remote,
-        "source": source_expr,
-        "sourceOid": source_oid,
-        "url": url,
-    }))
-}
-
-/// A push grant bound to the resolved remote, final rewritten push URL,
-/// normalized destination ref and exact source object. Resolution uses git's
-/// own configuration machinery, so included config and URL rewrites are
-/// semantic inputs rather than hashed bytes. Unmodelled push forms produce no
-/// grant rather than an argv fallback.
-pub fn git_push_rule(cmd: &str, cwd: &Path) -> Option<String> {
-    resolve_push(cmd, cwd).map(|v| format!("gitpush:v2:{}", canonical_json(&v)))
-}
-
-pub fn git_push_matches(rule: &str, cmd: &str, cwd: &Path) -> bool {
-    git_push_rule(cmd, cwd).is_some_and(|current| current == rule)
-}
-
 /// The exact argv of a simple shell command as a durable boundary grant.
 /// The `=v2:` marker means exact element-wise argv equality after static
 /// shell lexing, encoded as a JSON list so whitespace and empty arguments
@@ -2382,8 +2170,8 @@ pub fn grant_rule(tool: &str, args: &Value) -> Option<String> {
 pub fn grant_rule_in(tool: &str, args: &Value, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
     if tool == "bash" {
         let cmd = args.get("command").and_then(Value::as_str)?;
-        if git_push_words(cmd).is_some() {
-            return git_push_rule(cmd, cwd);
+        if crate::gitpush::is_push_command(cmd) {
+            return None;
         }
         return bash_prefix(cmd).map(|p| format!("bash:{p}"));
     }
@@ -2870,6 +2658,7 @@ pub fn is_allowed_in(
 #[cfg(test)]
 mod tests {
     use proptest::{prop_assert, prop_assert_eq};
+    use serde_json::json;
     use super::*;
 
     #[test]
@@ -3904,51 +3693,9 @@ mod tests {
     }
 
     #[test]
-    fn push_rules_bind_repo_resolution_context() {
-        fn git(repo: &Path, args: &[&str]) {
-            let out = std::process::Command::new("git")
-                .current_dir(repo)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        git(repo, &["init", "-q", "-b", "main"]);
-        git(repo, &["config", "user.email", "test@example.invalid"]);
-        git(repo, &["config", "user.name", "test"]);
-        std::fs::write(repo.join("f"), "one").unwrap();
-        git(repo, &["add", "f"]);
-        git(repo, &["commit", "-qm", "one"]);
-        git(repo, &["remote", "add", "origin", "https://example.invalid/a.git"]);
-
-        let rule = git_push_rule("git push origin main", repo).unwrap();
-        assert!(rule.starts_with("gitpush:v2:"), "{rule}");
-        assert!(git_push_matches(&rule, "git push origin main", repo));
-        assert!(git_push_matches(&rule, "git push origin refs/heads/main", repo));
-        assert!(!git_push_matches(&rule, "git push origin main:refs/heads/other", repo));
-        assert!(git_push_rule("git --git-dir=.git push origin main", repo).is_none());
-
-        // The effective rewritten URL, not config bytes, is the identity.
-        git(repo, &["config", "url.https://example.invalid/rewritten.git.pushInsteadOf", "https://example.invalid/a.git"]);
-        assert!(!git_push_matches(&rule, "git push origin main", repo));
-        let rewritten = git_push_rule("git push origin main", repo).unwrap();
-        assert!(rewritten.contains("rewritten.git"), "{rewritten}");
-
-        // A new source object is a different exact push.
-        std::fs::write(repo.join("f"), "two").unwrap();
-        git(repo, &["add", "f"]);
-        git(repo, &["commit", "-qm", "two"]);
-        assert!(!git_push_matches(&rewritten, "git push origin main", repo));
-
-        // Fallback pushes bind upstream metadata rather than mutable config text.
-        git(repo, &["config", "branch.main.remote", "origin"]);
-        git(repo, &["config", "branch.main.merge", "refs/heads/main"]);
-        let fallback = git_push_rule("git push", repo).unwrap();
-        assert!(git_push_matches(&fallback, "git push", repo));
-        git(repo, &["config", "branch.main.merge", "refs/heads/other"]);
-        assert!(!git_push_matches(&fallback, "git push", repo));
+    fn pushes_have_no_durable_permission_rule() {
+        assert!(grant_rule("bash", &json!({"command":"git push origin main"})).is_none());
+        assert!(bash_exact_rule("git push origin main").is_none() || !bash_exact_rule("git push origin main").unwrap().starts_with("gitpush:"));
     }
 
     proptest::proptest! {
