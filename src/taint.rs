@@ -1698,6 +1698,10 @@ pub struct Index {
     script: Option<BTreeSet<Label>>,
     /// A child's tainted delegation (see [`Index::delegate`]).
     delegation: Option<Delegation>,
+    /// Repository instructions are part of every system prompt in this session;
+    /// when they are not explicitly trusted their untrusted visibility cannot be
+    /// removed by transcript compaction, so they hold the latch permanently.
+    startup_repo_untrusted: bool,
     /// Shared latch token captured by background processes this context starts.
     network_latch: std::sync::Arc<std::sync::atomic::AtomicBool>,
     mcp_stdio_warned: std::sync::atomic::AtomicBool,
@@ -1885,10 +1889,18 @@ impl Index {
     /// not latch, and a later user turn never clears content the model can
     /// still see.
     pub fn has_untrusted_content(&self, cwd: &Path, trust: Trust) -> bool {
-        let active = !self.untrusted_labels(cwd, trust).is_empty();
+        let active = self.startup_repo_untrusted || !self.untrusted_labels(cwd, trust).is_empty();
         self.network_latch
             .store(active, std::sync::atomic::Ordering::SeqCst);
         active
+    }
+
+    /// Mark repository-supplied startup instructions as visible untrusted
+    /// content for the lifetime of this session.
+    pub fn latch_startup_repo_content(&mut self) {
+        self.startup_repo_untrusted = true;
+        self.network_latch
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Shared latch token for processes started by this context. It is
@@ -3793,6 +3805,17 @@ paraphrased child report";
         assert!(index.take_unenforced_warning(true));
         assert!(index.take_mcp_stdio_warning(true));
         assert!(!index.take_mcp_stdio_warning(true));
+    }
+
+
+    #[test]
+    fn startup_repo_content_holds_the_network_latch() {
+        let cwd = std::path::PathBuf::from("/repo");
+        let mut index = Index::default();
+        index.latch_startup_repo_content();
+        assert!(index.has_untrusted_content(&cwd, Trust::default()));
+        index.reconcile_context(&[]);
+        assert!(index.has_untrusted_content(&cwd, Trust::default()));
     }
 
 }

@@ -1405,7 +1405,7 @@ mod tests {
         let ctx = make_ctx(dir.path(), &CancellationToken::new());
         let store = Some((home.path().to_path_buf(), "s1".to_string()));
         let command = "echo FIRST-ERROR; seq 1 20000; echo LAST-LINE";
-        let out = run_command(command, dir.path(), &ctx.sandbox, &ctx.cancel, None, store, None).await;
+        let out = run_command(command, dir.path(), &ctx.sandbox, &ctx.cancel, None, store, None, None).await;
         assert!(!out.is_error);
         assert!(
             out.content.starts_with("FIRST-ERROR\n1\n"),
@@ -1440,7 +1440,7 @@ mod tests {
         let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
         let command =
             format!("seq 1 3000; printf 'aws_secret_access_key = %s\n' '{secret}'; seq 1 1000");
-        let out = run_command(&command, dir.path(), &ctx.sandbox, &ctx.cancel, None, store, None).await;
+        let out = run_command(&command, dir.path(), &ctx.sandbox, &ctx.cancel, None, store, None, None).await;
         assert!(!out.is_error);
         let id = out
             .content

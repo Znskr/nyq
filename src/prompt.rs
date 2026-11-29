@@ -169,6 +169,38 @@ fn prompt_files_in(cwd: &Path, home: &Path) -> (Option<PromptFile>, Vec<PromptFi
     (base, appends.into_iter().flatten().collect())
 }
 
+
+/// Whether repository-controlled instruction files will be included in the
+/// startup system prompt. User-owned home instructions do not count.
+pub fn untrusted_project_instructions_present(cwd: &Path, home: &Path) -> bool {
+    if same_dir(&cwd.join(".nyq"), home) {
+        return false;
+    }
+    for name in INSTRUCTION_FILES {
+        if read_prompt_file(cwd, &cwd.join(name)).is_some() {
+            return true;
+        }
+    }
+    let root = cwd
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".git").exists());
+    if let Some(root) = root {
+        for dir in cwd
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(root))
+        {
+            for name in ["AGENTS.md", "CLAUDE.md"] {
+                if read_prompt_file(dir, &dir.join(name)).is_some() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// A project prompt override exactly as it was shown by `/hooks`.
 #[derive(Clone, Debug)]
 pub struct PromptReview {

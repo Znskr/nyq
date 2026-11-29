@@ -4405,8 +4405,6 @@ mod tests {
     }
 
     #[test]
-
-    #[test]
     fn seatbelt_probe_classification_is_exact_about_denial() {
         let out = |stdout: &str, code| std::process::Output {
             status: std::process::Command::new("sh")
@@ -4438,6 +4436,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn status_off_is_not_enforced() {
         let st = status(&Policy {
             mode: Mode::Off,

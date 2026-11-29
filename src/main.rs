@@ -473,6 +473,9 @@ async fn run() -> Result<()> {
         nested_instructions: Default::default(),
         task: Default::default(),
     };
+    if !trust_repo && prompt::untrusted_project_instructions_present(&cwd, &home) {
+        agent.taint.latch_startup_repo_content();
+    }
     agent.context_window =
         config::context_window_for(agent.provider.name(), agent.provider.context_window());
     let mut skills = if profiles::feature("skills") {

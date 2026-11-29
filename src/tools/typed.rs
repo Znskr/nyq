@@ -498,21 +498,42 @@ mod tests {
         };
         let policy = crate::sandbox::Policy::default();
         let cancel = CancellationToken::new();
+        let latch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ok = t
-            .check(r#"{"files":["real.rs"]}"#, dir.path(), &policy, &cancel)
+            .check(
+                r#"{"files":["real.rs"]}"#,
+                dir.path(),
+                &policy,
+                &cancel,
+                latch.clone(),
+            )
             .await;
         assert!(ok.failure.is_none(), "{:?}", ok.checks);
         assert_eq!(ok.checks.len(), 2);
         let missing = t
-            .check(r#"{"files":["ghost.rs"]}"#, dir.path(), &policy, &cancel)
+            .check(
+                r#"{"files":["ghost.rs"]}"#,
+                dir.path(),
+                &policy,
+                &cancel,
+                latch.clone(),
+            )
             .await;
         assert!(missing.failure.as_deref().unwrap().contains("ghost.rs"));
         let shape = t
-            .check(r#"{"files":"x"}"#, dir.path(), &policy, &cancel)
+            .check(
+                r#"{"files":"x"}"#,
+                dir.path(),
+                &policy,
+                &cancel,
+                latch.clone(),
+            )
             .await;
         assert!(shape.failure.as_deref().unwrap().contains("schema"));
         assert_eq!(shape.checks.len(), 1);
-        let prose = t.check("all done!", dir.path(), &policy, &cancel).await;
+        let prose = t
+            .check("all done!", dir.path(), &policy, &cancel, latch)
+            .await;
         assert!(prose.failure.as_deref().unwrap().contains("not valid JSON"));
         let rendered = render("c1", &ok, 1, json!({"note": "x"}));
         let back: Value = serde_json::from_str(&rendered).unwrap();

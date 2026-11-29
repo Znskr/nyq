@@ -1813,6 +1813,7 @@ mod retain {
             network_latch: Default::default(),
             pid: 1,
             job: None,
+            containment: None,
             kill_requested: false,
             buf: ring(buf),
             base: 0,
