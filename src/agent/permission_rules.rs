@@ -503,6 +503,13 @@ pub fn git_push_matches(rule: &str, cmd: &str, cwd: &Path) -> bool {
 /// round-trip losslessly; control operators, expansions and other dynamic
 /// words have no exact rule.
 pub fn bash_exact_rule(cmd: &str) -> Option<String> {
+    bash_exact_rule_for_shell(cmd, crate::sandbox::shell_is_cmd_fallback())
+}
+
+pub(crate) fn bash_exact_rule_for_shell(cmd: &str, cmd_fallback: bool) -> Option<String> {
+    if cmd_fallback {
+        return None;
+    }
     let tokens = crate::command_effect::lex(cmd)?;
     let mut words = Vec::new();
     for token in tokens {
@@ -535,6 +542,13 @@ pub fn bash_exact_words(rule: &str) -> Option<Vec<String>> {
 
 /// Whether a command has exactly the argv a `bash:=…` rule names.
 pub fn bash_exact_matches(rule: &str, cmd: &str) -> bool {
+    bash_exact_matches_for_shell(rule, cmd, crate::sandbox::shell_is_cmd_fallback())
+}
+
+pub(crate) fn bash_exact_matches_for_shell(rule: &str, cmd: &str, cmd_fallback: bool) -> bool {
+    if cmd_fallback {
+        return false;
+    }
     let Some(want) = bash_exact_words(rule) else {
         return false;
     };
@@ -3447,6 +3461,15 @@ mod tests {
             r#"bash:=v2:["unterminated"#,
             "unterminated"
         ));
+    }
+
+    #[test]
+    fn exact_bash_rules_never_apply_through_cmd_fallback() {
+        assert_eq!(bash_exact_rule_for_shell("echo %PATH%", false).as_deref(), Some(r#"bash:=v2:["echo","%PATH%"]"#));
+        assert!(bash_exact_rule_for_shell("echo %PATH%", true).is_none());
+        let rule = r#"bash:=v2:["echo","%PATH%"]"#;
+        assert!(bash_exact_matches_for_shell(rule, "echo %PATH%", false));
+        assert!(!bash_exact_matches_for_shell(rule, "echo %PATH%", true));
     }
 
     #[test]

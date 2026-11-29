@@ -503,6 +503,12 @@ pub(crate) fn migrate_exact_rules(rules: Vec<String>) -> (Vec<String>, Vec<Strin
             continue;
         };
         if let Some(encoded) = exact.strip_prefix("v2:") {
+            if crate::sandbox::shell_is_cmd_fallback() {
+                dropped.push(format!(
+                    "`{rule}`: exact shell argv rules cannot be restored through the Windows cmd fallback"
+                ));
+                continue;
+            }
             match serde_json::from_str::<Value>(encoded)
                 .ok()
                 .and_then(|v| v.as_array().cloned())
