@@ -2,8 +2,7 @@
 //!
 //! Fetching is guarded against SSRF: only http(s) URLs without credentials,
 //! and every host — literal IPs, DNS results, and each redirect hop — must be
-//! a public address. Codex replaces `web_search` with its native search (see
-//! `provider::codex`).
+//! a public address.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, LazyLock};

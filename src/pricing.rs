@@ -80,7 +80,7 @@ pub fn for_run(home: &Path, provider: &str, model: &str, endpoint: Option<&str>)
 
 pub fn lookup(home: &Path, provider: &str, model: &str) -> Option<Price> {
     // Subscription plans: usage counts against the plan, not a token price.
-    if provider == "codex" || provider == "grok" || provider == "zalthar" {
+    if provider == "zalthar" {
         return None;
     }
     if let Some(price) = from_catalog(home, provider, model) {

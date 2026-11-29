@@ -1199,17 +1199,11 @@ pub fn remove_beneath(root: &Path, rel: &Path) -> io::Result<()> {
 }
 
 /// Replace `to` with `from`, including when `to` already exists.
-pub fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+#[cfg(not(unix))]
+fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
     crate::winpath::validate_path(from)?;
     crate::winpath::validate_path(to)?;
-    #[cfg(unix)]
-    {
-        fs::rename(from, to)
-    }
-    #[cfg(not(unix))]
-    {
-        replace_existing(from, to)
-    }
+    replace_existing(from, to)
 }
 
 /// Read a regular file underneath `root`. Symlink policy matches [`write_beneath`].

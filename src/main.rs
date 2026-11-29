@@ -119,8 +119,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/tools", "every tool, whether it is on and how it is approved (with --debug): /tools [list|info|disable|enable|trust|untrust NAME]"),
     ("/skills", "skills: browse, use and manage skills; /skills [list|install SOURCE [--project]|remove NAME|info NAME|create NAME|path]"),
     ("/agents", "named subagents: /agents [list|show NAME|stop NAME|delete NAME]"),
-    ("/login", "sign in or add a compatible provider: /login [custom|PROVIDER] (API keys hidden)"),
-    ("/logout", "remove nyq's stored sign-in: /logout [provider]"),
+    ("/login", "sign in to nyq Pro (the only sign-in; other providers use API key env vars or /setup)"),
+    ("/logout", "sign out of nyq Pro and remove sign-ins older versions stored"),
     ("/setup", "connections, default provider, credential source"),
     ("/mcp", "MCP servers and tools: /mcp [list|add|remove|reload|path|connect|disconnect|login|logout|trust|resource|prompt]"),
     ("/memory", "saved memories; /memory remove N forgets one"),
@@ -521,7 +521,7 @@ async fn run() -> Result<()> {
     } else {
         None
     };
-    commands::apply_startup(&home, &mut agent);
+    commands::apply_startup(&mut agent);
     // A resumed session keeps its model unless one is given on the command line.
     if let Some(meta) = resumed
         .as_ref()

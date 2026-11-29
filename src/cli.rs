@@ -55,7 +55,7 @@ pub struct Cli {
     /// Model id (overrides config).
     #[arg(short, long, global = true)]
     pub model: Option<String>,
-    /// Provider: codex, grok, anthropic, deepseek, openai, ollama, opencode-go, opencode, xai or a custom id.
+    /// Provider: zalthar (nyq Pro), anthropic, deepseek, openai, ollama, opencode-go, opencode, xai or a custom id.
     #[arg(long, global = true)]
     pub provider: Option<String>,
     /// Run tools without asking for approval.
@@ -223,22 +223,22 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Sign in: ChatGPT subscription (default, Codex models), Zalthar (nyq
-    /// Pro), a Grok subscription, a hosted API key, or add a compatible
-    /// provider with `custom`.
+    /// Sign in to nyq Pro, the only sign-in. Other providers use their API
+    /// key environment variable or /setup → Connections.
     Login {
-        /// codex (default), zalthar, grok, anthropic, deepseek, opencode-go, opencode, xai, custom or a saved id.
+        /// nyq Pro: zalthar, nyq-pro or nyqpro [default: nyq Pro].
         provider: Option<String>,
-        /// Paste an API key on stdin instead of a browser sign-in.
+        /// Paste a nyq Pro API key on stdin instead of a browser sign-in.
         #[arg(long)]
         api_key: bool,
         /// Print the sign-in URL without opening a browser.
         #[arg(long)]
         no_browser: bool,
     },
-    /// Remove nyq's stored login for a provider, or every stored login.
+    /// Sign out of nyq Pro; without a provider, also delete sign-ins older
+    /// versions stored (ChatGPT, Grok, API keys in auth.json).
     Logout {
-        /// Built-in provider or saved custom id [default: all stored logins; configurations kept].
+        /// nyq Pro: zalthar, nyq-pro or nyqpro [default: every stored sign-in].
         provider: Option<String>,
     },
     /// Run as an Agent Client Protocol (ACP) agent over stdio, for editors like Zed.
@@ -281,7 +281,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Choose the default provider (codex, grok, anthropic, deepseek, opencode-go, opencode, xai, openai, ollama).
+    /// Choose the default provider (zalthar, anthropic, deepseek, opencode-go, opencode, xai, openai, ollama or a custom id).
     Provider { name: Option<String> },
     /// Show sign-in status per provider and the default; on a terminal, set them up.
     Setup,
@@ -596,19 +596,18 @@ impl Ctx<'_> {
         Ok(true)
     }
 
-    /// `nyq login [provider]`: a browser sign-in, or a stored API key.
+    /// `nyq login [zalthar]`: the nyq Pro browser sign-in, or a pasted key.
     async fn login(&self, provider: Option<String>, api_key: bool, no_browser: bool) -> Result<()> {
         let opts = account::LoginOpts {
             api_key,
             no_browser,
         };
-        let msg =
-            account::cli_login(self.home, provider.as_deref().unwrap_or("codex"), &opts).await?;
+        let msg = account::cli_login(self.home, provider.as_deref(), &opts).await?;
         println!("{msg}");
         Ok(())
     }
 
-    /// `nyq logout [provider]`: forget one stored login, or all of them.
+    /// `nyq logout [zalthar]`: sign out of nyq Pro, or forget every stored sign-in.
     async fn logout(&self, provider: Option<String>) -> Result<()> {
         let msg = match provider.as_deref() {
             Some(p) => login::logout(self.home, p).await?,
@@ -725,41 +724,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compatible_account_commands_accept_ids_but_not_key_arguments() {
-        for id in ["custom", "work-gateway", "anthropic", "grok", "zalthar"] {
+    fn login_parses_to_nyq_pro() {
+        let cli = Cli::try_parse_from(["nyq", "login"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Login {
+                provider: None,
+                api_key: false,
+                no_browser: false,
+            })
+        ));
+        for id in ["zalthar", "nyq-pro", "nyqpro"] {
             let cli = Cli::try_parse_from(["nyq", "login", id]).unwrap();
             assert!(
                 matches!(cli.command, Some(Command::Login { provider: Some(p), .. }) if p == id)
             );
         }
-        let cli = Cli::try_parse_from(["nyq", "login"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Command::Login { provider: None, .. })
-        ));
-        let cli =
-            Cli::try_parse_from(["nyq", "login", "zalthar", "--api-key", "--no-browser"]).unwrap();
+        let cli = Cli::try_parse_from(["nyq", "login", "--api-key", "--no-browser"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Login {
-                provider: Some(p),
+                provider: None,
                 api_key: true,
                 no_browser: true,
-            }) if p == "zalthar"
+            })
         ));
-        let cli = Cli::try_parse_from(["nyq", "logout", "work-gateway"]).unwrap();
-        assert!(
-            matches!(cli.command, Some(Command::Logout { provider: Some(p) }) if p == "work-gateway")
-        );
+        let cli = Cli::try_parse_from(["nyq", "logout"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Logout { provider: None })
+        ));
         let cli = Cli::try_parse_from(["nyq", "provider", "work-gateway"]).unwrap();
         assert!(
             matches!(cli.command, Some(Command::Provider { name: Some(p) }) if p == "work-gateway")
         );
         let cli = Cli::try_parse_from(["nyq", "setup"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Setup)));
+        // Keys are never command-line arguments.
         assert!(
-            Cli::try_parse_from(["nyq", "login", "custom", "--api-key", "not-a-real-key"]).is_err()
+            Cli::try_parse_from(["nyq", "login", "zalthar", "--api-key", "not-a-real-key"])
+                .is_err()
         );
-        assert!(Cli::try_parse_from(["nyq", "login", "custom", "not-a-real-key"]).is_err());
+        assert!(Cli::try_parse_from(["nyq", "login", "zalthar", "not-a-real-key"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn removed_logins_fail_clearly() {
+        let home = tempfile::tempdir().unwrap();
+        let opts = account::LoginOpts::default();
+        for name in ["chatgpt", "anthropic", "grok", "custom"] {
+            let cli = Cli::try_parse_from(["nyq", "login", name]).unwrap();
+            let Some(Command::Login { provider, .. }) = cli.command else {
+                panic!("{name}")
+            };
+            let error = account::cli_login(home.path(), provider.as_deref(), &opts)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("`{name}`"))
+                    && error.contains("only nyq Pro sign-in is supported")
+                    && error.contains("environment variable")
+                    && error.contains("/setup → Connections"),
+                "{error}"
+            );
+        }
+        assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
     }
 }

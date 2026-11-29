@@ -581,19 +581,6 @@ pub mod tests {
 
     pub static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    pub struct Env;
-    impl Env {
-        pub fn set(key: &str, value: &str) {
-            std::env::set_var(key, value);
-        }
-    }
-    impl Drop for Env {
-        fn drop(&mut self) {
-            std::env::remove_var("NYQ_CODEX_URL");
-            std::env::remove_var("NYQ_CODEX_TOKEN_URL");
-        }
-    }
-
     pub fn events(values: &[serde_json::Value]) -> String {
         values
             .iter()

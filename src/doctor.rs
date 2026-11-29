@@ -34,21 +34,6 @@ fn auth_sources(home: &Path) -> Vec<String> {
             }
         }
     }
-    for (label, path) in [
-        ("selected Codex auth", config::codex_auth_path(home)),
-        ("profile ChatGPT auth", home.join("chatgpt-auth.json")),
-        ("Grok subscription", crate::provider::grok::auth_path(home)),
-        (
-            "Codex CLI auth",
-            dirs::home_dir()
-                .unwrap_or_default()
-                .join(".codex/auth.json"),
-        ),
-    ] {
-        if path.is_file() {
-            sources.push(label.into());
-        }
-    }
     sources
 }
 pub fn status(
@@ -200,22 +185,21 @@ fn check(name: &'static str, ok: bool, detail: impl Into<String>, hint: &'static
         required: true,
     }
 }
-fn codex_auth_valid(home: &Path) -> bool {
-    let Some(v) = std::fs::read(config::codex_auth_path(home))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-    else {
-        return false;
-    };
-    let token = v["access_token"]
-        .as_str()
-        .or_else(|| v["tokens"]["access_token"].as_str());
-    let expiry = v["expires_at_ms"]
+/// The expiry (ms) of a JWT-shaped bearer token, when it carries one.
+fn jwt_exp_ms(token: &str) -> Option<i64> {
+    use base64::Engine;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    serde_json::from_slice::<Value>(&bytes).ok()?["exp"]
         .as_i64()
-        .or_else(|| token.and_then(crate::provider::codex::jwt_exp_ms));
-    token.is_some_and(|t| !t.is_empty())
-        && expiry
-            .is_some_and(|e| config::access_token_fresh(e, chrono::Utc::now().timestamp_millis()))
+        .and_then(|s| s.checked_mul(1000))
+}
+
+/// Whether a token expiring at `exp_ms` is still good for a minute.
+fn access_token_fresh(exp_ms: i64, now_ms: i64) -> bool {
+    exp_ms.saturating_sub(60_000) > now_ms
 }
 fn writable(home: &Path) -> bool {
     let path = home.join(format!(".doctor-{}.tmp", uuid::Uuid::new_v4()));
@@ -291,8 +275,6 @@ pub async fn doctor(
 ) -> Result<()> {
     let configured = provider.is_some();
     let auth = match provider.map(Provider::name) {
-        Some("codex") => codex_auth_valid(home),
-        Some("grok") => crate::provider::grok::has_session(home),
         Some("ollama") => true,
         Some(name) if crate::provider::hosted::Service::parse(name).is_some() => {
             crate::provider::hosted::Service::parse(name)
@@ -307,8 +289,8 @@ pub async fn doctor(
             .is_some_and(|(url, key, _)| {
                 key.is_some_and(|k| {
                     !k.trim().is_empty()
-                        && crate::provider::codex::jwt_exp_ms(&k).is_none_or(|e| {
-                            config::access_token_fresh(e, chrono::Utc::now().timestamp_millis())
+                        && jwt_exp_ms(&k).is_none_or(|e| {
+                            access_token_fresh(e, chrono::Utc::now().timestamp_millis())
                         })
                 }) || url
                     .and_then(|u| reqwest::Url::parse(&u).ok())
@@ -327,7 +309,7 @@ pub async fn doctor(
             } else {
                 "no usable model configuration"
             },
-            "set NYQ_BASE_URL and NYQ_MODEL, or run nyq login",
+            "run nyq login for nyq Pro, or set a provider's API key (or NYQ_BASE_URL and NYQ_MODEL)",
         ),
         check(
             "auth",
@@ -337,7 +319,7 @@ pub async fn doctor(
             } else {
                 "credentials missing, invalid or expired"
             },
-            "run nyq login, or set NYQ_API_KEY; refresh expired tokens",
+            "run nyq login for nyq Pro, or set the provider's API key environment variable",
         ),
     ];
     let definitions = crate::provider::custom::load(home);
@@ -566,7 +548,9 @@ pub async fn models(home: &Path, json: bool) -> Result<()> {
         lines.extend(models.into_iter().map(|m| format!("  {m}")));
     }
     if lines.is_empty() {
-        lines.push("No models found. Configure a provider or run nyq login.".into());
+        lines.push(
+            "No models found. Run nyq login for nyq Pro, or set a provider's API key.".into(),
+        );
     }
     ui::list(&lines);
     for w in warnings {
@@ -622,6 +606,15 @@ mod tests {
         assert!(!auth_sources(home.path())
             .iter()
             .any(|s| s.starts_with("private-work")));
+    }
+    #[test]
+    fn token_deadline_does_not_overflow() {
+        assert!(!access_token_fresh(i64::MIN, 0));
+        assert!(!access_token_fresh(0, 1));
+        assert!(!access_token_fresh(60_000, 60_000));
+        assert!(access_token_fresh(i64::MAX, 0));
+        assert_eq!(jwt_exp_ms("a.eyJleHAiOjEwfQ.c"), Some(10_000));
+        assert_eq!(jwt_exp_ms("not-a-jwt"), None);
     }
     #[test]
     fn check_formatting() {

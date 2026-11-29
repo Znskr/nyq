@@ -16,10 +16,10 @@ use crate::provider::hosted::{self, Service};
 use crate::ui::{self, tui::Tui};
 
 /// Built-in providers, in menu order; saved compatible providers follow these.
-pub const PROVIDERS: [&str; 10] = [
+/// nyq Pro is the only one with a sign-in; the rest are configured by their
+/// API key environment variable or endpoint.
+pub const PROVIDERS: [&str; 8] = [
     "zalthar",
-    "codex",
-    "grok",
     "anthropic",
     "deepseek",
     "opencode-go",
@@ -28,44 +28,43 @@ pub const PROVIDERS: [&str; 10] = [
     "openai",
     "ollama",
 ];
-/// Providers `/login` can sign in to (the rest are configured by endpoint).
-const LOGIN: [&str; 8] = [
-    "zalthar",
-    "codex",
-    "grok",
-    "anthropic",
-    "deepseek",
-    "opencode-go",
-    "opencode",
-    "xai",
-];
 
-const OPENAI_HELP: &str = "Add a named OpenAI- or Anthropic-compatible endpoint with `nyq login custom` or /setup → Connections → Add compatible provider. Existing NYQ_BASE_URL, NYQ_MODEL and NYQ_API_KEY settings still work.";
+const OPENAI_HELP: &str = "Add a named OpenAI- or Anthropic-compatible endpoint with /setup → Connections → Add compatible provider, or set NYQ_BASE_URL, NYQ_MODEL and NYQ_API_KEY.";
 const OLLAMA_HELP: &str = "Ollama runs locally and needs no sign-in: start it (OLLAMA_HOST picks the address) and choose a model with /model.";
 
-/// The provider id for a name or alias (`chatgpt` → `codex`, `claude` →
-/// `anthropic`, …).
+/// The provider id for a name or alias (`claude` → `anthropic`, `nyq-pro`
+/// → `zalthar`, …).
 pub fn canonical(name: &str) -> Option<&'static str> {
     match name.trim().to_ascii_lowercase().as_str() {
-        "codex" | "chatgpt" => Some("codex"),
-        "grok" => Some("grok"),
         "openai" => Some("openai"),
         "ollama" => Some("ollama"),
         other => Service::parse(other).map(Service::id),
     }
 }
 
+/// Providers that existed only through a sign-in nyq no longer offers
+/// (ChatGPT/Codex, the Grok subscription).
+pub fn removed_provider(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "codex" | "chatgpt" | "grok"
+    )
+}
+
 fn unknown(name: &str) -> anyhow::Error {
+    let removed = if removed_provider(name) {
+        " ChatGPT (codex) and Grok sign-ins were removed: nyq Pro is the only sign-in (`nyq login`)."
+    } else {
+        ""
+    };
     anyhow!(
-        "unknown provider `{name}` (expected {} or a saved custom id; add one with `nyq login custom`)",
+        "unknown provider `{name}` (expected {} or a saved custom id; add one with /setup → Connections → Add compatible provider).{removed}",
         PROVIDERS.join(", ")
     )
 }
 
 pub fn title(id: &str) -> &str {
     match id {
-        "codex" => "ChatGPT (Codex)",
-        "grok" => "Grok subscription",
         "openai" => "OpenAI-compatible API",
         "ollama" => "Ollama (local)",
         other => match Service::parse(other) {
@@ -75,13 +74,33 @@ pub fn title(id: &str) -> &str {
     }
 }
 
+/// How to configure a built-in provider that has no sign-in.
+fn configure_help(id: &str) -> String {
+    match id {
+        "openai" => OPENAI_HELP.into(),
+        "ollama" => OLLAMA_HELP.into(),
+        other => match Service::parse(other) {
+            Some(Service::Anthropic) => format!(
+                "{} is configured with an API key, not a sign-in: set ANTHROPIC_API_KEY (or {} for a bearer token; ANTHROPIC_BASE_URL for a compatible endpoint) before starting nyq.",
+                title(other),
+                hosted::ANTHROPIC_AUTH_TOKEN
+            ),
+            Some(service) => format!(
+                "{} is configured with an API key, not a sign-in: set {} before starting nyq.",
+                service.title(),
+                service.key_env()
+            ),
+            None => crate::login::only_nyq_pro(other).to_string(),
+        },
+    }
+}
+
 /// Built-in aliases remain separate from user-defined provider ids.
 fn resolve(home: &Path, name: &str) -> Result<String> {
     if let Some(id) = canonical(name) {
         return Ok(id.into());
     }
-    let id = custom::normalize_id(name)?;
-    custom::get(home, &id)?
+    custom::find(home, name)?
         .map(|d| d.id)
         .ok_or_else(|| unknown(name))
 }
@@ -126,23 +145,6 @@ pub fn connection(home: &Path, id: &str) -> Connection {
         };
     };
     let (status, connected) = match id {
-        "codex" => {
-            let path = config::codex_auth_path(home);
-            if !path.exists() {
-                ("not signed in".into(), false)
-            } else if std::env::var_os("NYQ_CODEX_AUTH").is_some() {
-                ("signed in (NYQ_CODEX_AUTH)".into(), true)
-            } else if path == home.join("chatgpt-auth.json") {
-                ("signed in (nyq)".into(), true)
-            } else {
-                ("signed in (codex CLI login)".into(), true)
-            }
-        }
-        "grok" => match crate::provider::grok::sign_in(home) {
-            crate::provider::grok::SignIn::Ready => ("signed in (nyq)".into(), true),
-            crate::provider::grok::SignIn::Unusable => ("unusable private file".into(), false),
-            crate::provider::grok::SignIn::Missing => ("not signed in".into(), false),
-        },
         "openai" => match config::openai_config(home).ok().and_then(|c| c.0) {
             Some(url) => (format!("endpoint {url}"), true),
             None => ("not configured".into(), false),
@@ -151,15 +153,23 @@ pub fn connection(home: &Path, id: &str) -> Connection {
             format!("local, no sign-in ({})", config::ollama_url()),
             false,
         ),
-        other => match Service::parse(other).and_then(|s| hosted::key_source(home, s)) {
-            Some(source) => (format!("API key ({source})"), true),
+        other => match Service::parse(other) {
+            Some(service) => match hosted::key_source(home, service) {
+                Some(source) if service == Service::Zalthar && source == "stored by nyq" => {
+                    ("signed in (nyq)".into(), true)
+                }
+                Some(source) => (format!("API key ({source})"), true),
+                None if service == Service::Zalthar => ("not signed in".into(), false),
+                None => (format!("not configured · set {}", service.key_env()), false),
+            },
             None => ("not connected".into(), false),
         },
     };
     Connection { status, connected }
 }
 
-/// Whether nyq itself stores a sign-in for `id` (what `logout` removes).
+/// Whether nyq itself stores a credential for `id`: the nyq Pro sign-in, or
+/// a compatible provider's key in providers.json.
 fn stored_by_nyq(home: &Path, id: &str) -> bool {
     if canonical(id).is_none() {
         return custom::get(home, id)
@@ -167,16 +177,24 @@ fn stored_by_nyq(home: &Path, id: &str) -> bool {
             .flatten()
             .is_some_and(|d| d.api_key.is_some());
     }
-    if id == "codex" {
-        return home.join("chatgpt-auth.json").exists();
+    id == "zalthar" && crate::provider::zalthar::stored(home).is_some()
+}
+
+/// Forget nyq's stored credential for `id`: sign out of nyq Pro, or drop a
+/// compatible provider's key (its endpoint and model stay).
+async fn sign_out(home: &Path, id: &str) -> Result<String> {
+    if canonical(id).is_some() {
+        return crate::login::logout(home, id).await;
     }
-    if id == "grok" {
-        return crate::provider::grok::auth_path(home).exists();
-    }
-    std::fs::read(home.join("auth.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .is_some_and(|v| v[id]["key"].as_str().is_some_and(|k| !k.trim().is_empty()))
+    let definition = custom::get(home, id)?.ok_or_else(|| unknown(id))?;
+    Ok(if custom::logout(home, &definition.id)? {
+        format!("Removed the stored `{}` key; endpoint and model kept. Remove its configuration in /setup → Connections or `nyq setup`.", definition.id)
+    } else {
+        format!(
+            "No key stored for `{}`; endpoint and model kept.",
+            definition.id
+        )
+    })
 }
 
 fn read_settings(home: &Path) -> Value {
@@ -192,8 +210,6 @@ fn default_model(home: &Path, id: &str) -> Option<String> {
         return Some(m.to_string());
     }
     match id {
-        "codex" => Some(config::DEFAULT_CODEX_MODEL.into()),
-        "grok" => Some(crate::provider::grok::DEFAULT_MODEL.into()),
         "zalthar" => Some(crate::provider::zalthar::default_model(home)),
         "openai" => config::openai_config(home).ok().and_then(|c| c.2),
         "ollama" => None,
@@ -249,9 +265,10 @@ pub fn set_default_provider(home: &Path, name: &str) -> Result<(String, Option<M
             msg.push_str("\nSet a model with --model or NYQ_MODEL, or pick one with /model.")
         }
         "openai" | "ollama" => {}
-        _ if !connection(home, id).connected => {
-            msg.push_str(&format!("\nNot signed in yet: run `nyq login {id}`."))
+        "zalthar" if !connection(home, id).connected => {
+            msg.push_str("\nNot signed in yet: run `nyq login`.")
         }
+        _ if !connection(home, id).connected => msg.push_str(&format!("\n{}", configure_help(id))),
         _ => {}
     }
     for var in ["NYQ_PROVIDER", "NYQ_BASE_URL"] {
@@ -296,22 +313,18 @@ fn connection_lines(home: &Path) -> Vec<String> {
 fn source_lines(home: &Path) -> Vec<String> {
     let mut lines = vec!["Credential sources".to_string()];
     lines.extend(connection_lines(home));
-    lines.push("API keys: the provider's environment variable, then the OpenCode CLI's login (OpenCode only), then nyq's auth.json.".into());
-    lines.push(
-        "ChatGPT: NYQ_CODEX_AUTH, then a valid codex CLI login, then nyq's own sign-in.".into(),
-    );
-    lines.push("Grok subscription: nyq's sign-in in grok-auth.json.".into());
     lines.push(format!(
-        "Zalthar (nyq Pro): ZALTHAR_API_KEY, then nyq's auth.json (written by `nyq login zalthar`) · endpoint {} (NYQ_ZALTHAR_BASE_URL)",
+        "Zalthar (nyq Pro), the only sign-in: ZALTHAR_API_KEY, then nyq's auth.json (written by `nyq login`) · endpoint {} (NYQ_ZALTHAR_BASE_URL)",
         crate::provider::zalthar::chat_base_url(home)
     ));
+    lines.push("Other hosted services: their API key environment variable only (OPENCODE_API_KEY, XAI_API_KEY, …).".into());
     lines.push("Compatible providers: each named endpoint's own key in providers.json (or explicitly no key); built-in environment keys are not inherited.".into());
     lines.push(format!(
-        "Anthropic: ANTHROPIC_API_KEY, then ANTHROPIC_AUTH_TOKEN (sent as a bearer token), then nyq's auth.json · endpoint {} (ANTHROPIC_BASE_URL)",
+        "Anthropic: ANTHROPIC_API_KEY, then ANTHROPIC_AUTH_TOKEN (sent as a bearer token) · endpoint {} (ANTHROPIC_BASE_URL)",
         hosted::Service::Anthropic.base_url()
     ));
     lines.push(format!(
-        "DeepSeek: DEEPSEEK_API_KEY, then nyq's auth.json · endpoint {} (DEEPSEEK_BASE_URL)",
+        "DeepSeek: DEEPSEEK_API_KEY · endpoint {} (DEEPSEEK_BASE_URL)",
         hosted::Service::DeepSeek.base_url()
     ));
     lines
@@ -592,49 +605,41 @@ pub struct LoginOpts {
     pub no_browser: bool,
 }
 
-/// Sign in to `id` from the command line (browser or hidden key prompt).
-pub async fn cli_login(home: &Path, id: &str, opts: &LoginOpts) -> Result<String> {
-    if id.eq_ignore_ascii_case("custom") {
-        return add_custom(home, &ConnectionPrompt(None)).await;
+/// `nyq login [NAME]`: sign in to nyq Pro (browser or hidden key prompt).
+/// `name` may only name nyq Pro; anything else is refused.
+pub async fn cli_login(home: &Path, name: Option<&str>, opts: &LoginOpts) -> Result<String> {
+    if let Some(name) = name.filter(|n| !crate::login::is_nyq_pro(n)) {
+        return Err(crate::login::only_nyq_pro(name));
     }
-    let id = resolve(home, id)?;
-    if canonical(&id).is_none() {
-        return replace_custom_key(
-            home,
-            &ConnectionPrompt(None),
-            custom::get(home, &id)?.ok_or_else(|| unknown(&id))?,
-        )
-        .await;
-    }
-    let no_browser = opts.no_browser;
-    let opener = move |url: &str| {
-        eprintln!("{}", crate::login::sign_in_prompt(url));
-        if !no_browser {
-            crate::login::open_browser(url);
-        }
+    let msg = if opts.api_key {
+        eprintln!("{} and press Enter:", crate::login::key_prompt());
+        let key = crate::login::read_secret()?;
+        crate::provider::zalthar::login_key(home, &key).await?
+    } else {
+        let no_browser = opts.no_browser;
+        crate::provider::zalthar::login(home, move |url: &str| {
+            eprintln!("{}", crate::login::sign_in_prompt(url));
+            if !no_browser {
+                crate::login::open_browser(url);
+            }
+        })
+        .await?
     };
-    match id.as_str() {
-        "codex" => crate::login::login(home, opener).await,
-        "grok" => crate::login::login_grok(home, crate::provider::grok::stdin_code(), opener).await,
-        "zalthar" => {
-            let msg = if opts.api_key {
-                eprintln!(
-                    "{} and press Enter:",
-                    crate::login::key_prompt(Service::Zalthar)
-                );
-                let key = crate::login::read_secret()?;
-                crate::provider::zalthar::login_key(home, &key).await?
-            } else {
-                crate::provider::zalthar::login(home, opener).await?
-            };
-            Ok(crate::provider::zalthar::with_plan_lines(home, msg).await)
+    Ok(crate::provider::zalthar::with_plan_lines(home, msg).await)
+}
+
+/// `nyq setup` → Connections: sign in to nyq Pro, replace a compatible
+/// provider's key, or explain how to configure the rest.
+async fn cli_connect(home: &Path, id: Option<&str>) -> Result<String> {
+    let prompt = ConnectionPrompt(None);
+    match id {
+        None => add_custom(home, &prompt).await,
+        Some("zalthar") => cli_login(home, None, &LoginOpts::default()).await,
+        Some(id) if canonical(id).is_none() => {
+            let definition = custom::get(home, id)?.ok_or_else(|| unknown(id))?;
+            replace_custom_key(home, &prompt, definition).await
         }
-        "openai" => Ok(OPENAI_HELP.into()),
-        "ollama" => Ok(OLLAMA_HELP.into()),
-        other => {
-            crate::login::login_key(home, Service::parse(other).ok_or_else(|| unknown(other))?)
-                .await
-        }
+        Some(id) => Ok(configure_help(id)),
     }
 }
 
@@ -648,13 +653,13 @@ pub async fn cli_setup(home: &Path) -> Result<()> {
             .for_each(|l| println!("{l}"));
     }
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        println!("\nSign in with `nyq login NAME`, add a compatible endpoint with `nyq login custom`, choose the default with `nyq provider NAME`, or run /setup inside nyq.");
+        println!("\nSign in to nyq Pro with `nyq login`; configure other providers with their API key environment variable; choose the default with `nyq provider NAME`, or run /setup inside nyq.");
         return Ok(());
     }
     loop {
         let ids = provider_ids(home)?;
         let actions = [
-            "Connections: sign in, replace a key, or add compatible provider",
+            "Connections: sign in to nyq Pro, replace a key, or add compatible provider",
             "Sign out (remove stored credentials only)",
             "Choose the default provider",
             "Remove a compatible provider",
@@ -666,8 +671,7 @@ pub async fn cli_setup(home: &Path) -> Result<()> {
                 let mut options = labels(home, &ids);
                 options.push("Add compatible provider".into());
                 if let Some(i) = choose("Connections", &options)? {
-                    let id = ids.get(i).map_or("custom", String::as_str);
-                    match cli_login(home, id, &LoginOpts::default()).await {
+                    match cli_connect(home, ids.get(i).map(String::as_str)).await {
                         Ok(msg) => println!("{msg}"),
                         Err(e) => ui::error(&format!("{e:#}")),
                     }
@@ -681,7 +685,7 @@ pub async fn cli_setup(home: &Path) -> Result<()> {
                 if stored.is_empty() {
                     println!("No sign-ins stored by nyq.");
                 } else if let Some(i) = choose("Sign out of", &labels(home, &stored))? {
-                    println!("{}", crate::login::logout(home, &stored[i]).await?);
+                    println!("{}", sign_out(home, &stored[i]).await?);
                 }
             }
             Some(2) => {
@@ -717,149 +721,45 @@ pub async fn slash(cmd: &str, args: &[&str], agent: &mut Agent, tui: &Tui) -> Re
     let home = config::home();
     match cmd {
         "/login" => tui_login(&home, tui, args.first().copied()).await,
-        "/logout" => tui_logout(&home, tui, args.first().copied()).await,
+        "/logout" => tui_logout(&home, args.first().copied()).await,
         _ => tui_setup(&home, agent, tui).await,
     }
 }
 
-/// Clears a pasted-code prompt when browser sign-in finishes first.
-struct HideSecret<'a>(&'a Tui);
-impl Drop for HideSecret<'_> {
-    fn drop(&mut self) {
-        self.0.dismiss_secret();
-    }
-}
-
+/// `/login [zalthar]`: the nyq Pro browser sign-in, the only sign-in.
 async fn tui_login(home: &Path, tui: &Tui, name: Option<&str>) -> Result<()> {
-    let id = match name {
-        Some(n) if n.eq_ignore_ascii_case("custom") => "custom".into(),
-        Some(n) => resolve(home, n)?,
-        None => {
-            let mut ids: Vec<String> = LOGIN.iter().map(|id| (*id).into()).collect();
-            ids.extend(custom::load(home)?.into_iter().map(|d| d.id));
-            let mut options = labels(home, &ids);
-            options.push("Add compatible provider".into());
-            match tui.pick("Sign in", "Choose a provider", &options).await {
-                Some(i) => ids.get(i).cloned().unwrap_or_else(|| "custom".into()),
-                None => return Ok(()),
-            }
-        }
+    if let Some(name) = name.filter(|n| !crate::login::is_nyq_pro(n)) {
+        return Err(crate::login::only_nyq_pro(name));
+    }
+    let cancel = CancellationToken::new();
+    tui.screen()
+        .set_busy(Some("Signing in to nyq Pro"), Some(cancel.clone()));
+    let result = tokio::select! {
+        r = crate::provider::zalthar::login(home, |url| {
+            ui::info(&format!("Sign in to nyq Pro in your browser (waiting up to 5 minutes):\n  {url}"));
+            crate::login::open_browser(url);
+        }) => Some(r),
+        _ = cancel.cancelled() => None,
     };
-    if id == "custom" {
-        ui::info(&add_custom(home, &ConnectionPrompt(Some(tui))).await?);
-        return Ok(());
-    }
-    if canonical(&id).is_none() {
-        let definition = custom::get(home, &id)?.ok_or_else(|| unknown(&id))?;
-        ui::info(&replace_custom_key(home, &ConnectionPrompt(Some(tui)), definition).await?);
-        return Ok(());
-    }
-    match id.as_str() {
-        "openai" => ui::info(OPENAI_HELP),
-        "ollama" => ui::info(OLLAMA_HELP),
-        "codex" => {
-            let cancel = CancellationToken::new();
-            tui.screen()
-                .set_busy(Some("Signing in to ChatGPT"), Some(cancel.clone()));
-            let result = tokio::select! {
-                r = crate::login::login(home, |url| {
-                    ui::info(&format!("Sign in to ChatGPT in your browser (waiting up to 5 minutes):\n  {url}"));
-                    crate::login::open_browser(url);
-                }) => Some(r),
-                _ = cancel.cancelled() => None,
-            };
-            tui.screen().idle();
-            match result {
-                Some(r) => ui::info(&format!("{} Pick a ChatGPT model with /model.", r?)),
-                None => ui::info("Sign-in cancelled."),
-            }
+    tui.screen().idle();
+    match result {
+        Some(r) => {
+            let msg = crate::provider::zalthar::with_plan_lines(home, r?).await;
+            ui::info(&format!("{msg} Pick a model with /model."));
         }
-        "grok" => {
-            let cancel = CancellationToken::new();
-            tui.screen()
-                .set_busy(Some("Signing in to Grok"), Some(cancel.clone()));
-            let _hide = HideSecret(tui);
-            let prompt =
-                "Paste the Grok authorization code if the browser does not return (hidden)";
-            let result = tokio::select! {
-                r = crate::login::login_grok(home, async { Ok(tui.secret(prompt).await) }, |url| {
-                    ui::info(&format!("Sign in to Grok in your browser (waiting up to 5 minutes):\n  {url}"));
-                    crate::login::open_browser(url);
-                }) => Some(r),
-                _ = cancel.cancelled() => None,
-            };
-            drop(_hide);
-            tui.screen().idle();
-            match result {
-                Some(r) => ui::info(&format!("{} Pick a Grok model with /model.", r?)),
-                None => ui::info("Sign-in cancelled."),
-            }
-        }
-        "zalthar" => {
-            let cancel = CancellationToken::new();
-            tui.screen()
-                .set_busy(Some("Signing in to nyq Pro"), Some(cancel.clone()));
-            let result = tokio::select! {
-                r = crate::provider::zalthar::login(home, |url| {
-                    ui::info(&format!("Sign in to nyq Pro in your browser (waiting up to 5 minutes):\n  {url}"));
-                    crate::login::open_browser(url);
-                }) => Some(r),
-                _ = cancel.cancelled() => None,
-            };
-            tui.screen().idle();
-            match result {
-                Some(r) => {
-                    let msg = crate::provider::zalthar::with_plan_lines(home, r?).await;
-                    ui::info(&format!("{msg} Pick a model with /model."));
-                }
-                None => ui::info("Sign-in cancelled."),
-            }
-        }
-        other => {
-            let service = Service::parse(other).ok_or_else(|| unknown(other))?;
-            let prompt = format!("{} (hidden)", crate::login::key_prompt(service));
-            match tui.secret(&prompt).await {
-                Some(key) => {
-                    tui.screen().set_busy(Some("Checking the key"), None);
-                    let saved = crate::login::store_key(home, service, &key).await;
-                    tui.screen().idle();
-                    ui::info(&format!("{} Pick a model with /model.", saved?));
-                }
-                None => ui::info("No key saved."),
-            }
-        }
+        None => ui::info("Sign-in cancelled."),
     }
     Ok(())
 }
 
-async fn tui_logout(home: &Path, tui: &Tui, name: Option<&str>) -> Result<()> {
-    let id = match name {
-        Some(n) => resolve(home, n)?,
-        None => {
-            let stored: Vec<String> = provider_ids(home)?
-                .into_iter()
-                .filter(|id| stored_by_nyq(home, id))
-                .collect();
-            if stored.is_empty() {
-                ui::info("No sign-ins stored by nyq (keys from environment variables or other tools stay where they are).");
-                return Ok(());
-            }
-            let options: Vec<String> = stored.iter().map(|id| title(id).to_string()).collect();
-            match tui
-                .pick("Sign out", "Forget nyq's stored sign-in for", &options)
-                .await
-            {
-                Some(i) => stored[i].clone(),
-                None => return Ok(()),
-            }
-        }
+/// `/logout [zalthar]`: sign out of nyq Pro; without a name, also delete
+/// what older versions stored for removed sign-ins (as `nyq logout`).
+async fn tui_logout(home: &Path, name: Option<&str>) -> Result<()> {
+    let msg = match name {
+        Some(name) => crate::login::logout(home, name).await?,
+        None => crate::login::logout_all(home).await?,
     };
-    anyhow::ensure!(
-        LOGIN.contains(&id.as_str()) || canonical(&id).is_none(),
-        "{} has no sign-in to remove",
-        title(&id)
-    );
-    ui::info(&crate::login::logout(home, &id).await?);
+    ui::info(&msg);
     Ok(())
 }
 
@@ -911,15 +811,17 @@ async fn tui_connections(home: &Path, tui: &Tui) -> Result<()> {
     let Some(i) = tui
         .pick(
             "Connections",
-            "Sign in, replace a key, or sign out",
+            "Sign in to nyq Pro, manage a compatible provider, or see how to configure one",
             &options,
         )
         .await
     else {
         return Ok(());
     };
+    let prompt = ConnectionPrompt(Some(tui));
     let Some(id) = ids.get(i).map(String::as_str) else {
-        return tui_login(home, tui, Some("custom")).await;
+        ui::info(&add_custom(home, &prompt).await?);
+        return Ok(());
     };
     if canonical(id).is_none() {
         let options = [
@@ -927,13 +829,16 @@ async fn tui_connections(home: &Path, tui: &Tui) -> Result<()> {
             "Sign out (remove key only)".into(),
             "Remove provider configuration".into(),
         ];
-        return match tui
+        match tui
             .pick(title(id), "Manage compatible provider", &options)
             .await
         {
-            Some(0) => tui_login(home, tui, Some(id)).await,
-            Some(1) => tui_logout(home, tui, Some(id)).await,
-            Some(2) => {
+            Some(0) => {
+                let definition = custom::get(home, id)?.ok_or_else(|| unknown(id))?;
+                ui::info(&replace_custom_key(home, &prompt, definition).await?);
+            }
+            Some(1) => ui::info(&sign_out(home, id).await?),
+            Some(2)
                 if tui
                     .pick(
                         "Remove provider",
@@ -941,33 +846,31 @@ async fn tui_connections(home: &Path, tui: &Tui) -> Result<()> {
                         &["Cancel".into(), "Remove provider".into()],
                     )
                     .await
-                    == Some(1)
-                {
-                    ui::info(&remove_custom(home, id)?);
-                }
-                Ok(())
+                    == Some(1) =>
+            {
+                ui::info(&remove_custom(home, id)?);
             }
-            _ => Ok(()),
-        };
+            _ => {}
+        }
+        return Ok(());
+    }
+    if id != "zalthar" {
+        ui::info(&configure_help(id));
+        return Ok(());
     }
     if !stored_by_nyq(home, id) {
-        return tui_login(home, tui, Some(id)).await;
+        return tui_login(home, tui, None).await;
     }
-    let again = if id == "codex" || id == "grok" || id == "zalthar" {
-        "Sign in again"
-    } else {
-        "Replace the API key"
-    };
     match tui
         .pick(
             title(id),
             "Stored by nyq",
-            &[again.to_string(), "Sign out".to_string()],
+            &["Sign in again".to_string(), "Sign out".to_string()],
         )
         .await
     {
-        Some(0) => tui_login(home, tui, Some(id)).await,
-        Some(_) => tui_logout(home, tui, Some(id)).await,
+        Some(0) => tui_login(home, tui, None).await,
+        Some(_) => tui_logout(home, Some(id)).await,
         None => Ok(()),
     }
 }
@@ -1011,18 +914,101 @@ mod tests {
 
     #[test]
     fn provider_names() {
-        assert_eq!(canonical("ChatGPT"), Some("codex"));
         assert_eq!(canonical("vercel"), None);
         assert_eq!(canonical("gateway"), None);
-        assert_eq!(canonical("grok"), Some("grok"));
         assert_eq!(canonical("Claude"), Some("anthropic"));
+        assert_eq!(canonical("nyq-pro"), Some("zalthar"));
+        assert_eq!(canonical("NyqPro"), Some("zalthar"));
         assert_eq!(title("anthropic"), "Anthropic API");
-        assert_eq!(title("grok"), "Grok subscription");
         assert_eq!(canonical("ollama"), Some("ollama"));
         assert_eq!(canonical("nope"), None);
         assert!(PROVIDERS
             .iter()
             .all(|p| canonical(p) == Some(*p) && title(p) != "unknown"));
+    }
+
+    #[test]
+    fn removed_providers_are_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["codex", "ChatGPT", "grok"] {
+            assert_eq!(canonical(name), None, "{name}");
+            assert!(removed_provider(name));
+            assert!(!PROVIDERS.iter().any(|p| p.eq_ignore_ascii_case(name)));
+            let error = resolve(dir.path(), name).unwrap_err().to_string();
+            assert!(
+                error.contains("unknown provider") && error.contains("nyq Pro is the only sign-in"),
+                "{error}"
+            );
+            assert!(set_default_provider(dir.path(), name).is_err());
+        }
+        assert!(!removed_provider("xai"));
+    }
+
+    #[tokio::test]
+    async fn login_is_for_nyq_pro_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        custom::save(home, &compatible("work-gateway", None)).unwrap();
+        let opts = LoginOpts::default();
+        for name in [
+            "chatgpt",
+            "codex",
+            "grok",
+            "anthropic",
+            "deepseek",
+            "opencode-go",
+            "opencode",
+            "xai",
+            "custom",
+            "openai",
+            "ollama",
+            "work-gateway",
+            "missing",
+        ] {
+            let error = cli_login(home, Some(name), &opts)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("only nyq Pro sign-in is supported")
+                    && error.contains("environment variable"),
+                "{name}: {error}"
+            );
+        }
+        // Nothing was written.
+        assert!(!home.join("auth.json").exists());
+        assert!(custom::get(home, "work-gateway")
+            .unwrap()
+            .unwrap()
+            .api_key
+            .is_none());
+    }
+
+    #[test]
+    fn hosted_services_are_configured_not_signed_in() {
+        let _lock = crate::provider::sse::tests::ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("XAI_API_KEY");
+        std::env::remove_var("XAI_API_KEY");
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        // A key an older `nyq login xai` stored is ignored.
+        hosted::save_key(home, Service::Xai, "leftover-key").unwrap();
+        let xai = connection(home, "xai");
+        assert!(!xai.connected);
+        assert_eq!(xai.status, "not configured · set XAI_API_KEY");
+        assert!(!stored_by_nyq(home, "xai"));
+        assert!(configure_help("xai").contains("XAI_API_KEY"));
+        assert!(configure_help("anthropic").contains("ANTHROPIC_API_KEY"));
+        std::env::set_var("XAI_API_KEY", "env-key");
+        let xai = connection(home, "xai");
+        assert!(xai.connected && xai.status == "API key (XAI_API_KEY)");
+        assert!(!xai.status.contains("env-key"));
+        match old {
+            Some(v) => std::env::set_var("XAI_API_KEY", v),
+            None => std::env::remove_var("XAI_API_KEY"),
+        }
     }
 
     fn compatible(id: &str, key: Option<&str>) -> Definition {
@@ -1154,16 +1140,17 @@ mod tests {
         assert_eq!(saved.api_key.as_deref(), Some("new-key"));
         assert_eq!(saved.base_url, definition.base_url);
         assert_eq!(saved.model, definition.model);
-        let opts = LoginOpts::default();
-        assert!(cli_login(home, "missing", &opts).await.is_err());
-        assert!(cli_login(home, "OPENAI", &opts)
+        let message = sign_out(home, "Work-Gateway").await.unwrap();
+        assert!(message.contains("endpoint and model kept"), "{message}");
+        assert!(!message.contains("new-key"));
+        let saved = custom::get(home, "work-gateway").unwrap().unwrap();
+        assert!(saved.api_key.is_none());
+        assert_eq!(saved.model, definition.model);
+        assert!(sign_out(home, "work-gateway")
             .await
             .unwrap()
-            .contains("nyq login custom"));
-        assert!(cli_login(home, "Ollama", &opts)
-            .await
-            .unwrap()
-            .contains("no sign-in"));
+            .contains("No key stored"));
+        assert!(sign_out(home, "missing").await.is_err());
     }
 
     #[test]

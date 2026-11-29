@@ -21,7 +21,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/statusline", "toggle status line segments: /statusline [model|session|provider|context|tokens|sandbox|folder|branch]"),
     ("/sound", "terminal bell for long turns and prompts: /sound [on|off|max]"),
     ("/notifications", "desktop notifications: /notifications [on|off|after SECONDS]"),
-    ("/fast", "toggle fast mode (Codex priority processing) when the model supports it"),
+    ("/fast", "toggle fast mode when the model supports it"),
     ("/image", "attach an image to the next message: /image PATH"),
     ("/images", "pending image attachments: /images [clear|remove N]"),
     ("/paste", "attach an image from the clipboard (also {key})"),
@@ -101,7 +101,7 @@ pub fn parse_effort(raw: &str, efforts: &[String]) -> Result<String> {
 /// Fill the footer fields this module owns.
 pub fn sync_footer(footer: &mut ui::tui::Footer, agent: &Agent, current: Option<&ModelChoice>) {
     footer.fast = agent.provider.fast();
-    footer.fast_supported = agent.provider.supports_fast() || fast_unknown(agent);
+    footer.fast_supported = agent.provider.supports_fast();
     footer.efforts = efforts(agent, current);
     footer.models = crate::provider::listing(agent.provider.name())
         .map(|l| l.models)
@@ -111,34 +111,11 @@ pub fn sync_footer(footer: &mut ui::tui::Footer, agent: &Agent, current: Option<
 }
 
 /// Apply the settings in effect at startup to the agent.
-pub fn apply_startup(home: &Path, agent: &mut Agent) {
+pub fn apply_startup(agent: &mut Agent) {
     let s = settings::current();
     crate::agent::set_auto_compact_percent(s.auto_compact);
     if s.fast_mode {
         agent.provider.set_fast(true);
-    }
-    // Fast-mode support and the default classifier model come from the listing.
-    if s.fast_mode || agent.permission_mode == crate::permissions::Mode::Auto {
-        learn_models_in_background(home, agent);
-    }
-}
-
-/// Fast-mode support for the provider is only known once its models are listed.
-fn fast_unknown(agent: &Agent) -> bool {
-    let name = agent.provider.name();
-    crate::provider::lists_fast(name) && crate::provider::listing(name).is_none()
-}
-
-fn learn_models_in_background(home: &Path, agent: &Agent) {
-    if fast_unknown(agent) {
-        let home = home.to_path_buf();
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                crate::models::list(&home),
-            )
-            .await;
-        });
     }
 }
 
@@ -187,9 +164,6 @@ pub fn apply_setting(
 
 fn apply_mode(home: &Path, agent: &mut Agent, mode: crate::permissions::Mode) {
     agent.permission_mode = mode;
-    if mode == crate::permissions::Mode::Auto {
-        learn_models_in_background(home, agent);
-    }
     save(home, |s| s.permission_mode = mode.as_str().into());
     ui::info(&format!(
         "  Permission mode: {} ({}).",
@@ -289,12 +263,10 @@ fn set_fast(home: &Path, agent: &mut Agent, on: bool) {
     }
     agent.provider.set_fast(on);
     save(home, |s| s.fast_mode = on);
-    ui::info(match (on, agent.provider.name()) {
-        (false, _) => "  Fast mode off.",
-        (true, "codex") => {
-            "  Fast mode on: priority processing, which uses more of your plan's usage."
-        }
-        (true, _) => "  Fast mode on: faster inference, at the model's higher fast-mode price.",
+    ui::info(if on {
+        "  Fast mode on: faster inference, at the model's higher fast-mode price."
+    } else {
+        "  Fast mode off."
     });
 }
 
@@ -394,16 +366,6 @@ pub async fn run(cmd: &str, args: &[&str], ctx: Ctx<'_>) -> Result<()> {
             if agent.provider.fast() {
                 set_fast(home, agent, false);
                 return Ok(());
-            }
-            if fast_unknown(agent) {
-                let cancel = tokio_util::sync::CancellationToken::new();
-                tui.screen()
-                    .set_busy(Some("Checking the model catalog"), Some(cancel.clone()));
-                tokio::select! {
-                    _ = tokio::time::timeout(std::time::Duration::from_secs(8), crate::models::list(home)) => {}
-                    _ = cancel.cancelled() => {}
-                }
-                tui.screen().idle();
             }
             set_fast(home, agent, true);
         }

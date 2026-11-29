@@ -1231,9 +1231,7 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let old_home = std::env::var_os("NYQ_HOME");
-        let old_auth = std::env::var_os("NYQ_CODEX_AUTH");
         std::env::set_var("NYQ_HOME", home.path());
-        std::env::remove_var("NYQ_CODEX_AUTH");
         std::fs::write(home.path().join("chatgpt-auth.json"), "refresh-token\n").unwrap();
         let ws = tempfile::tempdir().unwrap();
         std::fs::write(ws.path().join("ok.txt"), "hello refresh-token\n").unwrap();
@@ -1274,11 +1272,6 @@ mod tests {
             std::env::set_var("NYQ_HOME", v);
         } else {
             std::env::remove_var("NYQ_HOME");
-        }
-        if let Some(v) = old_auth {
-            std::env::set_var("NYQ_CODEX_AUTH", v);
-        } else {
-            std::env::remove_var("NYQ_CODEX_AUTH");
         }
     }
 

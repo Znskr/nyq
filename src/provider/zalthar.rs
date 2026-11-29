@@ -2,13 +2,13 @@
 //! DeepSeek Flash V4.1 model (`nyq-pro/deepseek-flash`) on the Zalthar
 //! gateway (`{api}/v1`, OpenAI-compatible chat completions).
 //!
-//! `nyq login zalthar` signs in through the browser: a loopback callback on
-//! a random 127.0.0.1 port, PKCE (S256) and a state check, then a JSON token
-//! exchange at `{api}/api/cli/token` that mints an API key. The key and the
-//! returned `base_url`/`default_model` are stored in `<home>/auth.json`
-//! (mode 0600) like the other hosted-service keys; `nyq login zalthar
-//! --api-key` pastes a console key instead, and `nyq logout zalthar` removes
-//! it. `GET {api}/api/cli/whoami` reports the plan and its usage windows.
+//! nyq Pro is the only sign-in nyq offers. `nyq login` (or `nyq login
+//! zalthar`) signs in through the browser: a loopback callback on a random
+//! 127.0.0.1 port, PKCE (S256) and a state check, then a JSON token exchange
+//! at `{api}/api/cli/token` that mints an API key. The key and the returned
+//! `base_url`/`default_model` are stored in `<home>/auth.json` (mode 0600);
+//! `nyq login --api-key` pastes a console key instead, and `nyq logout`
+//! removes it. `GET {api}/api/cli/whoami` reports the plan and its usage windows.
 //!
 //! Over a plan window's limit the gateway answers HTTP 429 with error code
 //! `plan_quota_exceeded`, `Retry-After` and `x-zalthar-quota-reset`; nyq
@@ -72,14 +72,6 @@ pub fn api_url() -> String {
 
 fn cli_url(api: &str, endpoint: &str) -> String {
     format!("{}/api/cli/{endpoint}", api.trim_end_matches('/'))
-}
-
-/// The whoami endpoint for a chat `base_url` (`{api}/v1` →
-/// `{api}/api/cli/whoami`), used to check a key in `nyq login zalthar
-/// --api-key` and by the hosted-service key check.
-pub fn whoami_url(base_url: &str) -> String {
-    let root = base_url.trim_end_matches('/');
-    cli_url(root.strip_suffix("/v1").unwrap_or(root), "whoami")
 }
 
 /// The OpenAI-compatible chat base: `NYQ_ZALTHAR_BASE_URL`, then a stored

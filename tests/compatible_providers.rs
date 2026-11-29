@@ -1,4 +1,6 @@
-//! Guided compatible-provider setup through the real CLI, using local endpoints.
+//! Saved compatible providers through the real CLI, using local endpoints.
+//! They are configuration (providers.json, /setup → Connections), not a
+//! login: `nyq login` is for nyq Pro only.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -69,72 +71,81 @@ fn success(out: &Output) {
     assert!(!String::from_utf8_lossy(&out.stderr).contains("secret-test-key"));
 }
 
+fn save_providers(home: &std::path::Path, definitions: &Value) {
+    std::fs::write(
+        home.join("providers.json"),
+        serde_json::to_vec_pretty(definitions).unwrap(),
+    )
+    .unwrap();
+}
+
 #[test]
-fn guided_setup_discovers_both_protocols_and_remembers_default() {
+fn saved_providers_list_models_and_become_the_default() {
     let home = tempfile::tempdir().unwrap();
-    for (protocol, id, authorization) in [
-        (1, "my-openai", "authorization: bearer secret-test-key"),
-        (2, "my-anthropic", "x-api-key: secret-test-key"),
+    let (openai_url, openai_task) = endpoint(200);
+    let (anthropic_url, anthropic_task) = endpoint(200);
+    save_providers(
+        home.path(),
+        &json!([
+            {"id":"my-openai","protocol":"openai","base_url":openai_url,"api_key":"secret-test-key","model":"configured-model"},
+            {"id":"my-anthropic","protocol":"anthropic","base_url":anthropic_url,"api_key":"secret-test-key","model":"configured-model"},
+        ]),
+    );
+    let out = cli(home.path(), &["models", "--json"], "");
+    success(&out);
+    let listed = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        listed.contains("my-openai") && listed.contains("my-anthropic"),
+        "{listed}"
+    );
+    for (task, authorization) in [
+        (openai_task, "authorization: bearer secret-test-key"),
+        (anthropic_task, "x-api-key: secret-test-key"),
     ] {
-        let (url, task) = endpoint(200);
-        let out = cli(
-            home.path(),
-            &["login", "custom"],
-            &format!("{protocol}\n{id}\n{url}\n1\nsecret-test-key\n1\n"),
-        );
-        success(&out);
         let request = task.join().unwrap().to_ascii_lowercase();
         assert!(request.starts_with("get /v1/models "), "{request}");
         assert!(request.contains(authorization), "{request}");
+    }
+    for id in ["my-openai", "my-anthropic"] {
         success(&cli(home.path(), &["provider", id], ""));
         let last: Value =
             serde_json::from_slice(&std::fs::read(home.path().join("last-model.json")).unwrap())
                 .unwrap();
         assert_eq!(last["provider"], id);
-        assert_eq!(last["model"], "test-model");
+        assert_eq!(last["model"], "configured-model");
     }
-    let definitions: Value =
-        serde_json::from_slice(&std::fs::read(home.path().join("providers.json")).unwrap())
-            .unwrap();
-    assert_eq!(definitions.as_array().unwrap().len(), 2);
-    success(&cli(home.path(), &["logout", "my-openai"], ""));
-    let definitions: Value =
-        serde_json::from_slice(&std::fs::read(home.path().join("providers.json")).unwrap())
-            .unwrap();
-    assert!(definitions[0]["api_key"].is_null());
-    assert_eq!(definitions[1]["api_key"], "secret-test-key");
 }
 
 #[test]
-fn guided_setup_rejects_bad_keys_without_saving_or_echoing_them() {
+fn compatible_providers_have_no_login() {
     let home = tempfile::tempdir().unwrap();
-    let (url, task) = endpoint(401);
-    let out = cli(
+    save_providers(
         home.path(),
-        &["login", "custom"],
-        &format!("1\nrejected\n{url}\n1\nsecret-test-key\n"),
+        &json!([{"id":"my-openai","protocol":"openai","base_url":"http://127.0.0.1:1/v1","api_key":"secret-test-key","model":"m"}]),
     );
-    assert!(!out.status.success());
-    assert!(!home.path().join("providers.json").exists());
-    assert!(!String::from_utf8_lossy(&out.stdout).contains("secret-test-key"));
-    assert!(!String::from_utf8_lossy(&out.stderr).contains("secret-test-key"));
-    task.join().unwrap();
-}
-
-#[test]
-fn guided_setup_uses_manual_model_when_discovery_is_unsupported() {
-    let home = tempfile::tempdir().unwrap();
-    let (url, task) = endpoint(404);
-    let out = cli(
-        home.path(),
-        &["login", "custom"],
-        &format!("2\nlocal-gateway\n{url}\n2\nmanual-model\n"),
+    let before = std::fs::read(home.path().join("providers.json")).unwrap();
+    for args in [
+        &["login", "custom"][..],
+        &["login", "my-openai"],
+        &["logout", "my-openai"],
+    ] {
+        let out = cli(home.path(), args, "1\nnew-id\nhttp://127.0.0.1:1/v1\n");
+        assert!(!out.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("only nyq Pro sign-in is supported"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("secret-test-key"));
+    }
+    assert_eq!(
+        std::fs::read(home.path().join("providers.json")).unwrap(),
+        before
     );
-    success(&out);
-    task.join().unwrap();
-    let definitions: Value =
-        serde_json::from_slice(&std::fs::read(home.path().join("providers.json")).unwrap())
-            .unwrap();
-    assert_eq!(definitions[0]["model"], "manual-model");
-    assert!(definitions[0]["api_key"].is_null());
+    // `nyq logout` cleans up sign-ins, not configuration.
+    success(&cli(home.path(), &["logout"], ""));
+    assert_eq!(
+        std::fs::read(home.path().join("providers.json")).unwrap(),
+        before
+    );
 }

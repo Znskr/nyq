@@ -3,16 +3,17 @@
 //! Profile directory: `$NYQ_HOME`, else `~/.nyq`.
 //!
 //! Provider resolution, first match wins:
-//! 1. `--provider` flag or `NYQ_PROVIDER` (`codex` | `grok` | `anthropic` |
-//!    `openai` | `ollama` | `opencode-go` | `opencode` | `xai`)
+//! 1. `--provider` flag or `NYQ_PROVIDER` (`zalthar` | `anthropic` |
+//!    `deepseek` | `openai` | `ollama` | `opencode-go` | `opencode` | `xai`
+//!    or a saved compatible provider id)
 //! 2. `NYQ_BASE_URL` set → `openai`
 //! 3. last-model.json (unless explicit model/provider flags or env are set)
 //! 4. `settings.toml` `provider`
-//! 5. a ChatGPT login present (codex CLI or `chatgpt-auth.json`) → `codex`
-//! 6. a Grok subscription sign-in (`grok-auth.json`) → `grok`
-//! 7. `model.json` present → `openai`
-//! 8. an API key for a hosted service (OpenCode Go, OpenCode Zen, xAI,
-//!    Anthropic: `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`) → that service
+//! 5. `model.json` present → `openai`
+//! 6. a nyq Pro sign-in (`nyq login`, or `ZALTHAR_API_KEY`) → `zalthar`
+//! 7. an API key in the environment for a hosted service (OpenCode Go,
+//!    OpenCode Zen, xAI, Anthropic: `ANTHROPIC_API_KEY` or
+//!    `ANTHROPIC_AUTH_TOKEN`, DeepSeek) → that service
 
 use std::path::{Path, PathBuf};
 
@@ -20,14 +21,10 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::provider::{
-    codex::CodexProvider,
-    grok::GrokProvider,
     hosted::{HostedProvider, Service},
     openai::OpenAiProvider,
     Provider,
 };
-
-pub const DEFAULT_CODEX_MODEL: &str = "gpt-6-sol";
 
 /// Client identification sent to hosted model APIs.
 pub const USER_AGENT: &str = concat!("nyq/", env!("CARGO_PKG_VERSION"));
@@ -181,43 +178,16 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
-/// The ChatGPT login to use: `$NYQ_CODEX_AUTH`, else the codex CLI's login
-/// while its access token is still valid (it keeps that file fresh), else
-/// `<home>/chatgpt-auth.json`, which nyq refreshes itself.
-pub(crate) fn access_token_fresh(exp_ms: i64, now_ms: i64) -> bool {
-    exp_ms.saturating_sub(60_000) > now_ms
-}
-
-pub(crate) fn codex_auth_path(home: &Path) -> PathBuf {
-    if let Some(p) = env("NYQ_CODEX_AUTH") {
-        return PathBuf::from(p);
-    }
-    let cli = dirs::home_dir()
-        .unwrap_or_default()
-        .join(".codex")
-        .join("auth.json");
-    let cli_valid = std::fs::read_to_string(&cli)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| {
-            v["tokens"]["access_token"]
-                .as_str()
-                .and_then(crate::provider::codex::jwt_exp_ms)
-        })
-        .is_some_and(|exp| access_token_fresh(exp, chrono::Utc::now().timestamp_millis()));
-    let own = home.join("chatgpt-auth.json");
-    if cli_valid && (std::env::var_os("NYQ_HOME").is_none() || !own.exists()) {
-        cli
-    } else {
-        own
-    }
-}
-
 /// The error for a provider name nyq does not know, which may come from a
 /// flag, the environment, or a saved setting (settings.toml, last-model.json).
 pub fn unknown_provider(name: &str) -> anyhow::Error {
+    let removed = if crate::account::removed_provider(name) {
+        " ChatGPT (codex) and Grok sign-ins were removed: nyq Pro is the only sign-in (`nyq login`); other providers use their API key environment variable."
+    } else {
+        ""
+    };
     anyhow::anyhow!(
-        "unknown provider `{name}` (expected codex, grok, anthropic, ollama, openai, opencode-go, opencode, xai or a saved custom provider id). \
+        "unknown provider `{name}` (expected zalthar, anthropic, deepseek, ollama, openai, opencode-go, opencode, xai or a saved custom provider id).{removed} \
          If it is saved in settings.toml or last-model.json, choose another with `nyq provider NAME` or /model."
     )
 }
@@ -229,7 +199,6 @@ pub fn provider(
 ) -> Result<Box<dyn Provider>> {
     let settings = user_settings(home)?;
     let model_file: ModelFile = read_json(&home.join("model.json"))?;
-    let auth_path = codex_auth_path(home);
     let explicit = provider_flag.is_some()
         || model_flag.is_some()
         || ["NYQ_PROVIDER", "NYQ_BASE_URL", "NYQ_MODEL"]
@@ -256,8 +225,6 @@ pub fn provider(
         .or_else(|| env("NYQ_PROVIDER"))
         .or_else(|| env("NYQ_BASE_URL").map(|_| "openai".into()))
         .or_else(|| settings.provider.clone())
-        .or_else(|| auth_path.exists().then(|| "codex".into()))
-        .or_else(|| crate::provider::grok::has_session(home).then(|| "grok".into()))
         .or_else(|| model_file.base_url.as_ref().map(|_| "openai".into()))
         .or_else(|| {
             Service::ALL
@@ -267,30 +234,6 @@ pub fn provider(
         });
 
     match kind.as_deref() {
-        Some("codex") => {
-            if !auth_path.exists() {
-                bail!("codex provider needs a ChatGPT login: run `nyq login` (or `codex login`), or set NYQ_CODEX_AUTH");
-            }
-            let model = model_flag
-                .map(str::to_string)
-                .or_else(|| env("NYQ_MODEL"))
-                .or_else(|| settings.models.get("codex").cloned())
-                .unwrap_or_else(|| DEFAULT_CODEX_MODEL.into());
-            let effort = settings.effort.filter(|e| e != "auto");
-            Ok(Box::new(CodexProvider::new(auth_path, model, effort)))
-        }
-        Some("grok") => {
-            if !crate::provider::grok::has_session(home) {
-                bail!("grok provider needs a Grok subscription sign-in: run `nyq login grok`");
-            }
-            let model = model_flag
-                .map(str::to_string)
-                .or_else(|| env("NYQ_MODEL"))
-                .or_else(|| settings.models.get("grok").cloned())
-                .unwrap_or_else(|| crate::provider::grok::DEFAULT_MODEL.into());
-            let effort = settings.effort.filter(|e| e != "auto");
-            Ok(Box::new(GrokProvider::new(home.to_path_buf(), model, effort)))
-        }
         Some("openai") => {
             let base_url = env("NYQ_BASE_URL")
                 .or(model_file.base_url)
@@ -312,7 +255,7 @@ pub fn provider(
         }
         Some(other) => {
             if Service::parse(other).is_none() {
-                let definition = crate::provider::custom::get(home, other)?
+                let definition = crate::provider::custom::find(home, other)?
                     .ok_or_else(|| unknown_provider(other))?;
                 let model = model_flag
                     .map(str::to_owned)
@@ -336,7 +279,7 @@ pub fn provider(
             Ok(Box::new(HostedProvider::configured(home, service, model, effort)?))
         }
         None => bail!(
-            "no model configured.\n  • nyq Pro ($10/month, DeepSeek Flash V4.1): run `nyq login zalthar`\n  • ChatGPT subscription: run `nyq login`\n  • Grok subscription: run `nyq login grok`\n  • Anthropic API (or a compatible endpoint): run `nyq login anthropic` or set ANTHROPIC_API_KEY [ANTHROPIC_BASE_URL=…]\n  • DeepSeek API: run `nyq login deepseek` or set DEEPSEEK_API_KEY\n  • OpenCode Go/Zen or xAI: run `nyq login opencode-go|opencode|xai` or set its API key variable\n  • Any OpenAI-compatible API: export NYQ_BASE_URL=… NYQ_MODEL=… [NYQ_API_KEY=…]"
+            "no model configured.\n  • nyq Pro ($10/month, DeepSeek Flash V4.1): run `nyq login`\n  • Anthropic API (or a compatible endpoint): set ANTHROPIC_API_KEY [ANTHROPIC_BASE_URL=…]\n  • DeepSeek API: set DEEPSEEK_API_KEY\n  • OpenCode Go/Zen or xAI: set OPENCODE_API_KEY or XAI_API_KEY\n  • Any OpenAI-compatible API: export NYQ_BASE_URL=… NYQ_MODEL=… [NYQ_API_KEY=…]\n  • A named compatible endpoint: /setup → Connections → Add compatible provider"
         ),
     }
 }
@@ -350,7 +293,6 @@ pub fn context_window_for(provider: &str, reported: Option<u64>) -> u64 {
     }
     match provider {
         "ollama" => 32_768,
-        "codex" => 272_000,
         "zalthar" => crate::provider::zalthar::CONTEXT_WINDOW,
         _ => 128_000,
     }
@@ -359,14 +301,6 @@ pub fn context_window_for(provider: &str, reported: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn token_deadline_does_not_overflow() {
-        assert!(!access_token_fresh(i64::MIN, 0));
-        assert!(!access_token_fresh(0, 1));
-        assert!(!access_token_fresh(60_000, 60_000));
-        assert!(access_token_fresh(i64::MAX, 0));
-    }
 
     #[test]
     fn ollama_hosts() {
@@ -479,7 +413,6 @@ mod tests {
             "NYQ_PROVIDER",
             "NYQ_BASE_URL",
             "NYQ_MODEL",
-            "NYQ_CODEX_AUTH",
             "NYQ_CONTEXT_WINDOW",
         ];
         let old: Vec<_> = keys.iter().map(std::env::var_os).collect();
@@ -501,9 +434,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         std::env::set_var("NYQ_HOME", dir.path());
-        std::env::set_var("NYQ_CODEX_AUTH", dir.path().join("auth.json"));
-        std::fs::write(dir.path().join("auth.json"), "{}").unwrap();
-        std::fs::write(dir.path().join("settings.toml"), "provider = \"codex\"\n").unwrap();
+        std::fs::write(dir.path().join("settings.toml"), "provider = \"openai\"\n").unwrap();
         std::fs::write(
             dir.path().join("model.json"),
             r#"{"base_url":"http://example.test/v1","model":"configured"}"#,
@@ -547,8 +478,8 @@ mod tests {
             std::env::remove_var(key);
         }
         assert_eq!(context_window_for("ollama", None), 32768);
-        assert_eq!(context_window_for("codex", Some(123)), 123);
+        assert_eq!(context_window_for("openai", Some(123)), 123);
         std::env::set_var("NYQ_CONTEXT_WINDOW", "0");
-        assert_eq!(context_window_for("codex", Some(123)), 0);
+        assert_eq!(context_window_for("openai", Some(123)), 0);
     }
 }

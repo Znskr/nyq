@@ -43,7 +43,8 @@ const SHARED: &[&str] = &[
 ];
 
 /// Directories and files the read tools must not open: nyq's own tokens,
-/// the codex CLI login, SSH keys, cloud credentials, and `~/.netrc`.
+/// the codex CLI's login directory, SSH keys, cloud credentials, and
+/// `~/.netrc`.
 /// Installed skills (`~/.nyq/skills`) stay readable so their scripts and
 /// documents can be opened.
 #[derive(Clone)]
@@ -68,12 +69,6 @@ impl SecretRoots {
             add_secret(&mut roots, user.join(".aws"));
             add_secret(&mut roots, user.join(".netrc"));
         }
-        let auth = crate::config::codex_auth_path(&home);
-        // Always deny the auth file itself. Its parent is denied only when it
-        // is a known credential directory (`~/.nyq`, `~/.codex`), which are
-        // added above. A custom `NYQ_CODEX_AUTH` such as `/repo/auth.json`
-        // must not make the rest of that directory unreadable.
-        add_secret(&mut roots, auth);
         Self { roots, open }
     }
 
@@ -1611,32 +1606,6 @@ mod secret_tests {
         {
             std::os::unix::fs::symlink(home.join("auth.json"), skill.join("leak")).unwrap();
             assert!(roots.blocks_path(&skill.join("leak")));
-        }
-    }
-
-    #[test]
-    fn custom_auth_file_does_not_block_its_parent() {
-        let _lock = crate::provider::sse::tests::ENV
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let auth = dir.path().join("auth.json");
-        std::fs::write(&auth, "{}").unwrap();
-        let project = dir.path().join("src/main.rs");
-        std::fs::create_dir_all(project.parent().unwrap()).unwrap();
-        std::fs::write(&project, "fn main() {}\n").unwrap();
-        let old = std::env::var_os("NYQ_CODEX_AUTH");
-        std::env::set_var("NYQ_CODEX_AUTH", &auth);
-        let roots = SecretRoots::load();
-        assert!(roots.blocks_path(&auth), "the auth file itself is denied");
-        assert!(
-            !roots.blocks_path(&project),
-            "a custom auth parent must stay readable"
-        );
-        assert!(!roots.blocks_path(dir.path()));
-        match old {
-            Some(v) => std::env::set_var("NYQ_CODEX_AUTH", v),
-            None => std::env::remove_var("NYQ_CODEX_AUTH"),
         }
     }
 }

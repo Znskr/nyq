@@ -1,6 +1,5 @@
 //! OpenAI Responses API: request body, stream parsing, and a provider for any
-//! base URL with bearer-key auth (xAI, OpenCode). Codex reuses the body and
-//! stream code with its own ChatGPT auth and headers.
+//! base URL with bearer-key auth (xAI, OpenCode).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -11,15 +10,6 @@ use serde_json::{json, Value};
 use super::{sse, EventSink, Provider};
 use crate::types::{Item, Request, Response, StreamEvent, Usage};
 
-/// Backend-specific request options.
-#[derive(Clone, Copy, Default)]
-pub struct Options {
-    /// Replace our `web_search` function tool with the native one (Codex).
-    pub native_web_search: bool,
-    /// Ask for terse text (`text.verbosity: low`), which Codex accepts.
-    pub low_verbosity: bool,
-}
-
 /// Reasoning items produced by the Anthropic Messages protocol carry a
 /// signature, not a Responses `encrypted_content`; never replay those here.
 pub(crate) fn is_anthropic_reasoning(id: &Option<String>) -> bool {
@@ -29,7 +19,7 @@ pub(crate) fn is_anthropic_reasoning(id: &Option<String>) -> bool {
     )
 }
 
-pub fn body(model: &str, effort: Option<&str>, req: Request<'_>, opts: Options) -> Value {
+pub fn body(model: &str, effort: Option<&str>, req: Request<'_>) -> Value {
     let input: Vec<Value> = req.items.iter().filter_map(|item| Some(match item {
         Item::User { text, images } => {
             let mut content = vec![json!({"type":"input_text","text":text})];
@@ -51,17 +41,10 @@ pub fn body(model: &str, effort: Option<&str>, req: Request<'_>, opts: Options) 
         .tools
         .iter()
         .map(|t| {
-            if opts.native_web_search && t.name == "web_search" {
-                json!({"type":"web_search"})
-            } else {
-                json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters,"strict":false})
-            }
+            json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters,"strict":false})
         })
         .collect();
     let mut body = json!({"model":model,"store":false,"stream":true,"instructions":req.system,"input":input,"tools":tools,"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"]});
-    if opts.low_verbosity {
-        body["text"] = json!({"verbosity":"low"});
-    }
     if let Some(effort) = effort {
         body["reasoning"] =
             json!({"effort":if effort == "minimal" { "low" } else { effort },"summary":"auto"});
@@ -244,7 +227,7 @@ pub struct ResponsesProvider {
 
 impl ResponsesProvider {
     pub async fn send(&self, req: Request<'_>, on_event: EventSink<'_>) -> Result<Response> {
-        let body = body(&self.model, self.effort.as_deref(), req, Options::default());
+        let body = body(&self.model, self.effort.as_deref(), req);
         let mut request = crate::http::authed_client()
             .post(format!("{}/responses", self.base_url.trim_end_matches('/')))
             .header("accept", "text/event-stream")

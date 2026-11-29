@@ -9,8 +9,8 @@ use crate::provider::Provider;
 /// One selectable model.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelChoice {
-    /// Provider group shown as a tab: "codex", "grok", "ollama", "openai", or a
-    /// hosted service ("opencode-go", "opencode", "xai").
+    /// Provider group shown as a tab: "ollama", "openai", a hosted service
+    /// ("zalthar", "opencode-go", "opencode", "xai", …) or a custom id.
     pub provider: String,
     pub model: String,
     /// Tokens, when the provider reports it.
@@ -208,27 +208,14 @@ fn short(error: &str) -> String {
     }
 }
 
-/// All models from every reachable provider (Codex login, Grok subscription,
-/// local Ollama, the configured OpenAI-compatible endpoint, hosted services
-/// with an API key).
+/// All models from every reachable provider (local Ollama, the configured
+/// OpenAI-compatible endpoint, hosted services with an API key or the nyq
+/// Pro sign-in, saved compatible providers).
 /// Unreachable providers are skipped and reported as warnings. Never takes
 /// longer than a few seconds.
 pub async fn list(home: &Path) -> (Vec<ModelChoice>, Vec<String>) {
-    use crate::{
-        config,
-        provider::{codex::CodexProvider, grok::GrokProvider, openai::OpenAiProvider},
-    };
-    let auth = config::codex_auth_path(home);
+    use crate::{config, provider::openai::OpenAiProvider};
     let ollama_url = config::ollama_url();
-    let codex = async {
-        if !auth.exists() {
-            return Ok(Vec::new());
-        }
-        let provider = CodexProvider::new(auth, config::DEFAULT_CODEX_MODEL.into(), None);
-        tokio::time::timeout(std::time::Duration::from_secs(6), provider.list_models())
-            .await
-            .map_err(anyhow::Error::from)?
-    };
     let ollama = async {
         let provider =
             OpenAiProvider::with_label("ollama".into(), ollama_url.clone(), None, String::new());
@@ -245,37 +232,14 @@ pub async fn list(home: &Path) -> (Vec<ModelChoice>, Vec<String>) {
             Err(e) => Ok((model.into_iter().collect(), Some(format!("openai: {e}")))),
         }
     };
-    let grok = async {
-        if !crate::provider::grok::has_session(home) {
-            return Ok(Vec::new());
-        }
-        let provider = GrokProvider::new(
-            home.to_path_buf(),
-            crate::provider::grok::DEFAULT_MODEL.into(),
-            None,
-        );
-        tokio::time::timeout(std::time::Duration::from_secs(6), provider.list_models())
-            .await
-            .map_err(anyhow::Error::from)?
-    };
-    let (codex, grok, ollama, openai, hosted, custom): (_, Result<_>, _, Result<_>, _, _) =
-        tokio::join!(codex, grok, ollama, openai, hosted(home), custom(home));
+    let (ollama, openai, hosted, custom): (_, Result<_>, _, _) =
+        tokio::join!(ollama, openai, hosted(home), custom(home));
     crate::provider::remember_listing("ollama", ollama.clone(), Vec::new());
     if let Ok((models, None)) = &openai {
         crate::provider::remember_listing("openai", models.clone(), Vec::new());
     }
     let mut warnings = Vec::new();
-    let mut choices = match codex {
-        Ok(models) => models,
-        Err(e) => {
-            warnings.push(format!("codex: {e}"));
-            Vec::new()
-        }
-    };
-    match grok {
-        Ok(models) => choices.extend(models),
-        Err(e) => warnings.push(format!("grok: {e}")),
-    }
+    let mut choices = Vec::new();
     let context = std::env::var("NYQ_CONTEXT_WINDOW")
         .ok()
         .and_then(|v| v.parse().ok());
@@ -320,35 +284,9 @@ pub fn build(
     choice: &ModelChoice,
     effort: Option<String>,
 ) -> Result<Box<dyn Provider>> {
-    use crate::{
-        config,
-        provider::{codex::CodexProvider, grok::GrokProvider, openai::OpenAiProvider},
-    };
+    use crate::{config, provider::openai::OpenAiProvider};
     anyhow::ensure!(!choice.model.trim().is_empty(), "model must not be empty");
     match choice.provider.as_str() {
-        "codex" => {
-            let auth = config::codex_auth_path(home);
-            anyhow::ensure!(auth.exists(), "codex provider needs a ChatGPT login");
-            Ok(Box::new(CodexProvider::new(
-                auth,
-                choice.model.clone(),
-                effort.filter(|e| e != "auto"),
-            )))
-        }
-        "grok" => {
-            anyhow::ensure!(
-                crate::provider::grok::has_session(home),
-                "grok provider needs a Grok subscription sign-in"
-            );
-            Ok(Box::new(
-                GrokProvider::new(
-                    home.to_path_buf(),
-                    choice.model.clone(),
-                    effort.filter(|e| e != "auto"),
-                )
-                .with_catalog(choice.efforts.clone(), choice.context_window),
-            ))
-        }
         "ollama" => Ok(Box::new(OpenAiProvider::with_label(
             "ollama".into(),
             config::ollama_url(),
@@ -603,6 +541,21 @@ mod tests {
             err.starts_with("unknown provider `vercel`") && err.contains("nyq provider NAME"),
             "{err}"
         );
+        // A last-model.json from before the ChatGPT and Grok sign-ins were
+        // removed names a provider that no longer exists.
+        for provider in ["codex", "grok"] {
+            let choice = ModelChoice {
+                provider: provider.into(),
+                ..choice.clone()
+            };
+            let err = build(dir.path(), &choice, None).err().unwrap().to_string();
+            assert!(
+                err.starts_with(&format!("unknown provider `{provider}`"))
+                    && err.contains("nyq Pro is the only sign-in")
+                    && !err.contains("reserved"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

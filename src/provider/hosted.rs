@@ -8,10 +8,11 @@
 //! lives on a `deepseek.com` host. Zalthar speaks OpenAI-compatible chat
 //! completions (see [`crate::provider::zalthar`]).
 //!
-//! API keys: the service's environment variable (for Anthropic also
-//! `ANTHROPIC_AUTH_TOKEN`, sent as a bearer token), else (OpenCode only) the
-//! OpenCode CLI's `auth.json`, else nyq's own `<home>/auth.json` written by
-//! `nyq login <service>`.
+//! API keys come from the service's environment variable (for Anthropic
+//! also `ANTHROPIC_AUTH_TOKEN`, sent as a bearer token). Zalthar (nyq Pro),
+//! the one service nyq signs in to, falls back to nyq's own
+//! `<home>/auth.json` written by `nyq login`; entries other services left
+//! there by older versions of nyq are ignored.
 
 use std::{
     path::{Path, PathBuf},
@@ -185,10 +186,6 @@ impl Service {
             "anthropic"
         }
     }
-
-    fn is_opencode(self) -> bool {
-        matches!(self, Service::OpencodeGo | Service::Opencode)
-    }
 }
 
 fn env(var: &str) -> Option<String> {
@@ -227,20 +224,6 @@ fn own_auth(home: &Path) -> PathBuf {
     home.join("auth.json")
 }
 
-/// Where the OpenCode CLI keeps its credentials.
-fn opencode_auth_files() -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        files.push(PathBuf::from(xdg).join("opencode").join("auth.json"));
-    }
-    if let Some(home) = dirs::home_dir() {
-        files.push(home.join(".local/share/opencode/auth.json"));
-        #[cfg(target_os = "macos")]
-        files.push(home.join("Library/Application Support/opencode/auth.json"));
-    }
-    files
-}
-
 fn read_key(path: &Path, id: &str) -> Option<String> {
     let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     v[id]["key"]
@@ -250,7 +233,9 @@ fn read_key(path: &Path, id: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The API key for `service`, or None when it is not configured.
+/// The API key for `service`, or None when it is not configured: its
+/// environment variable (Anthropic: then `ANTHROPIC_AUTH_TOKEN`); for
+/// Zalthar, then nyq's own sign-in in `auth.json`.
 pub fn api_key(home: &Path, service: Service) -> Option<String> {
     if let Some(key) = env(service.key_env()) {
         return Some(key);
@@ -260,19 +245,19 @@ pub fn api_key(home: &Path, service: Service) -> Option<String> {
             return Some(token);
         }
     }
-    if service.is_opencode() {
-        if let Some(key) = opencode_auth_files()
-            .iter()
-            .find_map(|f| read_key(f, service.id()))
-        {
-            return Some(key);
-        }
-    }
-    read_key(&own_auth(home), service.id())
+    stored_key(home, service)
+}
+
+/// nyq's own stored key for `service`. Only the nyq Pro sign-in is read;
+/// keys older versions stored for other services are ignored.
+fn stored_key(home: &Path, service: Service) -> Option<String> {
+    (service == Service::Zalthar)
+        .then(|| read_key(&own_auth(home), service.id()))
+        .flatten()
 }
 
 /// Where `service`'s key comes from (same precedence as [`api_key`]): its
-/// environment variable, the OpenCode CLI's login, or nyq's `auth.json`.
+/// environment variable, or nyq's `auth.json` (nyq Pro only).
 pub fn key_source(home: &Path, service: Service) -> Option<String> {
     if env(service.key_env()).is_some() {
         return Some(service.key_env().into());
@@ -280,14 +265,7 @@ pub fn key_source(home: &Path, service: Service) -> Option<String> {
     if bearer(service) {
         return Some(ANTHROPIC_AUTH_TOKEN.into());
     }
-    if service.is_opencode()
-        && opencode_auth_files()
-            .iter()
-            .any(|f| read_key(f, service.id()).is_some())
-    {
-        return Some("OpenCode CLI login".into());
-    }
-    read_key(&own_auth(home), service.id()).map(|_| "stored by nyq".into())
+    stored_key(home, service).map(|_| "stored by nyq".into())
 }
 
 /// Whether [`api_key`] is a bearer token (`ANTHROPIC_AUTH_TOKEN`, used when
@@ -306,68 +284,14 @@ pub(crate) fn read_own(home: &Path) -> Result<serde_json::Map<String, Value>> {
     }
 }
 
-/// Store `key` for `service` in `<home>/auth.json` (mode 0600).
+/// Store `key` for `service` in `<home>/auth.json` (mode 0600). Only the
+/// nyq Pro key is read back (see [`api_key`]).
 pub fn save_key(home: &Path, service: Service, key: &str) -> Result<()> {
     let key = key.trim();
     anyhow::ensure!(!key.is_empty(), "the API key is empty");
     let mut all = read_own(home)?;
     all.insert(service.id().into(), json!({"type":"api","key":key}));
     crate::config::write_private(&own_auth(home), &serde_json::to_vec_pretty(&all)?)
-}
-
-/// What `service` said about an API key.
-#[derive(Debug, PartialEq, Eq)]
-pub enum KeyCheck {
-    Accepted,
-    /// HTTP 401/403: the key is wrong (the formatted error).
-    Refused(String),
-    /// The check could not be made (network trouble, an unexpected status).
-    Unknown(String),
-}
-
-/// Probe `base_url` with `key` through the models list (Anthropic: with
-/// `x-api-key` and `anthropic-version`; DeepSeek: `x-api-key` on the
-/// listing at the origin; Zalthar: `GET {api}/api/cli/whoami`).
-pub async fn check_key(service: Service, base_url: &str, key: &str) -> KeyCheck {
-    let deepseek_route = service == Service::DeepSeek || host_is(base_url, "deepseek.com");
-    let url = if service == Service::Zalthar {
-        crate::provider::zalthar::whoami_url(base_url)
-    } else if deepseek_route {
-        deepseek::models_url(base_url)
-    } else {
-        format!("{}/models", base_url.trim_end_matches('/'))
-    };
-    let request = crate::http::authed_client()
-        .get(url)
-        .header(reqwest::header::USER_AGENT, crate::config::USER_AGENT)
-        .timeout(std::time::Duration::from_secs(10));
-    let request = match service {
-        Service::Anthropic if !deepseek_route => request
-            .header("x-api-key", key.trim())
-            .header("anthropic-version", anthropic::VERSION),
-        _ if deepseek_route => request.header("x-api-key", key.trim()),
-        _ => request.bearer_auth(key.trim()),
-    };
-
-    let response = match request.send().await {
-        Ok(r) => r,
-        Err(e) => return KeyCheck::Unknown(format!("{e}")),
-    };
-    let status = response.status();
-    if status.is_success() {
-        return KeyCheck::Accepted;
-    }
-    let body = crate::http::error_text(
-        response,
-        crate::http::BODY_IDLE_TIMEOUT,
-        crate::http::BODY_TOTAL_TIMEOUT,
-    )
-    .await;
-    let message = super::sse::http_error(status, &body);
-    match status.as_u16() {
-        401 | 403 => KeyCheck::Refused(message),
-        _ => KeyCheck::Unknown(message),
-    }
 }
 
 /// Remove nyq's stored key for `service`; false if there was none.
@@ -427,10 +351,14 @@ impl HostedProvider {
         effort: Option<String>,
     ) -> Result<Self> {
         let key = api_key(home, service).with_context(|| match service {
-            Service::Anthropic => format!(
-                "the Anthropic API needs an API key: set ANTHROPIC_API_KEY (or {ANTHROPIC_AUTH_TOKEN} for a bearer token) or run `nyq login anthropic`"
+            Service::Zalthar => format!(
+                "nyq Pro needs a sign-in: run `nyq login` (or set {})",
+                service.key_env()
             ),
-            _ => format!("{} needs an API key: set {} or run `nyq login {}`", service.title(), service.key_env(), service.id()),
+            Service::Anthropic => format!(
+                "the Anthropic API needs an API key: set ANTHROPIC_API_KEY (or {ANTHROPIC_AUTH_TOKEN} for a bearer token)"
+            ),
+            _ => format!("{} needs an API key: set {}", service.title(), service.key_env()),
         })?;
         let catalog = service.catalog_id();
         let models = crate::catalog::load(home, catalog);
@@ -1205,7 +1133,13 @@ mod tests {
     #[test]
     fn key_precedence() {
         let _lock = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        let keys = ["HOME", "XDG_DATA_HOME", "OPENCODE_API_KEY", "XAI_API_KEY"];
+        let keys = [
+            "HOME",
+            "XDG_DATA_HOME",
+            "OPENCODE_API_KEY",
+            "XAI_API_KEY",
+            "ZALTHAR_API_KEY",
+        ];
         let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
         let user = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -1215,14 +1149,22 @@ mod tests {
         }
         let home = home.path();
         assert_eq!(api_key(home, Service::OpencodeGo), None);
-        // nyq's own login.
+        // Keys older versions stored for hosted services (`nyq login xai`, …)
+        // are ignored; only the nyq Pro sign-in is read back.
         save_key(home, Service::OpencodeGo, " own-go \n").unwrap();
         save_key(home, Service::Xai, "own-xai").unwrap();
+        save_key(home, Service::Zalthar, " own-pro ").unwrap();
+        for service in [Service::OpencodeGo, Service::Opencode, Service::Xai] {
+            assert_eq!(
+                (api_key(home, service), key_source(home, service)),
+                (None, None)
+            );
+        }
+        assert_eq!(api_key(home, Service::Zalthar).as_deref(), Some("own-pro"));
         assert_eq!(
-            api_key(home, Service::OpencodeGo).as_deref(),
-            Some("own-go")
+            key_source(home, Service::Zalthar).as_deref(),
+            Some("stored by nyq")
         );
-        assert_eq!(api_key(home, Service::Opencode), None);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1235,20 +1177,13 @@ mod tests {
                 0o600
             );
         }
-        // The OpenCode CLI's login wins over nyq's, per service id. (Found via
-        // HOME, which Windows does not use to locate the home directory.)
+        // The OpenCode CLI's own login is not reused.
         #[cfg(unix)]
         {
             let cli = user.path().join(".local/share/opencode");
             std::fs::create_dir_all(&cli).unwrap();
             std::fs::write(cli.join("auth.json"), r#"{"opencode-go":{"type":"api","key":"cli-go"},"opencode":{"type":"api","key":"cli-zen"}}"#).unwrap();
-            assert_eq!(
-                api_key(home, Service::OpencodeGo).as_deref(),
-                Some("cli-go")
-            );
-            assert_eq!(api_key(home, Service::Opencode).as_deref(), Some("cli-zen"));
         }
-        // XDG_DATA_HOME is checked first.
         let xdg = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(xdg.path().join("opencode")).unwrap();
         std::fs::write(
@@ -1257,28 +1192,33 @@ mod tests {
         )
         .unwrap();
         std::env::set_var("XDG_DATA_HOME", xdg.path());
-        assert_eq!(
-            api_key(home, Service::OpencodeGo).as_deref(),
-            Some("xdg-go")
-        );
-        // xAI never reads the OpenCode file; the environment wins everywhere.
-        assert_eq!(api_key(home, Service::Xai).as_deref(), Some("own-xai"));
+        assert_eq!(api_key(home, Service::OpencodeGo), None);
+        assert_eq!(api_key(home, Service::Opencode), None);
+        // The environment is how hosted services are configured, and wins
+        // over the stored nyq Pro key too.
         std::env::set_var("OPENCODE_API_KEY", "env-key");
         std::env::set_var("XAI_API_KEY", "env-xai");
+        std::env::set_var("ZALTHAR_API_KEY", "env-pro");
         assert_eq!(
             api_key(home, Service::OpencodeGo).as_deref(),
             Some("env-key")
         );
         assert_eq!(api_key(home, Service::Xai).as_deref(), Some("env-xai"));
-        std::env::remove_var("XAI_API_KEY");
+        assert_eq!(api_key(home, Service::Zalthar).as_deref(), Some("env-pro"));
+        assert_eq!(
+            key_source(home, Service::Xai).as_deref(),
+            Some("XAI_API_KEY")
+        );
+        std::env::remove_var("ZALTHAR_API_KEY");
+        // Leftover entries can still be removed.
         assert!(remove_key(home, Service::Xai).unwrap());
         assert!(!remove_key(home, Service::Xai).unwrap());
-        assert_eq!(api_key(home, Service::Xai), None);
         assert_eq!(
             read_key(&home.join("auth.json"), "opencode-go").as_deref(),
             Some("own-go")
         );
-        assert!(save_key(home, Service::Xai, "  ").is_err());
+        assert_eq!(api_key(home, Service::Zalthar).as_deref(), Some("own-pro"));
+        assert!(save_key(home, Service::Zalthar, "  ").is_err());
         for (k, v) in saved {
             match v {
                 Some(v) => std::env::set_var(k, v),
@@ -1376,13 +1316,13 @@ mod tests {
             ("http://127.0.0.1:4000/v1", "anthropic")
         );
 
-        // nyq's stored key < ANTHROPIC_AUTH_TOKEN (bearer) < ANTHROPIC_API_KEY.
+        // ANTHROPIC_AUTH_TOKEN (bearer) < ANTHROPIC_API_KEY; a key an older
+        // `nyq login anthropic` stored is ignored.
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
         assert_eq!((api_key(home, a), key_source(home, a)), (None, None));
         save_key(home, a, "sk-ant-own").unwrap();
-        assert_eq!(api_key(home, a).as_deref(), Some("sk-ant-own"));
-        assert_eq!(key_source(home, a).as_deref(), Some("stored by nyq"));
+        assert_eq!((api_key(home, a), key_source(home, a)), (None, None));
         assert!(!bearer(a));
         std::env::set_var("ANTHROPIC_AUTH_TOKEN", "gateway-token");
         assert_eq!(
@@ -1432,7 +1372,7 @@ mod tests {
         let home = home.path();
         assert_eq!((api_key(home, d), key_source(home, d)), (None, None));
         save_key(home, d, "sk-ds-own").unwrap();
-        assert_eq!(api_key(home, d).as_deref(), Some("sk-ds-own"));
+        assert_eq!(api_key(home, d), None);
         std::env::set_var("DEEPSEEK_API_KEY", "sk-ds-env");
         assert_eq!(api_key(home, d).as_deref(), Some("sk-ds-env"));
         assert_eq!(key_source(home, d).as_deref(), Some("DEEPSEEK_API_KEY"));

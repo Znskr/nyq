@@ -546,7 +546,6 @@ fn usage_status_and_doctor_commands_work_without_model_requests() {
         ] {
             cmd.env_remove(var);
         }
-        cmd.env("NYQ_CODEX_AUTH", home.path().join("missing.json"));
         cmd
     };
     let report = command()

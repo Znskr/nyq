@@ -221,6 +221,8 @@ impl Total {
         self.cached += r.cached;
         self.reasoning += r.reasoning;
         self.cache_write += r.cache_write;
+        // Subscription plans; `codex` and `grok` records predate the removal
+        // of those sign-ins and stay counted as plan usage.
         if r.provider == "codex" || r.provider == "grok" || r.provider == "zalthar" {
             self.subscription += 1;
         } else if let Some(c) = r.cost_usd {

@@ -2,10 +2,8 @@
 //! [`Response`], reporting incremental [`StreamEvent`]s along the way.
 
 pub mod anthropic;
-pub mod codex;
 pub mod custom;
 pub mod deepseek;
-pub mod grok;
 pub mod hosted;
 pub mod openai;
 pub mod responses;
@@ -20,7 +18,7 @@ pub type EventSink<'a> = &'a mut (dyn FnMut(StreamEvent) + Send);
 
 #[async_trait::async_trait]
 pub trait Provider: Send + Sync {
-    /// Short provider label for the UI, e.g. "codex" or "openai".
+    /// Short provider label for the UI, e.g. "zalthar" or "openai".
     fn name(&self) -> &str;
     fn model(&self) -> &str;
     fn endpoint(&self) -> Option<String> {
@@ -50,7 +48,7 @@ pub trait Provider: Send + Sync {
     fn max_output_tokens(&self) -> Option<u64> {
         None
     }
-    /// Fast mode (Codex: the `priority` service tier).
+    /// Fast mode, where the model offers one.
     fn fast(&self) -> bool {
         false
     }
@@ -60,8 +58,8 @@ pub trait Provider: Send + Sync {
         false
     }
     /// A stable id for the current conversation, sent where the backend uses
-    /// one for routing and prompt caching (Codex `session_id`,
-    /// OpenCode Go `x-opencode-session`).
+    /// one for routing and prompt caching (OpenCode Go
+    /// `x-opencode-session`, xAI `x-grok-conv-id`).
     fn set_conversation(&mut self, _id: &str) {}
     /// A small model for the auto-mode permission classifier when the
     /// `classifier_model` setting is unset (None: the session model).
@@ -113,11 +111,6 @@ pub fn listing(provider: &str) -> Option<Listing> {
 /// Whether the listing says `model` offers fast mode (false until listed).
 pub fn listed_fast(provider: &str, model: &str) -> bool {
     listing(provider).is_some_and(|l| l.fast.iter().any(|m| m == model))
-}
-
-/// Providers whose listing says which models offer fast mode.
-pub fn lists_fast(provider: &str) -> bool {
-    provider == "codex"
 }
 
 /// Retries after the first attempt.

@@ -307,12 +307,7 @@ const USAGE: &[ArgOption] = &[
     ("30d", "the last 30 days", false),
 ];
 const RESUME: &[ArgOption] = &[("last", "the newest conversation here", false)];
-const PROVIDERS: &[ArgOption] = &[
-    ("codex", "ChatGPT subscription", false),
-    ("opencode-go", "OpenCode Go", false),
-    ("opencode", "OpenCode Zen", false),
-    ("xai", "xAI", false),
-];
+const NYQ_PRO: &[ArgOption] = &[("zalthar", "nyq Pro", false)];
 
 /// Completions for the next argument of `cmd`, given the words already
 /// typed after it.
@@ -348,7 +343,7 @@ pub fn arg_options(cmd: &str, prior: &[&str]) -> &'static [ArgOption] {
         ("/memory", []) => MEMORY,
         ("/usage", []) => USAGE,
         ("/resume", []) => RESUME,
-        ("/login" | "/logout", []) => PROVIDERS,
+        ("/login" | "/logout", []) => NYQ_PRO,
         _ => &[],
     }
 }

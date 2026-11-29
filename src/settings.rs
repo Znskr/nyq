@@ -275,15 +275,15 @@ pub struct Acp {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Default reasoning effort for Codex models (`auto` or absent = model default).
+    /// Default reasoning effort (`auto` or absent = model default).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// Fast mode where the model offers it (Codex `priority` tier).
+    /// Fast mode where the model offers it.
     pub fast_mode: bool,
     /// `ask` (default), `auto` (classifier), or `yolo` (never ask). Deny rules still block.
     pub permission_mode: String,
     /// Model id for the auto-mode classifier. Empty picks the provider's
-    /// small model when it has one (Codex: a mini model), else the session model.
+    /// small model when it has one, else the session model.
     /// A small or cheap model is the right choice when one is configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub classifier_model: Option<String>,
@@ -1255,7 +1255,7 @@ pub fn specs() -> Vec<Spec> {
             category: Category::Agent,
             label: "Classifier model",
             description:
-                "Model that reviews calls in auto mode; auto picks a small one (Codex: a mini) or the session model",
+                "Model that reviews calls in auto mode; auto picks a small one when the provider has one, else the session model",
         },
         Spec {
             id: Id::Sandbox,

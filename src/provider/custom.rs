@@ -196,6 +196,15 @@ pub fn get(home: &Path, id: &str) -> Result<Option<Definition>> {
     Ok(load(home)?.into_iter().find(|d| d.id == id))
 }
 
+/// [`get`] for a name that may not be a valid custom id at all (a built-in
+/// alias, a removed provider, a typo): those are simply not found.
+pub fn find(home: &Path, name: &str) -> Result<Option<Definition>> {
+    match normalize_id(name) {
+        Ok(id) => get(home, &id),
+        Err(_) => Ok(None),
+    }
+}
+
 fn persist(home: &Path, definitions: &[Definition]) -> Result<()> {
     crate::config::write_private(
         &home.join("providers.json"),
@@ -433,7 +442,7 @@ pub fn build(
     model: &str,
     effort: Option<String>,
 ) -> Result<Box<dyn Provider>> {
-    let d = get(home, id)?.ok_or_else(|| crate::config::unknown_provider(id))?;
+    let d = find(home, id)?.ok_or_else(|| crate::config::unknown_provider(id))?;
     let model = if model.trim().is_empty() {
         d.model.clone()
     } else {

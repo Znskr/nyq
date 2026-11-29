@@ -94,7 +94,7 @@ pub struct Footer {
     pub usage: Usage,
     pub context_tokens: u64,
     pub context_window: u64,
-    /// Codex fast mode is on.
+    /// Fast mode is on.
     pub fast: bool,
     pub branch: Option<String>,
     pub segments: crate::settings::StatusLine,
@@ -3920,14 +3920,6 @@ impl Tui {
         answer
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
-    }
-
-    /// Clear a masked prompt left up after sign-in finishes another way.
-    pub fn dismiss_secret(&self) {
-        let mut s = self.screen();
-        if s.secret.take().is_some() {
-            s.redraw();
-        }
     }
 
     /// The `agent::Ui` for one run.
