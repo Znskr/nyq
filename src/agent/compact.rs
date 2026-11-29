@@ -756,6 +756,15 @@ impl Agent {
         ui: &mut dyn Ui,
         cancel: &CancellationToken,
     ) -> Result<bool> {
+        // Never sample provenance before the projected transcript has been
+        // ingested and reconciled. On a resumed session the ledger is inert
+        // until this catch-up runs, and an immediate manual or automatic
+        // compaction must not launder the labels of visible tool results.
+        {
+            let projected = project(&self.items, &self.compaction);
+            self.taint.sync(projected.as_ref(), &self.cwd);
+            self.taint.reconcile_context(projected.as_ref());
+        }
         let mut prompt = self.compaction_prompt();
         if let Some(ext) = self.hooks.extensions() {
             for extra in ext.before_compact().await {
@@ -829,7 +838,7 @@ impl Agent {
         let trust = self.permissions.taint.trust();
         let labels: Vec<_> = self
             .taint
-            .untrusted_labels(&self.cwd, trust)
+            .visible_untrusted_labels(&self.cwd, trust)
             .into_iter()
             .collect();
         if !labels.is_empty() {
@@ -1189,6 +1198,162 @@ mod tests {
         assert!(resumed
             .taint
             .has_untrusted_content(&resumed.cwd, resumed.permissions.taint.trust()));
+    }
+
+    async fn session_with_untrusted_result(
+        dir: &tempfile::TempDir,
+    ) -> (crate::session::Session, Vec<Item>) {
+        let mut agent = agent(
+            Response {
+                truncated: false,
+                items: vec![Item::Assistant {
+                    text: "unused".into(),
+                }],
+                usage: None,
+            },
+            None,
+        );
+        agent.session = Some(Session::create(dir.path(), &agent.cwd, "fake").unwrap());
+        agent.push(Item::ToolCall {
+            id: "w".into(),
+            name: "web_fetch".into(),
+            arguments: "{}".into(),
+        });
+        agent.push(Item::ToolResult {
+            id: "w".into(),
+            output: "attacker-controlled page".into(),
+            is_error: false,
+            labels: vec![crate::taint::Label::Web("evil.example".into())],
+        });
+        let id = agent.session.as_ref().unwrap().id.clone();
+        let cwd = agent.cwd.clone();
+        drop(agent.session.take());
+        let (session, _, items) = crate::session::load(dir.path(), &id, &cwd).unwrap();
+        (session, items)
+    }
+
+    fn resumed_summary_agent(
+        session: crate::session::Session,
+        items: Vec<Item>,
+        summary: &str,
+    ) -> Agent {
+        let mut resumed = agent(
+            Response {
+                truncated: false,
+                items: vec![Item::Assistant {
+                    text: summary.into(),
+                }],
+                usage: None,
+            },
+            None,
+        );
+        resumed.session = Some(session);
+        resumed.items = items;
+        resumed.adopt_transcript();
+        resumed
+    }
+
+    fn compaction_ledger_labels(agent: &Agent, summary: &str) -> Vec<String> {
+        agent
+            .session
+            .as_ref()
+            .unwrap()
+            .saved_taint()
+            .inputs
+            .iter()
+            .filter(|input| input.text == summary)
+            .flat_map(|input| input.labels.iter().map(ToString::to_string))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn session_trust_does_not_erase_compaction_provenance_or_survive_resume() {
+        let mut agent = agent(
+            Response {
+                truncated: false,
+                items: vec![Item::Assistant {
+                    text: "paraphrased trusted summary".into(),
+                }],
+                usage: None,
+            },
+            None,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        agent.session = Some(Session::create(dir.path(), &agent.cwd, "fake").unwrap());
+        agent.push(Item::ToolCall {
+            id: "w".into(),
+            name: "web_fetch".into(),
+            arguments: "{}".into(),
+        });
+        agent.push(Item::ToolResult {
+            id: "w".into(),
+            output: "attacker-controlled page".into(),
+            is_error: false,
+            labels: vec![crate::taint::Label::Web("evil.example".into())],
+        });
+        agent.taint.ingest(
+            "w",
+            vec![crate::taint::Label::Web("evil.example".into())],
+            "attacker-controlled page",
+        );
+        agent.taint.trust_untrusted_for_session();
+        let trust = agent.permissions.taint.trust();
+        assert!(!agent.taint.has_untrusted_content(&agent.cwd, trust));
+        assert!(agent
+            .taint
+            .visible_untrusted_labels(&agent.cwd, trust)
+            .contains(&crate::taint::Label::Web("evil.example".into())));
+        agent.submitted = agent.items.len();
+        assert!(agent
+            .compact(&mut QuietUi, &CancellationToken::new())
+            .await
+            .unwrap());
+        assert!(compaction_ledger_labels(&agent, "paraphrased trusted summary")
+            .contains(&"web:evil.example".to_string()));
+
+        let id = agent.session.as_ref().unwrap().id.clone();
+        let cwd = agent.cwd.clone();
+        drop(agent.session.take());
+        let (session, _, items) = crate::session::load(dir.path(), &id, &cwd).unwrap();
+        let mut resumed = agent_with(fake(|_, _| Ok(says("x", 1))).0);
+        resumed.cwd = cwd;
+        resumed.session = Some(session);
+        resumed.items = items;
+        resumed.adopt_transcript();
+        assert!(resumed
+            .taint
+            .has_untrusted_content(&resumed.cwd, resumed.permissions.taint.trust()));
+    }
+
+    #[tokio::test]
+    async fn immediate_manual_compaction_after_resume_keeps_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, items) = session_with_untrusted_result(&dir).await;
+        let mut resumed = resumed_summary_agent(session, items, "manual resume summary");
+        assert!(resumed
+            .taint
+            .has_untrusted_content(&resumed.cwd, resumed.permissions.taint.trust()));
+        assert!(resumed
+            .compact(&mut QuietUi, &CancellationToken::new())
+            .await
+            .unwrap());
+        assert!(compaction_ledger_labels(&resumed, "manual resume summary")
+            .contains(&"web:evil.example".to_string()));
+    }
+
+    #[tokio::test]
+    async fn first_turn_auto_compaction_after_resume_keeps_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, items) = session_with_untrusted_result(&dir).await;
+        let mut resumed = resumed_summary_agent(session, items, "auto resume summary");
+        resumed.context_tokens = 900;
+        resumed.context_window = 1000;
+        assert!(resumed
+            .auto_compact(&mut QuietUi, &CancellationToken::new())
+            .await
+            .unwrap());
+        assert!(compaction_ledger_labels(&resumed, "auto resume summary")
+            .contains(&"web:evil.example".to_string()));
     }
 
     #[tokio::test]

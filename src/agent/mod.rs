@@ -392,6 +392,15 @@ impl Agent {
         if let Some(s) = &self.session {
             self.taint.restore(&s.saved_taint());
         }
+        // Resume is not complete until the visible transcript has been
+        // ingested and reconciled. Tool dispatch does this before each
+        // decision, but compaction can run before the first tool call, so it
+        // must already see the restored provenance here.
+        {
+            let projected = compact::project(&self.items, &self.compaction);
+            self.taint.sync(projected.as_ref(), &self.cwd);
+            self.taint.reconcile_context(projected.as_ref());
+        }
     }
 
     /// Restore the working set and intent log saved with the session.

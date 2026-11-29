@@ -1840,11 +1840,12 @@ impl Index {
         self.labels.contains_key(id)
     }
 
-    /// Untrusted labels currently holding the structural boundary latch.
-    pub fn untrusted_labels(&self, cwd: &Path, trust: Trust) -> BTreeSet<Label> {
-        if self.session_trusted {
-            return BTreeSet::new();
-        }
+    /// Untrusted labels of content visible in the active provider context,
+    /// independent of the user's temporary session-trust decision.
+    ///
+    /// This is provenance, not an approval answer: compaction and other
+    /// persistent bookkeeping must use it even when prompting is suppressed.
+    pub fn visible_untrusted_labels(&self, cwd: &Path, trust: Trust) -> BTreeSet<Label> {
         self.labels
             .iter()
             .filter(|(id, _)| self.boundary_ids.contains(*id))
@@ -1852,6 +1853,14 @@ impl Index {
             .filter(|label| trust.untrusted(label, cwd))
             .cloned()
             .collect()
+    }
+
+    /// Untrusted labels currently holding the structural boundary latch.
+    pub fn untrusted_labels(&self, cwd: &Path, trust: Trust) -> BTreeSet<Label> {
+        if self.session_trusted {
+            return BTreeSet::new();
+        }
+        self.visible_untrusted_labels(cwd, trust)
     }
 
     /// Whether untrusted-labelled content is visible in this context. Inputs
