@@ -140,6 +140,8 @@ pub struct Hooks {
     /// Content hash of the project file as loaded (what `/hooks` showed).
     project_hash: Option<String>,
     project_trusted: bool,
+    /// Project prompt override files exactly as last listed by `/hooks`.
+    prompt_reviews: Vec<crate::prompt::PromptReview>,
     /// The session's extensions, which see the same events.
     ext: Option<crate::extensions::Extensions>,
     /// A subagent's hooks: extensions see its tool calls only.
@@ -263,6 +265,7 @@ impl Hooks {
             project: tools(&self.project),
             project_hash: self.project_hash.clone(),
             project_trusted: self.project_trusted,
+            prompt_reviews: self.prompt_reviews.clone(),
             ext: self.ext.clone(),
             subagent: true,
         }
@@ -1045,6 +1048,21 @@ impl Hooks {
             ));
             out.extend(self.project.iter().map(|h| format!("  {}", hook_row(h))));
         }
+        for review in &self.prompt_reviews {
+            let state = if review.trusted {
+                "trusted".to_string()
+            } else {
+                "untrusted — not active; /hooks trust enables it".to_string()
+            };
+            out.push(format!(
+                "Prompt override {} · {state} · sha256 {}",
+                review.path.display(),
+                review.hash
+            ));
+            out.push("  ----- reviewed content -----".into());
+            out.extend(review.text.lines().map(|line| format!("  {line}")));
+            out.push("  ----------------------------".into());
+        }
         out.push("Hooks run unsandboxed via the shell with the event as JSON on stdin; their stderr is shown.".into());
         out
     }
@@ -1160,7 +1178,8 @@ pub fn command(agent: &mut crate::agent::Agent, arg: Option<&str>) {
     };
     match arg {
         None => {
-            let (reloaded, warnings) = Hooks::load(&home, &agent.cwd);
+            let (mut reloaded, warnings) = Hooks::load(&home, &agent.cwd);
+            reloaded.prompt_reviews = crate::prompt::review_project_files(&home, &agent.cwd);
             warnings.iter().for_each(|w| crate::ui::error(w));
             agent.hooks = keep(reloaded);
             crate::ui::list(&agent.hooks.lines());
@@ -1177,7 +1196,7 @@ pub fn command(agent: &mut crate::agent::Agent, arg: Option<&str>) {
                     }
                 }
             }
-            match crate::prompt::trust_project_files(&home, &agent.cwd) {
+            match crate::prompt::trust_project_files(&home, &agent.cwd, &agent.hooks.prompt_reviews) {
                 Ok(paths) => trusted.extend(paths),
                 Err(e) => {
                     crate::ui::error(&format!("{e:#}"));
