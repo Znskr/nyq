@@ -1177,8 +1177,9 @@ output, or an untrusted file), a later call with side effects needs a
 fresh approval from you even in auto or yolo mode. That covers network access,
 shell commands not classified as read-only, subagent delegation, writes
 outside the workspace, and writes to execution sinks such as repository git
-metadata, CI configuration, editor tasks, and prompt-instruction files. It is
-deliberately independent of textual copy detection, so a paraphrase cannot
+metadata (`.git/`), CI configuration, editor tasks/settings, `.envrc`,
+`.gitattributes`/`.gitmodules`, package/build entry points, `.nyq/`, and
+prompt-instruction files such as `AGENTS.md`. It is deliberately independent of textual copy detection, so a paraphrase cannot
 bypass it. Ordinary workspace-local writes and read-only shell commands can
 still run unattended. ACP sessions still send a real permission request in
 yolo mode for these calls, with allow-once and reject only; print/headless

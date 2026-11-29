@@ -2062,13 +2062,17 @@ fn elevated_write_sink(rel: &Path) -> bool {
         || under(".circleci")
         || under(".vscode")
         || under(".husky")
-        || under2(".idea", "workspace.xml")
-        || under2(".idea", "runconfigurations")
+        || under(".idea")
+        || under(".nyq")
         || under2(".cargo", "config")
         || under2(".cargo", "config.toml")
         || matches!(
             last,
             "jenkinsfile"
+                | "makefile"
+                | "justfile"
+                | "package.json"
+                | "agents.md"
                 | "azure-pipelines.yml"
                 | "bitbucket-pipelines.yml"
                 | ".envrc"
@@ -2083,7 +2087,6 @@ fn elevated_write_sink(rel: &Path) -> bool {
                 | "rust-toolchain"
                 | "rust-toolchain.toml"
         )
-        || comps.len() == 2 && comps[0] == ".nyq" && comps[1] == "permissions.json"
 }
 
 /// Whether writing `path` hits an [`elevated_write_sink`], checking the
@@ -2129,16 +2132,13 @@ pub(crate) fn paths_under_sink(tool: &str, args: &Value, cwd: &Path) -> bool {
 pub(crate) fn resolved(base: &Path, path: &str) -> Option<PathBuf> {
     let full = lexical(base, path)?;
     Some(
-        match full
-            .ancestors()
-            .find_map(|a| {
-                crate::winpath::canonicalize(a).ok().map(|real| {
-                    #[cfg(windows)]
-                    let real = crate::winpath::long_path(&real).unwrap_or(real);
-                    (a, real)
-                })
+        match full.ancestors().find_map(|a| {
+            crate::winpath::canonicalize(a).ok().map(|real| {
+                #[cfg(windows)]
+                let real = crate::winpath::long_path(&real).unwrap_or(real);
+                (a, real)
             })
-        {
+        }) {
             Some((existing, real)) => {
                 real.join(full.strip_prefix(existing).unwrap_or(Path::new("")))
             }
@@ -3581,6 +3581,33 @@ mod tests {
             std::os::unix::fs::symlink("gitmeta/config", root.join("dangling")).unwrap();
             assert!(str_under_git("dangling", root));
             assert!(!file_grant_ok("dangling", root));
+        }
+    }
+
+    #[test]
+    fn execution_sink_write_paths_are_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            ".git/hooks/pre-push",
+            ".github/workflows/ci.yml",
+            ".envrc",
+            ".gitattributes",
+            ".gitmodules",
+            ".vscode/tasks.json",
+            ".idea/workspace.xml",
+            ".cargo/config.toml",
+            "rust-toolchain.toml",
+            ".nyq/instructions.md",
+            "AGENTS.md",
+            "package.json",
+            "Makefile",
+        ] {
+            let args = serde_json::json!({"path": path});
+            assert!(
+                paths_under_sink("write_file", &args, dir.path())
+                    || paths_under_git("write_file", &args, dir.path()),
+                "{path}"
+            );
         }
     }
 }

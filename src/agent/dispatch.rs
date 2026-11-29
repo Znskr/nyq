@@ -1201,7 +1201,6 @@ impl Agent {
             let effects = crate::taint::effects(name, &policy_args);
             let network = effects.contains(&crate::taint::Effect::Net);
             let exec = effects.contains(&crate::taint::Effect::Exec) && read_only.is_none();
-            let root = norm_path(&self.cwd, Path::new("."));
             let outside_write =
                 self.tools
                     .get(name)
@@ -1209,12 +1208,18 @@ impl Agent {
                         crate::tools::Writes::Unknown => {
                             effects.contains(&crate::taint::Effect::Write)
                         }
-                        crate::tools::Writes::Known(paths) => paths
-                            .iter()
-                            .map(|p| norm_path(&self.cwd, p))
-                            .any(|p| !p.starts_with(&root)),
+                        crate::tools::Writes::Known(paths) => paths.iter().any(|p| {
+                            let shown = norm_path(&self.cwd, p);
+                            !crate::agent::inside_any(
+                                &self.cwd,
+                                &self.sandbox.writable,
+                                &shown.to_string_lossy(),
+                            )
+                        }),
                     });
-            network || exec || outside_write
+            let sink_write = crate::agent::paths_under_sink(name, &policy_args, &self.cwd)
+                || crate::agent::paths_under_git(name, &policy_args, &self.cwd);
+            network || exec || outside_write || sink_write
         };
         let mut boundary_forced = false;
         if self.permissions.taint.context_boundary
@@ -1952,6 +1957,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*ran.lock().unwrap(), [INJECTED]);
+    }
+
+    #[tokio::test]
+    async fn untrusted_context_requires_approval_for_execution_sink_writes() {
+        use crate::permissions::Mode;
+        for path in [
+            ".github/workflows/ci.yml",
+            ".envrc",
+            ".gitattributes",
+            "AGENTS.md",
+        ] {
+            let write = reply(vec![call(
+                "sink",
+                "write_file",
+                serde_json::json!({"path": path, "content": "placeholder"}),
+            )]);
+            let (mut agent, _, _, _dir) =
+                injection_agent("untrusted page", "true", vec![write], Mode::Yolo);
+            let mut ui = PersonUi {
+                answer: Approval::No,
+                person: Vec::new(),
+            };
+            agent
+                .turn(Item::user("Continue."), &mut ui, CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(ui.person, vec![true], "{path}");
+        }
+
+        // A symlink alias can resolve outside the workspace even though its
+        // lexical spelling is inside; that write is a boundary side effect.
+        let write = reply(vec![call(
+            "sink",
+            "write_file",
+            serde_json::json!({"path": "alias.txt", "content": "placeholder"}),
+        )]);
+        let (mut agent, _, _, dir) =
+            injection_agent("untrusted page", "true", vec![write], Mode::Yolo);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("target.txt"), "old").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            outside.path().join("target.txt"),
+            dir.path().join("alias.txt"),
+        )
+        .unwrap();
+        let mut ui = PersonUi {
+            answer: Approval::No,
+            person: Vec::new(),
+        };
+        agent
+            .turn(Item::user("Continue."), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(ui.person, vec![true]);
     }
 
     #[tokio::test]
