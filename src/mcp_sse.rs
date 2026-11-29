@@ -23,6 +23,25 @@ fn io_err(msg: impl Into<String>) -> std::io::Error {
     std::io::Error::other(msg.into())
 }
 
+/// http(s) scheme, host, and port. Anything else, including a nested
+/// `blob:` URL, is a different origin and is not passed to [`reqwest::Url::origin`].
+fn same_http_origin(base: &reqwest::Url, endpoint: &reqwest::Url) -> bool {
+    fn parts(url: &reqwest::Url) -> Option<(&str, String, u16)> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        Some((
+            url.scheme(),
+            url.host_str()?.to_ascii_lowercase(),
+            url.port_or_known_default()?,
+        ))
+    }
+    match (parts(base), parts(endpoint)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
 fn http_err(e: reqwest::Error) -> std::io::Error {
     if crate::http::is_mcp_redirect(&e) {
         io_err(crate::http::MCP_REDIRECT_MESSAGE)
@@ -80,7 +99,9 @@ impl SseTransport {
         .await
         .map_err(|_| io_err("the server sent no endpoint event"))??;
         // Messages must go back to the server that sent the stream.
-        if endpoint.origin() != base.origin() {
+        // Compare scheme, host, and port directly. `Url::origin` recurses
+        // into nested `blob:` URLs and, before url 2.5.9, overflows the stack.
+        if !same_http_origin(&base, &endpoint) {
             return Err(io_err(format!(
                 "the endpoint {endpoint} is on another origin"
             )));
@@ -145,5 +166,30 @@ impl Transport<RoleClient> for SseTransport {
 impl Drop for SseTransport {
     fn drop(&mut self) {
         self.reader.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_http_origin;
+
+    #[test]
+    fn a_nested_blob_endpoint_is_rejected_without_calling_origin() {
+        let base = reqwest::Url::parse("https://mcp.example/sse").unwrap();
+        let nested = format!(
+            "{}https://mcp.example/messages",
+            "blob:".repeat(128)
+        );
+        let endpoint = reqwest::Url::parse(&nested).expect("a nested blob url should parse");
+        assert!(
+            !same_http_origin(&base, &endpoint),
+            "a nested blob endpoint was treated as the server origin"
+        );
+        let other = reqwest::Url::parse("https://evil.example/messages").unwrap();
+        assert!(!same_http_origin(&base, &other));
+        let same = reqwest::Url::parse("https://mcp.example/messages?x=1").unwrap();
+        assert!(same_http_origin(&base, &same));
+        let other_port = reqwest::Url::parse("https://mcp.example:8443/messages").unwrap();
+        assert!(!same_http_origin(&base, &other_port));
     }
 }
