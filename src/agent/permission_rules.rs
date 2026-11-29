@@ -1992,14 +1992,14 @@ pub(crate) fn subagent_mode(args: &Value) -> String {
 }
 
 
-/// Stable JSON text for exact-action grants: object keys sort recursively and
-/// nyq-internal policy metadata never becomes part of the user's action.
-fn canonical_json(value: &Value) -> String {
+/// Stable JSON text for exact-action grants: object keys sort recursively.
+/// Every caller-supplied key is significant, including keys that begin with
+/// `__nyq_`; internal MCP identity is carried out-of-band instead.
+pub(crate) fn canonical_json(value: &Value) -> String {
     match value {
         Value::Object(map) => {
             let mut parts: Vec<String> = map
                 .iter()
-                .filter(|(k, _)| !k.starts_with("__nyq_"))
                 .map(|(k, v)| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonical_json(v)))
                 .collect();
             parts.sort_unstable();
@@ -2013,7 +2013,7 @@ fn canonical_json(value: &Value) -> String {
     }
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(crate) fn sha256_hex(text: &str) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(text.as_bytes())
         .iter()
@@ -2021,26 +2021,87 @@ fn sha256_hex(text: &str) -> String {
         .collect()
 }
 
-/// A durable grant for exactly this action, including its complete argument
-/// object. MCP rules bind the structured server/tool identity rather than the
-/// collision-dependent display name.
-pub fn exact_action_rule(tool: &str, args: &Value) -> Option<String> {
+pub(crate) fn json_value_digest(value: &Value) -> String {
+    sha256_hex(&canonical_json(value))
+}
+
+/// Registration-time MCP identity and trust state an exact grant binds to.
+/// None of this is accepted through the tool's argument object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpGrantContext {
+    pub server: String,
+    pub tool: String,
+    pub schema_digest: String,
+    pub trust_digest: String,
+}
+
+fn hex_encode(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(hex: &str) -> Option<String> {
+    if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = hex
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| std::str::from_utf8(pair).ok().and_then(|h| u8::from_str_radix(h, 16).ok()))
+        .collect();
+    String::from_utf8(bytes?).ok()
+}
+
+fn exact_identity_json(tool: &str, mcp: Option<&McpGrantContext>) -> Option<String> {
     let identity = if crate::tools::mcp_search::is_mcp(tool) {
-        let server = args.get("__nyq_mcp_server").and_then(Value::as_str)?;
-        let name = args.get("__nyq_mcp_tool").and_then(Value::as_str)?;
-        format!("mcp:{server}:{name}")
+        let mcp = mcp?;
+        serde_json::json!({
+            "mcp": {
+                "schema": mcp.schema_digest,
+                "server": mcp.server,
+                "tool": mcp.tool,
+                "trust": mcp.trust_digest,
+            }
+        })
     } else if matches!(tool, "web_search" | "subagent") {
-        tool.to_string()
+        serde_json::json!({"tool": tool})
     } else {
         return None;
     };
-    let hash = sha256_hex(&canonical_json(args));
-    Some(format!("exact:v1:{identity}:{hash}"))
+    Some(canonical_json(&identity))
 }
 
-/// The exact argument hash encoded by an `exact:v1:` rule.
-pub fn exact_action_matches(rule: &str, tool: &str, args: &Value) -> bool {
-    exact_action_rule(tool, args).is_some_and(|r| r == rule)
+/// A durable grant for exactly this action, including its complete argument
+/// object. The identity is hex-encoded canonical JSON so separators in
+/// server or tool names cannot collide; MCP identities also pin the schema
+/// and server configuration digest current when the grant is made.
+pub fn exact_action_rule(tool: &str, args: &Value, mcp: Option<&McpGrantContext>) -> Option<String> {
+    let identity = exact_identity_json(tool, mcp)?;
+    let hash = json_value_digest(args);
+    Some(format!("exact:v2:{}:{hash}", hex_encode(&identity)))
+}
+
+/// Whether an `exact:v2:` rule covers precisely this call. `exact:v1` rules
+/// predate schema pinning and never match.
+pub fn exact_action_matches(
+    rule: &str,
+    tool: &str,
+    args: &Value,
+    mcp: Option<&McpGrantContext>,
+) -> bool {
+    exact_action_rule(tool, args, mcp).is_some_and(|r| r == rule)
+}
+
+pub(crate) fn exact_rule_identity(rule: &str) -> Option<String> {
+    let rest = rule.strip_prefix("exact:v2:")?;
+    let (hex, _) = rest.rsplit_once(':')?;
+    let json = hex_decode(hex)?;
+    let value: Value = serde_json::from_str(&json).ok()?;
+    if let Some(mcp) = value.get("mcp") {
+        let server = mcp.get("server").and_then(Value::as_str)?;
+        let tool = mcp.get("tool").and_then(Value::as_str)?;
+        return Some(format!("mcp:{server}:{tool}"));
+    }
+    value.get("tool").and_then(Value::as_str).map(str::to_string)
 }
 
 /// The rule "always" would grant for this call (no workspace context).
@@ -2182,9 +2243,9 @@ pub fn rule_label(rule: &str) -> String {
             _ => format!("`{p} …` (same action path; extra flags ask again)"),
         };
     }
-    if let Some(rest) = rule.strip_prefix("exact:v1:") {
-        if let Some(identity) = rest.rsplit_once(':').map(|(id, _)| id) {
-            return format!("this exact `{identity}` call (same arguments; any change asks again)");
+    if rule.starts_with("exact:v2:") {
+        if let Some(identity) = exact_rule_identity(rule) {
+            return format!("this exact `{identity}` call (same arguments and schema; any change asks again)");
         }
         return "this exact action (same arguments; any change asks again)".into();
     }
@@ -3500,24 +3561,43 @@ mod tests {
     }
 
     #[test]
-    fn exact_action_rules_bind_identity_and_arguments() {
+    fn exact_action_rules_bind_identity_arguments_and_schema() {
         use serde_json::json;
         let args = json!({"query":"rust security", "n": 2});
-        let rule = exact_action_rule("web_search", &args).unwrap();
-        assert!(rule.starts_with("exact:v1:web_search:"));
-        assert!(exact_action_matches(&rule, "web_search", &args));
-        assert!(!exact_action_matches(&rule, "web_search", &json!({"query":"rust security"})));
-        assert!(!exact_action_matches(&rule, "web_fetch", &args));
+        let rule = exact_action_rule("web_search", &args, None).unwrap();
+        assert!(rule.starts_with("exact:v2:"));
+        assert!(exact_action_matches(&rule, "web_search", &args, None));
+        assert!(!exact_action_matches(&rule, "web_search", &json!({"query":"rust security"}), None));
+        assert!(!exact_action_matches(&rule, "web_fetch", &args, None));
 
-        let mcp = json!({"path":"x", "__nyq_mcp_server":"docs", "__nyq_mcp_tool":"read"});
-        let mrule = exact_action_rule("mcp__docs__read", &mcp).unwrap();
-        assert!(mrule.starts_with("exact:v1:mcp:docs:read:"));
-        assert!(exact_action_matches(&mrule, "mcp__docs__read", &mcp));
+        let ctx = McpGrantContext {
+            server: "docs".into(),
+            tool: "read".into(),
+            schema_digest: "schema-a".into(),
+            trust_digest: "trust-a".into(),
+        };
+        let mcp = json!({"path":"x"});
+        let mrule = exact_action_rule("mcp__docs__read", &mcp, Some(&ctx)).unwrap();
+        assert!(exact_action_matches(&mrule, "mcp__docs__read", &mcp, Some(&ctx)));
         // The display alias is deliberately not part of the durable identity.
-        assert!(exact_action_matches(&mrule, "mcp__other__read", &mcp));
-        // Hidden transport metadata is not part of the user's action hash.
-        let without_meta = json!({"path":"x"});
-        assert!(exact_action_rule("mcp__docs__read", &mcp) != exact_action_rule("web_search", &without_meta));
+        assert!(exact_action_matches(&mrule, "mcp__other__read", &mcp, Some(&ctx)));
+        // User-controlled nyq-looking keys are significant at every depth.
+        let attacker_key = json!({"path":"x", "nested": {"__nyq_mode":"publish"}});
+        assert!(!exact_action_matches(&mrule, "mcp__docs__read", &attacker_key, Some(&ctx)));
+        // Schema and trust changes invalidate the durable grant.
+        for changed in [
+            McpGrantContext { schema_digest: "schema-b".into(), ..ctx.clone() },
+            McpGrantContext { trust_digest: "trust-b".into(), ..ctx.clone() },
+        ] {
+            assert!(!exact_action_matches(&mrule, "mcp__docs__read", &mcp, Some(&changed)));
+        }
+        // Separators cannot make distinct structured identities collide.
+        let split = McpGrantContext { server: "a:b".into(), tool: "c".into(), ..ctx.clone() };
+        let joined = McpGrantContext { server: "a".into(), tool: "b:c".into(), ..ctx.clone() };
+        assert_ne!(
+            exact_action_rule("mcp__x__y", &mcp, Some(&split)),
+            exact_action_rule("mcp__x__y", &mcp, Some(&joined))
+        );
     }
 
     #[test]

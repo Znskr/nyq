@@ -492,6 +492,12 @@ pub(crate) fn migrate_exact_rules(rules: Vec<String>) -> (Vec<String>, Vec<Strin
     let mut out = Vec::new();
     let mut dropped = Vec::new();
     for rule in rules {
+        if rule.starts_with("exact:v1:") {
+            dropped.push(format!(
+                "`{rule}`: legacy exact action rules predate schema pinning; save the exact action again"
+            ));
+            continue;
+        }
         let Some(exact) = rule.strip_prefix("bash:=") else {
             out.push(rule);
             continue;
@@ -637,6 +643,18 @@ impl Permissions {
 
     /// The first rule of `action` that matches this call, with its source.
     fn find(&self, action: Action, tool: &str, args: &Value, cwd: &Path) -> Option<String> {
+        self.find_with_exact(action, tool, args, cwd, None)
+    }
+
+    /// Like [`find`], with registration-time MCP identity for exact rules.
+    fn find_with_exact(
+        &self,
+        action: Action,
+        tool: &str,
+        args: &Value,
+        cwd: &Path,
+        exact: Option<&crate::agent::McpGrantContext>,
+    ) -> Option<String> {
         let (user, project): (&[String], &[String]) = match action {
             Action::Allow => (&self.allow, &[]),
             Action::Ask => (&self.ask, &self.project_ask),
@@ -654,7 +672,7 @@ impl Permissions {
                     .and_then(Value::as_str)
                     .is_some_and(|cmd| crate::agent::git_push_matches(p, cmd, cwd));
             conditional(p).is_none()
-                && (push_hit || path_rule_matches(p, tool, args, cwd, strict) || matches(p, tool, args, strict))
+                && (push_hit || path_rule_matches(p, tool, args, cwd, strict) || matches_with_exact(p, tool, args, strict, exact))
         };
         if let Some(r) = user.iter().find(hit) {
             return Some(format!("{} {r}", action.as_str()));
@@ -676,12 +694,25 @@ impl Permissions {
     /// grants and project files: it is the boundary exception for unattended
     /// runs, where only a rule the user wrote (globally or for this workspace
     /// in their own permissions file) may stand in for a fresh approval.
+    #[allow(dead_code)]
     pub fn user_allow_covers(
         &self,
         tool: &str,
         args: &Value,
         cwd: &Path,
         extra: &[PathBuf],
+    ) -> bool {
+        self.user_allow_covers_with_exact(tool, args, cwd, extra, None)
+    }
+
+    /// [`user_allow_covers`] with current MCP schema/trust identity.
+    pub fn user_allow_covers_with_exact(
+        &self,
+        tool: &str,
+        args: &Value,
+        cwd: &Path,
+        extra: &[PathBuf],
+        exact: Option<&crate::agent::McpGrantContext>,
     ) -> bool {
         let path_allow = self
             .allow
@@ -692,7 +723,7 @@ impl Permissions {
                 && (crate::agent::paths_under_git(tool, args, cwd)
                     || crate::agent::paths_under_sink(tool, args, cwd)));
         path_allow
-            || (self.find(Action::Allow, tool, args, cwd).is_some()
+            || (self.find_with_exact(Action::Allow, tool, args, cwd, exact).is_some()
                 && allow_applies(tool, args, cwd, extra))
     }
 
@@ -776,7 +807,23 @@ impl Permissions {
         needs_approval: bool,
         mode: Mode,
     ) -> Decision {
-        if let Some(rule) = self.find(Action::Deny, tool, args, cwd) {
+        self.decide_in_with_exact(session, tool, args, cwd, extra, needs_approval, mode, None)
+    }
+
+    /// [`decide_in`] with current MCP schema/trust identity for exact rules.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_in_with_exact(
+        &self,
+        session: &HashSet<String>,
+        tool: &str,
+        args: &Value,
+        cwd: &Path,
+        extra: &[PathBuf],
+        needs_approval: bool,
+        mode: Mode,
+        mcp_exact: Option<&crate::agent::McpGrantContext>,
+    ) -> Decision {
+        if let Some(rule) = self.find_with_exact(Action::Deny, tool, args, cwd, mcp_exact) {
             return Decision::Deny(rule);
         }
         let exact = self.session_rules.iter().find(|r| r.matches(tool, args));
@@ -785,7 +832,7 @@ impl Permissions {
         }
         // An `ask` rule is user-declared friction: yolo may run anything
         // unruled, but never past an explicit ask.
-        if let Some(rule) = self.find(Action::Ask, tool, args, cwd) {
+        if let Some(rule) = self.find_with_exact(Action::Ask, tool, args, cwd, mcp_exact) {
             return Decision::Ask { forced: Some(rule) };
         }
         // A path-scoped allow names its paths, so it may cover reads and
@@ -802,7 +849,7 @@ impl Permissions {
         };
         if exact.is_some()
             || path_allow()
-            || (self.find(Action::Allow, tool, args, cwd).is_some()
+            || (self.find_with_exact(Action::Allow, tool, args, cwd, mcp_exact).is_some()
                 && allow_applies(tool, args, cwd, extra))
         {
             return Decision::Run;
@@ -1076,8 +1123,19 @@ fn call_keys(tool: &str, args: &Value) -> Vec<String> {
 /// Whether `pattern` covers this call. `strict` selects allow semantics for
 /// `bash:` rules (see [`bash_matches`]); otherwise [`bash_mentions`].
 pub fn matches(pattern: &str, tool: &str, args: &Value, strict: bool) -> bool {
-    if pattern.starts_with("exact:v1:") {
-        return strict && crate::agent::exact_action_matches(pattern, tool, args);
+    matches_with_exact(pattern, tool, args, strict, None)
+}
+
+/// [`matches`] with registration-time MCP identity for exact action rules.
+pub fn matches_with_exact(
+    pattern: &str,
+    tool: &str,
+    args: &Value,
+    strict: bool,
+    exact: Option<&crate::agent::McpGrantContext>,
+) -> bool {
+    if pattern.starts_with("exact:v") {
+        return strict && crate::agent::exact_action_matches(pattern, tool, args, exact);
     }
     if let Some(prefix) = pattern.strip_prefix("bash:") {
         if tool != "bash" {

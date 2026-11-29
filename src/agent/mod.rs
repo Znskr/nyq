@@ -29,9 +29,9 @@ pub use permission_rules::{
 };
 #[allow(unused_imports)]
 pub(crate) use permission_rules::{
-    builtin_tool, file_grant_ok, file_grant_ok_in, inside, inside_any, is_file_tool, lexical,
+    builtin_tool, canonical_json, file_grant_ok, file_grant_ok_in, inside, inside_any, is_file_tool, lexical,
     normalize_url, path_under_git, paths_under_git, paths_under_sink, program_base, resolved,
-    subagent_mode,
+    sha256_hex, json_value_digest, subagent_mode, McpGrantContext,
 };
 pub use step::{describe_step_limit, step_limit};
 pub use task::TaskRuntime;

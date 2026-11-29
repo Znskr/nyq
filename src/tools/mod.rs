@@ -600,6 +600,11 @@ pub trait Tool: Send + Sync {
     fn mcp_origin(&self) -> Option<(String, String)> {
         None
     }
+    /// Digest of the server configuration/trust state for durable exact
+    /// grants. Real MCP tools provide one; test doubles may use the fallback.
+    fn mcp_trust_digest(&self) -> Option<&str> {
+        None
+    }
     /// What this call may touch; the conservative default is "unknown, may
     /// write anywhere" so undeclared tools never run in parallel.
     fn effects(&self, _args: &Value) -> Effects {
@@ -892,6 +897,22 @@ impl Registry {
     /// Structured identity of an MCP tool recorded at registration.
     pub(crate) fn mcp_origin(&self, name: &str) -> Option<&(String, String)> {
         self.mcp_origins.get(name)
+    }
+
+    /// Out-of-band identity and schema/trust digests for an exact MCP grant.
+    pub(crate) fn mcp_grant_context(&self, name: &str) -> Option<crate::agent::McpGrantContext> {
+        let entry = self.tools.iter().find(|e| e.spec.name == name)?;
+        let (server, tool) = entry.tool.mcp_origin()?;
+        Some(crate::agent::McpGrantContext {
+            server,
+            tool,
+            schema_digest: crate::agent::json_value_digest(&entry.spec.parameters),
+            trust_digest: entry
+                .tool
+                .mcp_trust_digest()
+                .unwrap_or("unconfigured-test-server")
+                .to_string(),
+        })
     }
 
     /// All registration-time MCP identities, keyed by exposed tool name.
@@ -1258,6 +1279,21 @@ impl SecretRoots {
 mod registry_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn mcp_grant_context_uses_registration_schema_digest() {
+        let mut r = Registry::default();
+        r.add(Box::new(crate::agent::test_support::CountTool(
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        )));
+        let ctx = r.mcp_grant_context("mcp__wiki__ask").unwrap();
+        assert_eq!((ctx.server.as_str(), ctx.tool.as_str()), ("wiki", "ask"));
+        assert_eq!(
+            ctx.schema_digest,
+            crate::agent::json_value_digest(&serde_json::json!({}))
+        );
+        assert!(!ctx.trust_digest.is_empty());
+    }
 
     #[test]
     fn rare_built_in_tools_are_deferred_behind_load_tools() {

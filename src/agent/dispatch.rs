@@ -1138,7 +1138,7 @@ impl Agent {
         // Named subagent follow-ups are judged by the stored child's mode,
         // not by a mode the follow-up repeated or omitted. The tool still
         // receives the original arguments; this copy is only policy input.
-        let mut policy_args = if name == crate::tools::subagent::NAME {
+        let policy_args = if name == crate::tools::subagent::NAME {
             crate::tools::subagent::policy_args(
                 &args,
                 ctx.subagent_dir.as_deref(),
@@ -1151,15 +1151,10 @@ impl Agent {
         } else {
             args.clone()
         };
-        if let Some((server, tool)) = self.tools.mcp_origin(name) {
-            if let Some(obj) = policy_args.as_object_mut() {
-                obj.insert("__nyq_mcp_server".into(), server.clone().into());
-                obj.insert("__nyq_mcp_tool".into(), tool.clone().into());
-            }
-        }
         if policy_args != args {
             summary = summary_of(&policy_args);
         }
+        let mcp_exact = self.tools.mcp_grant_context(name);
         let mut needs_approval = self
             .tools
             .get(name)
@@ -1292,7 +1287,7 @@ parameters: {}",
                 });
             }
         }
-        let mut decision = self.permissions.decide_in(
+        let mut decision = self.permissions.decide_in_with_exact(
             &self.allowed,
             name,
             &policy_args,
@@ -1300,6 +1295,7 @@ parameters: {}",
             &self.sandbox.writable,
             needs_approval,
             self.permission_mode,
+            mcp_exact.as_ref(),
         );
         // Taint rules apply in every mode; a plain deny still wins.
         if !matches!(decision, Decision::Deny(_)) {
@@ -1352,11 +1348,12 @@ parameters: {}",
             // boundary. Only an allow rule the user wrote themselves, or the
             // CI profile's user-only command allowlist, can cover the exact
             // action without a fresh person decision.
-            let user_allowed = self.permissions.user_allow_covers(
+            let user_allowed = self.permissions.user_allow_covers_with_exact(
                 name,
                 &policy_args,
                 &self.cwd,
                 &self.sandbox.writable,
+                mcp_exact.as_ref(),
             );
             let ci_allowed = command.as_deref().is_some_and(|c| {
                 crate::profiles::ci_command_allowed(c, &self.cwd, &self.sandbox.writable)
@@ -1565,7 +1562,7 @@ parameters: {}",
             } else {
                 grant_rule_in(name, &policy_args, &self.cwd, &self.sandbox.writable)
             };
-            let save_rule = crate::agent::exact_action_rule(name, &policy_args)
+            let save_rule = crate::agent::exact_action_rule(name, &policy_args, mcp_exact.as_ref())
                 .or_else(|| rule.clone())
                 .filter(|_| {
                     crate::permissions::saveable_in(

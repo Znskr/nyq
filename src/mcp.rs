@@ -709,6 +709,7 @@ pub enum Refresh {
 struct Server {
     service: RunningService<RoleClient, Client>,
     names: Vec<String>,
+    trust_digest: String,
     /// The server offers resources (`resources/list`, `resources/read`).
     resources: bool,
     /// Prompts it listed (offered as `/mcp:<server>:<prompt>`).
@@ -1074,7 +1075,7 @@ impl McpManager {
     ) -> Result<Vec<Box<dyn Tool>>> {
         let timeout = cfg.options.startup_timeout;
         let listed = match tokio::time::timeout(timeout, service.list_all_tools()).await {
-            Ok(Ok(t)) => self.build_tools(&cfg.name, t),
+            Ok(Ok(t)) => self.build_tools(&cfg.name, &Self::trust_digest(cfg), t),
             Ok(Err(e)) => Err(anyhow!("listing tools of MCP server '{}': {e}", cfg.name)),
             Err(_) => Err(anyhow!(
                 "MCP server '{}' did not list its tools within {}",
@@ -1088,6 +1089,7 @@ impl McpManager {
                 close(Server {
                     service,
                     names: Vec::new(),
+                    trust_digest: Self::trust_digest(cfg),
                     resources: false,
                     prompts: Vec::new(),
                     completions: false,
@@ -1119,6 +1121,7 @@ impl McpManager {
         let server = Server {
             service,
             names,
+            trust_digest: Self::trust_digest(cfg),
             resources: caps.resources.is_some(),
             prompts,
             completions: caps.completions.is_some(),
@@ -1131,7 +1134,69 @@ impl McpManager {
         Ok(tools)
     }
 
-    fn build_tools(&self, server: &str, listed: Vec<rmcp::model::Tool>) -> Result<Built> {
+    fn server_trust_digest(&self, server: &str) -> Option<String> {
+        lock(&self.shared.servers)
+            .get(server)
+            .map(|s| s.trust_digest.clone())
+    }
+
+    /// Digest the parts of a server configuration that identify the operator
+    /// and endpoint without placing any configuration value in the grant.
+    /// Changing transport, endpoint, command, environment content, or OAuth
+    /// scope therefore invalidates durable exact grants.
+    fn trust_digest(cfg: &ServerConfig) -> String {
+        let sensitive = |key: &str| {
+            let k = key.to_ascii_lowercase();
+            ["key", "token", "secret", "password", "credential", "auth"]
+                .iter()
+                .any(|needle| k.contains(needle))
+        };
+        let redacted_map = |map: &BTreeMap<String, String>, redact_all: bool| {
+            map.iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        if redact_all || sensitive(k) { "<redacted>".into() } else { v.clone() },
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let transport = match &cfg.transport {
+            Transport::Stdio { command, args, env, cwd } => serde_json::json!({
+                "type": "stdio",
+                "command": command,
+                "args": args,
+                "cwd": cwd,
+                "env": redacted_map(env, false),
+            }),
+            Transport::Http { url, headers } => serde_json::json!({
+                "type": "http",
+                "url": url,
+                "headers": redacted_map(headers, true),
+            }),
+            Transport::Sse { url, headers } => serde_json::json!({
+                "type": "sse",
+                "url": url,
+                "headers": redacted_map(headers, true),
+            }),
+        };
+        let scope = match cfg.scope {
+            Scope::Profile => "profile",
+            Scope::Project => "project",
+        };
+        let value = serde_json::json!({
+            "transport": transport,
+            "scope": scope,
+            "oauth": {
+                "client_id": cfg.options.oauth.client_id,
+                "client_secret_env": cfg.options.oauth.client_secret_env,
+                "scopes": cfg.options.oauth.scopes,
+            }
+        });
+        crate::agent::json_value_digest(&value)
+    }
+
+    fn build_tools(&self, server: &str, trust_digest: &str, listed: Vec<rmcp::model::Tool>) -> Result<Built> {
         let mut tools: Vec<Box<dyn Tool>> = Vec::new();
         let mut seen: HashMap<String, String> = HashMap::new();
         for t in listed {
@@ -1155,6 +1220,7 @@ impl McpManager {
                 schema,
                 tool: t.name.to_string(),
                 server: server.to_string(),
+                trust_digest: trust_digest.to_string(),
                 mcp: self.clone(),
             }));
         }
@@ -1177,7 +1243,7 @@ impl McpManager {
                             ))
                         }
                     };
-                let (tools, names) = match self.build_tools(server, listed) {
+                let (tools, names) = match self.build_tools(server, &self.server_trust_digest(server).unwrap_or_else(|| "unknown-server-config".into()), listed) {
                     Ok(t) => t,
                     Err(e) => return crate::ui::error(&format!("{e:#}")),
                 };
@@ -1997,6 +2063,7 @@ struct McpTool {
     /// The tool's name on the server.
     tool: String,
     server: String,
+    trust_digest: String,
     mcp: McpManager,
 }
 
@@ -2046,6 +2113,10 @@ impl Tool for McpTool {
 
     fn mcp_origin(&self) -> Option<(String, String)> {
         Some((self.server.clone(), self.tool.clone()))
+    }
+
+    fn mcp_trust_digest(&self) -> Option<&str> {
+        Some(&self.trust_digest)
     }
 
     /// MCP annotations are self-declared by the server and are not evidence
@@ -3684,6 +3755,7 @@ for line in sys.stdin:
             schema: serde_json::json!({"type": "object"}),
             tool: "t".into(),
             server: "s".into(),
+            trust_digest: "test".into(),
             mcp: McpManager::new(dir.path().into()),
         };
         let args = serde_json::json!({"path": "."});
