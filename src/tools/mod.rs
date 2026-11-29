@@ -729,8 +729,9 @@ pub struct Registry {
     /// than one structured identity claims a name, none is visible or callable;
     /// when all but one go away, the remaining registration is restored.
     mcp_conflicts: BTreeMap<String, BTreeMap<(String, String), Entry>>,
-    /// MCP tools picked with `mcp_select_tool` while MCP tools are deferred.
-    selected: HashSet<String>,
+    /// MCP tools picked with `mcp_select_tool` while MCP tools are deferred,
+    /// keyed by structured `(server, raw tool, schema digest)` identity.
+    selected: HashSet<(String, String, String)>,
     /// Deferred built-in tools loaded with `load_tools` (or by a direct call).
     loaded: HashSet<String>,
     live: Option<LiveTools>,
@@ -920,14 +921,24 @@ impl Registry {
         &self.mcp_origins
     }
 
-    #[cfg(test)]
-    pub(crate) fn select_mcp_for_test(&mut self, name: &str) {
-        self.selected.insert(name.to_string());
+    fn mcp_selection_key(&self, name: &str) -> Option<(String, String, String)> {
+        let entry = self.tools.iter().find(|e| e.spec.name == name)?;
+        let (server, tool) = entry.tool.mcp_origin()?;
+        Some((server, tool, crate::agent::json_value_digest(&entry.spec.parameters)))
     }
 
-    /// Whether a deferred MCP tool's schema was explicitly selected into context.
+    #[cfg(test)]
+    pub(crate) fn select_mcp_for_test(&mut self, name: &str) {
+        if let Some(key) = self.mcp_selection_key(name) {
+            self.selected.insert(key);
+        }
+    }
+
+    /// Whether a deferred MCP tool's exact registered schema was explicitly
+    /// selected into context.
     pub(crate) fn mcp_selected(&self, name: &str) -> bool {
-        self.selected.contains(name)
+        self.mcp_selection_key(name)
+            .is_some_and(|key| self.selected.contains(&key))
     }
 
     pub fn add(&mut self, tool: Box<dyn Tool>) {
@@ -982,6 +993,8 @@ impl Registry {
                         },
                     );
                     self.mcp_conflicts.insert(spec.name.clone(), conflicts);
+                    // A colliding claimant invalidates the exposed alias latch for both identities.
+                    self.selected.clear();
                     let mut identities = [existing, origin];
                     identities.sort();
                     return Err(format!(
@@ -1059,6 +1072,7 @@ impl Registry {
             .retain(|e| !visible.iter().any(|name| name == &e.spec.name));
         self.mcp_origins
             .retain(|_, (owner, _)| owner != server);
+        self.selected.retain(|(owner, _, _)| owner != server);
         for entries in self.mcp_conflicts.values_mut() {
             entries.retain(|(owner, _), _| owner != server);
         }
@@ -1148,7 +1162,7 @@ impl Registry {
             .into_iter()
             .filter(|s| !self.deferred_builtin(&s.name))
             .filter(|s| {
-                !defer_mcp || !mcp_search::is_mcp(&s.name) || self.selected.contains(&s.name)
+                !defer_mcp || !mcp_search::is_mcp(&s.name) || self.mcp_selected(&s.name)
             })
             .collect();
         if defer_mcp {
@@ -1183,7 +1197,7 @@ impl Registry {
             return None;
         }
         let mcp = self.mcp_specs();
-        if !mcp_search::should_defer(&mcp) || self.selected.contains(name) {
+        if !mcp_search::should_defer(&mcp) || self.mcp_selected(name) {
             return None;
         }
         Some(format!(
@@ -1249,8 +1263,8 @@ impl Registry {
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        Some(if mcp.iter().any(|s| s.name == wanted) {
-            self.selected.insert(wanted.to_string());
+        Some(if let Some(key) = self.mcp_selection_key(wanted) {
+            self.selected.insert(key);
             ToolOutput::ok(format!("Selected `{wanted}`. It is callable from the next step on; call `{wanted}` with arguments matching its schema."))
         } else {
             ToolOutput::err(format!(

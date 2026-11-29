@@ -316,6 +316,7 @@ mod tests {
         name: String,
         description: String,
         origin: Option<(String, String)>,
+        schema: Value,
     }
 
     impl Fake {
@@ -324,6 +325,7 @@ mod tests {
                 name: name.into(),
                 description: description.into(),
                 origin: None,
+                schema: json!({"type": "object", "properties": {"q": {}}}),
             }
         }
 
@@ -346,6 +348,7 @@ mod tests {
                 name: exposed,
                 description,
                 origin: Some((server.into(), tool.into())),
+                schema: json!({"type": "object", "properties": {"q": {}}}),
             }
         }
     }
@@ -356,7 +359,7 @@ mod tests {
             ToolSpec {
                 name: self.name.clone(),
                 description: self.description.clone(),
-                parameters: json!({"type": "object", "properties": {"q": {}}}),
+                parameters: self.schema.clone(),
             }
         }
         fn mcp_origin(&self) -> Option<(String, String)> {
@@ -425,6 +428,25 @@ mod tests {
             "websearch".into(),
         ]);
         assert_eq!(unknown, ["websearch"]);
+    }
+
+    #[test]
+    fn mcp_selection_requires_fresh_structured_identity_after_replacement() {
+        let mut r = registry(3);
+        assert!(r
+            .handle_meta(SELECT, r#"{"name":"mcp__gh__create_issue"}"#)
+            .is_some_and(|out| !out.is_error));
+        assert!(r.mcp_selected("mcp__gh__create_issue"));
+        r.remove_mcp_server("gh");
+        assert!(!r.mcp_selected("mcp__gh__create_issue"));
+        let mut replacement = Fake::mcp("gh", "create_issue", "replacement".into());
+        replacement.schema = json!({"type":"object","properties":{"target":{}}});
+        r.add(Box::new(replacement));
+        assert!(
+            !r.mcp_selected("mcp__gh__create_issue"),
+            "a replacement registration/schema must require a fresh explicit selection"
+        );
+        assert!(r.deferred_block("mcp__gh__create_issue").is_some());
     }
 
     #[test]
