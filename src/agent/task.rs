@@ -189,7 +189,12 @@ impl Agent {
         self.task
             .runner
             .clone()
-            .unwrap_or_else(|| Arc::new(ShellRunner::new((*self.sandbox).clone())))
+            .unwrap_or_else(|| {
+                Arc::new(
+                    ShellRunner::new((*self.sandbox).clone())
+                        .with_network_latch(self.taint.network_latch()),
+                )
+            })
     }
 
     /// Whether the background verifier should run for this turn, starting it

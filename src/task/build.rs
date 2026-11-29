@@ -90,21 +90,47 @@ pub trait CommandRunner: Send + Sync {
 #[derive(Clone, Debug, Default)]
 pub struct ShellRunner {
     pub policy: crate::sandbox::Policy,
+    /// Context trust latch shared with agent-visible shell commands.
+    pub network_latch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ShellRunner {
     pub fn new(policy: crate::sandbox::Policy) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            network_latch: None,
+        }
+    }
+
+    pub fn with_network_latch(
+        mut self,
+        latch: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.network_latch = Some(latch);
+        self
+    }
+
+    fn effective_policy(&self) -> crate::sandbox::Policy {
+        let mut policy = self.policy.clone();
+        if self
+            .network_latch
+            .as_ref()
+            .is_some_and(|latch| latch.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            policy.network = false;
+        }
+        policy
     }
 }
 
 #[async_trait]
 impl CommandRunner for ShellRunner {
     async fn run(&self, spec: &CommandSpec) -> CommandOutput {
+        let policy = self.effective_policy();
         let out = crate::tools::run_shell(
             &spec.command,
             &spec.cwd,
-            &self.policy,
+            &policy,
             &spec.cancel,
             Some(spec.timeout),
         )
@@ -2518,6 +2544,23 @@ error: aborting due to 3 previous errors\n";
             timeout: Duration::from_secs(secs),
             cancel,
         }
+    }
+
+
+    #[test]
+    fn shell_runner_applies_the_trust_latch_to_every_command() {
+        let latch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = ShellRunner::new(crate::sandbox::Policy {
+            mode: crate::sandbox::Mode::WorkspaceWrite,
+            network: true,
+            ..Default::default()
+        })
+        .with_network_latch(latch.clone());
+        assert!(runner.effective_policy().network);
+        latch.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!runner.effective_policy().network);
+        latch.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(runner.effective_policy().network);
     }
 
     #[cfg(unix)]
