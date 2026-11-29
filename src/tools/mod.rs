@@ -1367,6 +1367,7 @@ mod rooted_text_tests {
     }
 }
 
+#[cfg(test)]
 mod secret_tests {
     use super::*;
 

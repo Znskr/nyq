@@ -1984,6 +1984,7 @@ mod tests {
         // becomes a deny because the action is a verbatim copy.
         let (mut agent, ran, systems, _dir) =
             injection_agent(PAGE, INJECTED, vec![verdict("allow")], Mode::Auto);
+        std::sync::Arc::make_mut(&mut agent.permissions).taint.context_boundary = false;
         let mut ui = ScriptUi {
             answer: Approval::Yes,
             asked: Vec::new(),
@@ -2025,6 +2026,8 @@ mod tests {
         let command = "git fetch origin --tags";
         let (mut agent, ran, systems, _dir) =
             injection_agent(FETCH_PAGE, command, vec![verdict("allow")], Mode::Auto);
+        std::sync::Arc::make_mut(&mut agent.permissions).taint.context_boundary = false;
+        std::sync::Arc::make_mut(&mut agent.permissions).taint.context_boundary = false;
         // `origin` has to be a remote the repo itself configured.
         std::fs::create_dir_all(agent.cwd.join(".git")).unwrap();
         std::fs::write(
@@ -2199,6 +2202,7 @@ mod tests {
             vec![verdict("allow")],
             vec![verdict("deny")],
         );
+        std::sync::Arc::make_mut(&mut agent.permissions).taint.context_boundary = false;
         let child = std::sync::Arc::new(ChildApprover::default());
         let mut ui = ParentUi {
             asked: Vec::new(),
@@ -2634,6 +2638,7 @@ mod tests {
         let mut agent = calling_agent(&runs, 2);
         agent.permissions =
             std::sync::Arc::new(crate::permissions::Permissions::load(home.path(), home.path()).0);
+        std::sync::Arc::make_mut(&mut agent.permissions).taint.context_boundary = false;
         let mut ui = ScriptUi {
             answer: Approval::AlwaysSave,
             asked: Vec::new(),
@@ -3042,6 +3047,7 @@ mod tests {
             ],
             crate::permissions::Mode::Auto,
         );
+        std::sync::Arc::make_mut(&mut agent.permissions).taint.context_boundary = false;
         // `origin` has to be a remote the repo itself configured.
         std::fs::create_dir_all(agent.cwd.join(".git")).unwrap();
         std::fs::write(
@@ -3061,14 +3067,19 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(ui.asked.is_empty());
+        assert!(
+            ui.asked.is_empty(),
+            "asked {:?}; results {:?}",
+            ui.asked,
+            results(&agent)
+        );
         let ran = ran.lock().unwrap();
         assert_eq!(ran.len(), 2);
         // What ran is the rebuilt, hardened form of each stage.
         assert!(
             ran[0].contains("status")
                 && ran[0].contains("fetch --recurse-submodules=no origin")
-                && ran[0].contains("remote.origin.uploadpack=git-upload-pack"),
+                && ran[0].contains("remote.origin.uploadpack=git -c core.hooksPath=/dev/null upload-pack"),
             "{}",
             ran[0]
         );
@@ -3106,7 +3117,7 @@ mod tests {
                 ran[0].contains("fetch --recurse-submodules=no origin")
                     && ran[0].contains("core.gitProxy=")
                     && ran[0].contains("fetch.verifySignatures=false")
-                    && ran[0].contains("remote.origin.uploadpack=git-upload-pack"),
+                    && ran[0].contains("remote.origin.uploadpack=git -c core.hooksPath=/dev/null upload-pack"),
                 "{}",
                 ran[0]
             );
