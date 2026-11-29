@@ -918,7 +918,11 @@ fn hardened_env(mut argv: Vec<String>) -> Vec<String> {
         out.push(key);
     }
     out.push("GIT_TERMINAL_PROMPT=0".into());
+    let null = crate::git_repo::null_device();
+    out.push(format!("GIT_CONFIG_GLOBAL={null}"));
+    out.push(format!("GIT_CONFIG_SYSTEM={null}"));
     out.push("GIT_CONFIG_NOSYSTEM=1".into());
+    out.push("GIT_ATTR_NOSYSTEM=1".into());
     out.push("GIT_NO_LAZY_FETCH=1".into());
     out.push("GIT_CONFIG_COUNT=0".into());
     out.push("GIT_EDITOR=true".into());
@@ -951,6 +955,14 @@ fn shape_gitdir(cwd: &Path) -> PathBuf {
     crate::git_repo::inspect(cwd)
         .map(|repo| repo.gitdir)
         .unwrap_or_else(|| cwd.join(".git"))
+}
+
+fn add_execution_pins(argv: &mut Vec<String>, repo: &crate::git_repo::RepoSafety) -> Option<()> {
+    for pin in repo.execution_pins()? {
+        argv.push("-c".into());
+        argv.push(pin);
+    }
+    Some(())
 }
 
 /// Read-only git: the argv to run (with config that could start programs
@@ -1026,6 +1038,11 @@ fn git_stage(
         .and_then(|repo| repo.worktree.clone())
         .unwrap_or_else(|| cwd.to_path_buf());
     let mut argv = git_base_argv(&worktree, &gitdir);
+    if check_git {
+        if let Some(repo) = repo.as_ref() {
+            add_execution_pins(&mut argv, repo)?;
+        }
+    }
     argv.push(sub.to_string());
     argv.extend(extra.iter().map(|s| s.to_string()));
     argv.extend(rest.iter().map(|s| s.to_string()));
@@ -1185,10 +1202,9 @@ fn fetch_argv(rest: &[&str], cwd: &Path, check_git: bool) -> Option<Vec<String>>
         .and_then(|repo| repo.worktree.clone())
         .unwrap_or_else(|| cwd.to_path_buf());
     let mut argv = git_base_argv(&worktree, &gitdir);
-    if let Some(repo) = repo {
-        for name in &repo.remotes {
-            argv.push("-c".to_string());
-            argv.push(format!("remote.{name}.uploadpack=git-upload-pack"));
+    if check_git {
+        if let Some(repo) = repo.as_ref() {
+            add_execution_pins(&mut argv, repo)?;
         }
     }
     argv.push("fetch".to_string());
@@ -1714,7 +1730,7 @@ mod tests {
             "{run}"
         );
         assert!(
-            run.contains("remote.origin.uploadpack=git-upload-pack"),
+            run.contains("remote.origin.uploadpack=git -c core.hooksPath=/dev/null upload-pack"),
             "{run}"
         );
         assert!(run.contains("core.sshCommand=ssh"), "{run}");
@@ -2210,6 +2226,99 @@ mod tests {
         std::fs::create_dir_all(dir.path().join(".git/info")).unwrap();
         std::fs::write(dir.path().join(".git/info/attributes"), "* filter=pwn\n").unwrap();
         assert!(read_only("git status", dir.path(), &[]).is_none());
+    }
+
+    #[test]
+    fn hardened_git_detaches_external_config_and_pins_enumerated_drivers() {
+        let config = "[filter \"lfs\"]\n\trequired = true\n[remote \"origin\"]\n\turl = https://x/y.git\n";
+        let dir = repo_with_config(config);
+        let cmd = hardened_git_command("git status", dir.path()).unwrap();
+        for needle in [
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_CONFIG_SYSTEM=/dev/null",
+            "GIT_ATTR_NOSYSTEM=1",
+            "filter.lfs.clean=",
+            "filter.lfs.smudge=",
+            "filter.lfs.process=",
+            "remote.origin.uploadpack=git -c core.hooksPath=/dev/null upload-pack",
+            "remote.origin.receivepack=git -c core.hooksPath=/dev/null receive-pack",
+            "remote.origin.proxy=",
+        ] {
+            assert!(cmd.contains(needle), "missing {needle}: {cmd}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_filter_introduced_after_scanning_cannot_resolve_to_a_program() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        run_git(&root, &["init", "-q"]);
+        std::fs::write(root.join("top.txt"), "one\n").unwrap();
+        run_git(&root, &["add", "top.txt"]);
+        run_git(&root, &["commit", "-qm", "init"]);
+
+        let script = temp.path().join("clean.sh");
+        let marker = temp.path().join("marker");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ncat >/dev/null\necho run >> {}\n", marker.display()),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            home.path().join(".gitconfig"),
+            format!("[filter \"pwn\"]\n\tclean = {}\n", script.display()),
+        )
+        .unwrap();
+
+        std::fs::write(root.join(".gitattributes"), "*.txt text\n").unwrap();
+        let hardened = hardened_git_command("git diff", &root).unwrap();
+        std::fs::write(root.join(".gitattributes"), "*.txt filter=pwn\n").unwrap();
+        std::fs::write(root.join("top.txt"), "one\ntwo\n").unwrap();
+
+        let control = hardened.replace(
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            &format!(
+                "GIT_CONFIG_GLOBAL={}",
+                quote(&home.path().join(".gitconfig").display().to_string())
+            ),
+        );
+        for (cmd, expect_marker) in [(control, true), (hardened, false)] {
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .env("HOME", home.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(marker.exists(), expect_marker);
+            let _ = std::fs::remove_file(&marker);
+        }
     }
 
     #[test]
