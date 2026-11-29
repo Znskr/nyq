@@ -147,6 +147,7 @@ impl OpenAiProvider {
                 Item::Compaction { summary } => messages
                     .push(json!({"role":"user","content":crate::types::compaction_text(summary)})),
                 Item::ToolResult { id, output, .. } => {
+                    let output = crate::prompt::fence_tool_output(req.items, id, output);
                     messages.push(json!({"role":"tool","tool_call_id":id,"content":output}))
                 }
                 Item::Assistant { text } => {

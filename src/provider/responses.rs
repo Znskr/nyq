@@ -42,7 +42,10 @@ pub fn body(model: &str, effort: Option<&str>, req: Request<'_>, opts: Options) 
         Item::Reasoning { summary, encrypted: Some(encrypted), .. } => json!({"type":"reasoning","summary":if summary.is_empty() { vec![] } else { vec![json!({"type":"summary_text","text":summary})] },"encrypted_content":encrypted}),
         Item::Reasoning { encrypted: None, .. } => return None,
         Item::ToolCall { id, name, arguments } => json!({"type":"function_call","call_id":id,"name":name,"arguments":arguments}),
-        Item::ToolResult { id, output, .. } => json!({"type":"function_call_output","call_id":id,"output":output}),
+        Item::ToolResult { id, output, .. } => {
+            let output = crate::prompt::fence_tool_output(req.items, id, output);
+            json!({"type":"function_call_output","call_id":id,"output":output})
+        }
     })).collect();
     let tools: Vec<_> = req
         .tools

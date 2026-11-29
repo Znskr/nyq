@@ -219,10 +219,18 @@ pub fn wire_messages(items: &[Item], reasoning: Reasoning) -> Vec<Value> {
                 output,
                 is_error,
                 ..
-            } => push(
-                "user",
-                json!({"type":"tool_result","tool_use_id":id,"content":if output.is_empty() { "(no output)" } else { output },"is_error":is_error}),
-            ),
+            } => {
+                let shown = if output.is_empty() {
+                    "(no output)"
+                } else {
+                    output
+                };
+                let shown = crate::prompt::fence_tool_output(items, id, shown);
+                push(
+                    "user",
+                    json!({"type":"tool_result","tool_use_id":id,"content":shown,"is_error":is_error}),
+                );
+            }
             Item::Assistant { text } if text.is_empty() => {}
             Item::Assistant { text } => push("assistant", json!({"type":"text","text":text})),
             Item::Reasoning {
@@ -884,9 +892,15 @@ mod tests {
                 {"type":"tool_use","id":"t2","name":"bash","input":{}}
             ])
         );
-        assert_eq!(
-            m[2]["content"][0],
-            json!({"type":"tool_result","tool_use_id":"t1","content":"contents","is_error":false})
+        assert_eq!(m[2]["content"][0]["type"], "tool_result");
+        assert_eq!(m[2]["content"][0]["tool_use_id"], "t1");
+        assert_eq!(m[2]["content"][0]["is_error"], false);
+        let shown = m[2]["content"][0]["content"].as_str().unwrap();
+        assert!(
+            shown.contains("[nyq-untrusted ")
+                && shown.contains("contents")
+                && shown.contains("[nyq-end-untrusted "),
+            "{shown}"
         );
         assert_eq!(m[2]["content"][1]["is_error"], true);
         assert_eq!(

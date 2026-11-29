@@ -416,7 +416,8 @@ fn format_page(page: &Page, prompt: Option<&str>, max_chars: usize, cached: bool
     } else {
         &page.body
     };
-    out + "\n" + &truncate(body, max_chars)
+    let body = crate::prompt::fence(&truncate(body, max_chars));
+    out + "\n" + &body
 }
 
 /// Pages fetched recently, by session and requested URL.
@@ -983,7 +984,19 @@ mod tests {
 
         let out = run("/r1", json!({"prompt": "install steps"})).await;
         assert!(!out.is_error, "{}", out.content);
-        assert_eq!(out.content, format!("{UNTRUSTED}\nURL: {base}/page\nTitle: Docs\nLooking for: install steps\n\n## Install\n\nRun it."));
+        let content = &out.content;
+        assert!(
+            content.starts_with(&format!(
+                "{UNTRUSTED}\nURL: {base}/page\nTitle: Docs\nLooking for: install steps\n\n"
+            )),
+            "{content}"
+        );
+        assert!(
+            content.contains("[nyq-untrusted ")
+                && content.contains("## Install\n\nRun it.")
+                && content.contains("[nyq-end-untrusted "),
+            "{content}"
+        );
         let again = run("/r1", json!({})).await;
         assert!(
             again.content.contains("served from this session's cache"),
@@ -1005,7 +1018,7 @@ mod tests {
         );
         let out = run("/json", json!({})).await;
         assert!(
-            !out.is_error && out.content.ends_with("\n\n{\"a\":1}"),
+            !out.is_error && out.content.contains("{\"a\":1}"),
             "{}",
             out.content
         );
