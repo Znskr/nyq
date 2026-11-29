@@ -115,10 +115,19 @@ fn open_private_windows(
     create_new: bool,
 ) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, WRITE_DAC,
+    };
     crate::winpath::validate_path(path)?;
     let mut opts = OpenOptions::new();
     opts.write(true);
+    // GENERIC_WRITE does not imply WRITE_DAC on files. Request it explicitly
+    // so the verified handle itself can receive its private DACL.
+    let mut access = FILE_GENERIC_WRITE | WRITE_DAC;
+    if read {
+        access |= FILE_GENERIC_READ;
+    }
+    opts.access_mode(access);
     if create_new {
         opts.create_new(true);
     } else {
