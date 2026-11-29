@@ -2392,6 +2392,80 @@ fn suspicious_url_segment(segment: &str) -> bool {
     distinct >= 8 && alpha && digit
 }
 
+fn hex_digit(byte: u8) -> bool {
+    byte.is_ascii_hexdigit()
+}
+
+/// Decode one URL path segment exactly once into UTF-8, rejecting bytes or
+/// artifacts that different HTTP stacks are known to reinterpret as path
+/// structure. This is deliberately fail-closed rather than a guess at any one
+/// server's normalization order.
+fn decode_web_path_segment(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let (byte, encoded) = if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() || !hex_digit(bytes[i + 1]) || !hex_digit(bytes[i + 2]) {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            (u8::from_str_radix(hex, 16).ok()?, true)
+        } else {
+            (bytes[i], false)
+        };
+        // Separator and dot encodings are ambiguous across proxies/frameworks.
+        // Backslash is rejected even unencoded because several routing stacks
+        // treat it as a separator. Controls can never be routing semantics nyq
+        // can safely compare.
+        if (encoded && matches!(byte, b'/' | b'\\' | b'.'))
+            || byte == b'\\'
+            || byte < 0x20
+            || byte == 0x7f
+        {
+            return None;
+        }
+        out.push(byte);
+        i += if encoded { 3 } else { 1 };
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded == "." || decoded == ".." {
+        return None;
+    }
+    // `%252e` decodes once to `%2e`; applications that decode again can turn
+    // it back into path structure. Treat every complete percent triplet left
+    // after one decode as a repeated-encoding artifact.
+    let bytes = decoded.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() && hex_digit(bytes[i + 1]) && hex_digit(bytes[i + 2]) {
+            return None;
+        }
+    }
+    Some(decoded)
+}
+
+/// Canonical decoded path segments. Interior empty segments are rejected:
+/// whether `//` is significant is server-specific, so matching it structurally
+/// would overstate what nyq knows. A trailing slash is a boundary marker, not
+/// a segment.
+fn canonical_web_path_segments(path: &str) -> Option<Vec<String>> {
+    if path.is_empty() || !path.starts_with('/') || path.len() > 1024 {
+        return None;
+    }
+    let mut raw: Vec<&str> = path.split('/').skip(1).collect();
+    if raw.last() == Some(&"") {
+        raw.pop();
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for segment in raw {
+        if segment.is_empty() {
+            return None;
+        }
+        out.push(decode_web_path_segment(segment)?);
+    }
+    Some(out)
+}
+
 fn valid_web_scope_url(url: &reqwest::Url) -> Option<(String, String)> {
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -2406,9 +2480,7 @@ fn valid_web_scope_url(url: &reqwest::Url) -> Option<(String, String)> {
         return None;
     }
     let path = url.path();
-    if path.is_empty() || !path.starts_with('/') || path.len() > 1024 {
-        return None;
-    }
+    canonical_web_path_segments(path)?;
     Some((origin.ascii_serialization(), path.to_string()))
 }
 
@@ -2429,18 +2501,21 @@ pub fn web_fetch_scope_rule(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let segments: Vec<&str> = url.path_segments()?.collect();
-    if segments.iter().any(|part| suspicious_url_segment(part)) {
+    let path = url.path().to_string();
+    let decoded = canonical_web_path_segments(&path)?;
+    if decoded.iter().any(|part| suspicious_url_segment(part)) {
         return None;
     }
-    let path = url.path().to_string();
-    let prefix = if path.ends_with('/') {
-        path
+    let scope_len = if path.ends_with('/') {
+        decoded.len()
     } else {
-        match path.rfind('/') {
-            Some(at) => path[..=at].to_string(),
-            None => "/".to_string(),
-        }
+        decoded.len().saturating_sub(1)
+    };
+    let scope = &decoded[..scope_len];
+    let prefix = if scope.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}/", scope.join("/"))
     };
     url.set_query(None);
     url.set_fragment(None);
@@ -2449,12 +2524,16 @@ pub fn web_fetch_scope_rule(raw: &str) -> Option<String> {
     Some(format!("{WEB_SCOPE_PREFIX}{url}"))
 }
 
-/// Whether a `web_fetch_scope:v1:` rule covers `raw`. The comparison is
-/// structural: scheme, host and port must be the same origin, and only the
-/// percent-encoded URL path is prefix-matched. Query strings never widen or
+/// Whether a `web_fetch_scope:v1:` rule covers `raw`. Scheme, host and port
+/// must form the same origin. Paths are compared as canonical decoded segment
+/// sequences on segment boundaries; separator, dot-segment, control and
+/// repeated-encoding artifacts fail closed. Query strings never widen or
 /// narrow the path scope.
 pub(crate) fn web_scope_matches(rule: &str, raw: &str) -> bool {
     let Some((origin, prefix)) = parse_web_scope(rule) else {
+        return false;
+    };
+    let Some(scope) = canonical_web_path_segments(&prefix) else {
         return false;
     };
     let Ok(url) = reqwest::Url::parse(raw.trim()) else {
@@ -2463,9 +2542,13 @@ pub(crate) fn web_scope_matches(rule: &str, raw: &str) -> bool {
     if !url.username().is_empty() || url.password().is_some() {
         return false;
     }
+    let Some(candidate) = canonical_web_path_segments(url.path()) else {
+        return false;
+    };
     url.origin().is_tuple()
         && url.origin().ascii_serialization() == origin
-        && url.path().starts_with(&prefix)
+        && candidate.len() >= scope.len()
+        && candidate[..scope.len()] == scope[..]
 }
 
 /// Human scope text for a valid scoped web rule.
@@ -4184,6 +4267,49 @@ mod tests {
             &serde_json::json!({"url":"https://example.com/other/page"}),
             cwd
         ));
+    }
+
+    #[test]
+    fn scoped_web_fetch_rejects_encoding_normalization_escapes() {
+        let rule = web_fetch_scope_rule("https://example.com/docs/guide/page").unwrap();
+        for url in [
+            "https://example.com/docs/guide/%2e%2e%2f%2e%2e%2fadmin",
+            "https://example.com/docs/guide/%2Fadmin",
+            "https://example.com/docs/guide/%5c..%5cadmin",
+            "https://example.com/docs/guide/%5C..%5Cadmin",
+            "https://example.com/docs/guide/%2E%2E/admin",
+            "https://example.com/docs/guide/a%2eb",
+            "https://example.com/docs/guide/%252e%252e/admin",
+            "https://example.com/docs/guide/%ff",
+            "https://example.com/docs/guide/a%",
+            "https://example.com/docs/guide//admin",
+            "https://example.com/docs/guide/../admin",
+            "https://example.com/docs/guide-evil/page",
+        ] {
+            assert!(!web_scope_matches(&rule, url), "{url}");
+        }
+        for raw in [
+            "https://example.com/docs/%2f/x",
+            "https://example.com/docs/%5c/x",
+        ] {
+            assert!(web_fetch_scope_rule(raw).is_none(), "{raw}");
+        }
+
+        let encoded = web_fetch_scope_rule("https://example.com/docs/%61/page").unwrap();
+        assert_eq!(
+            encoded,
+            "web_fetch_scope:v1:https://example.com/docs/a/"
+        );
+        assert!(web_scope_matches(&encoded, "https://example.com/docs/a/other"));
+        assert!(web_scope_matches(&encoded, "https://example.com/docs/%61/other"));
+        assert!(!web_scope_matches(&encoded, "https://example.com/docs/ab/other"));
+
+        // A hand-written scope without a trailing slash is still a segment
+        // prefix, never a byte prefix over the next sibling segment.
+        let manual = "web_fetch_scope:v1:https://example.com/docs";
+        assert!(web_scope_matches(manual, "https://example.com/docs"));
+        assert!(web_scope_matches(manual, "https://example.com/docs/page"));
+        assert!(!web_scope_matches(manual, "https://example.com/docs-evil"));
     }
 
     #[test]
