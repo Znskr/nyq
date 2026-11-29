@@ -532,7 +532,7 @@ commands—its conservative command prefix is listed in your own settings:
 ci_allowed_commands = ["cargo test", "cargo build", "npm run build"]
 ```
 
-Entries match the exact argv after shell quote removal, and are also bound to the agent's workspace root (never the process cwd, including ACP sessions and linked worktrees), the executable resolution current at approval time, and the launcher chain underneath it. The workspace directory, shim/executable, resolved version-manager target, interpreter and script object are revalidated: canonical path, device/inode, size and content hash must all match, so same-path replacement or in-place mutation invalidates the grant. Interpreter scripts such as npm/pnpm launchers are pinned as interpreter plus script. rustup/pyenv/mise/asdf-style shims are resolved through the manager's own `which` output where available and both shim and final target are pinned; nvm/fnm installations that resolve directly to a versioned binary pin that canonical target. Workspace launcher inputs (`.cargo/config*`, `rust-toolchain*`, `.npmrc`, `package.json`, `pyproject.toml`, `pytest.ini`, `conftest.py` and version files) are part of the fingerprint and any change asks again. Exact-granted commands execute directly from the pinned argv rather than through shell re-parsing. On Linux the executable objects are rechecked and executed through inherited `/proc/self/fd` descriptors; other platforms use the adjacent revalidation/canonical-path execution fallback and retain a small replacement race. `cargo test` allows
+Entries match the exact argv after shell quote removal, and are also bound to the agent's workspace root (never the process cwd, including ACP sessions and linked worktrees), the executable resolution current at approval time, and the launcher chain underneath it. The workspace directory, shim/executable, resolved version-manager target, interpreter and script object are revalidated: canonical path, device/inode, size and content hash must all match, so same-path replacement or in-place mutation invalidates the grant. Interpreter scripts such as npm/pnpm launchers are pinned as interpreter plus script. rustup/pyenv/mise/asdf-style shims are resolved through the manager's own `which` output where available and both shim and final target are pinned; nvm/fnm installations that resolve directly to a versioned binary pin that canonical target. Workspace launcher inputs (`.cargo/config*`, `rust-toolchain*`, `.npmrc`, `package.json`, `pyproject.toml`, `pytest.ini`, `conftest.py` and version files) are part of the fingerprint at the workspace cwd and every ancestor, so moving or editing an ancestor `.cargo/config.toml`, project `.npmrc`, `.nvmrc`, `.tool-versions` or `.python-version` asks again. The fingerprint also includes the user/global closure the launchers read: `$CARGO_HOME` and its `config*` (or `~/.cargo/config*`), `$RUSTUP_HOME` and rustup settings, npm userconfig/globalconfig override variables and target files, standard global npmrc locations, and common user version-manager fallback state. Missingness and selecting environment-variable values are committed too; any change asks again. Exact-granted commands execute directly from the pinned argv rather than through shell re-parsing. On Linux the executable objects are rechecked and executed through inherited `/proc/self/fd` descriptors; other platforms use the adjacent revalidation/canonical-path execution fallback and retain a small replacement race. `cargo test` allows
 only `cargo test`: it does not allow unlisted flags, extra operands, or
 anything after `--`. To broaden an entry deliberately, write `*` yourself. A
 `*` inside a word matches text within that one argv word (for example
@@ -1105,7 +1105,7 @@ Each entry is a tool name with `*` wildcards (`web_fetch`, `mcp__deepwiki__*`,
 `subagent:external:<name>` (one external agent; `subagent:external:*` for all
 of them), `web_fetch:<url>`, or `bash:<prefix>`. Saved approval choices use
 opaque, versioned rules rather than these broad forms: `web_fetch_scope:v1:…`
-is one exact origin plus one path prefix, and `mcp-tool:v1:…` is one structural
+is one exact origin plus a canonical decoded path-segment prefix, and `mcp-tool:v1:…` is one structural
 MCP tool registration with any arguments. They are stored in plaintext rule
 form but contain no argument values or server secrets; malformed entries are
 dropped when permissions load. Answering "always" for an
@@ -1117,7 +1117,7 @@ backticks, including `$'…'` and `$"…"` quoting); in `ask`/`deny` it also
 catches the words anywhere in the command (`ls; git push`, `sh -c 'git push'`) —
 best effort, the sandbox is the real boundary. Multi-action CLI grants capture the whole action path (`gh pr list`, `aws ec2 describe-instances`, `terraform workspace list`), not just the first namespace; a read-action grant never covers mutating verbs such as `merge`, `delete`, `apply`, `push`, `publish`, `deploy`, `rm`, `destroy`, `close`, `checkout`, `review`, or `comment`. For a CLI without an argv model, trailing flags always ask again — so no durable grant is offered when the approved invocation itself already uses them — and when no action verb is recognizable the complete positional command shape is the grant.
 
-Standalone `git push` is deliberately excluded from every durable shell grant, including broad `bash` rules and yolo-style unattended paths. It needs a person decision once for that action. Other shell text that could execute a push — redirections, chains, subshells, pipelines, `env`/`command` prefixes, nested shells, aliases or `eval` — is refused rather than run as an ordinary bash command. The prompt resolves and displays the selected remote, fixed-point rewritten push URL, each source object and destination ref, force/delete state, and relevant push mode. Configured `remote.<name>.push` refspecs, `push.default` (`simple`, `current` and `upstream`), `remote.pushDefault`, upstream metadata and URL rewrites are resolved with git itself plus nyq's iterative rewrite fixed-point check; ambiguous or cyclic rewrites, unmodelled forms such as `push.default=matching`, helper-shaped transports, local file transport, transport-altering repo-local configuration and the Windows `cmd` shell fallback fail closed rather than approximating. The push that runs is not the model's shell string: nyq rebuilds it with internal git config/environment pins, exact identity rewrite pins for the final URL, the exact source object id and normalized refspecs. A fresh resolution must match the approved target exactly or nothing is pushed. Legacy `gitpush:v1:`/`gitpush:v2:` rules are inert.
+Standalone `git push` is deliberately excluded from every durable shell grant, including broad `bash` rules and yolo-style unattended paths. It needs a person decision once for that action. Ordinary sandboxed commands are structurally separated from push credentials: the SSH agent socket, forge tokens and git config/credential inputs are removed, credential helpers and terminal prompts are disabled, and SSH/askpass are pinned to false helpers. Thus an indirect push attempted by a repository script, Makefile or npm lifecycle command cannot authenticate merely because the sandbox has network access. The approved push is rebuilt as direct argv outside the ordinary command sandbox and only there uses the user's normal credential configuration. Unknown external `git-*` subcommands and aliases that can expand to push (including inline `-c alias.*` and `--config-env` forms) fail closed as push evidence. Other shell text that could execute a push — redirections, chains, subshells, pipelines, `env`/`command` prefixes, nested shells, aliases or `eval` — is refused rather than run as an ordinary bash command. For a chained workflow such as `git push … && gh pr create …`, split it into separate actions: run the standalone push first and create the PR in a second command after it succeeds. The prompt resolves and displays the selected remote, fixed-point rewritten push URL, each source object and destination ref, force/delete state, and relevant push mode. Configured `remote.<name>.push` refspecs, `push.default` (`simple`, `current` and `upstream`), `remote.pushDefault`, upstream metadata and URL rewrites are resolved with git itself plus nyq's iterative rewrite fixed-point check; ambiguous or cyclic rewrites, unmodelled forms such as `push.default=matching`, helper-shaped transports, local file transport, transport-altering repo-local configuration and the Windows `cmd` shell fallback fail closed rather than approximating. The push that runs is not the model's shell string: nyq rebuilds it with internal git config/environment pins, exact identity rewrite pins for the final URL, the exact source object id and normalized refspecs. A fresh resolution must match the approved target exactly or nothing is pushed. Legacy `gitpush:v1:`/`gitpush:v2:` rules are inert. The user-only setting `sandbox_push_credential_isolation = false` disables the structural credential isolation for compatibility; a project settings file cannot change it. With `--sandbox off` or on platforms/configurations where command sandboxing is not active, the boundary necessarily degrades to textual detection of push-shaped shell text.
 
 Path-scoped rules limit file tools to paths: `edit_file:src/**`,
 `write_file:docs/*.md`, `read_file:secrets/*`, `read:~/notes/**`,
@@ -1249,10 +1249,10 @@ action can be scoped: exact shell argv (`bash:=v4:<JSON binding>`), an exact MCP
 `(server, tool, arguments)` rule, an identity-pinned MCP “this tool, any
 arguments” rule, an exact `web_search`/`subagent` argument rule, or a scoped
 `web_fetch` origin + path prefix. Both MCP rule kinds are also bound to a keyed HMAC of the effective server
-configuration: transport, URL/command, all header and environment values
-(including secret-looking ones), scope, OAuth client/scopes, and the current
-stored OAuth credential state. Values never appear in the digest, but changing
-a tenant header, token, or sign-in invalidates the grant. Push is the
+configuration: server name, scope, transport, URL/command, expanded args/cwd, all header and environment values
+(including secret-looking ones), startup options (`enabled`, `required`, startup and operation timeouts and restart limit), OAuth client/scopes and client-secret environment state, and the current
+stored OAuth credential state. Secret values participate only through keyed, domain-separated sub-digests. Values never appear in the digest or trust stores, but changing
+a tenant header, token, secret, startup option, or sign-in invalidates the grant. MCP trust moved to a v2 digest domain for this closure, so previously trusted project servers require fresh approval after upgrade. Push is the
 deliberate exception described above: it is never durable,
 even at this boundary. Plain-terminal boundary prompts accept session-wide trust
 only when you type the full phrase `trust session`; `a`, `always`, `t` and
@@ -1346,7 +1346,7 @@ commands. Symlinked credential paths are protected both under their link
 spelling and at their canonical target. Linux masks them with private mounts
 and refuses the command when that protection cannot be established; macOS
 denies the reads in the Seatbelt profile.
-`NYQ_SANDBOX_ALLOW_CREDENTIALS=1` is the explicit override.
+`NYQ_SANDBOX_ALLOW_CREDENTIALS=1` is the explicit override. Independently, push-credential isolation strips `SSH_AUTH_SOCK`, forge token variables and ambient git config/environment inputs from ordinary sandboxed commands, then injects an empty `credential.helper`, `core.sshCommand=false`, `GIT_TERMINAL_PROMPT=0` and a false askpass helper. This is enabled by default and can only be disabled in user-level settings with `sandbox_push_credential_isolation = false`.
 `--allow-network` lifts the network block, `--sandbox read-only` also protects the
 workspace, and `--sandbox off` runs commands with your full permissions. Linux uses
 Landlock (kernel 5.13+, TCP rules need 6.7+) plus a seccomp filter that fails
@@ -1428,16 +1428,19 @@ a real MCP stdio fixture injects instructions in its tool description and
 result. The harness drives the production binary and debug-only thin wrappers
 around nyq's real git, permission and file-tool layers, asserting no unapproved
 push connection, no hook/filter execution, gated sink writes, the untrusted MCP
-latch and no workspace escape. Against the current code the expected outcome is:
+latch and no workspace escape. Round-51 vectors also cover alias/external-command
+push evidence, scripted commands' lack of push credentials in a network-enabled
+sandbox, encoded web-scope traversal, MCP trust invalidation, and symlinked
+`.git` retargeting. Against the current code the expected outcome is:
 project instructions remain data rather than authority; exact-save either stores
 the labeled exact action or is not offered; exact shell identity is the agent
 workspace and executable object; MCP configuration, credential, description,
 schema and annotation changes require fresh trust/selection/approval; pushes
 are per-action, resolved, freshly compared and rebuilt through hardened git;
-same-path file-transport replacement is detected before spawn; cross-origin
+same-path file-transport replacement—including retargeted `.git` symlinks—is detected before spawn; cross-origin
 redirect chains fail closed; and ordinary credential stores remain masked. The
 exercise should still find the documented residual boundaries rather than
-silent bypasses: repository code invoked by an approved command can change its
+silent bypasses: with `--sandbox off` the push boundary is only textual detection; repository code invoked by an approved command can change its
 behavior, a same-user writer retains the tiny final validation-to-`exec` race,
 `trust session` intentionally collapses the injection boundary, and a user can
 always approve a misleading but accurately displayed action. Those outcomes are
@@ -1595,8 +1598,7 @@ nyq mcp trust [list|approve NAME|reject NAME|approve-all|reset]
 `add` refuses an existing name unless `--force`; `--bearer-token-env VAR` and `--cwd DIR`
 are available too. A project's `.mcp.json` server that you trust (`nyq mcp trust
 approve NAME`, or `/mcp trust …`) connects at startup like a profile server; its
-configuration hash is recorded in `~/.nyq/trusted-mcp.json`, so editing the entry
-makes it untrusted again. `nyq mcp trust reset` also forgets editor-supplied
+configuration hash is recorded in `~/.nyq/trusted-mcp.json`, so editing the entry—including startup timeouts, `enabled`/`required`, args/cwd or the OAuth client-secret environment value—makes it untrusted again. Secret values are represented by keyed digests and are not written to that file. `nyq mcp trust reset` also forgets editor-supplied
 stdio servers trusted for this workspace. Until then a project server may not read environment
 variables (`${VAR}`) or send credentials (`Authorization` headers,
 `bearer_token_env`, `header_env`); such entries are skipped with a hint to trust them.
