@@ -3569,6 +3569,14 @@ mod tests {
         assert!(exact_action_matches(&rule, "web_search", &args, None));
         assert!(!exact_action_matches(&rule, "web_search", &json!({"query":"rust security"}), None));
         assert!(!exact_action_matches(&rule, "web_fetch", &args, None));
+        let sub = json!({"mode":"general", "task":"inspect"});
+        let sub_rule = exact_action_rule("subagent", &sub, None).unwrap();
+        assert!(!exact_action_matches(
+            &sub_rule,
+            "subagent",
+            &json!({"mode":"general", "task":"publish"}),
+            None
+        ));
 
         let ctx = McpGrantContext {
             server: "docs".into(),

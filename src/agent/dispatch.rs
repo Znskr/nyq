@@ -1603,11 +1603,9 @@ parameters: {}",
                     self.allowed.extend(rule);
                 }
                 Approval::AlwaysSave | Approval::AlwaysSaveLocal => {
-                    // Session grants deliberately do not bypass the structural
-                    // boundary; only the saved person-approved rule does.
-                    if !boundary_forced {
-                        self.allowed.extend(rule.clone());
-                    }
+                    // Exact-save installs only the exact durable rule. It never
+                    // creates a broader session grant as an invisible side effect;
+                    // the current call is already approved by this answer.
                     if let Some(r) = save_rule {
                         let perms = std::sync::Arc::make_mut(&mut self.permissions);
                         let saved = if answer == Approval::AlwaysSaveLocal {
@@ -3281,9 +3279,9 @@ mod tests {
         assert_eq!(ui.asked.len(), 1);
         assert!(ui.asked[0].0.as_deref().is_some_and(|r| r.contains("mcp__wiki__ask")), "{:?}", ui.asked);
         let saved = ui.asked[0].1.as_deref().unwrap_or("");
-        assert!(saved.starts_with("exact:v1:mcp:wiki:ask:"), "{:?}", ui.asked);
+        assert!(saved.starts_with("exact:v2:"), "{:?}", ui.asked);
         assert_eq!(runs.load(Ordering::SeqCst), 2);
-        assert!(agent.allowed.contains("mcp__wiki__ask"));
+        assert!(!agent.allowed.contains("mcp__wiki__ask"));
         assert_eq!(agent.permissions.allow, [saved]);
         let (reloaded, _) = crate::permissions::Permissions::load(home.path(), home.path());
         assert_eq!(reloaded.allow, [saved]);
