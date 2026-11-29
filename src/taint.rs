@@ -1698,6 +1698,8 @@ pub struct Index {
     script: Option<BTreeSet<Label>>,
     /// A child's tainted delegation (see [`Index::delegate`]).
     delegation: Option<Delegation>,
+    /// Shared latch token captured by background processes this context starts.
+    network_latch: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Index {
@@ -1879,7 +1881,16 @@ impl Index {
     /// not latch, and a later user turn never clears content the model can
     /// still see.
     pub fn has_untrusted_content(&self, cwd: &Path, trust: Trust) -> bool {
-        !self.untrusted_labels(cwd, trust).is_empty()
+        let active = !self.untrusted_labels(cwd, trust).is_empty();
+        self.network_latch
+            .store(active, std::sync::atomic::Ordering::SeqCst);
+        active
+    }
+
+    /// Shared latch token for processes started by this context. It is
+    /// refreshed by every visibility check, including reconciliation paths.
+    pub fn network_latch(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.network_latch.clone()
     }
 
     /// A fresh user task is not a trust boundary. The method remains as the

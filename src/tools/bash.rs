@@ -203,6 +203,7 @@ impl Tool for Bash {
                 &ctx.cwd,
                 &ctx.sandbox,
                 interactive,
+                ctx.network_latch.clone(),
             );
         }
         let exact_exec = if args.get("run_in_background").and_then(Value::as_bool) == Some(true)

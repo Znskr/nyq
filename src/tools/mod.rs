@@ -339,6 +339,8 @@ pub struct ToolCtx {
     /// taint the child inherits (see `crate::taint::Delegation`). Set by
     /// dispatch, never by the model.
     pub delegation: Option<crate::taint::Delegation>,
+    /// Trust latch shared with background processes started in this context.
+    pub network_latch: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone, Debug, Default)]

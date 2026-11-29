@@ -237,6 +237,10 @@ struct Proc {
     started: Instant,
     ended: Option<Instant>,
     state: State,
+    /// Whether the process was spawned with network authority.
+    network: bool,
+    /// Trust latch of the context that spawned it.
+    network_latch: Arc<std::sync::atomic::AtomicBool>,
     pid: u32,
     job: Option<Arc<WinJob>>,
     kill_requested: bool,
@@ -565,11 +569,22 @@ fn retained_command(command: &str) -> String {
 
 /// Start `command` in the background (sandboxed like `bash`). Returns its id.
 /// An `interactive` process keeps its stdin open for `process_write`.
-pub(crate) fn start(
+#[cfg(test)]
+fn start(
     command: &str,
     cwd: &Path,
     sandbox: &crate::sandbox::Policy,
     interactive: bool,
+) -> Result<u32, String> {
+    start_with_latch(command, cwd, sandbox, interactive, Default::default())
+}
+
+pub(crate) fn start_with_latch(
+    command: &str,
+    cwd: &Path,
+    sandbox: &crate::sandbox::Policy,
+    interactive: bool,
+    network_latch: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<u32, String> {
     if let Some(error) = super::bash::ci_network_git_block(command) {
         return Err(error);
@@ -609,6 +624,8 @@ pub(crate) fn start(
         started: Instant::now(),
         ended: None,
         state: State::Running,
+        network: sandbox.network,
+        network_latch,
         pid,
         job: job.clone(),
         kill_requested: false,
@@ -655,6 +672,38 @@ async fn pump<R: tokio::io::AsyncRead + Unpin>(mut r: R, id: u32) {
             }
         }
     }
+}
+
+/// Stop every running process that was spawned with network authority in the
+/// context whose latch is active. Returns their ids. The notice is deliberately
+/// written into the process log as well as surfaced by the caller: the log is
+/// the durable explanation a later `bash_output` read will see.
+pub(crate) async fn revoke_network_enabled(
+    network_latch: &Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<u32> {
+    let ids: Vec<u32> = {
+        let mut t = table();
+        compact_finished(&mut t);
+        t.procs
+            .iter()
+            .filter(|p| {
+                p.state == State::Running
+                    && p.network
+                    && Arc::ptr_eq(&p.network_latch, network_latch)
+            })
+            .map(|p| p.id)
+            .collect()
+    };
+    for id in &ids {
+        push_output(
+            *id,
+            b"\n[nyq: network access was revoked because untrusted content entered this context; the process was stopped. Restart it after the content is trusted or removed.]\n",
+        );
+    }
+    for id in ids.iter().copied() {
+        let _ = kill(id).await;
+    }
+    ids
 }
 
 /// New output since the last read, with a status header.
@@ -724,6 +773,13 @@ pub(crate) async fn write(id: u32, text: &str, close: bool) -> Result<(), String
     let stdin = with_proc(id, |p| {
         if p.state != State::Running {
             return Err(format!("process {id} is not running ({})", p.status()));
+        }
+        if p.network
+            && p.network_latch.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(format!(
+                "process {id} was started with network access and untrusted content is now in context; it must be restarted before input can be written"
+            ));
         }
         p.stdin.clone().ok_or_else(|| {
             format!("process {id} has no open stdin; start it with bash {{\"run_in_background\": true, \"interactive\": true}}")
@@ -1093,13 +1149,20 @@ impl Tool for ProcessWrite {
         true
     }
 
-    fn effects(&self, _args: &Value) -> super::Effects {
-        // Writes to a child process's stdin.
+    fn effects(&self, args: &Value) -> super::Effects {
+        // Writes to a child process's stdin. When that retained process was
+        // spawned with network authority, influencing it is network-relevant
+        // even though the write itself uses no socket.
+        let net = args
+            .get("id")
+            .and_then(parse_id)
+            .and_then(|id| with_proc(id, |p| p.network))
+            .unwrap_or(false);
         super::Effects {
             reads: false,
             writes: super::Writes::Unknown,
             exec: true,
-            net: false,
+            net,
         }
     }
 
@@ -1329,8 +1392,9 @@ pub(crate) fn started_message(
     cwd: &Path,
     sandbox: &crate::sandbox::Policy,
     interactive: bool,
+    network_latch: Arc<std::sync::atomic::AtomicBool>,
 ) -> ToolOutput {
-    match start(command, cwd, sandbox, interactive) {
+    match start_with_latch(command, cwd, sandbox, interactive, network_latch) {
         Ok(id) => {
             let input = if interactive {
                 format!(" Send input with process_write {{\"id\": {id}, \"text\": \"…\\n\"}}.")
@@ -1407,6 +1471,52 @@ mod tests {
         assert!(list_lines()
             .iter()
             .any(|l| l.contains(&format!("#{id}")) && l.contains("exit 3")));
+    }
+
+
+    #[tokio::test]
+    async fn latch_revocation_stops_network_enabled_processes_with_a_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let id = start_with_latch(
+            "sleep 884411",
+            dir.path(),
+            &crate::sandbox::Policy {
+                network: true,
+                ..policy()
+            },
+            false,
+            latch.clone(),
+        )
+        .unwrap();
+        latch.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(revoke_network_enabled(&latch).await, vec![id]);
+        wait_until(id, |p| p.state != State::Running).await;
+        let log = read_new(id).unwrap();
+        assert!(log.contains("network access was revoked"), "{log}");
+        assert!(log.contains("Restart it after the content is trusted or removed"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn process_write_is_blocked_for_a_network_process_after_the_latch() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let id = start_with_latch(
+            "cat >/dev/null",
+            dir.path(),
+            &crate::sandbox::Policy {
+                network: true,
+                ..policy()
+            },
+            true,
+            latch.clone(),
+        )
+        .unwrap();
+        latch.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = write(id, "injected\n", false).await.unwrap_err();
+        assert!(err.contains("started with network access"), "{err}");
+        assert!(err.contains("must be restarted"), "{err}");
+        let _ = kill(id).await;
     }
 
     #[tokio::test]
@@ -1693,6 +1803,8 @@ mod retain {
             started: Instant::now(),
             ended,
             state: State::Exited(Some("exit code 0".into())),
+            network: false,
+            network_latch: Default::default(),
             pid: 1,
             job: None,
             kill_requested: false,

@@ -946,6 +946,12 @@ impl Agent {
         // Inside a script, later sub-calls inherit what this one consumed.
         self.taint.script_consumed(&labels);
         self.taint.ingest(&ready.id, labels, &out.content);
+        if self
+            .taint
+            .has_untrusted_content(&self.cwd, self.permissions.taint.trust())
+        {
+            crate::tools::background::revoke_network_enabled(&self.taint.network_latch()).await;
+        }
         if ready.name == "memory" && !out.is_error {
             crate::tools::memory::refresh_section(&mut self.system, &crate::config::home());
         }
@@ -1072,6 +1078,7 @@ impl Agent {
             file_ledger: self.tools.file_ledger(),
             approval_plan: Default::default(),
             delegation: None,
+            network_latch: self.taint.network_latch(),
         };
         let summary_of = |args: &Value| {
             if meta {
@@ -1329,6 +1336,16 @@ parameters: {}",
         // command may run. A fresh person approval below enables networking
         // for that one approved invocation.
         let untrusted_context = self.taint.has_untrusted_content(&self.cwd, trust);
+        if untrusted_context {
+            let stopped =
+                crate::tools::background::revoke_network_enabled(&self.taint.network_latch()).await;
+            if !stopped.is_empty() {
+                ui.notice(&format!(
+                    "Network access was revoked because untrusted content is in context; stopped background process(es) {}. Restart them after the content is trusted or removed.",
+                    stopped.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
         let push_command = command
             .as_deref()
             .is_some_and(crate::gitpush::is_push_command);
@@ -1735,7 +1752,8 @@ network isolation: untrusted content is in context, so this command is network-d
                     return Prepared::Done(out);
                 }
             }
-            person_approved_network = network_isolated;
+            person_approved_network = network_isolated
+                && args.get("run_in_background").and_then(Value::as_bool) != Some(true);
         }
         // Generic file-writing tools still get a freshness check: their
         // preview is the only representation dispatch understands. Built-in
