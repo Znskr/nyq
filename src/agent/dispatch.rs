@@ -740,7 +740,7 @@ impl Agent {
         let mut out = crate::scripting::drive(self, kind, id, &ready.args, ui, cancel).await;
         self.taint.end_script();
         ui.tool_end(name, &out);
-        self.settle(&ready, &mut out, cancel).await;
+        self.settle(&ready, &mut out, ui, cancel).await;
         out
     }
 
@@ -877,7 +877,7 @@ impl Agent {
                         }
                     }
                 }
-                self.settle(ready, out, cancel).await;
+                self.settle(ready, out, ui, cancel).await;
             }
         }
         outs
@@ -886,7 +886,13 @@ impl Agent {
     /// Bookkeeping after a call ran: undo snapshots, file-change stats, the
     /// approval note, the memory section, grants a subagent collected, and
     /// PostToolUse hooks.
-    async fn settle(&mut self, ready: &Ready, out: &mut ToolOutput, cancel: &CancellationToken) {
+    async fn settle(
+        &mut self,
+        ready: &Ready,
+        out: &mut ToolOutput,
+        ui: &mut dyn Ui,
+        cancel: &CancellationToken,
+    ) {
         self.undo.append(std::mem::take(&mut out.undo));
         if !ready.footprint.writes.is_empty() && !out.is_error {
             self.stats
@@ -946,10 +952,11 @@ impl Agent {
         // Inside a script, later sub-calls inherit what this one consumed.
         self.taint.script_consumed(&labels);
         self.taint.ingest(&ready.id, labels, &out.content);
-        if self
+        let untrusted = self
             .taint
-            .has_untrusted_content(&self.cwd, self.permissions.taint.trust())
-        {
+            .has_untrusted_content(&self.cwd, self.permissions.taint.trust());
+        self.network_boundary_warnings(ui, untrusted).await;
+        if untrusted {
             crate::tools::background::revoke_network_enabled(&self.taint.network_latch()).await;
         }
         if ready.name == "memory" && !out.is_error {
@@ -1011,6 +1018,45 @@ impl Agent {
     /// Hooks, permissions and approval for one call. `Done` carries the
     /// result of a call that was answered without running (denied, blocked,
     /// a question for the user, MCP tool search).
+    /// Surface the runtime trust-boundary warnings exactly once per latch
+    /// period. This runs both before a new call is prepared and immediately
+    /// after tool output first introduces untrusted content.
+    async fn network_boundary_warnings(&mut self, ui: &mut dyn Ui, active: bool) {
+        if !active {
+            let _ = self.taint.take_mcp_stdio_warning(false);
+            let _ = self.taint.take_unenforced_warning(false);
+            let _ = self.taint.take_seatbelt_selftest(false);
+            return;
+        }
+        let stdio_servers = self.tools.mcp_stdio_servers();
+        if !stdio_servers.is_empty() && self.taint.take_mcp_stdio_warning(true) {
+            ui.notice(&format!(
+                "SECURITY: untrusted content is in context while MCP stdio server(s) {} are connected. Stdio servers are long-lived host processes outside the command sandbox; their tool results and side effects are a trust-boundary gap. Disconnect or restart them before relying on network-follows-trust.",
+                stdio_servers.join(", ")
+            ));
+        }
+        let network_enforced = crate::sandbox::network_control_available(&self.sandbox);
+        if !network_enforced && self.taint.take_unenforced_warning(true) {
+            ui.notice(
+                "SECURITY: untrusted content is in context, but this platform/configuration cannot enforce network-follows-trust. Shell commands may retain network access; use a supported sandbox backend or stop the session.",
+            );
+        }
+        #[cfg(target_os = "macos")]
+        if network_enforced && self.taint.take_seatbelt_selftest(true) {
+            match crate::sandbox::seatbelt_network_selftest(&self.sandbox, &self.cwd).await {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    let mut degraded = (*self.sandbox).clone();
+                    degraded.mode = crate::sandbox::Mode::Off;
+                    self.sandbox = std::sync::Arc::new(degraded);
+                    ui.notice(
+                        "SECURITY: the macOS Seatbelt network self-test failed; treating this run as no-sandbox. Network-follows-trust is not enforced.",
+                    );
+                }
+            }
+        }
+    }
+
     async fn prepare(
         &mut self,
         id: &str,
@@ -1340,34 +1386,8 @@ parameters: {}",
             self.taint.network_latch(),
             (*self.sandbox).clone(),
         );
+        self.network_boundary_warnings(ui, untrusted_context).await;
         if untrusted_context {
-            let stdio_servers = self.tools.mcp_stdio_servers();
-            if !stdio_servers.is_empty() && self.taint.take_mcp_stdio_warning(true) {
-                ui.notice(&format!(
-                    "SECURITY: untrusted content is in context while MCP stdio server(s) {} are connected. Stdio servers are long-lived host processes outside the command sandbox; their tool results and side effects are a trust-boundary gap. Disconnect or restart them before relying on network-follows-trust.",
-                    stdio_servers.join(", ")
-                ));
-            }
-            let network_enforced = crate::sandbox::network_control_available(&self.sandbox);
-            if !network_enforced && self.taint.take_unenforced_warning(true) {
-                ui.notice(
-                    "SECURITY: untrusted content is in context, but this platform/configuration cannot enforce network-follows-trust. Shell commands may retain network access; use a supported sandbox backend or stop the session.",
-                );
-            }
-            #[cfg(target_os = "macos")]
-            if network_enforced && self.taint.take_seatbelt_selftest(true) {
-                match crate::sandbox::seatbelt_network_selftest(&self.sandbox, &self.cwd).await {
-                    Ok(true) => {}
-                    Ok(false) | Err(_) => {
-                        let mut degraded = (*self.sandbox).clone();
-                        degraded.mode = crate::sandbox::Mode::Off;
-                        self.sandbox = std::sync::Arc::new(degraded);
-                        ui.notice(
-                            "SECURITY: the macOS Seatbelt network self-test failed; treating this run as no-sandbox. Network-follows-trust is not enforced.",
-                        );
-                    }
-                }
-            }
             let stopped =
                 crate::tools::background::revoke_network_enabled(&self.taint.network_latch()).await;
             if !stopped.is_empty() {
