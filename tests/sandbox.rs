@@ -205,14 +205,15 @@ print(ctypes.get_errno() if r == -1 else 0)";
         "io_uring_setup should fail with EPERM: {}",
         String::from_utf8_lossy(&blocked.stderr)
     );
-    // With the network on, no filter is installed and the call behaves the
-    // same as it does unsandboxed (success, ENOSYS or a sysctl EPERM).
+    // io_uring could recreate either Internet or Unix sockets in the kernel,
+    // so it stays denied even when ordinary TCP/UDP networking is allowed.
     let allowed = sandboxed_args(&[], true, &[], &probe, dir.path());
     assert_eq!(
         String::from_utf8_lossy(&allowed.stdout).trim(),
-        String::from_utf8_lossy(&baseline.stdout).trim(),
-        "with --net the kernel answer should reach the command"
+        "1",
+        "with --net io_uring must still fail with EPERM"
     );
+    let _ = baseline;
 }
 
 #[test]
@@ -235,6 +236,12 @@ fn unix_socket_is_blocked_unless_explicitly_allowed() {
         "{}",
         String::from_utf8_lossy(&allowed.stderr)
     );
+    // Network-enabled sandboxes are not credential-broker-enabled sandboxes:
+    // AF_UNIX remains closed there too unless the explicit escape hatch is set.
+    let net_enabled = sandboxed_args(&[], true, &[], &probe, dir.path());
+    assert!(!net_enabled.status.success(), "AF_UNIX should stay denied with --net");
+    let net_unix = sandboxed_args(&[], true, &["--unix"], &probe, dir.path());
+    assert!(net_unix.status.success(), "explicit --unix should reallow AF_UNIX with --net: {}", String::from_utf8_lossy(&net_unix.stderr));
 }
 
 fn git_protected(writable: &[&Path], argv: &[&str], cwd: &Path) -> Option<Output> {

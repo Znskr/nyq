@@ -336,6 +336,14 @@ fn credential_paths_with(
             ".docker/config.json",
             ".netrc",
             ".git-credentials",
+            ".config/git/credentials",
+            ".config/ssh",
+            ".local/share/ssh",
+            ".config/glab-cli",
+            ".config/tea",
+            ".config/hub",
+            ".1password/agent.sock",
+            ".config/1password/agent.sock",
             ".codex",
         ] {
             push(home.join(rel));
@@ -350,6 +358,8 @@ fn credential_paths_with(
             "Library/Application Support/op",
             "Library/Application Support/1Password",
             "Library/Application Support/opencode",
+            "Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+            "Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh",
             // Browser profile roots carry cookies, cookies databases, login
             // databases, keys and session state. Hiding the profile root is
             // broader than one credential file, but these roots are not a
@@ -388,14 +398,35 @@ fn credential_paths_with(
     if let Some(p) = env("CLOUDSDK_CONFIG") {
         push(p);
     }
+    let xdg = env("XDG_CONFIG_HOME");
+    // Override-selected and default locations are both masked. A child can
+    // mutate its own environment after launch, so selection must never make
+    // the fallback store readable again.
     if let Some(p) = env("GH_CONFIG_DIR") {
         push(p);
-    } else if let Some(xdg) = env("XDG_CONFIG_HOME") {
+    }
+    if let Some(xdg) = &xdg {
         push(xdg.join("gh"));
-    } else {
-        for home in homes {
-            push(home.join(".config/gh"));
-        }
+        push(xdg.join("git/credentials"));
+        push(xdg.join("glab-cli"));
+        push(xdg.join("tea"));
+        push(xdg.join("hub"));
+    }
+    for home in homes {
+        push(home.join(".config/gh"));
+        push(home.join(".config/git/credentials"));
+        push(home.join(".config/glab-cli"));
+        push(home.join(".config/tea"));
+        push(home.join(".config/hub"));
+    }
+    if let Some(p) = env("GLAB_CONFIG_DIR") {
+        push(p);
+    }
+    if let Some(p) = env("TEA_CONFIG_DIR") {
+        push(p);
+    }
+    if let Some(p) = env("HUB_CONFIG") {
+        push(p);
     }
     if let Some(p) = env("NETRC") {
         push(p);
@@ -405,6 +436,24 @@ fn credential_paths_with(
     }
     if let Some(p) = env("SSH_AUTH_SOCK") {
         push(p);
+    }
+    // Credential-broker sockets have stable runtime locations as well as
+    // inherited spellings. Masking them is defense in depth; Linux also
+    // applies a socket-family restriction below.
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        let runtime = env("XDG_RUNTIME_DIR").unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+        push(runtime.join("gnupg"));
+        push(runtime.join("bus"));
+        push(runtime.join("keyring"));
+    }
+    if let Some(address) = getenv("DBUS_SESSION_BUS_ADDRESS").and_then(|v| v.into_string().ok()) {
+        for part in address.split(';') {
+            if let Some(path) = part.strip_prefix("unix:path=") {
+                push(PathBuf::from(path));
+            }
+        }
     }
     // nyq's profile holds provider credentials, sessions and settings. It is
     // `$NYQ_HOME` when overridden, otherwise ~/.nyq.
@@ -1205,9 +1254,17 @@ fn shell(script: &str) -> Vec<String> {
 /// re-enable credential helpers; `BITBUCKET_*` follows the same forge-token shape.
 fn push_credential_env_key(key: &std::ffi::OsStr) -> bool {
     let key = key.to_string_lossy();
+    let upper = key.to_ascii_uppercase();
     key.starts_with("GIT_CONFIG")
         || key.starts_with("GIT_CREDENTIAL")
         || key.starts_with("BITBUCKET_")
+        || upper.contains("TOKEN")
+        || upper.contains("_PAT")
+        || upper.contains("SECRET")
+        || upper.contains("PASSWORD")
+        || upper.contains("API_KEY")
+        || upper.contains("ACCESS_KEY")
+        || upper.contains("CREDENTIAL")
         || matches!(
             key.as_ref(),
             "SSH_AUTH_SOCK"
@@ -1217,13 +1274,6 @@ fn push_credential_env_key(key: &std::ffi::OsStr) -> bool {
                 | "GIT_ASKPASS"
                 | "SSH_ASKPASS"
                 | "GIT_TERMINAL_PROMPT"
-                | "GH_TOKEN"
-                | "GITHUB_TOKEN"
-                | "GH_ENTERPRISE_TOKEN"
-                | "GITHUB_ENTERPRISE_TOKEN"
-                | "GITLAB_TOKEN"
-                | "GL_TOKEN"
-                | "CI_JOB_TOKEN"
         )
 }
 
@@ -1236,9 +1286,29 @@ pub(crate) fn push_credential_environment<I>(
 where
     I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 {
+    push_credential_environment_with_passthrough(vars, &crate::settings::current().sandbox_env_passthrough)
+}
+
+pub(crate) fn push_credential_environment_with_passthrough<I>(
+    vars: I,
+    passthrough: &[String],
+) -> (Vec<std::ffi::OsString>, Vec<(&'static str, String)>)
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let pass = |key: &std::ffi::OsStr| {
+        key.to_str().is_some_and(|name| {
+            passthrough.iter().any(|allowed| {
+                #[cfg(windows)]
+                { allowed.eq_ignore_ascii_case(name) }
+                #[cfg(not(windows))]
+                { allowed == name }
+            })
+        })
+    };
     let mut remove: Vec<_> = vars
         .into_iter()
-        .filter_map(|(key, _)| push_credential_env_key(&key).then_some(key))
+        .filter_map(|(key, _)| (push_credential_env_key(&key) && !pass(&key)).then_some(key))
         .collect();
     for key in [
         "SSH_AUTH_SOCK",
@@ -1330,7 +1400,9 @@ pub fn shell_command(
     // CI's repo-credential boundary is part of the profile, not an opt-in a
     // caller may accidentally drop while constructing a policy by hand.
     let effective;
-    let policy = if crate::profiles::is_ci() && !policy.hide_git_credentials {
+    let policy = if (crate::profiles::is_ci() || policy.push_credential_isolation)
+        && !policy.hide_git_credentials
+    {
         effective = Policy {
             hide_git_credentials: true,
             ..policy.clone()
@@ -1368,7 +1440,9 @@ pub fn direct_command(
         anyhow::bail!("direct execution needs a non-empty argv");
     }
     let effective;
-    let policy = if crate::profiles::is_ci() && !policy.hide_git_credentials {
+    let policy = if (crate::profiles::is_ci() || policy.push_credential_isolation)
+        && !policy.hide_git_credentials
+    {
         effective = Policy {
             hide_git_credentials: true,
             ..policy.clone()
@@ -2172,8 +2246,12 @@ mod linux {
             Ok(_) => {}
             Err(e) => fail(e),
         }
-        if !spec.network {
-            match seccomp::deny_sockets(spec.unix_sockets) {
+        // Internet access and host credential-broker access are separate
+        // decisions. Even with TCP enabled, AF_UNIX stays closed unless the
+        // explicit unix-socket escape hatch is active; otherwise ssh-agent,
+        // Secret Service and gpg-agent sockets remain ambient push credentials.
+        if !spec.network || !spec.unix_sockets {
+            match seccomp::deny_sockets(spec.unix_sockets, spec.network) {
                 // On an architecture the filter does not cover, run anyway
                 // (Landlock still applies); the status report says partial.
                 Err(e) if !seccomp::supported() => {
@@ -2256,7 +2334,7 @@ mod linux {
         /// AF_UNIX open. Kept separate from installation so tests can
         /// interpret the program.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        fn filter_program(allow_unix: bool) -> Vec<libc::sock_filter> {
+        fn filter_program(allow_unix: bool, allow_inet: bool) -> Vec<libc::sock_filter> {
             const EACCES: u32 = 13;
             const EPERM: u32 = 1;
 
@@ -2303,7 +2381,10 @@ mod linux {
             let mut socket_nrs = vec![libc::SYS_socket as u32];
             #[cfg(target_arch = "x86_64")]
             socket_nrs.push((libc::SYS_socket as u32) | 0x4000_0000);
-            let mut denied = vec![libc::AF_INET as u32, libc::AF_INET6 as u32];
+            let mut denied = Vec::new();
+            if !allow_inet {
+                denied.extend([libc::AF_INET as u32, libc::AF_INET6 as u32]);
+            }
             if !allow_unix {
                 denied.push(libc::AF_UNIX as u32);
             }
@@ -2348,8 +2429,8 @@ mod linux {
 
         /// Install the socket filter. `allow_unix` leaves AF_UNIX open.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        pub fn deny_sockets(allow_unix: bool) -> Result<(), String> {
-            let f = filter_program(allow_unix);
+        pub fn deny_sockets(allow_unix: bool, allow_inet: bool) -> Result<(), String> {
+            let f = filter_program(allow_unix, allow_inet);
             let prog = libc::sock_fprog {
                 len: f.len() as u16,
                 filter: f.as_ptr() as *mut libc::sock_filter,
@@ -2371,7 +2452,7 @@ mod linux {
         /// Other architectures have no checked syscall numbers; the command
         /// still runs under Landlock and the status report says partial.
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        pub fn deny_sockets(_allow_unix: bool) -> Result<(), String> {
+        pub fn deny_sockets(_allow_unix: bool, _allow_inet: bool) -> Result<(), String> {
             let _ = available();
             Err("seccomp socket filter is not built for this architecture".into())
         }
@@ -2418,7 +2499,7 @@ mod linux {
 
             #[test]
             fn io_uring_syscalls_fail_with_eperm() {
-                let prog = filter_program(false);
+                let prog = filter_program(false, false);
                 for nr in [425u32, 426, 427] {
                     assert_eq!(run(&prog, nr, AUDIT_ARCH, 0), EPERM_RET, "nr {nr}");
                 }
@@ -2432,7 +2513,7 @@ mod linux {
 
             #[test]
             fn socket_family_and_other_calls_unchanged() {
-                let prog = filter_program(false);
+                let prog = filter_program(false, false);
                 let sock = libc::SYS_socket as u32;
                 assert_eq!(
                     run(&prog, sock, AUDIT_ARCH, libc::AF_INET as u64),
@@ -2455,7 +2536,7 @@ mod linux {
                     ALLOW
                 );
                 // --unix re-allows AF_UNIX only.
-                let prog = filter_program(true);
+                let prog = filter_program(true, false);
                 assert_eq!(run(&prog, sock, AUDIT_ARCH, libc::AF_UNIX as u64), ALLOW);
                 assert_eq!(
                     run(&prog, sock, AUDIT_ARCH, libc::AF_INET as u64),
@@ -4103,6 +4184,26 @@ mod tests {
             assert!(paths.contains(&expected), "missing {expected:?}");
         }
         assert!(paths.contains(&kube_a) && paths.contains(&kube_b));
+        for rel in [
+            ".config/git/credentials",
+            ".config/ssh",
+            ".local/share/ssh",
+            ".config/glab-cli",
+            ".config/tea",
+            ".config/hub",
+        ] {
+            assert!(paths.contains(&effective.join(rel)), "missing {rel}");
+            assert!(paths.contains(&passwd.join(rel)), "missing passwd {rel}");
+        }
+        assert!(paths.contains(&effective.join(".config/gh")), "default gh masked even with GH_CONFIG_DIR");
+        let xdg = t.path().join("xdg");
+        let mut map2 = map.clone();
+        map2.insert("XDG_CONFIG_HOME", xdg.clone().into_os_string());
+        let paths = credential_paths_with(&[effective.clone()], &|name| map2.get(name).cloned());
+        for rel in ["gh", "git/credentials", "glab-cli", "tea", "hub"] {
+            assert!(paths.contains(&xdg.join(rel)), "missing xdg {rel}");
+        }
+        assert!(paths.contains(&effective.join(".config/gh")), "default gh missing with XDG override");
     }
 
     #[test]
@@ -4127,6 +4228,29 @@ mod tests {
         assert_eq!(value("GIT_CONFIG_VALUE_1"), Some("false"));
         assert_eq!(value("GIT_TERMINAL_PROMPT"), Some("0"));
         assert!(value("GIT_ASKPASS").is_some_and(|v| v.ends_with("false")));
+    }
+
+    #[test]
+    fn push_credential_environment_scrubs_secret_patterns_with_user_passthrough() {
+        let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = [
+            "GIT_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "GITEA_TOKEN",
+            "FORGEJO_TOKEN", "GITHUB_PAT", "GH_PAT", "MY_FORGE_TOKEN",
+            "DATABASE_PASSWORD", "PRIVATE_SECRET", "SERVICE_API_KEY",
+            "AWS_ACCESS_KEY_ID", "CLIENT_CREDENTIALS", "PATH",
+        ].into_iter().map(|k| (std::ffi::OsString::from(k), std::ffi::OsString::from("x"))).collect();
+        let (remove, _) = push_credential_environment_with_passthrough(vars.clone(), &[]);
+        for name in [
+            "GIT_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "GITEA_TOKEN",
+            "FORGEJO_TOKEN", "GITHUB_PAT", "GH_PAT", "MY_FORGE_TOKEN",
+            "DATABASE_PASSWORD", "PRIVATE_SECRET", "SERVICE_API_KEY",
+            "AWS_ACCESS_KEY_ID", "CLIENT_CREDENTIALS",
+        ] {
+            assert!(remove.iter().any(|k| k == name), "{name} survived");
+        }
+        assert!(!remove.iter().any(|k| k == "PATH"));
+        let (remove, _) = push_credential_environment_with_passthrough(vars, &["MY_FORGE_TOKEN".to_string()]);
+        assert!(!remove.iter().any(|k| k == "MY_FORGE_TOKEN"), "user passthrough was not honored");
+        assert!(remove.iter().any(|k| k == "GITLAB_ACCESS_TOKEN"));
     }
 
     #[test]

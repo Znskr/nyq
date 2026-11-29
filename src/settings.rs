@@ -331,6 +331,11 @@ pub struct Settings {
     /// set this.
     #[serde(default = "yes")]
     pub sandbox_push_credential_isolation: bool,
+    /// Secret-like environment names that may survive push-credential
+    /// isolation. Empty by default; user-level only because passthrough
+    /// reopens ambient credentials for sandboxed commands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_env_passthrough: Vec<String>,
     /// Let sandboxed macOS commands use the pasteboard (`pbpaste`/`pbcopy` or
     /// NSPasteboard). Denied by default because the pasteboard can carry a
     /// copied password or token. A project settings file cannot set this.
@@ -434,6 +439,7 @@ impl Default for Settings {
             ci_allow_network_git: false,
             ci_allowed_commands: Vec::new(),
             sandbox_push_credential_isolation: true,
+            sandbox_env_passthrough: Vec::new(),
             macos_allow_pasteboard: false,
             max_agent_steps: None,
             max_agent_cost_usd: None,
