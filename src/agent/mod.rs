@@ -24,7 +24,7 @@ pub use diligence::{describe_effort, effort_setting};
 pub(crate) use journal::is_pure_read;
 #[allow(unused_imports)]
 pub use permission_rules::{
-    bash_exact_matches, bash_exact_rule, bash_exact_words, exact_action_matches, exact_action_rule, bash_matches, bash_matches_in, bash_prefix, grant_rule, grant_rule_in, is_allowed,
+    bash_exact_matches, bash_exact_rule, bash_exact_words, exact_action_matches, exact_action_rule, git_push_matches, git_push_rule, bash_matches, bash_matches_in, bash_prefix, grant_rule, grant_rule_in, is_allowed,
     is_allowed_in, rule_label,
 };
 #[allow(unused_imports)]

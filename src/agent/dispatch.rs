@@ -1553,7 +1553,10 @@ parameters: {}",
                     policy_args
                         .get("command")
                         .and_then(serde_json::Value::as_str)
-                        .and_then(crate::agent::bash_exact_rule)
+                        .and_then(|cmd| {
+                            crate::agent::git_push_rule(cmd, &self.cwd)
+                                .or_else(|| crate::agent::bash_exact_rule(cmd))
+                        })
                 } else {
                     grant_rule_in(name, &policy_args, &self.cwd, &self.sandbox.writable)
                 }

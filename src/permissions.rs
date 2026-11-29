@@ -646,8 +646,15 @@ impl Permissions {
         // ask/deny rules also catch the prefix inside chains and wrappers.
         let strict = action == Action::Allow;
         let hit = |p: &&String| {
+            let push_hit = p.starts_with("gitpush:v1:")
+                && strict
+                && tool == "bash"
+                && args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|cmd| crate::agent::git_push_matches(p, cmd, cwd));
             conditional(p).is_none()
-                && (path_rule_matches(p, tool, args, cwd, strict) || matches(p, tool, args, strict))
+                && (push_hit || path_rule_matches(p, tool, args, cwd, strict) || matches(p, tool, args, strict))
         };
         if let Some(r) = user.iter().find(hit) {
             return Some(format!("{} {r}", action.as_str()));

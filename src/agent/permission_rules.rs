@@ -452,6 +452,51 @@ pub fn bash_prefix(cmd: &str) -> Option<String> {
 }
 
 
+
+fn git_push_words(cmd: &str) -> Option<Vec<String>> {
+    let tokens = crate::command_effect::lex(cmd)?;
+    let mut words = Vec::new();
+    for token in tokens {
+        match token {
+            crate::command_effect::Token::Word(w) if !w.dynamic => words.push(w.text),
+            _ => return None,
+        }
+    }
+    (words.len() >= 2 && program_base(&words[0]) == "git" && words[1] == "push")
+        .then_some(words)
+}
+
+fn push_context_hash(cmd: &str, cwd: &Path) -> Option<String> {
+    use sha2::Digest;
+    let words = git_push_words(cmd)?;
+    let repo = crate::git_repo::inspect(cwd)?;
+    let head = std::fs::read_to_string(repo.gitdir.join("HEAD")).ok()?;
+    let canonical = serde_json::json!({
+        "argv": words,
+        // The digest covers the exact repo-local config inputs, including the
+        // remote URL, push refspecs, URL rewriting and push.default. It is
+        // intentionally stronger than binding only the resolved values.
+        "config": repo.config_digest,
+        "head": head,
+    })
+    .to_string();
+    let digest: String = sha2::Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Some(digest)
+}
+
+/// A push grant bound to the exact argv plus the repository resolution
+/// context (branch HEAD and the complete repo-local push configuration).
+pub fn git_push_rule(cmd: &str, cwd: &Path) -> Option<String> {
+    push_context_hash(cmd, cwd).map(|hash| format!("gitpush:v1:{hash}"))
+}
+
+pub fn git_push_matches(rule: &str, cmd: &str, cwd: &Path) -> bool {
+    git_push_rule(cmd, cwd).is_some_and(|current| current == rule)
+}
+
 /// The exact argv of a simple shell command as a durable boundary grant.
 /// The `=v2:` marker means exact element-wise argv equality after static
 /// shell lexing, encoded as a JSON list so whitespace and empty arguments
@@ -2016,6 +2061,9 @@ pub fn grant_rule(tool: &str, args: &Value) -> Option<String> {
 pub fn grant_rule_in(tool: &str, args: &Value, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
     if tool == "bash" {
         let cmd = args.get("command").and_then(Value::as_str)?;
+        if git_push_words(cmd).is_some() {
+            return git_push_rule(cmd, cwd);
+        }
         return bash_prefix(cmd).map(|p| format!("bash:{p}"));
     }
     if tool == "subagent" {
@@ -3470,6 +3518,25 @@ mod tests {
         // Hidden transport metadata is not part of the user's action hash.
         let without_meta = json!({"path":"x"});
         assert!(exact_action_rule("mcp__docs__read", &mcp) != exact_action_rule("web_search", &without_meta));
+    }
+
+    #[test]
+    fn push_rules_bind_repo_resolution_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main
+").unwrap();
+        std::fs::write(repo.join(".git/config"), "[remote \"origin\"]\n\turl = https://example.invalid/a.git\n").unwrap();
+        let rule = git_push_rule("git push origin main", repo).unwrap();
+        assert!(git_push_matches(&rule, "git push origin main", repo));
+        assert!(!git_push_matches(&rule, "git push origin other", repo));
+        std::fs::write(repo.join(".git/config"), "[remote \"origin\"]\n\turl = https://example.invalid/b.git\n").unwrap();
+        assert!(!git_push_matches(&rule, "git push origin main", repo));
+        std::fs::write(repo.join(".git/config"), "[remote \"origin\"]\n\turl = https://example.invalid/a.git\n").unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/topic
+").unwrap();
+        assert!(!git_push_matches(&rule, "git push origin main", repo));
     }
 
     #[test]
