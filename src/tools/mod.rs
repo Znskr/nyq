@@ -956,7 +956,7 @@ impl Registry {
                         },
                     );
                     self.mcp_conflicts.insert(spec.name.clone(), conflicts);
-                    let mut identities = vec![existing, origin];
+                    let mut identities = [existing, origin];
                     identities.sort();
                     return Err(format!(
                         "MCP tool `{}` is ambiguous between `{}`/`{}` and `{}`/`{}`; no registration is exposed",
