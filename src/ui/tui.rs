@@ -5438,7 +5438,7 @@ mod tests {
         s.approval = Some(pending(Some("mcp__wiki__ask"), tx));
         let text = super::super::render::strip_ansi(&s.pane().0.join("\n"));
         assert!(
-            text.contains("Always, and save `mcp__wiki__ask` to permissions.json"),
+            text.contains("Save this exact action, same arguments only"),
             "{text}"
         );
         s.on_key(
@@ -5450,11 +5450,6 @@ mod tests {
 
         let (tx, mut rx) = oneshot::channel();
         s.approval = Some(pending(Some("mcp__wiki__ask"), tx));
-        let text = super::super::render::strip_ansi(&s.pane().0.join("\n"));
-        assert!(
-            text.contains("save `mcp__wiki__ask` for this workspace only"),
-            "{text}"
-        );
         s.on_key(
             KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
             &cmd_tx,

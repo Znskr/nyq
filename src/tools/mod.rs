@@ -899,6 +899,11 @@ impl Registry {
         &self.mcp_origins
     }
 
+    #[cfg(test)]
+    pub(crate) fn select_mcp_for_test(&mut self, name: &str) {
+        self.selected.insert(name.to_string());
+    }
+
     /// Whether a deferred MCP tool's schema was explicitly selected into context.
     pub(crate) fn mcp_selected(&self, name: &str) -> bool {
         self.selected.contains(name)

@@ -400,6 +400,7 @@ mod tests {
         // fixture explicitly accepts that context for the session.
         agent.taint.trust_untrusted_for_session();
         agent.tools.add(Box::new(CountTool(runs.clone())));
+        agent.tools.select_mcp_for_test("mcp__wiki__ask");
         agent
     }
 

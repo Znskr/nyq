@@ -1019,7 +1019,7 @@ mod tests {
 
         let out = run("/private", json!({})).await;
         assert!(
-            out.is_error && out.content.contains("10.0.0.1") && out.content.contains("private"),
+            out.is_error && out.content.contains("redirect crossed origin") && out.content.contains("10.0.0.1"),
             "{}",
             out.content
         );

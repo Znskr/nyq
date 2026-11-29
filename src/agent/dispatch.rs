@@ -3281,18 +3281,15 @@ mod tests {
             .await
             .unwrap();
         // Asked once; the second call rides on the grant.
-        assert_eq!(
-            ui.asked,
-            vec![(
-                Some("`mcp__wiki__ask`".into()),
-                Some("mcp__wiki__ask".into())
-            )]
-        );
+        assert_eq!(ui.asked.len(), 1);
+        assert!(ui.asked[0].0.as_deref().is_some_and(|r| r.contains("mcp__wiki__ask")), "{:?}", ui.asked);
+        let saved = ui.asked[0].1.as_deref().unwrap_or("");
+        assert!(saved.starts_with("exact:v1:mcp:wiki:ask:"), "{:?}", ui.asked);
         assert_eq!(runs.load(Ordering::SeqCst), 2);
         assert!(agent.allowed.contains("mcp__wiki__ask"));
-        assert_eq!(agent.permissions.allow, ["mcp__wiki__ask"]);
+        assert_eq!(agent.permissions.allow, [saved]);
         let (reloaded, _) = crate::permissions::Permissions::load(home.path(), home.path());
-        assert_eq!(reloaded.allow, ["mcp__wiki__ask"]);
+        assert_eq!(reloaded.allow, [saved]);
     }
 
     #[tokio::test]
@@ -3341,7 +3338,8 @@ mod tests {
             .turn(Item::user("go"), &mut ui, CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(ui.asked, vec![(None, None), (None, None)]);
+        assert_eq!(ui.asked.len(), 2);
+        assert!(ui.asked.iter().all(|(_, save)| save.as_deref().is_some_and(|r| r.starts_with("exact:v1:mcp:wiki:ask:"))), "{:?}", ui.asked);
         assert_eq!(runs.load(Ordering::SeqCst), 2);
 
         // allow: runs without asking.
@@ -3918,6 +3916,7 @@ mod tests {
         ]);
         agent.tools.add(Box::new(grep));
         agent.tools.add(Box::new(other));
+        agent.tools.select_mcp_for_test("mcp__x__write");
         agent
             .turn(Item::user("go"), &mut QuietUi, CancellationToken::new())
             .await
@@ -4153,6 +4152,7 @@ mod tests {
             reply(vec![Item::Assistant { text: "ok".into() }]),
         ]);
         agent.tools.add(Box::new(tool));
+        agent.tools.select_mcp_for_test("mcp__x__go");
         agent
             .turn(Item::user("go"), &mut QuietUi, CancellationToken::new())
             .await

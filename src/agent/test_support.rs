@@ -212,6 +212,7 @@ pub(crate) fn calling_agent(
     agent.permission_mode = crate::permissions::Mode::Ask;
     agent.context_window = 0;
     agent.tools.add(Box::new(CountTool(runs.clone())));
+    agent.tools.select_mcp_for_test("mcp__wiki__ask");
     agent.provider = Box::new(ScriptedTurns {
         left: std::sync::Arc::new(std::sync::Mutex::new(script)),
     });
