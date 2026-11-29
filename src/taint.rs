@@ -1340,6 +1340,8 @@ pub fn labels_for_with_mcp(
                 }
             } else if let Some(server) = mcp_server {
                 labels.insert(Label::Mcp(server.into()));
+            } else if crate::tools::mcp_search::is_mcp(tool) {
+                labels.insert(Label::Mcp("unknown".into()));
             } else if let Some(ext) = ext_name(tool) {
                 labels.insert(Label::Ext(ext.into()));
             }
@@ -2554,7 +2556,7 @@ mod tests {
             ),
             ["exec", "web:api.example.io"]
         );
-        assert!(l("mcp__wiki__ask", json!({})).is_empty());
+        assert_eq!(l("mcp__wiki__ask", json!({})), ["mcp:unknown"]);
         assert_eq!(
             labels_for_with_mcp("c1", "mcp__wiki__ask", &json!({}), cwd, &index, Some("wiki"))
                 .iter()
@@ -3195,6 +3197,36 @@ mod tests {
         assert!(!is_user_message(&items[3]));
         let scope = turn_scope(&items);
         assert!(scope.contains("a") && scope.contains("[orchestration-result:t7]"));
+    }
+
+    #[test]
+    fn label_less_resumed_mcp_results_fail_closed_without_identity() {
+        let cwd = Path::new("/w");
+        let items = vec![
+            Item::ToolCall {
+                id: "m".into(),
+                name: "mcp__docs__read".into(),
+                arguments: "{}".into(),
+            },
+            Item::ToolResult {
+                id: "m".into(),
+                output: "server-controlled text".into(),
+                is_error: false,
+                labels: Vec::new(),
+            },
+        ];
+        let mut unknown = Index::default();
+        unknown.sync(&items, cwd);
+        assert_eq!(unknown.labels_of("m"), [Label::Mcp("unknown".into())]);
+        assert!(unknown.has_untrusted_content(cwd, Trust::default()));
+
+        let mut known = Index::default();
+        let origins = BTreeMap::from([(
+            "mcp__docs__read".to_string(),
+            ("docs".to_string(), "read".to_string()),
+        )]);
+        known.sync_with_mcp(&items, cwd, &origins);
+        assert_eq!(known.labels_of("m"), [Label::Mcp("docs".into())]);
     }
 
     #[test]

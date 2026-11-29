@@ -649,7 +649,6 @@ async fn open(
     }
     if !items.is_empty() {
         agent.items = items;
-        agent.adopt_transcript();
     }
 
     ext.attach(&mut agent.tools);
@@ -714,6 +713,9 @@ async fn open(
         install_server(&mcp, &mut agent, cfg, result).await;
     }
     crate::mcp_features::sync(&mut agent, &mcp);
+    if !agent.items.is_empty() {
+        agent.adopt_transcript();
+    }
     ext.wait_ready(crate::extensions::STARTUP_TIMEOUT).await;
     crate::hooks::session_start(&agent, source).await;
 

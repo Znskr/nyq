@@ -485,8 +485,6 @@ async fn run() -> Result<()> {
         let (s, meta, items) = session::load(&sessions_dir, which, &cwd)?;
         agent.session = Some(s);
         agent.items = items;
-        agent.adopt_transcript();
-        grants::restore(&mut agent);
         resumed = Some(meta);
     }
 
@@ -640,6 +638,10 @@ async fn run() -> Result<()> {
         return Err(e);
     }
     mcp_features::sync(&mut agent, &mcp);
+    if resumed.is_some() {
+        agent.adopt_transcript();
+        grants::restore(&mut agent);
+    }
     tui.screen()
         .editor
         .set_mcp_commands(mcp_features::prompt_commands(&mcp));
@@ -1332,6 +1334,10 @@ async fn print_mode(
         }
         mcp_slash::connect_profile_servers(mcp, agent, servers, true).await?;
         mcp_features::sync(agent, mcp);
+        if resumed.is_some() {
+            agent.adopt_transcript();
+            grants::restore(agent);
+        }
         // A single answer: wait for the extensions' tools and handlers first.
         ext.wait_ready(extensions::STARTUP_TIMEOUT).await;
         hooks::session_start(
