@@ -323,6 +323,19 @@ fn credential_paths_with(
         ] {
             push(home.join(rel));
         }
+        for rel in [
+            "Library/Keychains",
+            "Library/Cookies",
+            "Library/Application Support/GitHub CLI",
+            "Library/Application Support/gcloud",
+            "Library/Application Support/Docker",
+            "Library/Group Containers/group.com.docker",
+            "Library/Application Support/op",
+            "Library/Application Support/1Password",
+            "Library/Application Support/opencode",
+        ] {
+            push(home.join(rel));
+        }
     }
     let env = |name: &str| getenv(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(p) = env("AWS_SHARED_CREDENTIALS_FILE") { push(p); }
@@ -1184,7 +1197,7 @@ fn seatbelt_profile_with_credentials(
         )
     };
     let mut s =
-        String::from("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*");
+        String::from("(version 1)\n(allow default)\n(deny appleevent-send)\n(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\") (global-name \"com.apple.lsd.open\") (global-name \"com.apple.lsd.mapdb\") (global-name \"com.apple.lsd.modifydb\"))\n(deny process-exec (literal \"/usr/bin/open\") (literal \"/usr/bin/osascript\") (literal \"/usr/bin/security\") (literal \"/usr/bin/automator\"))\n(deny file-write*)\n(allow file-write*");
     for r in roots {
         let kind = if r.is_dir() { "subpath" } else { "literal" };
         s.push_str(&format!(" ({kind} {})", quote(r)));
@@ -2328,8 +2341,37 @@ mod tests {
         assert!(p.contains(r#""/tmp/a\"b""#));
         assert!(p.contains("(deny network*)"));
         assert!(!p.contains("unix-socket"));
+        assert!(p.contains("(deny appleevent-send)"));
+        for service in [
+            "com.apple.coreservices.launchservicesd",
+            "com.apple.lsd.open",
+            "com.apple.lsd.mapdb",
+            "com.apple.lsd.modifydb",
+        ] {
+            assert!(p.contains(service), "{service} missing from {p}");
+        }
+        for exe in [
+            "/usr/bin/open",
+            "/usr/bin/osascript",
+            "/usr/bin/security",
+            "/usr/bin/automator",
+        ] {
+            assert!(p.contains(exe), "{exe} missing from {p}");
+        }
         assert!(p.contains("(deny file-read*"));
         assert!(p.contains(".ssh"));
+        for path in [
+            "Library/Keychains",
+            "Library/Cookies",
+            "Library/Application Support/GitHub CLI",
+            "Library/Application Support/gcloud",
+            "Library/Application Support/Docker",
+            "Library/Application Support/op",
+            "Library/Application Support/1Password",
+            "Library/Application Support/opencode",
+        ] {
+            assert!(p.contains(path), "{path} missing from {p}");
+        }
         // Git metadata is denied after the allows, so the rest of .git (and
         // the workspace) stays writable while hooks and config are not.
         assert!(p.contains(r#"(literal "/w/.git/config")"#));
