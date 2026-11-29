@@ -348,11 +348,47 @@ fn object_identity(path: &Path) -> Option<String> {
     None
 }
 
-/// Device/inode identity of a file-transport repository and its parent. The
-/// parent is pinned too because replacing the parent can replace every child
-/// while preserving the child's canonical path spelling.
-fn transport_object_identity(path: &Path) -> Option<(String, String)> {
-    Some((object_identity(path)?, object_identity(path.parent()?)?))
+/// The git metadata directory a worktree actually reads. `.git` may be a
+/// directory or a `gitdir:` pointer file; bare repositories are their own
+/// gitdir. The optional `commondir` indirection is resolved as well.
+fn transport_gitdir(path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    let dotgit = path.join(".git");
+    let gitdir = match std::fs::symlink_metadata(&dotgit) {
+        Ok(meta) if meta.is_dir() => dotgit.canonicalize().ok()?,
+        Ok(meta) if meta.is_file() => {
+            let text = std::fs::read_to_string(&dotgit).ok()?;
+            let target = text.strip_prefix("gitdir:")?.trim();
+            let raw = PathBuf::from(target);
+            let full = if raw.is_absolute() { raw } else { path.join(raw) };
+            full.canonicalize().ok()?
+        }
+        _ => path.canonicalize().ok()?,
+    };
+    let common = std::fs::read_to_string(gitdir.join("commondir"))
+        .ok()
+        .and_then(|text| {
+            let raw = PathBuf::from(text.trim());
+            let full = if raw.is_absolute() { raw } else { gitdir.join(raw) };
+            full.canonicalize().ok()
+        });
+    Some((gitdir, common))
+}
+
+/// Device/inode identity of a file-transport repository, its parent, the
+/// per-worktree gitdir git actually reads and any common gitdir. The parent is
+/// pinned too because replacing the parent can replace every child while
+/// preserving the child's canonical path spelling.
+fn transport_object_identity(path: &Path) -> Option<String> {
+    let (gitdir, common) = transport_gitdir(path)?;
+    let mut parts = vec![
+        object_identity(path)?,
+        object_identity(path.parent()?)?,
+        object_identity(&gitdir)?,
+    ];
+    if let Some(common) = common {
+        parts.push(object_identity(&common)?);
+    }
+    Some(parts.join("|"))
 }
 
 fn canonical_local_git_path(url: &str, cwd: &Path) -> Option<PathBuf> {
@@ -1069,6 +1105,43 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
         let second = transport_object_identity(&repo).unwrap();
         assert_ne!(first, second);
+    }
+
+
+    #[test]
+    fn transport_object_identity_detects_gitdir_replacement() {
+        let t = tempfile::tempdir().unwrap();
+        let parent = t.path().join("parent");
+        let repo = parent.join("repo");
+        let gitdir = repo.join(".git");
+        fs::create_dir_all(&gitdir).unwrap();
+        let first = transport_object_identity(&repo).unwrap();
+        let aside = t.path().join("gitdir-aside");
+        fs::rename(&gitdir, &aside).unwrap();
+        fs::create_dir_all(&gitdir).unwrap();
+        let second = transport_object_identity(&repo).unwrap();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn transport_object_identity_follows_worktree_gitdir_and_commondir() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        let real = t.path().join("real-gitdir");
+        let common = t.path().join("common-gitdir");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&common).unwrap();
+        fs::write(repo.join(".git"), format!("gitdir: {}
+", real.display())).unwrap();
+        fs::write(real.join("commondir"), format!("{}
+", common.display())).unwrap();
+        let first = transport_object_identity(&repo).unwrap();
+        let replacement = t.path().join("replacement-common");
+        fs::create_dir_all(&replacement).unwrap();
+        fs::rename(&common, t.path().join("common-aside")).unwrap();
+        fs::rename(&replacement, &common).unwrap();
+        assert_ne!(first, transport_object_identity(&repo).unwrap());
     }
 
     #[test]
