@@ -327,11 +327,29 @@ fn write_identity(path: &Path) -> WriteIdentity {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::fs::MetadataExt;
-            return WriteIdentity::Windows {
-                volume: meta.volume_serial_number(),
-                index: meta.file_index(),
+            use std::os::windows::fs::OpenOptionsExt;
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+                FILE_FLAG_BACKUP_SEMANTICS,
             };
+            // `MetadataExt`'s by-handle accessors are still unstable. Query the
+            // same volume serial/file index through the stable Win32 handle API;
+            // BACKUP_SEMANTICS also lets directories participate in identity
+            // comparison when a write plan names one.
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+            if let Ok(file) = opts.open(&canonical) {
+                let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+                if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0 {
+                    return WriteIdentity::Windows {
+                        volume: u64::from(info.dwVolumeSerialNumber),
+                        index: (u64::from(info.nFileIndexHigh) << 32)
+                            | u64::from(info.nFileIndexLow),
+                    };
+                }
+            }
         }
     }
     WriteIdentity::Path(canonical)
