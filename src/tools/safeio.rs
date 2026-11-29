@@ -107,16 +107,23 @@ fn split_rel(rel: &Path) -> io::Result<(Vec<OsString>, OsString)> {
 /// final path is compared with the long canonical spelling of the requested
 /// object, closing 8.3 and symlink spelling aliases.
 #[cfg(windows)]
-fn open_private_windows(path: &Path, append: bool, read: bool, create: bool) -> io::Result<File> {
+fn open_private_windows(
+    path: &Path,
+    append: bool,
+    read: bool,
+    create: bool,
+    create_new: bool,
+) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_OPEN_REPARSE_POINT,
-    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     crate::winpath::validate_path(path)?;
     let mut opts = OpenOptions::new();
-    opts.write(true).create(create);
+    opts.write(true);
+    if create_new {
+        opts.create_new(true);
+    } else {
+        opts.create(create);
+    }
     if append {
         opts.append(true);
     }
@@ -125,6 +132,17 @@ fn open_private_windows(path: &Path, append: bool, read: bool, create: bool) -> 
     }
     opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     let file = opts.open(path)?;
+    verify_private_windows(&file, path)?;
+    Ok(file)
+}
+
+/// Verify that an opened Windows handle is the requested non-reparse object.
+#[cfg(windows)]
+fn verify_private_windows(file: &File, path: &Path) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
         return Err(io::Error::last_os_error());
@@ -135,7 +153,7 @@ fn open_private_windows(path: &Path, append: bool, read: bool, create: bool) -> 
             "private file is a reparse point",
         ));
     }
-    let actual = final_path_by_handle(&file)?;
+    let actual = final_path_by_handle(file)?;
     let expected = fs::canonicalize(path)
         .ok()
         .and_then(|p| crate::winpath::long_path(&p).ok().or(Some(p)))
@@ -146,49 +164,114 @@ fn open_private_windows(path: &Path, append: bool, read: bool, create: bool) -> 
             "private file final path does not match its requested path",
         ));
     }
-    Ok(file)
+    Ok(())
 }
 
 
 #[cfg(any(windows, test))]
-fn private_dacl_args(user: &str) -> Vec<String> {
-    vec![
-        "/inheritance:r".into(),
-        "/grant:r".into(),
-        format!("{user}:F"),
-        "SYSTEM:F".into(),
-    ]
+fn private_sddl(user_sid: &str) -> String {
+    // D:P protects the DACL from inheritance. The only allow entries are the
+    // exact current-user SID and the well-known SYSTEM SID (SY).
+    format!("D:P(A;;FA;;;{user_sid})(A;;FA;;;SY)")
 }
 
-/// Apply an explicit non-inherited DACL containing only the current user and
-/// SYSTEM. `icacls` is part of Windows; using it here avoids weakening the
-/// file if a partially initialized security descriptor API call fails midway.
+/// Resolve the current access token's user SID as SDDL text.
 #[cfg(windows)]
-fn set_private_dacl(path: &Path) -> io::Result<()> {
-    let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
-        (Ok(domain), Ok(name)) if !domain.is_empty() && !name.is_empty() => format!("{domain}\\{name}"),
-        (Err(_), Ok(name)) if !name.is_empty() => name,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "cannot determine the current Windows user for a private DACL",
-            ))
+fn current_user_sid() -> io::Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
         }
+        let result = (|| {
+            let mut len = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+            if len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut buf = vec![0u8; len as usize];
+            if GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut raw = std::ptr::null_mut();
+            if ConvertSidToStringSidW(user.User.Sid, &mut raw) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut chars = 0usize;
+            while *raw.add(chars) != 0 {
+                chars += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(raw, chars));
+            LocalFree(raw as HLOCAL);
+            Ok(text)
+        })();
+        CloseHandle(token);
+        result
+    }
+}
+
+/// Apply the private DACL to an already verified handle. Operating on the
+/// handle rather than the path prevents a same-user attacker from swapping or
+/// redirecting the pathname between verification and ACL installation.
+#[cfg(windows)]
+fn set_private_dacl(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SE_FILE_OBJECT,
     };
-    let args = private_dacl_args(&user);
-    let status = std::process::Command::new("icacls")
-        .arg(path)
-        .args(&args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "could not apply the private-file DACL",
-        ))
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    let sddl = private_sddl(&current_user_sid()?);
+    let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let mut sd = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let result = (|| {
+            let mut present = 0;
+            let mut defaulted = 0;
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if present == 0 || dacl.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "private security descriptor has no DACL",
+                ));
+            }
+            let rc = SetSecurityInfo(
+                file.as_raw_handle() as _,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            );
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(rc as i32))
+            }
+        })();
+        LocalFree(sd);
+        result
     }
 }
 
@@ -214,14 +297,12 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         fs::create_dir_all(parent)?;
         let tmp = parent.join(format!(".nyq-private-{}.tmp", uuid::Uuid::new_v4()));
         let result = (|| {
-            {
-                let mut file = open_private_windows(&tmp, false, false, true)?;
-                file.write_all(bytes)?;
-                file.sync_all()?;
-            }
-            set_private_dacl(&tmp)?;
+            let mut file = open_private_windows(&tmp, false, false, false, true)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            set_private_dacl(&file)?;
+            drop(file);
             rename_over(&tmp, path)?;
-            set_private_dacl(path)?;
             sync_dir(parent)
         })();
         if result.is_err() {
@@ -474,7 +555,22 @@ pub fn open_read_private(path: &Path, write: bool) -> io::Result<File> {
         let (dir, name) = private_dir_and_name(path, false)?;
         open_existing_at(&dir, &name, write)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        crate::winpath::validate_path(path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if write {
+            opts.write(true);
+        }
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = opts.open(path)?;
+        verify_private_windows(&file, path)?;
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let mut opts = OpenOptions::new();
         opts.read(true);
@@ -535,10 +631,9 @@ pub fn open_append_private(path: &Path, read: bool) -> io::Result<File> {
             .filter(|parent| !parent.as_os_str().is_empty())
         {
             fs::create_dir_all(parent)?;
-            set_private_dacl(parent)?;
         }
-        let file = open_private_windows(path, true, read, true)?;
-        set_private_dacl(path)?;
+        let file = open_private_windows(path, true, read, true, false)?;
+        set_private_dacl(&file)?;
         Ok(file)
     }
     #[cfg(not(any(unix, windows)))]
@@ -2236,13 +2331,11 @@ mod tests {
 #[cfg(test)]
 mod windows_private_tests {
     #[test]
-    fn private_dacl_removes_inheritance_and_grants_only_user_and_system() {
-        let args = super::private_dacl_args(r"EXAMPLE\user");
-        assert_eq!(args[0], "/inheritance:r");
-        assert_eq!(args[1], "/grant:r");
-        assert_eq!(args[2], r"EXAMPLE\user:F");
-        assert_eq!(args[3], "SYSTEM:F");
-        assert_eq!(args.len(), 4);
+    fn private_sddl_removes_inheritance_and_grants_only_user_and_system() {
+        assert_eq!(
+            super::private_sddl("S-1-5-21-test"),
+            "D:P(A;;FA;;;S-1-5-21-test)(A;;FA;;;SY)"
+        );
     }
 }
 
