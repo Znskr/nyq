@@ -347,21 +347,49 @@ mod tests {
 
         #[test]
         fn windows_form_strings_validate_deterministically(
-            components in proptest::collection::vec("[A-Za-z0-9 .$:]{0,12}", 0..5),
-            unc in proptest::bool::ANY
+            components in proptest::collection::vec(
+                proptest::prop_oneof![
+                    3 => "[A-Za-z0-9_.-]{0,10}",
+                    1 => proptest::strategy::Just("NUL".to_string()),
+                    1 => proptest::strategy::Just("con.txt".to_string()),
+                    1 => proptest::strategy::Just("file:stream".to_string()),
+                    1 => proptest::strategy::Just("trail.".to_string()),
+                    1 => proptest::strategy::Just("trail ".to_string()),
+                    1 => proptest::strategy::Just("é-雪".to_string()),
+                    1 => proptest::strategy::Just(String::new()),
+                ],
+                0..5
+            ),
+            shape in 0usize..5,
+            mixed_separators in proptest::bool::ANY
         ) {
-            let sep = if unc { "\\\\" } else { "\\" };
-            let input = if unc {
-                format!("\\\\server\\share{}{sep}", components.join(sep))
-            } else {
-                format!("C:{sep}{}{sep}", components.join(sep))
+            let sep = if mixed_separators { "/" } else { "\\" };
+            let tail = components.join(sep);
+            let input = match shape {
+                0 => format!("C:{sep}{tail}"),
+                1 => format!("\\\\server\\share{sep}{tail}"),
+                2 => format!("\\\\?\\C:{sep}{tail}"),
+                3 => format!("\\\\.\\C:{sep}{tail}"),
+                _ => format!("relative{sep}{tail}"),
             };
             let first = normalize_spelling(&input);
             let second = normalize_spelling(&input);
             prop_assert_eq!(first.is_ok(), second.is_ok(), "{:?}", input);
-            if let (Ok(a), Ok(b)) = (first, second) {
+            if let (Ok(a), Ok(b)) = (&first, &second) {
                 prop_assert_eq!(a, b);
-                prop_assert!(validate_component("ordinary").is_ok());
+            }
+            if shape == 3 {
+                prop_assert!(matches!(first, Err(WindowsPathError::DeviceNamespace)), "{:?}", input);
+            }
+            for component in &components {
+                let stem = component.split('.').next().unwrap_or(component);
+                let invalid = (component.ends_with(['.', ' ']) && component != "." && component != "..")
+                    || component.contains(':')
+                    || component.chars().any(|c| c < ' ' || c == '\x7f')
+                    || device_stem(stem);
+                if invalid {
+                    prop_assert!(first.is_err(), "{:?} accepted reserved component {:?}", input, component);
+                }
             }
         }
     }

@@ -2736,6 +2736,7 @@ pub fn is_allowed_in(
 #[cfg(test)]
 mod tests {
     use proptest::{prop_assert, prop_assert_eq};
+    use proptest::strategy::Strategy;
     use serde_json::json;
     use super::*;
 
@@ -2743,6 +2744,11 @@ mod tests {
         let cwd = std::env::current_dir().ok()?;
         bash_exact_rule_in(cmd, &cwd)
     }
+
+    const EXACT_TEST_CHARS: &[char] = &[
+        'a', 'Z', '0', ' ', '\t', '\'', '"', '\\', '$', '`', '*', '?', '[', ']', '{', '}',
+        '~', '%', '=', ':', '/', '\n', '\r', 'é', '☃', '中', '.', '+', '_',
+    ];
 
     #[test]
     fn bash_prefixes() {
@@ -3819,13 +3825,20 @@ mod tests {
         fn workspace_confinement_property(
             parts in proptest::collection::vec(
                 proptest::prop_oneof![
-                    5 => "[a-z0-9][a-z0-9_.-]{0,10}",
+                    4 => "[a-z0-9][a-z0-9_.-]{0,10}",
                     2 => proptest::strategy::Just("..".to_string()),
                     1 => proptest::strategy::Just(".".to_string()),
+                    1 => proptest::strategy::Just(String::new()),
+                    1 => proptest::strategy::Just("é-雪".to_string()),
+                    1 => proptest::strategy::Just("name.".to_string()),
+                    1 => proptest::strategy::Just("name ".to_string()),
+                    1 => proptest::strategy::Just("a\\b".to_string()),
                 ],
                 0..8
             ),
-            symlink_escape in proptest::bool::ANY
+            symlink_escape in proptest::bool::ANY,
+            absolute in proptest::bool::ANY,
+            repeated_slashes in proptest::bool::ANY
         ) {
             let dir = tempfile::tempdir().unwrap();
             let root = crate::winpath::canonicalize(dir.path()).unwrap();
@@ -3835,7 +3848,12 @@ mod tests {
                 std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
                 prop_assert!(!inside(&root, "link/x"), "symlink escape must stay outside");
             }
-            let text = parts.join("/");
+            let separator = if repeated_slashes { "//" } else { "/" };
+            let mut text = parts.join(separator);
+            if absolute {
+                text = format!("/{text}");
+                prop_assert!(!inside(&root, &text), "absolute override must not be confined: {text:?}");
+            }
             let got = inside(&root, &text);
             if let Some(full) = lexical(&root, &text) {
                 // Independently reproduce lexical confinement: after cancelling
@@ -3855,23 +3873,34 @@ mod tests {
 
         #[test]
         fn exact_argv_matching_property(
-            argv in proptest::collection::vec("[a-zA-Z0-9%._:=+/-]{0,20}", 1..8),
+            args in proptest::collection::vec(
+                proptest::collection::vec(0usize..EXACT_TEST_CHARS.len(), 0..20)
+                    .prop_map(|indexes| indexes.into_iter().map(|i| EXACT_TEST_CHARS[i]).collect::<String>()),
+                0..7
+            ),
             mutate_at in proptest::option::of(0usize..8)
         ) {
-            // Shell-quote every word with single quotes. The generated alphabet
-            // deliberately has no single quote/backslash/newline, so this is a
-            // exact static POSIX spelling and includes empty/space-free words.
-            let command = argv.iter().map(|w| format!("'{w}'")).collect::<Vec<_>>().join(" ");
+            let quote = |w: &str| format!("'{}'", w.replace('\'', "'\\''"));
+            let mut words = vec!["echo".to_string()];
+            words.extend(args.iter().cloned());
+            let command = words.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
             let cwd = std::env::current_dir().unwrap();
-            let Some(rule) = bash_exact_rule_in(&command, &cwd) else {
-                // PATH resolution can legitimately reject invented program names.
+            let deliberately_refused = args
+                .iter()
+                .any(|w| w.contains(['\n', '\r', '\'', '\0']));
+            if deliberately_refused {
+                prop_assert!(bash_exact_rule_in(&command, &cwd).is_none(), "{command:?}");
                 return Ok(());
-            };
+            }
+            let rule = bash_exact_rule_in(&command, &cwd)
+                .unwrap_or_else(|| panic!("no exact rule for {command:?}"));
             prop_assert!(bash_exact_matches_in(&rule, &command, &cwd));
-            if let Some(index) = mutate_at.filter(|i| *i < argv.len()) {
-                let mut changed = argv.clone();
+            if let Some(index) = mutate_at.filter(|i| *i < args.len()) {
+                let mut changed = args.clone();
                 changed[index].push('X');
-                let changed_command = changed.iter().map(|w| format!("'{w}'")).collect::<Vec<_>>().join(" ");
+                let mut changed_words = vec!["echo".to_string()];
+                changed_words.extend(changed);
+                let changed_command = changed_words.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
                 prop_assert!(!bash_exact_matches_in(&rule, &changed_command, &cwd));
             }
         }

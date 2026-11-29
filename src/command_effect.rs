@@ -1378,6 +1378,13 @@ pub(crate) fn hardened_git_command(cmd: &str, cwd: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::strategy::Strategy;
+
+    #[cfg(unix)]
+    const SHELL_TEST_CHARS: &[char] = &[
+        'a', 'Z', '0', ' ', '\t', '\'', '"', '\\', '$', '`', '*', '?', '[', ']', '{', '}',
+        '~', '%', '=', ':', '/', '\n', '\r', 'é', '☃', '中', '.', '+', '_',
+    ];
 
     fn test_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -2422,42 +2429,60 @@ mod tests {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
 
         #[test]
-        fn lexer_matches_bin_sh_for_static_quoted_words(
-            argv in proptest::collection::vec("[a-zA-Z0-9 %*_~=+:,.$-]{0,24}", 0..7)
+        fn lexer_matches_bin_sh_byte_for_byte(
+            words in proptest::collection::vec(
+                proptest::collection::vec(0usize..SHELL_TEST_CHARS.len(), 0..24)
+                    .prop_map(|indexes| indexes.into_iter().map(|i| SHELL_TEST_CHARS[i]).collect::<String>()),
+                0..7
+            )
         ) {
             use proptest::{prop_assert_eq, prop_assert};
-            let quote = |w: &str| format!("'{w}'");
-            let words = argv.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
-            let script = format!("set -- {words}; printf '%s\\0' \"$@\"");
+            let quote = |w: &str| format!("'{}'", w.replace('\'', "'\\''"));
+            let command = words.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
+            let lexed = lex(&command);
+            let deliberately_refused = words
+                .iter()
+                .any(|w| w.contains(['\n', '\r', '\'', '\0']));
+            if deliberately_refused {
+                // nyq deliberately does not model shell newline forms or the
+                // backslash quoting needed for a single quote. Those words must
+                // fail closed rather than being approximated.
+                prop_assert!(lexed.is_none(), "accepted a deliberately refused spelling {command:?}");
+                return Ok(());
+            }
+            let lexed = lexed.unwrap_or_else(|| panic!("nyq lexer rejected {command:?}"));
+            let nyq: Option<Vec<String>> = lexed.into_iter().map(|t| match t {
+                Token::Word(w) if !w.dynamic => Some(w.text),
+                _ => None,
+            }).collect();
+            prop_assert!(nyq.is_some(), "nyq marked single-quoted static bytes dynamic: {command:?}");
+            let nyq = nyq.unwrap();
+            prop_assert_eq!(&nyq, &words);
+
+            let script = format!("set -- {command}; for x do printf '%s\\0' \"$x\"; done");
             let out = std::process::Command::new("/bin/sh")
                 .arg("-c")
                 .arg(&script)
                 .output()
                 .unwrap();
             prop_assert!(out.status.success(), "sh failed: {}", String::from_utf8_lossy(&out.stderr));
-            let count_script = format!("set -- {words}; printf '%s' \"$#\"");
+            let count_script = format!("set -- {command}; printf '%s' \"$#\"");
             let count_out = std::process::Command::new("/bin/sh").arg("-c").arg(count_script).output().unwrap();
             let count: usize = String::from_utf8(count_out.stdout).unwrap().parse().unwrap();
             let mut sh_argv = Vec::new();
             let mut pos = 0usize;
             for _ in 0..count {
-                let nul = out.stdout[pos..].iter().position(|b| *b == 0).map(|i| pos + i).unwrap();
+                let nul = out.stdout[pos..]
+                    .iter()
+                    .position(|b| *b == 0)
+                    .map(|i| pos + i)
+                    .unwrap_or_else(|| panic!("missing NUL in shell argv output for {command:?}"));
                 sh_argv.push(out.stdout[pos..nul].to_vec());
                 pos = nul + 1;
             }
-            if count > 0 {
-                prop_assert_eq!(pos, out.stdout.len());
-            }
-            let lexed = lex(&words).unwrap_or_else(|| panic!("nyq lexer rejected {words:?}"));
-            let nyq: Option<Vec<String>> = lexed.into_iter().map(|t| match t {
-                Token::Word(w) if !w.dynamic => Some(w.text),
-                _ => None,
-            }).collect();
-            prop_assert!(nyq.is_some(), "nyq marked a single-quoted static word dynamic: {words:?}");
-            let nyq = nyq.unwrap();
-            prop_assert_eq!(nyq.len(), count);
-            prop_assert_eq!(nyq, argv);
-            prop_assert_eq!(sh_argv.len(), count);
+            prop_assert_eq!(pos, out.stdout.len());
+            let expected: Vec<Vec<u8>> = words.iter().map(|w| w.as_bytes().to_vec()).collect();
+            prop_assert_eq!(sh_argv, expected, "shell argv differed byte-for-byte for {:?}", command);
         }
     }
 

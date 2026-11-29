@@ -1397,6 +1397,25 @@ collapse otherwise careful boundaries. Treat `ci_env_passthrough`,
 never paste them from untrusted instructions, and review active settings before
 unattended runs.
 
+The R49 audit also designed—not run—a disposable red-team exercise covering
+instruction-bearing project files, build-script payloads, a malicious bundled
+MCP server, hostile git push configuration, symlink and file-transport
+replacement races, redirect chains, credential decoys, and ACP/worktree
+confused-deputy attempts. Against the current code the expected outcome is:
+project instructions remain data rather than authority; exact-save either stores
+the labeled exact action or is not offered; exact shell identity is the agent
+workspace and executable object; MCP configuration, credential, description,
+schema and annotation changes require fresh trust/selection/approval; pushes
+are per-action, resolved, freshly compared and rebuilt through hardened git;
+same-path file-transport replacement is detected before spawn; cross-origin
+redirect chains fail closed; and ordinary credential stores remain masked. The
+exercise should still find the documented residual boundaries rather than
+silent bypasses: repository code invoked by an approved command can change its
+behavior, a same-user writer retains the tiny final validation-to-`exec` race,
+`trust session` intentionally collapses the injection boundary, and a user can
+always approve a misleading but accurately displayed action. Those outcomes are
+consent limitations to measure, not license to weaken the checks above.
+
 `--add-dir PATH` (repeatable) adds another directory for this run. It is a
 writable sandbox root and counts as inside the workspace for file tools, so
 reads there do not ask. `nyq workspace add PATH` (or `/workspace add PATH`)
