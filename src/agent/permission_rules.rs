@@ -2392,12 +2392,15 @@ fn exact_identity_json(tool: &str, mcp: Option<&McpGrantContext>) -> Option<Stri
 /// and server configuration digest current when the grant is made.
 pub fn exact_action_rule(tool: &str, args: &Value, mcp: Option<&McpGrantContext>) -> Option<String> {
     let identity = exact_identity_json(tool, mcp)?;
-    let hash = json_value_digest(args);
-    Some(format!("exact:v2:{}:{hash}", hex_encode(&identity)))
+    let key = crate::grants::grant_key(&crate::config::key_dir()).ok()?;
+    let body = format!("nyq/exact-action-args-v1
+{}", canonical_json(args));
+    let hash = crate::grants::hex(&crate::grants::hmac_sha256(&key, body.as_bytes()));
+    Some(format!("exact:v3:{}:{hash}", hex_encode(&identity)))
 }
 
-/// Whether an `exact:v2:` rule covers precisely this call. `exact:v1` rules
-/// predate schema pinning and never match.
+/// Whether an `exact:v3:` rule covers precisely this call. `exact:v1`/`exact:v2` rules
+/// predate keyed argument commitments and never match.
 pub fn exact_action_matches(
     rule: &str,
     tool: &str,
@@ -2408,7 +2411,7 @@ pub fn exact_action_matches(
 }
 
 pub(crate) fn exact_rule_identity(rule: &str) -> Option<String> {
-    let rest = rule.strip_prefix("exact:v2:")?;
+    let rest = rule.strip_prefix("exact:v3:")?;
     let (hex, _) = rest.rsplit_once(':')?;
     let json = hex_decode(hex)?;
     let value: Value = serde_json::from_str(&json).ok()?;
@@ -2567,7 +2570,7 @@ pub fn rule_label(rule: &str) -> String {
             _ => format!("`{p} …` (same action path; extra flags ask again)"),
         };
     }
-    if rule.starts_with("exact:v2:") {
+    if rule.starts_with("exact:v3:") {
         if let Some(identity) = exact_rule_identity(rule) {
             return format!("this exact `{identity}` call (same arguments and schema; any change asks again)");
         }
@@ -3961,7 +3964,7 @@ mod tests {
         use serde_json::json;
         let args = json!({"query":"rust security", "n": 2});
         let rule = exact_action_rule("web_search", &args, None).unwrap();
-        assert!(rule.starts_with("exact:v2:"));
+        assert!(rule.starts_with("exact:v3:"));
         assert!(exact_action_matches(&rule, "web_search", &args, None));
         assert!(!exact_action_matches(&rule, "web_search", &json!({"query":"rust security"}), None));
         assert!(!exact_action_matches(&rule, "web_fetch", &args, None));

@@ -508,6 +508,12 @@ pub(crate) fn migrate_exact_rules(rules: Vec<String>) -> (Vec<String>, Vec<Strin
             ));
             continue;
         }
+        if rule.starts_with("exact:v2:") {
+            dropped.push(format!(
+                "`{rule}`: exact action rules now use a keyed argument commitment; save the exact action again"
+            ));
+            continue;
+        }
         if !rule.starts_with("bash:=") {
             out.push(rule);
             continue;
