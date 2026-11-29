@@ -1337,9 +1337,19 @@ fn seatbelt_profile_with_credentials(
         "com.apple.coreservices.code-evaluation",
         // Keychain services stay denied even when the network is on. trustd
         // is how SecureTransport checks certificates, so it is denied only
-        // while the network is off.
+        // while the network is off. The keychain boundary is the coherent set
+        // of Security.framework IPC endpoints, not merely the `security` CLI
+        // or the keychain database files.
+        "com.apple.SecurityServer",
         "com.apple.securityd",
         "com.apple.secd",
+        "com.apple.security.keychaind",
+        "com.apple.security.agent",
+        "com.apple.security.agent.login",
+        "com.apple.security.authhost",
+        // Smartcard/token keychain items are exposed through ctkd rather than
+        // by reading a keychain file in the client process.
+        "com.apple.ctkd.token-client",
     ];
     if !network {
         services.extend(["com.apple.trustd", "com.apple.trustd.agent"]);
@@ -1347,6 +1357,13 @@ fn seatbelt_profile_with_credentials(
     for service in services {
         s.push_str(&format!("(deny mach-lookup (global-name \"{service}\"))\n"));
     }
+    // securityd has release- and operation-specific endpoints (for example
+    // securityd.xpc, securityd.general and securityd.systemkeychain). Deny the
+    // family as well as the exact legacy service so a future endpoint cannot
+    // re-open the keychain confused-deputy path.
+    s.push_str(
+        "(deny mach-lookup (global-name-regex \"^com\\\\.apple\\\\.securityd\\\\..*\"))\n",
+    );
     // LaunchServices exposes a family of per-user lsd services rather than a
     // stable set of individual names. The family includes openurl/open and
     // the database mutation services; deny the whole prefix so a workspace
@@ -2660,8 +2677,14 @@ mod tests {
             "com.apple.CoreServices.coreservicesd",
             "com.apple.coreservices.quarantine-resolver",
             "com.apple.coreservices.code-evaluation",
+            "com.apple.SecurityServer",
             "com.apple.securityd",
             "com.apple.secd",
+            "com.apple.security.keychaind",
+            "com.apple.security.agent",
+            "com.apple.security.agent.login",
+            "com.apple.security.authhost",
+            "com.apple.ctkd.token-client",
             "com.apple.trustd",
             "com.apple.trustd.agent",
         ] {
@@ -2670,6 +2693,25 @@ mod tests {
                 "{service} missing as its own mach-lookup rule in {p}"
             );
         }
+        let securityd_rule =
+            r#"(deny mach-lookup (global-name-regex "^com\\.apple\\.securityd\\..*"))"#;
+        assert!(
+            p.contains(securityd_rule),
+            "securityd family deny missing from {p}"
+        );
+        let securityd = regex::Regex::new(r"^com\.apple\.securityd\..*").unwrap();
+        for service in [
+            "com.apple.securityd.xpc",
+            "com.apple.securityd.general",
+            "com.apple.securityd.systemkeychain",
+        ] {
+            assert!(
+                securityd.is_match(service),
+                "{service} should match the securityd family rule"
+            );
+        }
+        assert!(!securityd.is_match("com.apple.securityd"));
+        assert!(!securityd.is_match("com.apple.SecurityServer"));
         let lsd_rule =
             r#"(deny mach-lookup (global-name-regex "^com\\.apple\\.lsd\\..*"))"#;
         assert!(p.contains(lsd_rule), "LaunchServices family deny missing from {p}");
@@ -2768,7 +2810,9 @@ mod tests {
             "{networked}"
         );
         assert!(
-            networked.contains(r#"(deny mach-lookup (global-name "com.apple.securityd"))"#),
+            networked.contains(r#"(deny mach-lookup (global-name "com.apple.securityd"))"#)
+                && networked.contains(securityd_rule)
+                && networked.contains(r#"(deny mach-lookup (global-name "com.apple.SecurityServer"))"#),
             "keychain IPC stays denied with the network on: {networked}"
         );
         assert!(!seatbelt_profile(&[], false, &empty, true).contains(".git/hooks"));
