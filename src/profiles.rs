@@ -114,6 +114,13 @@ pub fn is_ci() -> bool {
     crate::settings::profile_name().as_deref() == Some("ci")
 }
 
+/// Whether a network-using git invocation is permitted in this run. CI denies
+/// it unless the user explicitly opted in through user-level settings; the
+/// sandbox's network flag alone is not git-credential consent.
+pub fn network_git_allowed() -> bool {
+    !is_ci() || crate::settings::current().ci_allow_network_git
+}
+
 /// `headless = true` in a profile makes the session run in print mode.
 pub fn headless() -> bool {
     crate::settings::current()

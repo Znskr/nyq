@@ -59,6 +59,10 @@ pub(crate) struct RepoSafety {
     /// Every remote subsection seen in repo-local config, whether or not its
     /// URL passed the fetch fast-path validation.
     pub remote_names: BTreeSet<String>,
+    /// URL subsections with repo-local `http.<url>.extraheader`. They are
+    /// pinned explicitly because generic `http.extraheader=` does not
+    /// override git's more-specific URL match.
+    pub extraheader_subsections: BTreeSet<String>,
     /// Filter driver names configured repo-locally. Their commands are
     /// blanked when nyq invokes git itself.
     pub filter_drivers: BTreeSet<String>,
@@ -139,6 +143,25 @@ impl RepoSafety {
                 return None;
             }
             push(format!("merge.{name}.driver="));
+        }
+        fn pinnable_url_subsection(name: &str) -> bool {
+            !name.is_empty()
+                && name.len() <= 500
+                && name.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(
+                            c,
+                            ':' | '/' | '?' | '#' | '[' | ']' | '@' | '!' | '$' | '&'
+                                | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '%' | '-'
+                                | '.' | '_' | '~'
+                        )
+                })
+        }
+        for subsection in &self.extraheader_subsections {
+            if !pinnable_url_subsection(subsection) {
+                return None;
+            }
+            push(format!("http.{subsection}.extraheader="));
         }
         for name in &self.remote_names {
             if !pinnable(name) {
@@ -1428,6 +1451,7 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         .is_some_and(|e| config_bool(e.value.as_deref()));
     let remotes = fetch_remote_names(&entries);
     let mut remote_names = BTreeSet::new();
+    let mut extraheader_subsections = BTreeSet::new();
     let mut filter_drivers = BTreeSet::new();
     let mut configured_hooks = BTreeSet::new();
     let mut diff_drivers = BTreeSet::new();
@@ -1436,6 +1460,11 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
     for entry in &entries {
         if matches!(entry.section.as_str(), "include" | "includeif") {
             includes = true;
+        }
+        if entry.section == "http" && entry.key == "extraheader" {
+            if let Some(subsection) = entry.subsection.as_deref() {
+                extraheader_subsections.insert(subsection.to_string());
+            }
         }
         let Some(subsection) = entry.subsection.as_deref() else {
             continue;
@@ -1465,6 +1494,7 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         aliases,
         risky,
         remote_names,
+        extraheader_subsections,
         filter_drivers,
         configured_hooks,
         diff_drivers,
@@ -1637,6 +1667,58 @@ pub(crate) fn is_repo_metadata_path(cwd: &Path, path: &str) -> bool {
         }
     }
     false
+}
+
+
+
+/// Whether effective repo-local config contains an HTTP extraheader. Only
+/// the boolean is exposed: the header value is a credential and must never
+/// be copied into warnings, logs, or model-visible text.
+pub(crate) fn local_extraheader_present(cwd: &Path) -> bool {
+    let Some(layout) = discover_layout(cwd) else {
+        return false;
+    };
+    let mut files = vec![layout.commondir.join("config")];
+    // Reading config.worktree unconditionally is harmless here: when the
+    // extension is off git ignores it, and treating a stray credential copy
+    // as present only makes the startup warning more conservative.
+    files.push(layout.gitdir.join("config.worktree"));
+    files.iter().any(|file| {
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|text| parse_config(&text))
+            .is_some_and(|parsed| {
+                parsed.entries.iter().any(|entry| {
+                    entry.section == "http" && entry.key == "extraheader"
+                })
+            })
+    })
+}
+
+fn credential_metadata_name(name: &std::ffi::OsStr) -> bool {
+    let Some(lower) = name.to_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    lower == "config"
+        || lower == "config.worktree"
+        || lower.contains("credential")
+        || lower.contains("helper")
+}
+
+/// Whether `path` is repo-local git configuration or credential/helper
+/// material. In the CI threat model these files are secret-bearing even
+/// though they are inside repository metadata git itself may read.
+pub(crate) fn is_git_credential_metadata_path(cwd: &Path, path: &str) -> bool {
+    if !is_repo_metadata_path(cwd, path) {
+        return false;
+    }
+    let lexical = joined(cwd, path);
+    let (resolved, _) = resolve_for_metadata(cwd, path);
+    [lexical, resolved].iter().any(|candidate| {
+        candidate
+            .file_name()
+            .is_some_and(credential_metadata_name)
+    })
 }
 
 #[cfg(test)]
@@ -2030,4 +2112,71 @@ mod tests {
         std::os::unix::fs::symlink("gitmeta/config", root.join("dangling")).unwrap();
         assert!(is_repo_metadata_path(root, "dangling"));
     }
+
+    #[test]
+    fn ci_git_credential_metadata_paths_are_exactly_identified() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        for (path, expected) in [
+            (".git/config", true),
+            (".git/config.worktree", true),
+            (".git/credential-helper", true),
+            (".git/git-credentials", true),
+            (".git/helper.sh", true),
+            (".git/HEAD", false),
+            (".git/objects/pack/pack-x", false),
+            ("ordinary-config", false),
+        ] {
+            assert_eq!(
+                is_git_credential_metadata_path(dir.path(), path),
+                expected,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_local_extraheader_detection_needs_no_secret_output() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        assert!(!local_extraheader_present(dir.path()));
+        std::fs::write(
+            dir.path().join(".git/config"),
+            "[http \"https://github.com/\"]\n\textraheader = REDACTED\n",
+        )
+        .unwrap();
+        assert!(local_extraheader_present(dir.path()));
+        std::fs::write(dir.path().join(".git/config"), "[http]\n\tsslverify = true\n").unwrap();
+        assert!(!local_extraheader_present(dir.path()));
+    }
+
+
+    #[test]
+    fn url_scoped_extraheaders_get_exact_execution_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(
+            dir.path().join(".git/config"),
+            "[http \"https://github.com/\"]
+	extraheader = REDACTED
+",
+        )
+        .unwrap();
+        let repo = inspect(dir.path()).unwrap();
+        let pins = repo.execution_pins().unwrap();
+        assert!(
+            pins.iter().any(|p| p == "http.https://github.com/.extraheader="),
+            "{pins:?}"
+        );
+
+        std::fs::write(
+            dir.path().join(".git/config"),
+            "[http \"https://example.invalid/a b\"]
+	extraheader = REDACTED
+",
+        )
+        .unwrap();
+        assert!(inspect(dir.path()).unwrap().execution_pins().is_none());
+    }
+
 }

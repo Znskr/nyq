@@ -777,3 +777,46 @@ fn git_probe_reports_protection_and_strict_mode_runs() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn ci_git_credentials_are_masked_even_over_readonly_config() {
+    if !landlock_available() {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(work.path().join(".git/hooks")).unwrap();
+    std::fs::write(work.path().join(".git/config"), "dummy-config").unwrap();
+    std::fs::write(work.path().join(".git/credential-helper"), "dummy-helper").unwrap();
+    let script = r#"cat .git/config 2>/dev/null; echo cfg:$?; cat .git/credential-helper 2>/dev/null; echo helper:$?"#;
+
+    let hidden = sandboxed_args(
+        &[work.path(), Path::new("/dev/null")],
+        false,
+        &["--hide-git-credentials"],
+        &["bash", "-c", script],
+        work.path(),
+    );
+    let stdout = String::from_utf8_lossy(&hidden.stdout);
+    assert!(stdout.contains("cfg:1") && stdout.contains("helper:1"), "{stdout}");
+    assert!(!stdout.contains("dummy-config") && !stdout.contains("dummy-helper"));
+
+    let exposed_home = sandboxed_args(
+        &[work.path(), Path::new("/dev/null")],
+        false,
+        &["--hide-git-credentials", "--expose-credentials"],
+        &["bash", "-c", script],
+        work.path(),
+    );
+    let stdout = String::from_utf8_lossy(&exposed_home.stdout);
+    assert!(stdout.contains("cfg:1") && stdout.contains("helper:1"), "{stdout}");
+
+    let visible = sandboxed_args(
+        &[work.path(), Path::new("/dev/null")],
+        false,
+        &[],
+        &["bash", "-c", script],
+        work.path(),
+    );
+    let stdout = String::from_utf8_lossy(&visible.stdout);
+    assert!(stdout.contains("cfg:0") && stdout.contains("helper:0"), "{stdout}");
+}

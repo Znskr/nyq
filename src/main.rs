@@ -283,6 +283,11 @@ async fn run() -> Result<()> {
     let trust_repo = cli.trust_repo || user_settings.ci_trust_repo;
     settings::install(user_settings);
     prompt::configure_ci_instructions(profiles::is_ci(), trust_repo);
+    if profiles::is_ci() && crate::git_repo::local_extraheader_present(&cwd) {
+        ui::error(
+            "warning: repository-local git config contains an http extraheader (a persisted CI credential); nyq hides it from sandboxed commands, but the workflow should use `persist-credentials: false`",
+        );
+    }
     for w in settings_warnings.into_iter().chain(color_warnings) {
         ui::error(&w);
     }
@@ -1227,6 +1232,7 @@ fn sandbox_policy(cli: &Cli) -> Result<sandbox::Policy> {
             settings::sandbox_mode_or(cli.sandbox)
         },
         network: cli.allow_network,
+        hide_git_credentials: profiles::is_ci(),
         writable: Vec::new(),
         ..Default::default()
     };

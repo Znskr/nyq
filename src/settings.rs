@@ -315,6 +315,10 @@ pub struct Settings {
     /// `--profile ci`. Without this, those files are shown only as untrusted
     /// project content. A project settings file cannot set this.
     pub ci_trust_repo: bool,
+    /// Allow network-using git operations in the CI profile. They are denied
+    /// by default because a CI checkout can carry persisted repo-local git
+    /// credentials. A project settings file cannot set this.
+    pub ci_allow_network_git: bool,
     /// Model round-trips per turn before nyq stops (default: unlimited; 0 is
     /// unlimited too; `NYQ_MAX_AGENT_STEPS` overrides it). With a cap, nyq
     /// warns at 80% and grants a short grace to finish.
@@ -411,6 +415,7 @@ impl Default for Settings {
             upgrade_require_signature: false,
             ci_env_passthrough: Vec::new(),
             ci_trust_repo: false,
+            ci_allow_network_git: false,
             max_agent_steps: None,
             max_agent_cost_usd: None,
             agent_effort: None,
@@ -1522,12 +1527,13 @@ mod tests {
         std::fs::create_dir_all(cwd.path().join(".nyq")).unwrap();
         std::fs::write(
             cwd.path().join(".nyq/settings.toml"),
-            "ci_trust_repo = true\nci_env_passthrough = [\"GITHUB_TOKEN\"]\n",
+            "ci_trust_repo = true\nci_env_passthrough = [\"GITHUB_TOKEN\"]\nci_allow_network_git = true\n",
         )
         .unwrap();
         let (s, warnings) = load_layered(home.path(), cwd.path());
         assert!(!s.ci_trust_repo);
         assert!(s.ci_env_passthrough.is_empty());
+        assert!(!s.ci_allow_network_git);
         assert!(
             warnings.iter().any(|w| w.contains("ci_trust_repo")),
             "{warnings:?}"
@@ -1539,12 +1545,13 @@ mod tests {
 
         std::fs::write(
             file::user_path(home.path()),
-            "ci_trust_repo = true\nci_env_passthrough = [\"GITHUB_TOKEN\"]\n",
+            "ci_trust_repo = true\nci_env_passthrough = [\"GITHUB_TOKEN\"]\nci_allow_network_git = true\n",
         )
         .unwrap();
         let (s, _) = load_layered(home.path(), cwd.path());
         assert!(s.ci_trust_repo);
         assert_eq!(s.ci_env_passthrough, ["GITHUB_TOKEN"]);
+        assert!(s.ci_allow_network_git);
     }
 
     #[test]

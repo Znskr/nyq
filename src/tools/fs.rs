@@ -553,6 +553,13 @@ impl Tool for ReadFile {
         if let Some(msg) = super::SecretRoots::load().reject(p, &path) {
             return ToolOutput::err(format!("read_file: {msg}"));
         }
+        if crate::profiles::is_ci()
+            && crate::git_repo::is_git_credential_metadata_path(&ctx.cwd, p)
+        {
+            return ToolOutput::err(
+                "read_file: repository-local git config and credential helper files are unavailable in the CI profile",
+            );
+        }
         let offset = int_arg(&args, "offset").unwrap_or(1);
         let limit = int_arg(&args, "limit").unwrap_or(2000);
         if offset < 1 {

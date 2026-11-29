@@ -21,6 +21,17 @@ pub(super) const GRACE: Duration = Duration::from_secs(2);
 
 struct Bash;
 
+/// CI does not infer permission to use repo-persisted git credentials from a
+/// general sandbox network allowance. The user must opt in explicitly.
+pub(super) fn ci_network_git_block(command: &str) -> Option<String> {
+    (crate::profiles::is_ci()
+        && !crate::profiles::network_git_allowed()
+        && crate::command_effect::uses_network_git(command))
+    .then(|| {
+        "bash: network git operations are disabled in the CI profile; set `ci_allow_network_git = true` in the user settings to allow them".to_string()
+    })
+}
+
 #[async_trait::async_trait]
 impl Tool for Bash {
     fn spec(&self) -> ToolSpec {
@@ -107,6 +118,9 @@ impl Tool for Bash {
         else {
             return ToolOutput::err("bash: missing required argument `command`.");
         };
+        if let Some(error) = ci_network_git_block(command) {
+            return ToolOutput::err(error);
+        }
         if args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
             let interactive = args
                 .get("interactive")
@@ -163,6 +177,9 @@ async fn run_command(
     timeout: Option<Duration>,
     store: Option<(std::path::PathBuf, String)>,
 ) -> ToolOutput {
+    if let Some(error) = ci_network_git_block(command) {
+        return ToolOutput::err(error);
+    }
     // Records the .git symlinks a sandboxed command could swap; finish()
     // after the wait (Drop on the early-return paths) reverts a swap.
     let mut git_guard = crate::sandbox::GitLinkGuard::watch(sandbox, cwd);

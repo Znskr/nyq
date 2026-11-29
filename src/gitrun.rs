@@ -45,6 +45,7 @@ fn static_pins() -> Vec<String> {
         "core.quotepath=off".to_string(),
         format!("core.attributesFile={null}"),
         "credential.helper=".to_string(),
+        "http.extraheader=".to_string(),
         "diff.external=".to_string(),
         "diff.noprefix=false".to_string(),
         "diff.mnemonicPrefix=false".to_string(),
@@ -255,6 +256,11 @@ mod tests {
         let args = args_text(dir.path(), RepoPolicy::Optional);
         assert!(args.contains("core.fsmonitor=false"));
         assert!(args.contains("protocol.ext.allow=never"));
+        assert!(args.contains("http.extraheader="));
+        assert!(args.contains("credential.helper="));
+        let env = env_assignments();
+        assert!(env.iter().any(|(k, v)| *k == "GIT_CONFIG_NOSYSTEM" && v == "1"));
+        assert!(env.iter().any(|(k, v)| *k == "GIT_TERMINAL_PROMPT" && v == "0"));
         assert!(base_args(dir.path(), RepoPolicy::Required).is_err());
     }
 }

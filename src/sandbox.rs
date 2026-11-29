@@ -73,6 +73,10 @@ pub struct Policy {
     /// Let sandboxed commands read credential stores. Hidden by default;
     /// `NYQ_SANDBOX_ALLOW_CREDENTIALS=1` is the documented override.
     pub expose_credentials: bool,
+    /// Treat repository-local git config and helper files as credential
+    /// stores too. The CI profile sets this because CI checkout actions often
+    /// persist tokens in `.git/config`.
+    pub hide_git_credentials: bool,
     /// Extra writable roots besides the workspace (WorkspaceWrite only).
     pub writable: Vec<PathBuf>,
 }
@@ -86,6 +90,7 @@ impl Default for Policy {
             git_writable: env_flag("NYQ_SANDBOX_GIT_WRITABLE"),
             git_strict: env_flag("NYQ_SANDBOX_GIT_STRICT"),
             expose_credentials: env_flag("NYQ_SANDBOX_ALLOW_CREDENTIALS"),
+            hide_git_credentials: false,
             writable: Vec::new(),
         }
     }
@@ -463,6 +468,10 @@ pub struct GitTargets {
     pub required: Vec<(PathBuf, Ensure)>,
     /// Paths to bind read-only when they exist.
     pub readonly: Vec<PathBuf>,
+    /// Repo-local config and credential/helper-shaped files. They are
+    /// ordinarily readable (git needs some of them outside the CI threat
+    /// model); CI mounts/denies them as unreadable instead.
+    pub unreadable: Vec<PathBuf>,
     /// `.git` paths that are symlinks. A symlink can never be a mount
     /// point, so the link itself stays replaceable inside the sandbox;
     /// [`verify_links`] re-checks them after the command and reverts a
@@ -884,6 +893,49 @@ fn push_pin(
     }
 }
 
+
+/// Whether a top-level git-metadata name is credential-bearing configuration
+/// or shaped like a credential helper/store. This is deliberately broader
+/// than the exact filenames used by one CI provider: repository-local helper
+/// arrangements are convention-dependent, and in the CI profile availability
+/// of these files matters far less than confidentiality.
+fn credential_shaped_git_name(name: &std::ffi::OsStr) -> bool {
+    let Some(lower) = name.to_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    lower == "config"
+        || lower == "config.worktree"
+        || lower.contains("credential")
+        || lower.contains("helper")
+}
+
+fn push_unreadable_git_path(out: &mut GitTargets, path: &Path) {
+    for variant in canonical_variants(path) {
+        if !out.unreadable.contains(&variant) {
+            out.unreadable.push(variant);
+        }
+    }
+}
+
+/// Config files plus credential/helper-shaped files directly inside a git
+/// metadata directory. The scan is intentionally shallow: `.git/objects` can
+/// be huge, and helper scripts/stores used by CI checkout actions are
+/// top-level metadata files rather than object database content.
+fn add_unreadable_git_paths(out: &mut GitTargets, gitdir: &Path, common: &Path) {
+    for base in [gitdir, common] {
+        for name in ["config", "config.worktree"] {
+            push_unreadable_git_path(out, &base.join(name));
+        }
+        if let Ok(entries) = std::fs::read_dir(base) {
+            for entry in entries.flatten() {
+                if credential_shaped_git_name(&entry.file_name()) {
+                    push_unreadable_git_path(out, &entry.path());
+                }
+            }
+        }
+    }
+}
+
 /// Every `.git` path the sandbox pins or makes read-only: hooks, config and
 /// metadata under every reachable git dir, so a planted hook or
 /// `core.hooksPath` redirect cannot run later outside the sandbox — and
@@ -1017,6 +1069,7 @@ fn git_targets(cwd: &Path, writable: &[PathBuf]) -> GitTargets {
             out.required
                 .push((gitdir.join("config.worktree"), Ensure::File));
         }
+        add_unreadable_git_paths(&mut out, &gitdir, &common);
         // Where hooks actually run when core.hooksPath is set.
         if let Some(hp) = hooks_path(&gitdir, &common, root.as_deref()) {
             if under(&hp) {
@@ -1048,6 +1101,8 @@ fn git_targets(cwd: &Path, writable: &[PathBuf]) -> GitTargets {
     out.readonly.retain(|p| ro_seen.insert(p.clone()));
     let mut req_seen = std::collections::HashSet::new();
     out.required.retain(|(p, _)| req_seen.insert(p.clone()));
+    let mut unreadable_seen = std::collections::HashSet::new();
+    out.unreadable.retain(|p| unreadable_seen.insert(p.clone()));
     let mut link_seen = std::collections::HashSet::new();
     out.links.retain(|l| link_seen.insert(l.path.clone()));
     out.notes.dedup();
@@ -1123,6 +1178,18 @@ pub fn shell_command(
     cwd: &Path,
     script: &str,
 ) -> anyhow::Result<tokio::process::Command> {
+    // CI's repo-credential boundary is part of the profile, not an opt-in a
+    // caller may accidentally drop while constructing a policy by hand.
+    let effective;
+    let policy = if crate::profiles::is_ci() && !policy.hide_git_credentials {
+        effective = Policy {
+            hide_git_credentials: true,
+            ..policy.clone()
+        };
+        &effective
+    } else {
+        policy
+    };
     let argv = shell(script);
     let argv = match policy.mode {
         Mode::Off => argv,
@@ -1184,15 +1251,29 @@ fn wrap(policy: &Policy, cwd: &Path, argv: Vec<String>) -> anyhow::Result<Vec<St
 #[cfg(target_os = "macos")]
 fn wrap(policy: &Policy, cwd: &Path, argv: Vec<String>) -> anyhow::Result<Vec<String>> {
     let writable = writable_roots(policy, cwd);
-    let git = if policy.git_writable {
+    let discovered = if policy.git_writable && !policy.hide_git_credentials {
         GitTargets::default()
     } else {
         git_targets(cwd, &writable)
     };
+    let mut credentials = if policy.expose_credentials && !policy.hide_git_credentials {
+        Vec::new()
+    } else {
+        credential_paths()
+    };
+    if policy.hide_git_credentials {
+        credentials.extend(discovered.unreadable.iter().cloned());
+    }
+    let git = if policy.git_writable {
+        GitTargets::default()
+    } else {
+        discovered
+    };
+    let hide = !policy.expose_credentials || policy.hide_git_credentials;
     let mut v = vec![
         "/usr/bin/sandbox-exec".to_string(),
         "-p".into(),
-        seatbelt_profile(&writable, policy.network, &git, !policy.expose_credentials),
+        seatbelt_profile_with_credentials(&writable, policy.network, &git, hide, &credentials),
     ];
     v.extend(argv);
     Ok(v)
@@ -1662,6 +1743,9 @@ mod linux {
         if policy.expose_credentials {
             v.push("--expose-credentials".into());
         }
+        if policy.hide_git_credentials {
+            v.push("--hide-git-credentials".into());
+        }
         for w in writable {
             v.push("--write".into());
             v.push(w.display().to_string());
@@ -1683,6 +1767,8 @@ mod linux {
         pub git_strict: bool,
         /// Leave credential stores readable.
         pub expose_credentials: bool,
+        /// Make repository-local git credential material unreadable.
+        pub hide_git_credentials: bool,
         /// Probe mode: apply `.git` protection, report, and exit.
         pub git_probe: bool,
         pub argv: Vec<String>,
@@ -1698,6 +1784,7 @@ mod linux {
             git_writable: false,
             git_strict: false,
             expose_credentials: false,
+            hide_git_credentials: false,
             git_probe: false,
             argv: Vec::new(),
         };
@@ -1709,6 +1796,7 @@ mod linux {
                 "--git-writable" => spec.git_writable = true,
                 "--git-strict" => spec.git_strict = true,
                 "--expose-credentials" => spec.expose_credentials = true,
+                "--hide-git-credentials" => spec.hide_git_credentials = true,
                 "--git-probe" => spec.git_probe = true,
                 "--write" => spec
                     .writable
@@ -1774,7 +1862,7 @@ mod linux {
         // The `.git` links are recorded here (before the command) and
         // re-checked after it exits; the outer nyq process repeats the
         // check for the kill paths it sees.
-        let masks = if spec.expose_credentials {
+        let mut masks = if spec.expose_credentials && !spec.hide_git_credentials {
             Vec::new()
         } else {
             super::credential_paths()
@@ -1782,17 +1870,27 @@ mod linux {
         // The `.git` links are recorded here (before the command) and
         // re-checked after it exits; the outer nyq process repeats the
         // check for the kill paths it sees. Credential masks apply even when
-        // the user opted out of git-metadata protection.
+        // the user opted out of git-metadata protection. Repo-local git
+        // credentials remain hidden in CI even when home stores were
+        // explicitly exposed: that override is not consent to expose a
+        // workflow token persisted inside a pull-request checkout.
         let links = {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+            let discovered = if spec.git_writable && !spec.hide_git_credentials {
+                super::GitTargets::default()
+            } else {
+                super::git_targets(&cwd, &spec.writable)
+            };
+            if spec.hide_git_credentials {
+                masks.extend(discovered.unreadable.iter().cloned());
+            }
             let targets = if spec.git_writable {
                 super::GitTargets::default()
             } else {
-                let targets = super::git_targets(&cwd, &spec.writable);
-                for note in &targets.notes {
+                for note in &discovered.notes {
                     eprintln!("nyq sandbox: {note}");
                 }
-                targets
+                discovered
             };
             if let Err(e) = git::protect(&targets, &masks) {
                 if spec.git_strict || !masks.is_empty() {
@@ -2340,20 +2438,22 @@ mod linux {
 
             let result = (|| {
                 enter_namespaces()?;
-                // Credential masks first: a failure here is fatal to the
-                // command because Landlock cannot subtract these reads.
-                for (source, target) in &masks {
-                    bind_over(source, target, true).map_err(|e| {
-                        format!("credential-store protection for {}: {e}", target.display())
-                    })?;
-                }
-                // Pins next: the read-only git binds then land inside an
+                // Pins first: the read-only git binds land inside an
                 // already pinned tree.
                 for p in &pins {
                     bind(p, false)?;
                 }
                 for m in &mounts {
                     bind(m, true)?;
+                }
+                // Credential masks last: `.git/config` is also one of the
+                // ordinary read-only git mounts, and the inaccessible mask
+                // must win that overlap. A failure here is fatal because
+                // Landlock cannot subtract these reads.
+                for (source, target) in &masks {
+                    bind_over(source, target, true).map_err(|e| {
+                        format!("credential-store protection for {}: {e}", target.display())
+                    })?;
                 }
                 // Without CAP_SYS_ADMIN in the bounding set, nothing in the
                 // command tree can umount or rebind these paths — even inside
@@ -2430,6 +2530,7 @@ mod linux {
                 unix_sockets: true,
                 git_writable: true,
                 git_strict: true,
+                hide_git_credentials: true,
                 ..Default::default()
             };
             let v = helper_args(
@@ -2442,6 +2543,7 @@ mod linux {
             let spec = parse(&v[2..]).unwrap();
             assert_eq!(spec.writable, vec![PathBuf::from("/w s")]);
             assert!(spec.network && spec.unix_sockets && spec.git_writable && spec.git_strict);
+            assert!(spec.hide_git_credentials);
             assert!(!spec.expose_credentials);
             assert!(!spec.git_probe);
             assert_eq!(spec.argv, argv);
@@ -2530,6 +2632,7 @@ mod tests {
                 (PathBuf::from("/w/.git/config"), Ensure::File),
             ],
             readonly: vec![PathBuf::from("/w/.git/info")],
+            unreadable: vec![PathBuf::from("/w/.git/credential-helper")],
             links: vec![WatchedLink {
                 path: PathBuf::from("/w/.git"),
                 target: PathBuf::from("/w/realgit"),
@@ -2666,6 +2769,7 @@ mod tests {
             &[
                 PathBuf::from("/Users/u/.ssh"),
                 PathBuf::from("/private/var/credential-target/ssh"),
+                PathBuf::from("/w/.git/credential-helper"),
             ],
         );
         assert!(
@@ -2674,6 +2778,10 @@ mod tests {
         );
         assert!(
             profile.contains(r#"(literal "/private/var/credential-target/ssh")"#),
+            "{profile}"
+        );
+        assert!(
+            profile.contains(r#"(literal "/w/.git/credential-helper")"#),
             "{profile}"
         );
     }
@@ -2698,6 +2806,10 @@ mod tests {
         );
         assert!(
             t.required.contains(&(git.join("info"), Ensure::Dir)),
+            "{t:?}"
+        );
+        assert!(
+            t.unreadable.iter().any(|p| p.ends_with(".git/config")),
             "{t:?}"
         );
         // The repo dir, `.git` and the writable root are pinned so `mv .git`
@@ -2748,7 +2860,12 @@ mod tests {
         let wt_gd = git.join("worktrees/wt1");
         std::fs::create_dir_all(&wt_gd).unwrap();
         std::fs::write(wt_gd.join("commondir"), "../..").unwrap();
+        std::fs::write(git.join("credential-helper"), "helper").unwrap();
         let t = git_targets(root.path(), &[root.path().to_path_buf()]);
+        assert!(
+            t.unreadable.iter().any(|p| p.ends_with(".git/credential-helper")),
+            "{t:?}"
+        );
         // The submodule's own config and hooks are protected, not only the
         // main repo's.
         assert!(

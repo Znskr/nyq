@@ -401,6 +401,10 @@ fn push_needed(cwd: &Path, branch: &str) -> Option<String> {
 }
 
 fn push(cwd: &Path, branch: &str) -> Result<()> {
+    anyhow::ensure!(
+        crate::profiles::network_git_allowed(),
+        "git push is disabled in the CI profile; set `ci_allow_network_git = true` in the user settings to allow it"
+    );
     let has_upstream = git(cwd, &["rev-parse", "--abbrev-ref", "@{u}"]).is_some();
     let mut cmd = crate::gitrun::std_command(cwd, crate::gitrun::RepoPolicy::Required)?;
     let receive_pack = format!(

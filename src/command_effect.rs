@@ -892,6 +892,7 @@ const GIT_CONFIG_PINS: &[&str] = &[
     "core.gitProxy=",
     "core.attributesFile=/dev/null",
     "credential.helper=",
+    "http.extraheader=",
     "diff.external=",
     "log.showSignature=false",
     "fetch.verifySignatures=false",
@@ -917,6 +918,7 @@ fn hardened_env(mut argv: Vec<String>) -> Vec<String> {
         out.push(key);
     }
     out.push("GIT_TERMINAL_PROMPT=0".into());
+    out.push("GIT_CONFIG_NOSYSTEM=1".into());
     out.push("GIT_NO_LAZY_FETCH=1".into());
     out.push("GIT_CONFIG_COUNT=0".into());
     out.push("GIT_EDITOR=true".into());
@@ -1261,6 +1263,84 @@ pub(crate) fn is_simple_git_command(cmd: &str) -> bool {
                 | "worktree"
                 | "fetch"
         )
+    })
+}
+
+fn git_program(word: &str) -> bool {
+    word == "git"
+        || word == "git.exe"
+        || word.ends_with("/git")
+        || word.ends_with("/git.exe")
+        || word.ends_with("\\git.exe")
+}
+
+fn network_git_subcommand(sub: &str, rest: &[&str]) -> bool {
+    match sub {
+        "fetch" | "pull" | "push" | "clone" | "ls-remote" | "archive" | "daemon" | "lfs"
+        | "svn" | "upload-pack" | "receive-pack" => true,
+        "remote" => matches!(rest.first(), Some(&"update") | Some(&"prune")),
+        "submodule" => matches!(rest.first(), Some(&"update")),
+        _ => false,
+    }
+}
+
+fn network_git_at(words: &[&str], at: usize) -> bool {
+    let mut i = at + 1;
+    while i < words.len() {
+        let word = words[i];
+        match word {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" => {
+                i += 2;
+            }
+            "--no-pager" | "--paginate" | "-P" | "--no-replace-objects" | "--bare"
+            | "--literal-pathspecs" | "--glob-pathspecs" | "--noglob-pathspecs"
+            | "--icase-pathspecs" | "--no-optional-locks" => {
+                i += 1;
+            }
+            w if w.starts_with("--git-dir=")
+                || w.starts_with("--work-tree=")
+                || w.starts_with("--namespace=")
+                || w.starts_with("--exec-path=")
+                || w.starts_with("-c") =>
+            {
+                i += 1;
+            }
+            w if w.starts_with('-') => return false,
+            sub => return network_git_subcommand(sub, &words[i + 1..]),
+        }
+    }
+    false
+}
+
+/// Whether shell text contains an evident network-using git invocation. This
+/// is intentionally conservative rather than a shell parser: CI uses it as a
+/// policy barrier, while the sandbox's network and credential masks remain
+/// the enforcing boundary beneath it.
+pub(crate) fn uses_network_git(cmd: &str) -> bool {
+    let Some(tokens) = lex(cmd) else {
+        // In a restricted profile, unparseable shell text containing these
+        // words is safer to refuse than to wave through on a technicality.
+        let rough: Vec<&str> = cmd
+            .split(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '&'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        return rough.iter().enumerate().any(|(i, w)| {
+            git_program(w.trim_matches(|c| c == '\'' || c == '"'))
+                && rough[i + 1..]
+                    .iter()
+                    .take(6)
+                    .any(|next| network_git_subcommand(next, &[]))
+        });
+    };
+    let words: Vec<&str> = tokens
+        .iter()
+        .filter_map(|t| match t {
+            Token::Word(w) if !w.dynamic => Some(w.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        git_program(w) && network_git_at(&words, i)
     })
 }
 
@@ -2188,4 +2268,43 @@ mod tests {
         assert!(read_only("cat .gitignore", dir.path(), &[]).is_some());
         assert!(read_only("cat x/.gitattributes", dir.path(), &[]).is_some());
     }
+
+    #[test]
+    fn hardened_git_clears_persisted_headers_and_system_config() {
+        let dir = test_repo();
+        let cmd = hardened_git_command("git status", dir.path()).unwrap();
+        assert!(cmd.contains("http.extraheader="), "{cmd}");
+        assert!(cmd.contains("credential.helper="), "{cmd}");
+        assert!(cmd.contains("GIT_CONFIG_NOSYSTEM=1"), "{cmd}");
+        assert!(cmd.contains("GIT_TERMINAL_PROMPT=0"), "{cmd}");
+    }
+
+    #[test]
+    fn network_git_invocations_are_recognized() {
+        for cmd in [
+            "git push",
+            "git -C repo push origin main",
+            "git --git-dir=.git fetch origin",
+            "git pull --ff-only",
+            "git clone https://example.invalid/repo.git",
+            "git ls-remote origin",
+            "git remote update",
+            "git submodule update --init",
+            "git lfs pull",
+            "git push && git status",
+            "printf start; git fetch origin",
+        ] {
+            assert!(uses_network_git(cmd), "{cmd}");
+        }
+        for cmd in [
+            "git status",
+            "git log --oneline",
+            "git remote -v",
+            "git submodule status",
+            "echo push",
+        ] {
+            assert!(!uses_network_git(cmd), "{cmd}");
+        }
+    }
+
 }

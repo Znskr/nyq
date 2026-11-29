@@ -417,6 +417,9 @@ pub(crate) fn start(
     sandbox: &crate::sandbox::Policy,
     interactive: bool,
 ) -> Result<u32, String> {
+    if let Some(error) = super::bash::ci_network_git_block(command) {
+        return Err(error);
+    }
     // Records the .git symlinks a sandboxed command could swap; the wait
     // task re-checks them after the process exits (or is killed) and Drop
     // covers a dropped task. Warnings land in the process output.
@@ -1617,8 +1620,10 @@ mod retain {
         assert_eq!(positive_or(Some("junk".into()), 3), 3);
         assert_eq!(positive_or(None, 3), 3);
 
-        let mut table = Table::default();
-        table.next = u32::MAX;
+        let mut table = Table {
+            next: u32::MAX,
+            ..Default::default()
+        };
         assert_eq!(table.allocate_id(), Some(1));
         let mut one = proc("one", None, "", 0);
         one.id = 1;

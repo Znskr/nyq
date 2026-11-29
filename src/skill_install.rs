@@ -306,6 +306,10 @@ pub(crate) fn remove_path(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) async fn git_clone(url: &str, into: &Path) -> Result<()> {
+    anyhow::ensure!(
+        crate::profiles::network_git_allowed(),
+        "git clone is disabled in the CI profile; set `ci_allow_network_git = true` in the user settings to allow it"
+    );
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
     let mut cmd = crate::gitrun::tokio_command(&cwd, crate::gitrun::RepoPolicy::Skip)?;
     cmd.args(["clone", "--depth", "1", "--quiet"])

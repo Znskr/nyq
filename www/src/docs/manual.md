@@ -513,11 +513,30 @@ your own settings (not the repository's):
 ci_env_passthrough = ["MY_READ_ONLY_TOKEN"]
 ```
 
-Network stays off unless you pass `--allow-network`. On Windows, where this
-sandbox cannot be enforced, the CI profile refuses to start instead of
-silently running the pull request's commands unconfined. Pass `--no-sandbox`
-only when you accept that those commands run with your full permissions;
-secrets are still removed unless you listed them in `ci_env_passthrough`.
+Network stays off unless you pass `--allow-network`. Even when the network
+is on, `git push`, `git fetch`, `git pull`, `git clone`, and other network-use
+git operations are refused unless you explicitly set
+`ci_allow_network_git = true` in your own settings. Repository-local git
+configuration is treated as credential-bearing in this profile: `.git/config`,
+`config.worktree`, and credential/helper-shaped files in `.git` are unreadable
+to file tools and masked or denied inside the sandbox, while nyq's hardened
+git invocations clear credential helpers and `http.extraheader`, disable
+system git config, and set `GIT_TERMINAL_PROMPT=0`. GitHub Actions workflows
+should nevertheless check out with `persist-credentials: false`; nyq warns at
+startup when it detects a persisted `http.*.extraheader` (without printing its
+value). On Windows, where this sandbox cannot be enforced, the CI profile
+refuses to start instead of silently running the pull request's commands
+unconfined. Pass `--no-sandbox` only when you accept that those commands run
+with your full permissions; secrets are still removed unless you listed them
+in `ci_env_passthrough`.
+
+A minimal GitHub Actions checkout therefore looks like:
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    persist-credentials: false
+```
 
 `disabled_tools` lists tools that are never offered to the model or run, and
 `disabled_skills` skills (by the id `/skills` shows) that are neither offered to the
