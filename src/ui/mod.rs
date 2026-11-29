@@ -154,13 +154,29 @@ fn drain_terminal_typeahead() {
 }
 
 /// Put a permission question to the person at the terminal (stderr/stdin).
-fn parse_terminal_answer(input: &str, save: bool, trust_session: bool) -> Result<Approval, String> {
+fn parse_terminal_answer(input: &str, save_count: usize, trust_session: bool) -> Result<Approval, String> {
     let answer = input.trim();
     if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
         return Ok(Approval::Yes);
     }
-    if save && (answer.eq_ignore_ascii_case("s") || answer.eq_ignore_ascii_case("save")) {
-        return Ok(Approval::AlwaysSave);
+    if save_count > 0 {
+        for (prefix, local) in [("sl", true), ("sg", false), ("l", true), ("s", false)] {
+            if answer.len() >= prefix.len() && answer.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)) {
+                let lower = answer.to_ascii_lowercase();
+                let rest = &lower[prefix.len()..];
+                let index = if rest.is_empty() || rest == "ave" {
+                    0
+                } else if let Ok(n) = rest.parse::<usize>() {
+                    if n == 0 || n > save_count {
+                        return Err(format!("there are {save_count} save choices; use {prefix} or {prefix}1..{prefix}{save_count}"));
+                    }
+                    n - 1
+                } else {
+                    continue;
+                };
+                return Ok(if local { Approval::AlwaysSaveLocal(index) } else { Approval::AlwaysSave(index) });
+            }
+        }
     }
     if trust_session {
         if answer.eq_ignore_ascii_case("trust session") {
@@ -180,12 +196,26 @@ fn parse_terminal_answer(input: &str, save: bool, trust_session: bool) -> Result
 }
 
 /// Put a permission question to the person at the terminal (stderr/stdin).
-async fn ask_terminal(question: String, save: bool, trust_session: bool) -> Approval {
+async fn ask_terminal(
+    question: String,
+    save_options: Vec<crate::agent::SaveOption>,
+    trust_session: bool,
+) -> Approval {
     tokio::task::spawn_blocking(move || {
         drain_terminal_typeahead();
-        let options = match (save, trust_session) {
-            (true, true) => "[y/N/s(save exact action)/type `trust session`]",
-            (true, false) => "[y/N/s(save)/a(lways)]",
+        let save_count = save_options.len();
+        for (index, option) in save_options.iter().enumerate() {
+            let n = index + 1;
+            let label = crate::textsafe::escape_controls(&option.label);
+            let rule = crate::textsafe::escape_controls(&option.rule);
+            eprintln!("  sg{n}: save globally — {label} (`{rule}`)");
+            if !trust_session {
+                eprintln!("  sl{n}: save for this workspace — {label} (`{rule}`)");
+            }
+        }
+        let options = match (save_count > 0, trust_session) {
+            (true, true) => "[y/N/sgN save/type `trust session`]",
+            (true, false) => "[y/N/sgN save/slN save workspace/a(lways)]",
             (false, true) => "[y/N/type `trust session`]",
             (false, false) => "[y/N/a(lways)]",
         };
@@ -196,7 +226,7 @@ async fn ask_terminal(question: String, save: bool, trust_session: bool) -> Appr
             if io::stdin().read_line(&mut line).is_err() {
                 return Approval::No;
             }
-            match parse_terminal_answer(&line, save, trust_session) {
+            match parse_terminal_answer(&line, save_count, trust_session) {
                 Ok(approval) => return approval,
                 Err(message) => eprintln!("{message}"),
             }
@@ -214,21 +244,21 @@ mod terminal_answer_tests {
     fn boundary_session_trust_requires_the_full_phrase() {
         for input in ["trust session", "Trust Session", "  trust session  
 "] {
-            assert_eq!(parse_terminal_answer(input, true, true).unwrap(), Approval::Always);
+            assert_eq!(parse_terminal_answer(input, 1, true).unwrap(), Approval::Always);
         }
         for input in ["a", "always", "t", "trust"] {
-            let err = parse_terminal_answer(input, true, true).unwrap_err();
+            let err = parse_terminal_answer(input, 1, true).unwrap_err();
             assert!(err.contains("trust session"), "{err}");
         }
-        assert_eq!(parse_terminal_answer("y", true, true).unwrap(), Approval::Yes);
-        assert_eq!(parse_terminal_answer("s", true, true).unwrap(), Approval::AlwaysSave);
+        assert_eq!(parse_terminal_answer("y", 1, true).unwrap(), Approval::Yes);
+        assert_eq!(parse_terminal_answer("s", 1, true).unwrap(), Approval::AlwaysSave(0));
     }
 
     #[test]
     fn non_boundary_always_answer_is_unchanged() {
-        assert_eq!(parse_terminal_answer("a", false, false).unwrap(), Approval::Always);
-        assert_eq!(parse_terminal_answer("always", true, false).unwrap(), Approval::Always);
-        assert_eq!(parse_terminal_answer("trust", true, false).unwrap(), Approval::No);
+        assert_eq!(parse_terminal_answer("a", 0, false).unwrap(), Approval::Always);
+        assert_eq!(parse_terminal_answer("always", 1, false).unwrap(), Approval::Always);
+        assert_eq!(parse_terminal_answer("trust", 1, false).unwrap(), Approval::No);
     }
 }
 
@@ -292,7 +322,7 @@ impl Ui for PlainUi {
         }
         if can_prompt(self.prompt) {
             let question = format!("Allow {}  {}?", req.tool, approval_line(req.summary, 120));
-            return ask_terminal(question, req.save_rule.is_some(), req.trust_session).await;
+            return ask_terminal(question, req.save_options.clone(), req.trust_session).await;
         }
         eprintln!(
             "● {}  {} — denied ({})",
@@ -330,7 +360,7 @@ impl Approver for PlainApprover {
                 req.tool,
                 approval_line(req.summary, 120)
             );
-            return ask_terminal(question, req.save_rule.is_some(), req.trust_session).await;
+            return ask_terminal(question, req.save_options.clone(), req.trust_session).await;
         }
         eprintln!(
             "● {} · {}  {} — denied ({})",
@@ -484,7 +514,7 @@ mod tests {
             summary: "touch x",
             preview: None,
             rule: None,
-            save_rule: None,
+            save_options: Vec::new(),
             needs_person: true,
             trust_session: false,
         };

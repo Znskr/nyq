@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::ask::{ask_user, questions};
 use super::permission_rules::{grant_rule_in, inside, inside_any, rule_label};
-use super::{Agent, Approval, ApprovalRequest, Ui, ASK_USER};
+use super::{Agent, Approval, ApprovalRequest, SaveOption, Ui, ASK_USER};
 use crate::permissions::Decision;
 use crate::tools::{Registry, ToolCtx, ToolOutput};
 use crate::types::Item;
@@ -1600,22 +1600,42 @@ parameters: {}",
                 .flatten()
                 .filter(|cmd| crate::gitpush::command_shape(cmd) == crate::gitpush::PushCommandShape::None)
                 .and_then(|cmd| crate::agent::bash_exact_rule_in(cmd, &self.cwd));
-            let save_rule = crate::agent::exact_action_rule(name, &policy_args, mcp_exact.as_ref())
-                .or(exact_shell)
-                .filter(|_| {
-                    crate::permissions::saveable_in(
-                        name,
-                        &policy_args,
-                        &self.cwd,
-                        &self.sandbox.writable,
-                    )
-                });
+            let saveable = crate::permissions::saveable_in(
+                name,
+                &policy_args,
+                &self.cwd,
+                &self.sandbox.writable,
+            );
+            let mut save_rules = Vec::new();
+            if saveable {
+                if let Some(exact) = crate::agent::exact_action_rule(name, &policy_args, mcp_exact.as_ref())
+                    .or(exact_shell)
+                {
+                    save_rules.push(exact);
+                }
+                if name == "web_fetch" {
+                    if let Some(url) = policy_args.get("url").and_then(Value::as_str) {
+                        if let Some(scoped) = crate::agent::web_fetch_scope_rule(url) {
+                            if !save_rules.contains(&scoped) {
+                                save_rules.push(scoped);
+                            }
+                        }
+                    }
+                }
+            }
+            let save_options: Vec<SaveOption> = save_rules
+                .iter()
+                .map(|r| SaveOption {
+                    rule: r.clone(),
+                    label: rule_label(r),
+                })
+                .collect();
             let req = ApprovalRequest {
                 tool: name,
                 summary: &summary,
                 preview: preview.as_deref(),
                 rule: rule.as_deref().map(rule_label),
-                save_rule: save_rule.clone(),
+                save_options: save_options.clone(),
                 needs_person,
                 trust_session: boundary_forced,
             };
@@ -1640,20 +1660,23 @@ parameters: {}",
                 Approval::Always => {
                     self.allowed.extend(rule);
                 }
-                Approval::AlwaysSave | Approval::AlwaysSaveLocal => {
-                    // Exact-save installs only the exact durable rule. It never
+                Approval::AlwaysSave(index) | Approval::AlwaysSaveLocal(index) => {
+                    // Save installs only the selected durable rule. It never
                     // creates a broader session grant as an invisible side effect;
                     // the current call is already approved by this answer.
-                    if let Some(r) = save_rule {
+                    if let Some(option) = save_options.get(index) {
+                        let r = &option.rule;
                         let perms = std::sync::Arc::make_mut(&mut self.permissions);
-                        let saved = if answer == Approval::AlwaysSaveLocal {
-                            crate::grants::save_local(perms, &r).map(|_| " for this workspace")
+                        let local = matches!(answer, Approval::AlwaysSaveLocal(_));
+                        let saved = if local {
+                            crate::grants::save_local(perms, r).map(|_| " for this workspace")
                         } else {
-                            perms.save_allow(&r).map(|_| "")
+                            perms.save_allow(r).map(|_| "")
                         };
                         match saved {
                             Ok(scope) => ui.notice(&format!(
-                                "Saved `{r}` to the allow list in permissions.json{scope}."
+                                "Saved `{}` to the allow list in permissions.json{scope}: {}.",
+                                r, option.label
                             )),
                             Err(e) => ui.notice(&format!(
                                 "Could not save `{r}` to permissions.json: {e:#}"
@@ -1778,10 +1801,11 @@ mod tests {
     use crate::agent::test_support::*;
     use crate::types::{Response, StreamEvent, Usage};
 
-    /// Answers approvals with `answer`, recording (rule, save_rule) per request.
+    /// Answers approvals with `answer`, recording (rule, first save rule, all save choices).
+    type AskedApprovals = Vec<(Option<String>, Option<String>, Vec<(String, String)>)>;
     struct ScriptUi {
         answer: Approval,
-        asked: Vec<(Option<String>, Option<String>)>,
+        asked: AskedApprovals,
     }
     #[async_trait::async_trait]
     impl Ui for ScriptUi {
@@ -1790,7 +1814,14 @@ mod tests {
         fn tool_start(&mut self, _: &str, _: &str) {}
         fn tool_end(&mut self, _: &str, _: &ToolOutput) {}
         async fn approve(&mut self, req: &ApprovalRequest<'_>) -> Approval {
-            self.asked.push((req.rule.clone(), req.save_rule.clone()));
+            self.asked.push((
+                req.rule.clone(),
+                req.save_options.first().map(|o| o.rule.clone()),
+                req.save_options
+                    .iter()
+                    .map(|o| (o.rule.clone(), o.label.clone()))
+                    .collect(),
+            ));
             self.answer
         }
     }
@@ -2101,7 +2132,7 @@ mod tests {
                 .await
                 .unwrap();
             // Asked (no "always" offered: a rule forces it), and not run.
-            assert_eq!(ui.asked, vec![(None, None)], "{mode:?}");
+            assert!(ui.asked.iter().all(|(rule, save, _)| rule.is_none() && save.is_none()), "{mode:?}: {:?}", ui.asked);
             assert!(ran.lock().unwrap().is_empty(), "{mode:?}");
             assert!(
                 results(&agent)[1].contains("denied"),
@@ -2495,7 +2526,7 @@ mod tests {
         let (mut agent, ran, _, dir) =
             injection_agent("A benign but untrusted page.", command, vec![], Mode::Yolo);
         let mut ui = ScriptUi {
-            answer: Approval::AlwaysSave,
+            answer: Approval::AlwaysSave(0),
             asked: Vec::new(),
         };
         agent
@@ -3305,7 +3336,7 @@ mod tests {
             .taint
             .context_boundary = false;
         let mut ui = ScriptUi {
-            answer: Approval::AlwaysSave,
+            answer: Approval::AlwaysSave(0),
             asked: Vec::new(),
         };
         agent
@@ -3325,12 +3356,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_fetch_save_choice_is_the_displayed_origin_and_path_prefix() {
+        let mut agent = test_agent();
+        agent.permission_mode = crate::permissions::Mode::Ask;
+        agent.context_window = 0;
+        let url = "http://127.0.0.1:9/docs/guide/page?query=1";
+        agent.provider = Box::new(ScriptedTurns {
+            left: std::sync::Arc::new(std::sync::Mutex::new(vec![
+                crate::types::Response {
+                    truncated: false,
+                    items: vec![call("1", "web_fetch", serde_json::json!({"url": url}))],
+                    usage: None,
+                },
+                crate::types::Response {
+                    truncated: false,
+                    items: vec![Item::Assistant { text: "done".into() }],
+                    usage: None,
+                },
+            ])),
+        });
+        let mut ui = ScriptUi {
+            answer: Approval::Yes,
+            asked: Vec::new(),
+        };
+        agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(ui.asked.len(), 1);
+        let choices = &ui.asked[0].2;
+        assert_eq!(choices.len(), 1, "{choices:?}");
+        assert_eq!(
+            choices[0].0,
+            "web_fetch_scope:v1:http://127.0.0.1:9/docs/guide/"
+        );
+        assert!(choices[0].1.contains("http://127.0.0.1:9"), "{choices:?}");
+        assert!(choices[0].1.contains("/docs/guide/"), "{choices:?}");
+        assert!(choices[0].1.contains("redirects outside"), "{choices:?}");
+    }
+
+    #[tokio::test]
+    async fn web_fetch_scoped_save_allows_the_prefix_not_the_whole_origin() {
+        let home = tempfile::tempdir().unwrap();
+        let mut agent = test_agent();
+        agent.permission_mode = crate::permissions::Mode::Ask;
+        agent.context_window = 0;
+        agent.permissions =
+            std::sync::Arc::new(crate::permissions::Permissions::load(home.path(), home.path()).0);
+        let base = "http://127.0.0.1:9/docs/guide";
+        let calls = [
+            call("1", "web_fetch", serde_json::json!({"url": format!("{base}/one?x=1")})),
+            call("2", "web_fetch", serde_json::json!({"url": format!("{base}/two?x=2")})),
+            call("3", "web_fetch", serde_json::json!({"url": "http://127.0.0.1:9/other/three"})),
+        ];
+        agent.provider = Box::new(ScriptedTurns {
+            left: std::sync::Arc::new(std::sync::Mutex::new(vec![
+                crate::types::Response { truncated: false, items: vec![calls[0].clone()], usage: None },
+                crate::types::Response { truncated: false, items: vec![calls[1].clone()], usage: None },
+                crate::types::Response { truncated: false, items: vec![calls[2].clone()], usage: None },
+                crate::types::Response {
+                    truncated: false,
+                    items: vec![Item::Assistant { text: "done".into() }],
+                    usage: None,
+                },
+            ])),
+        });
+        let mut ui = ScriptUi {
+            answer: Approval::AlwaysSave(0),
+            asked: Vec::new(),
+        };
+        agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            ui.asked.len(),
+            2,
+            "the second in-prefix fetch should ride on the durable scope while the outside-path fetch asks again: {:?}",
+            ui.asked
+        );
+        assert_eq!(
+            agent.permissions.allow,
+            [
+                "web_fetch_scope:v1:http://127.0.0.1:9/docs/guide/".to_string(),
+                "web_fetch_scope:v1:http://127.0.0.1:9/other/".to_string(),
+            ]
+        );
+        let (reloaded, _) = crate::permissions::Permissions::load(home.path(), home.path());
+        assert_eq!(reloaded.allow, agent.permissions.allow);
+    }
+
+    #[tokio::test]
     async fn non_boundary_shell_exact_save_is_not_a_broad_prefix() {
         use crate::permissions::Mode;
         let command = "touch exact-save-marker";
         let (mut agent, ran, dir) = shell_agent(&[command], Mode::Ask);
         let mut ui = ScriptUi {
-            answer: Approval::AlwaysSave,
+            answer: Approval::AlwaysSave(0),
             asked: Vec::new(),
         };
         agent
@@ -3393,7 +3515,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ui.asked.len(), 2);
-        assert!(ui.asked.iter().all(|(_, save)| save.as_deref().is_some_and(|r| r.starts_with("exact:v3:"))), "{:?}", ui.asked);
+        assert!(ui.asked.iter().all(|(_, save, _)| save.as_deref().is_some_and(|r| r.starts_with("exact:v3:"))), "{:?}", ui.asked);
         assert_eq!(runs.load(Ordering::SeqCst), 2);
 
         // allow: runs without asking.

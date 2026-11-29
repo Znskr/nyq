@@ -234,7 +234,29 @@ fn redirect_origin_allowed(from: &Url, to: &Url, pairs: &[String]) -> bool {
     to.origin() == from.origin() || same_host_http_upgrade(from, to) || explicit_redirect_pair(from, to, pairs)
 }
 
-async fn fetch(raw: &str, allow_loopback: bool, redirect_pairs: &[String]) -> Result<Fetched> {
+/// Scoped durable/session web grants that authorized the first URL. A redirect
+/// is a fresh URL and must independently satisfy the same scope; otherwise the
+/// fetch fails closed and the target needs its own approval.
+fn web_scopes_for(ctx: &ToolCtx, original: &str) -> Vec<String> {
+    ctx.permissions
+        .allow
+        .iter()
+        .chain(ctx.permissions.local.iter())
+        .chain(ctx.allowed.iter())
+        .filter(|rule| {
+            rule.starts_with("web_fetch_scope:v1:")
+                && crate::agent::permission_rules::web_scope_matches(rule, original)
+        })
+        .cloned()
+        .collect()
+}
+
+async fn fetch(
+    raw: &str,
+    allow_loopback: bool,
+    redirect_pairs: &[String],
+    scopes: &[String],
+) -> Result<Fetched> {
     let mut url = Url::parse(raw.trim()).map_err(|e| anyhow!("invalid URL: {e}"))?;
     url.set_fragment(None);
     check_url(&url, allow_loopback)?;
@@ -275,6 +297,13 @@ async fn fetch(raw: &str, allow_loopback: bool, redirect_pairs: &[String]) -> Re
             .join(location)
             .map_err(|e| anyhow!("bad redirect target {location:?}: {e}"))?;
         url.set_fragment(None);
+        if !scopes.is_empty()
+            && !scopes
+                .iter()
+                .any(|rule| crate::agent::permission_rules::web_scope_matches(rule, url.as_str()))
+        {
+            bail!("redirect target {url} is outside the saved origin + path-prefix web_fetch scope; fetch that URL explicitly so it can be approved separately");
+        }
         if !redirect_origin_allowed(&original_origin_url, &url, redirect_pairs) {
             bail!("redirect crossed origin to {url}; fetch that URL explicitly so it can be approved separately");
         }
@@ -521,8 +550,14 @@ impl WebFetch {
         if let Some(page) = cached(&key) {
             return ToolOutput::ok(format_page(&page, args["prompt"].as_str(), max_chars, true));
         }
+        let scopes = web_scopes_for(ctx, url);
         let result = tokio::select! {
-            r = fetch(url, allow_loopback, &ctx.permissions.web_redirect_allow) => r,
+            r = fetch(
+                url,
+                allow_loopback,
+                &ctx.permissions.web_redirect_allow,
+                &scopes,
+            ) => r,
             _ = ctx.cancel.cancelled() => return ToolOutput::err("web_fetch: cancelled"),
         };
         match result {
@@ -1011,6 +1046,70 @@ mod tests {
             |lo| PublicResolver { allow_loopback: lo }.resolve("localhost".parse().unwrap());
         assert!(resolve(false).await.is_err());
         assert!(resolve(true).await.unwrap().all(|a| a.ip().is_loopback()));
+    }
+
+    #[tokio::test]
+    async fn scoped_web_grants_are_rechecked_on_every_redirect() {
+        let page = "<html><body><h1>Inside</h1></body></html>";
+        let target = serve(vec![
+            ("/docs/page", reply(200, "text/html", "", page)),
+        ])
+        .await;
+        let cross = reply(
+            302,
+            "text/plain",
+            &format!("Location: {target}/docs/page\r\n"),
+            "",
+        );
+        let base = serve(vec![
+            ("/docs/start", reply(302, "text/plain", "Location: /docs/page\r\n", "")),
+            ("/docs/outside", reply(302, "text/plain", "Location: /other/page\r\n", "")),
+            ("/docs/cross", cross),
+            ("/docs/page", reply(200, "text/html", "", page)),
+            ("/other/page", reply(200, "text/html", "", page)),
+        ])
+        .await;
+        let home = tempfile::tempdir().unwrap();
+        let mut ctx = ToolCtx {
+            session_id: Some("scoped-redirects".into()),
+            ..ToolCtx::default()
+        };
+        let original = format!("{base}/docs/start");
+        let scope = crate::agent::web_fetch_scope_rule(&original).unwrap();
+        std::sync::Arc::make_mut(&mut ctx.permissions).local.push(scope);
+
+        let out = WebFetch
+            .run_with(&json!({"url": original}), &ctx, home.path(), true)
+            .await;
+        assert!(!out.is_error && out.content.contains("# Inside"), "{}", out.content);
+
+        let out = WebFetch
+            .run_with(
+                &json!({"url": format!("{base}/docs/outside")}),
+                &ctx,
+                home.path(),
+                true,
+            )
+            .await;
+        assert!(
+            out.is_error && out.content.contains("outside the saved origin + path-prefix"),
+            "{}",
+            out.content
+        );
+
+        let out = WebFetch
+            .run_with(
+                &json!({"url": format!("{base}/docs/cross")}),
+                &ctx,
+                home.path(),
+                true,
+            )
+            .await;
+        assert!(
+            out.is_error && out.content.contains("outside the saved origin + path-prefix"),
+            "{}",
+            out.content
+        );
     }
 
     #[tokio::test]

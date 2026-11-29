@@ -1526,13 +1526,23 @@ impl Asker {
             "Allow",
             acp::PermissionOptionKind::AllowOnce,
         )];
+        let save_id = |index: usize, rule: &str| {
+            if rule.starts_with("web_fetch_scope:v1:") {
+                "save_scope".to_string()
+            } else if index == 0 {
+                "save_exact".to_string()
+            } else {
+                format!("save_exact_{}", index + 1)
+            }
+        };
         if req.trust_session {
-            if let Some(rule) = req.save_rule.as_ref() {
+            for (index, option) in req.save_options.iter().enumerate() {
                 options.push(acp::PermissionOption::new(
-                    "save_exact",
+                    save_id(index, &option.rule),
                     format!(
-                        "Always allow this exact action (save `{}`)",
-                        crate::textsafe::escape_controls(rule)
+                        "Always allow untrusted context for {} (save `{}`)",
+                        crate::textsafe::escape_controls(&option.label),
+                        crate::textsafe::escape_controls(&option.rule)
                     ),
                     acp::PermissionOptionKind::AllowAlways,
                 ));
@@ -1543,12 +1553,13 @@ impl Asker {
                 acp::PermissionOptionKind::AllowAlways,
             ));
         } else {
-            if let Some(rule) = req.save_rule.as_ref() {
+            for (index, option) in req.save_options.iter().enumerate() {
                 options.push(acp::PermissionOption::new(
-                    "save_exact",
+                    save_id(index, &option.rule),
                     format!(
-                        "Save this exact action, same arguments only (`{}`)",
-                        crate::textsafe::escape_controls(rule)
+                        "Save {} (`{}`)",
+                        crate::textsafe::escape_controls(&option.label),
+                        crate::textsafe::escape_controls(&option.rule)
                     ),
                     acp::PermissionOptionKind::AllowAlways,
                 ));
@@ -1583,12 +1594,23 @@ impl Asker {
         );
         let answer = match self.cx.send_request(request).block_task().await {
             Ok(response) => match response.outcome {
-                acp::RequestPermissionOutcome::Selected(s) => match &*s.option_id.0 {
-                    "allow_once" => Approval::Yes,
-                    "allow_always" | "trust_session" => Approval::Always,
-                    "save_exact" => Approval::AlwaysSave,
-                    _ => Approval::No,
-                },
+                acp::RequestPermissionOutcome::Selected(s) => {
+                    let selected = &*s.option_id.0;
+                    if selected == "allow_once" {
+                        Approval::Yes
+                    } else if selected == "allow_always" || selected == "trust_session" {
+                        Approval::Always
+                    } else if let Some((index, _)) = req
+                        .save_options
+                        .iter()
+                        .enumerate()
+                        .find(|(index, option)| save_id(*index, &option.rule) == selected)
+                    {
+                        Approval::AlwaysSave(index)
+                    } else {
+                        Approval::No
+                    }
+                }
                 _ => Approval::No,
             },
             Err(e) => {

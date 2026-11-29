@@ -28,7 +28,7 @@ use super::render::{
 };
 use super::statusline::{tilde, tokens};
 use super::theme::{fg, BLUE, BRIGHT, FAINT, GRAY, GREEN, MID, RED, YELLOW};
-use crate::agent::{Approval, ApprovalRequest, Approver, Ui};
+use crate::agent::{Approval, ApprovalRequest, Approver, SaveOption, Ui};
 use crate::models::ModelChoice;
 use crate::session::Meta;
 use crate::textsafe::CONTROL_WARNING;
@@ -149,8 +149,8 @@ struct PendingApproval {
     scroll: usize,
     /// What "always" grants; None when the call can't be scoped.
     rule: Option<String>,
-    /// The raw rule "always, and save" writes to permissions.json; None hides `s`.
-    save_rule: Option<String>,
+    /// Durable rules offered for saving.
+    save_options: Vec<SaveOption>,
     /// Always is the explicit session trust decision, not a tool grant.
     trust_session: bool,
     /// Who asks when it isn't the main agent, e.g. "subagent · Count files".
@@ -178,18 +178,20 @@ fn approval_choices(a: &PendingApproval) -> Vec<(char, Approval, String)> {
         }
     };
     let mut choices = vec![('y', Approval::Yes, "Yes, once".to_string())];
-    if let Some(r) = &a.save_rule {
+    for (index, option) in a.save_options.iter().enumerate() {
+        let rule = crate::textsafe::escape_controls(&option.rule);
+        let label = crate::textsafe::escape_controls(&option.label);
         let save_label = if a.trust_session {
-            format!("Always allow this exact action, and save `{r}` to permissions.json")
+            format!("Always allow untrusted context for {label}, and save `{rule}` in permissions.json")
         } else {
-            format!("Save this exact action, same arguments only, as `{r}` in permissions.json")
+            format!("Save {label}, as `{rule}` in permissions.json")
         };
-        choices.push(('s', Approval::AlwaysSave, save_label));
+        choices.push(('s', Approval::AlwaysSave(index), save_label));
         if !a.trust_session {
             choices.push((
                 'l',
-                Approval::AlwaysSaveLocal,
-                format!("Save this exact action, same arguments only, as `{r}` for this workspace"),
+                Approval::AlwaysSaveLocal(index),
+                format!("Save {label}, as `{rule}` for this workspace"),
             ));
         }
     }
@@ -3111,11 +3113,20 @@ impl Screen {
                 KeyCode::Char(d @ '1'..='9') => choices.get(d as usize - '1' as usize).map(|c| c.1),
                 KeyCode::Char('y') | KeyCode::Char('Y') => Some(Approval::Yes),
                 KeyCode::Char('a') | KeyCode::Char('A') => Some(Approval::Always),
-                KeyCode::Char('s') | KeyCode::Char('S') if a.save_rule.is_some() => {
-                    Some(Approval::AlwaysSave)
+                KeyCode::Char('s') | KeyCode::Char('S') if !a.save_options.is_empty() => {
+                    let picked = a.selected.and_then(|sel| match choices.get(sel) {
+                        Some((_, Approval::AlwaysSave(index), _)) => Some(*index),
+                        _ => None,
+                    }).unwrap_or(0);
+                    Some(Approval::AlwaysSave(picked))
                 }
-                KeyCode::Char('l') | KeyCode::Char('L') if a.save_rule.is_some() => {
-                    Some(Approval::AlwaysSaveLocal)
+                KeyCode::Char('l') | KeyCode::Char('L') if !a.save_options.is_empty() => {
+                    let picked = a.selected.and_then(|sel| match choices.get(sel) {
+                        Some((_, Approval::AlwaysSaveLocal(index), _)) => Some(*index),
+                        Some((_, Approval::AlwaysSave(index), _)) => Some(*index),
+                        _ => None,
+                    }).unwrap_or(0);
+                    Some(Approval::AlwaysSaveLocal(picked))
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') => Some(Approval::No),
                 _ => None,
@@ -4183,10 +4194,7 @@ async fn approve_on(
                 .rule
                 .as_deref()
                 .map(|r| one_line(&crate::textsafe::escape_controls(r), 300)),
-            save_rule: req
-                .save_rule
-                .as_deref()
-                .map(|r| one_line(&crate::textsafe::escape_controls(r), 300)),
+            save_options: req.save_options.clone(),
             trust_session: req.trust_session,
             origin,
             note: String::new(),
@@ -5110,7 +5118,7 @@ mod tests {
             prewrapped: false,
             scroll: 0,
             rule: None,
-            save_rule: None,
+            save_options: Vec::new(),
             trust_session: false,
             origin: None,
             note: String::new(),
@@ -5173,7 +5181,7 @@ mod tests {
             prewrapped: false,
             scroll: 0,
             rule: None,
-            save_rule: None,
+            save_options: Vec::new(),
             trust_session: false,
             origin: None,
             note: String::new(),
@@ -5195,7 +5203,7 @@ mod tests {
             prewrapped: false,
             scroll: 0,
             rule: None,
-            save_rule: None,
+            save_options: Vec::new(),
             trust_session: false,
             origin: None,
             note: String::new(),
@@ -5235,7 +5243,7 @@ mod tests {
                     prewrapped: false,
                     scroll: 0,
                     rule: Some("bash:git status".into()),
-                    save_rule: Some("bash:git status".into()),
+                    save_options: vec![SaveOption::exact("bash:git status".into())],
                     trust_session: false,
                     origin: None,
                     note: String::new(),
@@ -5253,8 +5261,8 @@ mod tests {
                     let expected = match ch.to_ascii_lowercase() {
                         'y' | '1' => Approval::Yes,
                         'a' => Approval::Always,
-                        's' => Approval::AlwaysSave,
-                        'l' => Approval::AlwaysSaveLocal,
+                        's' => Approval::AlwaysSave(0),
+                        'l' => Approval::AlwaysSaveLocal(0),
                         'n' => Approval::No,
                         _ => unreachable!(),
                     };
@@ -5281,7 +5289,7 @@ mod tests {
             prewrapped: false,
             scroll: 0,
             rule: Some("bash:ls".into()),
-            save_rule: Some("bash:ls".into()),
+            save_options: vec![SaveOption::exact("bash:ls".into())],
             trust_session: false,
             origin: None,
             note: String::new(),
@@ -5411,7 +5419,7 @@ mod tests {
             prewrapped: false,
             scroll: 0,
             rule: Some("`mcp__wiki__ask`".into()),
-            save_rule: save.map(str::to_string),
+            save_options: save.map(|r| vec![SaveOption::exact(r.to_string())]).unwrap_or_default(),
             trust_session: false,
             origin: Some("subagent · Count files".into()),
             note: String::new(),
@@ -5445,7 +5453,7 @@ mod tests {
             KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
             &cmd_tx,
         );
-        assert_eq!(rx.try_recv().unwrap(), (Approval::AlwaysSave, None));
+        assert_eq!(rx.try_recv().unwrap(), (Approval::AlwaysSave(0), None));
         assert!(s.approval.is_none());
 
         let (tx, mut rx) = oneshot::channel();
@@ -5454,7 +5462,7 @@ mod tests {
             KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
             &cmd_tx,
         );
-        assert_eq!(rx.try_recv().unwrap(), (Approval::AlwaysSaveLocal, None));
+        assert_eq!(rx.try_recv().unwrap(), (Approval::AlwaysSaveLocal(0), None));
     }
 
     #[test]
@@ -5626,7 +5634,7 @@ mod tests {
             prewrapped: false,
             scroll: 0,
             rule: None,
-            save_rule: None,
+            save_options: Vec::new(),
             trust_session: false,
             origin: None,
             note: String::new(),
@@ -5658,7 +5666,7 @@ mod tests {
             prewrapped: false,
             scroll: 0,
             rule: None,
-            save_rule: None,
+            save_options: Vec::new(),
             trust_session: false,
             origin: None,
             note: String::new(),
@@ -5684,7 +5692,7 @@ mod tests {
             prewrapped: false,
             scroll: 0,
             rule: Some("edits".into()),
-            save_rule: None,
+            save_options: Vec::new(),
             trust_session: false,
             origin: None,
             note: String::new(),
@@ -6011,7 +6019,7 @@ mod tests {
                 prewrapped: false,
                 scroll: 0,
                 rule: None,
-                save_rule: None,
+                save_options: Vec::new(),
                 trust_session: false,
                 origin: None,
                 note: String::new(),

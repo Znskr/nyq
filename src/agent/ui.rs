@@ -9,12 +9,33 @@ pub enum Approval {
     /// Approve calls matching this call's rule (see [`grant_rule`](super::grant_rule)) for the
     /// rest of the session; like `Yes` when the call can't be scoped.
     Always,
-    /// Like `Always`, and also append the rule to permissions.json `allow`.
-    /// Only offered when the request has a `save_rule`.
-    AlwaysSave,
+    /// Like `Always`, and also append the selected save option to
+    /// permissions.json `allow`. Only offered when the request has save options.
+    AlwaysSave(usize),
     /// Like `AlwaysSave`, for this workspace only.
-    AlwaysSaveLocal,
+    AlwaysSaveLocal(usize),
     No,
+}
+
+/// One durable rule offered at an approval prompt. `label` is the precise
+/// human scope (not merely the storage encoding), so frontends cannot mistake
+/// a narrowly scoped grant for a broad one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveOption {
+    pub rule: String,
+    pub label: String,
+}
+
+impl SaveOption {
+    #[cfg(test)]
+    /// The default exact-argument choice used by shell, MCP, search and
+    /// subagent grants.
+    pub fn exact(rule: String) -> Self {
+        Self {
+            rule,
+            label: "this exact action, same arguments only".into(),
+        }
+    }
 }
 
 /// What the UI is asked to approve.
@@ -25,9 +46,8 @@ pub struct ApprovalRequest<'a> {
     /// What "always" would allow, e.g. "`cargo test …`"; None when the call
     /// can't be scoped to a rule (then "always" approves just this once).
     pub rule: Option<String>,
-    /// The raw rule "always, and save" would write to permissions.json
-    /// (e.g. `bash:cargo test`); None when saving isn't offered.
-    pub save_rule: Option<String>,
+    /// Durable rules the person may save. Empty when saving isn't offered.
+    pub save_options: Vec<SaveOption>,
     /// Only a person may answer: a frontend that approves on its own (print
     /// mode with yolo, the `ci` profile) denies instead, and ACP must still
     /// send a permission request in yolo mode. Set for the untrusted-context

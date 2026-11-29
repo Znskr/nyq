@@ -503,7 +503,7 @@ impl Permissions {
             summary: &summary,
             preview: preview.as_deref(),
             rule: None,
-            save_rule: None,
+            save_options: Vec::new(),
             needs_person: self.tainted,
             trust_session: false,
         };
@@ -513,7 +513,7 @@ impl Permissions {
         };
         match answer {
             // Never "always" for an external process: each call asks again.
-            Approval::Yes | Approval::Always | Approval::AlwaysSave | Approval::AlwaysSaveLocal => {
+            Approval::Yes | Approval::Always | Approval::AlwaysSave(_) | Approval::AlwaysSaveLocal(_) => {
                 selected(allow())
             }
             Approval::No => selected(reject()),

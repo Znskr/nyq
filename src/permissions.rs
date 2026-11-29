@@ -514,6 +514,16 @@ pub(crate) fn migrate_exact_rules(rules: Vec<String>) -> (Vec<String>, Vec<Strin
             ));
             continue;
         }
+        if rule.starts_with("web_fetch_scope:v1:") {
+            if crate::agent::permission_rules::web_scope_label(&rule).is_some() {
+                out.push(rule);
+            } else {
+                dropped.push(format!(
+                    "`{rule}`: malformed scoped web_fetch grant; save the origin + path prefix again"
+                ));
+            }
+            continue;
+        }
         if !rule.starts_with("bash:=") {
             out.push(rule);
             continue;
@@ -1136,6 +1146,14 @@ pub fn matches_with_exact(
 ) -> bool {
     if pattern.starts_with("exact:v") {
         return strict && crate::agent::exact_action_matches(pattern, tool, args, exact);
+    }
+    if pattern.starts_with("web_fetch_scope:v1:") {
+        return strict
+            && tool == "web_fetch"
+            && args
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|url| crate::agent::permission_rules::web_scope_matches(pattern, url));
     }
     if let Some(prefix) = pattern.strip_prefix("bash:") {
         if tool != "bash" {

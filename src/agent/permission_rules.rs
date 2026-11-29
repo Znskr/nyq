@@ -2367,6 +2367,114 @@ fn hex_decode(hex: &str) -> Option<String> {
     String::from_utf8(bytes?).ok()
 }
 
+const WEB_SCOPE_PREFIX: &str = "web_fetch_scope:v1:";
+
+fn suspicious_url_segment(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-",
+        "xoxb-", "xoxp-", "xoxa-", "sk-", "pat_", "eyj",
+    ];
+    if PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    if segment.len() < 16
+        || !segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    let distinct = segment.bytes().collect::<std::collections::BTreeSet<_>>().len();
+    let alpha = segment.bytes().any(|b| b.is_ascii_alphabetic());
+    let digit = segment.bytes().any(|b| b.is_ascii_digit());
+    distinct >= 8 && alpha && digit
+}
+
+fn valid_web_scope_url(url: &reqwest::Url) -> Option<(String, String)> {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let origin = url.origin();
+    if !origin.is_tuple() {
+        return None;
+    }
+    let path = url.path();
+    if path.is_empty() || !path.starts_with('/') || path.len() > 1024 {
+        return None;
+    }
+    Some((origin.ascii_serialization(), path.to_string()))
+}
+
+fn parse_web_scope(rule: &str) -> Option<(String, String)> {
+    let text = rule.strip_prefix(WEB_SCOPE_PREFIX)?;
+    valid_web_scope_url(&reqwest::Url::parse(text).ok()?)
+}
+
+/// The durable web scope offered for a fetch: this exact origin plus the
+/// deepest directory path prefix of the requested URL. Query strings are not
+/// part of the scope. Credential-shaped path segments make the URL ineligible
+/// rather than being copied into a durable rule.
+pub fn web_fetch_scope_rule(raw: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let segments: Vec<&str> = url.path_segments()?.collect();
+    if segments.iter().any(|part| suspicious_url_segment(part)) {
+        return None;
+    }
+    let path = url.path().to_string();
+    let prefix = if path.ends_with('/') {
+        path
+    } else {
+        match path.rfind('/') {
+            Some(at) => path[..=at].to_string(),
+            None => "/".to_string(),
+        }
+    };
+    url.set_query(None);
+    url.set_fragment(None);
+    url.set_path(&prefix);
+    valid_web_scope_url(&url)?;
+    Some(format!("{WEB_SCOPE_PREFIX}{url}"))
+}
+
+/// Whether a `web_fetch_scope:v1:` rule covers `raw`. The comparison is
+/// structural: scheme, host and port must be the same origin, and only the
+/// percent-encoded URL path is prefix-matched. Query strings never widen or
+/// narrow the path scope.
+pub(crate) fn web_scope_matches(rule: &str, raw: &str) -> bool {
+    let Some((origin, prefix)) = parse_web_scope(rule) else {
+        return false;
+    };
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    url.origin().is_tuple()
+        && url.origin().ascii_serialization() == origin
+        && url.path().starts_with(&prefix)
+}
+
+/// Human scope text for a valid scoped web rule.
+pub(crate) fn web_scope_label(rule: &str) -> Option<String> {
+    let (origin, prefix) = parse_web_scope(rule)?;
+    Some(format!(
+        "`web_fetch` only on {origin} under path prefix `{prefix}` (query strings may vary; redirects outside this origin + path prefix ask again)"
+    ))
+}
+
 fn exact_identity_json(tool: &str, mcp: Option<&McpGrantContext>) -> Option<String> {
     let identity = if crate::tools::mcp_search::is_mcp(tool) {
         let mcp = mcp?;
@@ -2454,10 +2562,7 @@ pub fn grant_rule_in(tool: &str, args: &Value, cwd: &Path, extra: &[PathBuf]) ->
             .get("url")
             .and_then(Value::as_str)
             .filter(|u| !u.is_empty())?;
-        return Some(match site(url) {
-            Some(origin) => format!("web_fetch:{origin}/*"),
-            None => format!("web_fetch:{url}"),
-        });
+        return web_fetch_scope_rule(url);
     }
     let read = crate::permissions::is_read_tool(tool);
     if tool == "apply_patch" {
@@ -2498,12 +2603,6 @@ pub fn grant_rule_in(tool: &str, args: &Value, cwd: &Path, extra: &[PathBuf]) ->
     Some(tool.to_string())
 }
 
-/// `scheme://host[:port]` of a URL, when it has one.
-fn site(url: &str) -> Option<String> {
-    let origin = reqwest::Url::parse(url).ok()?.origin();
-    origin.is_tuple().then(|| origin.ascii_serialization())
-}
-
 /// A URL as parsed (lowercase host, explicit path).
 pub(crate) fn normalize_url(url: &str) -> Option<String> {
     let mut u = reqwest::Url::parse(url).ok()?;
@@ -2512,32 +2611,11 @@ pub(crate) fn normalize_url(url: &str) -> Option<String> {
     // but truncate at the first segment that is shaped like a credential.
     // Userinfo is handled separately by callers; an SSH username such as
     // `git@` is not a credential and is never treated as one here.
-    fn suspicious(segment: &str) -> bool {
-        let lower = segment.to_ascii_lowercase();
-        const PREFIXES: &[&str] = &[
-            "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-",
-            "xoxb-", "xoxp-", "xoxa-", "sk-", "pat_", "eyj",
-        ];
-        if PREFIXES.iter().any(|p| lower.starts_with(p)) {
-            return true;
-        }
-        if segment.len() < 16
-            || !segment
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            return false;
-        }
-        let distinct = segment.bytes().collect::<std::collections::BTreeSet<_>>().len();
-        let alpha = segment.bytes().any(|b| b.is_ascii_alphabetic());
-        let digit = segment.bytes().any(|b| b.is_ascii_digit());
-        distinct >= 8 && alpha && digit
-    }
     let segments: Vec<String> = u
         .path_segments()
         .map(|parts| parts.map(str::to_string).collect())
         .unwrap_or_default();
-    if let Some(cut) = segments.iter().position(|part| suspicious(part)) {
+    if let Some(cut) = segments.iter().position(|part| suspicious_url_segment(part)) {
         // URL path positions include a leading empty segment for `/`. Keep at
         // least the leading slash and any ordinary repository hierarchy before
         // the capability-shaped segment.
@@ -2569,6 +2647,12 @@ pub fn rule_label(rule: &str) -> String {
             }
             _ => format!("`{p} …` (same action path; extra flags ask again)"),
         };
+    }
+    if rule.starts_with(WEB_SCOPE_PREFIX) {
+        if let Some(label) = web_scope_label(rule) {
+            return label;
+        }
+        return "`web_fetch` scoped to one origin + path prefix".into();
     }
     if rule.starts_with("exact:v3:") {
         if let Some(identity) = exact_rule_identity(rule) {
@@ -2908,17 +2992,20 @@ pub fn is_allowed_in(
     if tool == "web_fetch" {
         let url = args.get("url").and_then(Value::as_str).unwrap_or("");
         let norm = normalize_url(url);
-        return allowed
-            .iter()
-            .filter_map(|r| r.strip_prefix("web_fetch:"))
-            .any(|p| {
-                // A site grant must match the parsed URL, so `https://a.com/*`
-                // never covers `https://a.com.evil/` or `https://a.com@evil/`.
-                match &norm {
-                    Some(n) => crate::permissions::glob(p, n),
-                    None => p == url,
-                }
-            });
+        return allowed.iter().any(|r| {
+            if web_scope_matches(r, norm.as_deref().unwrap_or(url)) {
+                return true;
+            }
+            let Some(p) = r.strip_prefix("web_fetch:") else {
+                return false;
+            };
+            // A site grant must match the parsed URL, so `https://a.com/*`
+            // never covers `https://a.com.evil/` or `https://a.com@evil/`.
+            match &norm {
+                Some(n) => crate::permissions::glob(p, n),
+                None => p == url,
+            }
+        });
     }
     if crate::permissions::is_read_tool(tool) {
         return tree();
@@ -4008,6 +4095,63 @@ mod tests {
     }
 
     #[test]
+    fn scoped_web_fetch_rules_bind_origin_and_path_prefix() {
+        let rule = web_fetch_scope_rule("https://Example.com:443/docs/guide/page?x=1#frag").unwrap();
+        assert_eq!(rule, "web_fetch_scope:v1:https://example.com/docs/guide/");
+        assert!(rule_label(&rule).contains("https://example.com"));
+        assert!(rule_label(&rule).contains("/docs/guide/"));
+        for url in [
+            "https://example.com/docs/guide/",
+            "https://example.com/docs/guide/page?x=2",
+            "https://EXAMPLE.com/docs/guide/deeper/page#frag",
+        ] {
+            assert!(web_scope_matches(&rule, url), "{url}");
+        }
+        for url in [
+            "https://example.com/docs/",
+            "https://example.com/docs/guide2/page",
+            "https://sub.example.com/docs/guide/page",
+            "http://example.com/docs/guide/page",
+            "https://example.com:8443/docs/guide/page",
+            "https://user@example.com/docs/guide/page",
+        ] {
+            assert!(!web_scope_matches(&rule, url), "{url}");
+        }
+        assert_eq!(
+            web_fetch_scope_rule("https://example.com/docs").as_deref(),
+            Some("web_fetch_scope:v1:https://example.com/")
+        );
+        assert!(web_fetch_scope_rule("https://example.com/ghp_0123456789abcdef/x").is_none());
+        assert!(web_fetch_scope_rule("ftp://example.com/docs/").is_none());
+
+        let cwd = std::path::Path::new("/workspace");
+        let allowed: HashSet<String> = [rule.clone()].into();
+        assert!(is_allowed(
+            &allowed,
+            "web_fetch",
+            &serde_json::json!({"url":"https://example.com/docs/guide/page?q=1"}),
+            cwd
+        ));
+        assert!(!is_allowed(
+            &allowed,
+            "web_fetch",
+            &serde_json::json!({"url":"https://example.com/other/page"}),
+            cwd
+        ));
+    }
+
+    #[test]
+    fn malformed_scoped_rules_are_dropped_on_load() {
+        let good_web = web_fetch_scope_rule("https://example.com/docs/page").unwrap();
+        let (rules, dropped) = crate::permissions::migrate_exact_rules(vec![
+            good_web.clone(),
+            "web_fetch_scope:v1:not-a-url".into(),
+        ]);
+        assert_eq!(rules, vec![good_web]);
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+    }
+
+    #[test]
     fn pushes_have_no_durable_permission_rule() {
         assert!(grant_rule("bash", &json!({"command":"git push origin main"})).is_none());
         assert!(bash_exact_rule("git push origin main").is_none() || !bash_exact_rule("git push origin main").unwrap().starts_with("gitpush:"));
@@ -4185,7 +4329,7 @@ mod tests {
         );
         assert_eq!(
             grant_rule("web_fetch", &json!({"url": "https://example.com/a"})).as_deref(),
-            Some("web_fetch:https://example.com/*")
+            Some("web_fetch_scope:v1:https://example.com/")
         );
         assert_eq!(
             rule_label("web_fetch:https://example.com/*"),

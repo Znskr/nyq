@@ -2125,7 +2125,7 @@ mod tests {
             self.asked.lock().unwrap().push((
                 origin.to_string(),
                 req.summary.to_string(),
-                req.save_rule.clone(),
+                req.save_options.first().map(|o| o.rule.clone()),
             ));
             self.answer
         }

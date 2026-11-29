@@ -8,7 +8,7 @@ mod dispatch;
 mod drift;
 mod journal;
 mod note;
-mod permission_rules;
+pub(crate) mod permission_rules;
 mod step;
 mod task;
 #[cfg(test)]
@@ -25,7 +25,7 @@ pub(crate) use journal::is_pure_read;
 #[allow(unused_imports)]
 pub use permission_rules::{
     bash_exact_binding, bash_exact_exec_for_rules, BashExactExec, bash_exact_matches, bash_exact_matches_in, bash_exact_rule_in, bash_exact_words, exact_action_matches, exact_action_rule, bash_matches, bash_matches_in, bash_prefix, grant_rule, grant_rule_in, is_allowed,
-    is_allowed_in, rule_label,
+    is_allowed_in, rule_label, web_fetch_scope_rule,
 };
 #[allow(unused_imports)]
 pub(crate) use permission_rules::{
@@ -37,7 +37,7 @@ pub use step::{describe_step_limit, step_limit};
 pub use task::TaskRuntime;
 #[cfg(test)]
 pub(crate) use test_support::test_agent;
-pub use ui::{Approval, ApprovalRequest, Approver, Ui};
+pub use ui::{Approval, ApprovalRequest, Approver, SaveOption, Ui};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
