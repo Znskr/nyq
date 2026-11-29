@@ -1257,6 +1257,7 @@ pub fn is_user_message(item: &Item) -> bool {
 /// where the result's *content* came from (the file a path names, a process,
 /// a URL), which depends on each tool's arguments, not on its effects; an
 /// unknown tool's result gets the conservative labels below.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn labels_for(call_id: &str, tool: &str, args: &Value, cwd: &Path, index: &Index) -> Labels {
     labels_for_with_mcp(call_id, tool, args, cwd, index, None)
 }
@@ -2037,6 +2038,7 @@ impl Index {
     /// Catch up with the transcript: results this index has not seen (a
     /// resumed session, child results delivered as user messages). Results
     /// stored without labels get them from their call.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sync(&mut self, items: &[Item], cwd: &Path) {
         self.sync_with_mcp(items, cwd, &BTreeMap::new());
     }
