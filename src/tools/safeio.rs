@@ -298,9 +298,9 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let tmp = parent.join(format!(".nyq-private-{}.tmp", uuid::Uuid::new_v4()));
         let result = (|| {
             let mut file = open_private_windows(&tmp, false, false, false, true)?;
+            set_private_dacl(&file)?;
             file.write_all(bytes)?;
             file.sync_all()?;
-            set_private_dacl(&file)?;
             drop(file);
             rename_over(&tmp, path)?;
             sync_dir(parent)
@@ -349,7 +349,26 @@ pub fn create_private_new(path: &Path, bytes: &[u8]) -> io::Result<bool> {
         let (dir, name) = private_dir_and_name(path, true)?;
         create_private_at(&dir, &name, bytes)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut file = match open_private_windows(path, false, false, false, true) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        set_private_dacl(&file)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        sync_dir(parent)?;
+        Ok(true)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let parent = path
             .parent()
