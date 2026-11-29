@@ -399,7 +399,7 @@ fn transport_gitdir(path: &Path) -> Option<(PathBuf, Option<PathBuf>, Option<Str
 /// reads (including a resolved `.git` symlink) and any common gitdir. The parent is
 /// pinned too because replacing the parent can replace every child while
 /// preserving the child's canonical path spelling.
-fn transport_object_identity(path: &Path) -> Option<String> {
+pub(crate) fn transport_object_identity(path: &Path) -> Option<String> {
     let (gitdir, common, dotgit_identity) = transport_gitdir(path)?;
     let mut parts = vec![object_identity(path)?, object_identity(path.parent()?)?];
     if let Some(dotgit) = dotgit_identity {

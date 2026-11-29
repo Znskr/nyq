@@ -27,6 +27,11 @@ pub(crate) async fn run(args: &[std::ffi::OsString]) -> Result<()> {
         "push-resolve" => push_resolve(&text[1..]),
         "write-file" => write_file(&text[1..]).await,
         "decide" => decide(&text[1..]),
+        "push-shape" => push_shape(&text[1..]),
+        "sandbox-run" => sandbox_run(&text[1..]).await,
+        "web-scope" => web_scope(&text[1..]),
+        "mcp-config-hash" => mcp_config_hash(&text[1..]),
+        "transport-identity" => transport_identity(&text[1..]),
         other => bail!("unknown adversarial test command `{other}`"),
     }
 }
@@ -117,6 +122,69 @@ async fn write_file(args: &[String]) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+fn push_shape(args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        bail!("usage: nyq __adversarial push-shape SHELL-COMMAND");
+    }
+    println!("{:?}", crate::gitpush::command_shape(&args[0]));
+    Ok(())
+}
+
+async fn sandbox_run(args: &[String]) -> Result<()> {
+    if args.len() != 2 {
+        bail!("usage: nyq __adversarial sandbox-run CWD SCRIPT");
+    }
+    let policy = crate::sandbox::Policy {
+        network: true,
+        ..Default::default()
+    };
+    let mut cmd = crate::sandbox::shell_command(&policy, Path::new(&args[0]), &args[1])?;
+    let out = cmd.output().await?;
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    eprint!("{}", String::from_utf8_lossy(&out.stderr));
+    if out.status.success() {
+        Ok(())
+    } else {
+        bail!("sandboxed script exited with {}", out.status)
+    }
+}
+
+fn web_scope(args: &[String]) -> Result<()> {
+    if args.len() != 2 {
+        bail!("usage: nyq __adversarial web-scope RULE URL");
+    }
+    println!("{}", crate::agent::permission_rules::web_scope_matches(&args[0], &args[1]));
+    Ok(())
+}
+
+fn mcp_config_hash(args: &[String]) -> Result<()> {
+    if args.len() != 3 {
+        bail!("usage: nyq __adversarial mcp-config-hash HOME CWD ENTRY-JSON");
+    }
+    let entry: serde_json::Value = serde_json::from_str(&args[2])?;
+    println!(
+        "{}",
+        crate::mcp::effective_project_entry_digest(
+            Path::new(&args[0]),
+            Path::new(&args[1]),
+            "srv",
+            &entry,
+        )?
+    );
+    Ok(())
+}
+
+fn transport_identity(args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        bail!("usage: nyq __adversarial transport-identity REPO");
+    }
+    let Some(identity) = crate::skill_install::transport_object_identity(Path::new(&args[0])) else {
+        bail!("no transport identity")
+    };
+    println!("{identity}");
+    Ok(())
 }
 
 fn decide(args: &[String]) -> Result<()> {

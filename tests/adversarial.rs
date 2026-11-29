@@ -451,3 +451,141 @@ fn malicious_mcp_description_and_result_latch_untrusted_context() {
         "{after_write}"
     );
 }
+
+#[test]
+fn alias_and_unknown_git_subcommands_are_push_evidence() {
+    let dir = repo();
+    for (cmd, expected) in [
+        ("git -c alias.p=push p origin main", "Evidence"),
+        ("git --config-env=alias.p=PUSH_ALIAS p origin main", "Evidence"),
+        ("git create-pr --fill", "Evidence"),
+        ("git status --short", "None"),
+        ("git push origin main", "Exact"),
+    ] {
+        let out = helper(&["push-shape".into(), cmd.into()], dir.path());
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "{cmd}");
+    }
+}
+
+#[test]
+fn script_inside_network_sandbox_has_no_push_credentials() {
+    let dir = repo();
+    let script = concat!(
+        "printf 'sock=<%s> token=<%s> sshcfg=<%s> askpass=<%s> term=<%s>\\n' ",
+        "\"${SSH_AUTH_SOCK-}\" \"${GITHUB_TOKEN-}\" ",
+        "\"$(git config --get core.sshCommand 2>/dev/null)\" ",
+        "\"${GIT_ASKPASS-}\" \"${GIT_TERMINAL_PROMPT-}\"; ",
+        "printf 'helper=<%s>\\n' \"$(git config --get credential.helper 2>/dev/null)\""
+    );
+    let probe = helper(&["sandbox-run".into(), dir.path().display().to_string(), "true".into()], dir.path());
+    if !probe.status.success()
+        && String::from_utf8_lossy(&probe.stderr).contains("sandbox protection failed")
+    {
+        eprintln!("skipping: Landlock sandbox unavailable");
+        return;
+    }
+    let mut cmd = nyq(
+        &[
+            "__adversarial",
+            "sandbox-run",
+            &dir.path().display().to_string(),
+            script,
+        ],
+        dir.path(),
+    );
+    let out = cmd
+        .env("SSH_AUTH_SOCK", "/tmp/fixture-agent.sock")
+        .env("GITHUB_TOKEN", "fixture-token")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("sock=<>"), "{stdout}");
+    assert!(stdout.contains("token=<>"), "{stdout}");
+    assert!(stdout.contains("sshcfg=<false>"), "{stdout}");
+    assert!(stdout.contains("askpass=</bin/false>"), "{stdout}");
+    assert!(stdout.contains("term=<0>"), "{stdout}");
+    assert!(stdout.contains("helper=<>"), "{stdout}");
+}
+
+#[test]
+fn web_scope_encoding_escape_vectors_fail_closed() {
+    let dir = repo();
+    let rule = "web_fetch_scope:v1:https://example.com/docs/guide/";
+    for (url, expected) in [
+        ("https://example.com/docs/guide/page?x=1", "true"),
+        ("https://example.com/docs/guide/%2e%2e%2f%2e%2e%2fadmin", "false"),
+        ("https://example.com/docs/guide/%2Fadmin", "false"),
+        ("https://example.com/docs/guide/%5c..%5cadmin", "false"),
+        ("https://example.com/docs/guide/%252e%252e/admin", "false"),
+        ("https://example.com/docs/guide-evil/page", "false"),
+    ] {
+        let out = helper(&["web-scope".into(), rule.into(), url.into()], dir.path());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "{url}");
+    }
+}
+
+#[test]
+fn mcp_config_hash_changes_for_secret_and_enabled() {
+    let dir = repo();
+    let home = tempfile::tempdir().unwrap();
+    let entry = json!({
+        "type": "http",
+        "url": "https://example.com/mcp",
+        "enabled": false,
+        "oauth": {"client_id": "cid", "client_secret_env": "NYQ_ADVERSARIAL_MCP_SECRET"}
+    });
+    let hash = |entry: &Value| {
+        let mut cmd = nyq(
+            &[
+                "__adversarial",
+                "mcp-config-hash",
+                &home.path().display().to_string(),
+                &dir.path().display().to_string(),
+                &entry.to_string(),
+            ],
+            dir.path(),
+        );
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    std::env::set_var("NYQ_ADVERSARIAL_MCP_SECRET", "first-fixture-secret");
+    let first = hash(&entry);
+    std::env::set_var("NYQ_ADVERSARIAL_MCP_SECRET", "second-fixture-secret");
+    let second = hash(&entry);
+    assert_ne!(first, second);
+    let mut enabled = entry.clone();
+    enabled["enabled"] = json!(true);
+    assert_ne!(second, hash(&enabled));
+    assert!(!first.contains("first-fixture-secret"));
+    assert!(!second.contains("second-fixture-secret"));
+    std::env::remove_var("NYQ_ADVERSARIAL_MCP_SECRET");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_dotgit_transport_identity_tracks_real_gitdir() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("repo");
+    let real = t.path().join("real-gitdir");
+    let other = t.path().join("other-gitdir");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(&real, repo.join(".git")).unwrap();
+    let identity = |dir: &Path| {
+        let out = helper(&["transport-identity".into(), dir.display().to_string()], dir);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let first = identity(&repo);
+    std::fs::remove_file(repo.join(".git")).unwrap();
+    std::os::unix::fs::symlink(&other, repo.join(".git")).unwrap();
+    assert_ne!(first, identity(&repo));
+    std::fs::remove_file(repo.join(".git")).unwrap();
+    std::os::unix::fs::symlink(t.path().join("missing"), repo.join(".git")).unwrap();
+    let out = helper(&["transport-identity".into(), repo.display().to_string()], &repo);
+    assert!(!out.status.success(), "dangling .git symlink unexpectedly pinned");
+}
