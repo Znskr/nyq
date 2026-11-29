@@ -2505,7 +2505,7 @@ mod tests {
         assert_eq!(ran.lock().unwrap().as_slice(), [command]);
         assert_eq!(ui.asked.len(), 1);
         let saved = ui.asked[0].1.as_deref().unwrap_or("");
-        assert!(saved.starts_with("bash:=v3:"), "{:?}", ui.asked);
+        assert!(saved.starts_with("bash:=v4:"), "{:?}", ui.asked);
         assert!(saved.contains("exact-boundary-marker"), "{saved}");
         let (_, _, workspace) = crate::agent::bash_exact_binding(saved).unwrap();
         assert_eq!(workspace, crate::grants::workspace_key(dir.path()));
@@ -3316,7 +3316,7 @@ mod tests {
         assert_eq!(ui.asked.len(), 1);
         assert!(ui.asked[0].0.as_deref().is_some_and(|r| r.contains("mcp__wiki__ask")), "{:?}", ui.asked);
         let saved = ui.asked[0].1.as_deref().unwrap_or("");
-        assert!(saved.starts_with("exact:v2:"), "{:?}", ui.asked);
+        assert!(saved.starts_with("exact:v3:"), "{:?}", ui.asked);
         assert_eq!(runs.load(Ordering::SeqCst), 2);
         assert!(!agent.allowed.contains("mcp__wiki__ask"));
         assert_eq!(agent.permissions.allow, [saved]);
@@ -3340,7 +3340,7 @@ mod tests {
         assert_eq!(ran.lock().unwrap().as_slice(), [command]);
         assert_eq!(ui.asked.len(), 1);
         let saved = ui.asked[0].1.as_deref().unwrap_or("");
-        assert!(saved.starts_with("bash:=v3:"), "{:?}", ui.asked);
+        assert!(saved.starts_with("bash:=v4:"), "{:?}", ui.asked);
         assert!(!saved.starts_with("bash:touch"), "{saved}");
         let (_, _, workspace) = crate::agent::bash_exact_binding(saved).unwrap();
         assert_eq!(workspace, crate::grants::workspace_key(dir.path()));
@@ -3393,7 +3393,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ui.asked.len(), 2);
-        assert!(ui.asked.iter().all(|(_, save)| save.as_deref().is_some_and(|r| r.starts_with("exact:v2:"))), "{:?}", ui.asked);
+        assert!(ui.asked.iter().all(|(_, save)| save.as_deref().is_some_and(|r| r.starts_with("exact:v3:"))), "{:?}", ui.asked);
         assert_eq!(runs.load(Ordering::SeqCst), 2);
 
         // allow: runs without asking.

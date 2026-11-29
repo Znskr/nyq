@@ -566,6 +566,7 @@ fn classify_git_invocation(args: &[crate::command_effect::Word]) -> GitInvocatio
             {
                 i += 1;
             }
+            "--version" | "--help" | "-h" => return GitInvocation::NotPush,
             text if text.starts_with('-') => return GitInvocation::Unknown,
             "push" => return GitInvocation::Push,
             _ => return GitInvocation::NotPush,
