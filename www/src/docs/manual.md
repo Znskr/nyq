@@ -1503,7 +1503,12 @@ user-level `~/.nyq/permissions.json` (never a project file):
 On Windows the local file transport exception is refused outright. Elsewhere the entry must exactly name the local repository path being cloned after
 percent-decoding and canonical symlink resolution; nyq canonicalizes both the
 clone path and each allow entry and fails closed if either cannot be resolved.
-It permits the file transport only for that one clone invocation; it is not a
+Immediately before spawning git it compares not only the canonical path string
+but the device/inode identity of the repository directory and its parent, so a
+same-path replacement after validation is refused. A same-user writer still has
+the irreducible tiny window between that final check and the operating system's
+`exec`; this is race reduction, not atomic compare-and-execute. The exception
+permits the file transport only for that one clone invocation; it is not a
 general `file://` allowlist.
 
 Per-server keys: `"enabled": false` keeps a server configured but not started;

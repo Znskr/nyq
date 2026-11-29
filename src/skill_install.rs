@@ -327,6 +327,34 @@ fn percent_decode(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+
+fn object_identity(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return Some(format!("{}:{}", meta.dev(), meta.ino()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return Some(format!(
+            "{}:{}",
+            meta.volume_serial_number()?,
+            meta.file_index()?
+        ));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Device/inode identity of a file-transport repository and its parent. The
+/// parent is pinned too because replacing the parent can replace every child
+/// while preserving the child's canonical path spelling.
+fn transport_object_identity(path: &Path) -> Option<(String, String)> {
+    Some((object_identity(path)?, object_identity(path.parent()?)?))
+}
+
 fn canonical_local_git_path(url: &str, cwd: &Path) -> Option<PathBuf> {
     let raw = url.strip_prefix("file://").unwrap_or(url);
     let decoded = percent_decode(raw)?;
@@ -382,6 +410,7 @@ pub(crate) async fn git_clone(url: &str, into: &Path) -> Result<()> {
         );
     }
     let local = canonical_local_git_path(url, &cwd);
+    let validated_object = local.as_ref().and_then(|p| transport_object_identity(p));
     let allow_file = local.as_ref().is_some_and(|p| file_transport_allowed(p));
     if let Some(path) = local.as_ref().filter(|_| !allow_file) {
         bail!(
@@ -399,6 +428,11 @@ pub(crate) async fn git_clone(url: &str, into: &Path) -> Result<()> {
         anyhow::ensure!(
             rechecked == approved,
             "local git transport path changed after validation; refusing to clone"
+        );
+        anyhow::ensure!(
+            validated_object.is_some()
+                && transport_object_identity(&approved) == validated_object,
+            "local git transport object changed after validation; refusing to clone"
         );
         approved.to_string_lossy().into_owned()
     } else {
@@ -1021,6 +1055,20 @@ mod tests {
     fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn transport_object_identity_detects_same_path_replacement() {
+        let t = tempfile::tempdir().unwrap();
+        let parent = t.path().join("parent");
+        let repo = parent.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let first = transport_object_identity(&repo).unwrap();
+        let aside = t.path().join("aside");
+        fs::rename(&parent, &aside).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let second = transport_object_identity(&repo).unwrap();
+        assert_ne!(first, second);
     }
 
     #[test]
