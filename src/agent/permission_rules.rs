@@ -506,6 +506,53 @@ fn resolve_program_in(program: &str, cwd: &Path, path_entries: &[PathBuf]) -> Op
     None
 }
 
+
+fn device_inode(meta: &std::fs::Metadata) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return Some(format!("{}:{}", meta.dev(), meta.ino()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return Some(format!(
+            "{}:{}",
+            meta.volume_serial_number()?,
+            meta.file_index()?
+        ));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+fn file_sha256(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    const MAX_EXECUTABLE_HASH_BYTES: u64 = 256 * 1024 * 1024;
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_EXECUTABLE_HASH_BYTES {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).ok()?;
+    Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Stable object identity for an exact grant: device/inode plus canonical
+/// path, with executable content included so same-path in-place mutation and
+/// atomic replacement both invalidate the rule.
+fn object_identity(path: &Path, file_content: bool) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let object = device_inode(&meta)?;
+    let content = if file_content {
+        format!(":{}:{}", meta.len(), file_sha256(path)?)
+    } else {
+        String::new()
+    };
+    Some(format!("{object}{content}"))
+}
+
 fn resolve_program(program: &str, cwd: &Path) -> Option<PathBuf> {
     let path_entries: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
@@ -528,26 +575,55 @@ pub(crate) fn bash_exact_rule_for_shell(cmd: &str, cwd: &Path, cmd_fallback: boo
     }
     let words = bash_static_argv(cmd)?;
     let program = resolve_program(&words[0], cwd)?;
+    // Interpreter scripts and version-manager shims can re-dispatch to objects
+    // outside the pinned file. They are not durable executable identity.
+    let interpreter_script = std::fs::File::open(&program).ok().and_then(|mut file| {
+        use std::io::Read;
+        let mut magic = [0; 2];
+        file.read_exact(&mut magic).ok().map(|_| magic == *b"#!")
+    }) == Some(true);
+    if interpreter_script {
+        return None;
+    }
+    let workspace_object = object_identity(cwd, false)?;
+    let program_object = object_identity(&program, true)?;
     let value = serde_json::json!({
         "argv": words,
         "program": program.to_string_lossy(),
+        "programObject": program_object,
         "workspace": crate::grants::workspace_key(cwd),
+        "workspaceObject": workspace_object,
     });
     serde_json::to_string(&value)
         .ok()
         .map(|body| format!("bash:=v3:{body}"))
 }
 
-pub fn bash_exact_binding(rule: &str) -> Option<(Vec<String>, String, String)> {
+struct ExactBinding {
+    argv: Vec<String>,
+    program: String,
+    program_object: String,
+    workspace: String,
+    workspace_object: String,
+}
+
+fn bash_exact_binding_full(rule: &str) -> Option<ExactBinding> {
     let exact = rule.strip_prefix("bash:=v3:")?;
     let value: Value = serde_json::from_str(exact).ok()?;
     let argv: Option<Vec<String>> = value.get("argv")?.as_array()?.iter()
         .map(|v| v.as_str().map(str::to_string)).collect();
-    Some((
-        argv?,
-        value.get("program")?.as_str()?.to_string(),
-        value.get("workspace")?.as_str()?.to_string(),
-    ))
+    Some(ExactBinding {
+        argv: argv?,
+        program: value.get("program")?.as_str()?.to_string(),
+        program_object: value.get("programObject")?.as_str()?.to_string(),
+        workspace: value.get("workspace")?.as_str()?.to_string(),
+        workspace_object: value.get("workspaceObject")?.as_str()?.to_string(),
+    })
+}
+
+pub fn bash_exact_binding(rule: &str) -> Option<(Vec<String>, String, String)> {
+    let full = bash_exact_binding_full(rule)?;
+    Some((full.argv, full.program, full.workspace))
 }
 
 /// The exact argv words a `bash:=…` rule names, for display/migration.
@@ -581,19 +657,24 @@ pub(crate) fn bash_exact_matches_for_shell(rule: &str, cmd: &str, cwd: &Path, cm
     if cmd_fallback {
         return false;
     }
-    let Some((want, program, workspace)) = bash_exact_binding(rule) else {
+    let Some(bound) = bash_exact_binding_full(rule) else {
         return false;
     };
-    if workspace != crate::grants::workspace_key(cwd) {
+    if bound.workspace != crate::grants::workspace_key(cwd)
+        || object_identity(cwd, false).as_deref() != Some(bound.workspace_object.as_str())
+    {
         return false;
     }
     let Some(words) = bash_static_argv(cmd) else {
         return false;
     };
-    if words != want {
+    if words != bound.argv {
         return false;
     }
-    resolve_program(&words[0], cwd).is_some_and(|p| p.to_string_lossy() == program)
+    resolve_program(&words[0], cwd).is_some_and(|p| {
+        p.to_string_lossy() == bound.program
+            && object_identity(&p, true).as_deref() == Some(bound.program_object.as_str())
+    })
 }
 
 /// Whether `cmd` is covered by a granted prefix: same leading words, no
@@ -3533,6 +3614,37 @@ mod tests {
         assert_eq!(argv, ["echo", "hello"]);
         assert!(program.ends_with("/echo") || program.ends_with("\\echo.exe"), "{program}");
         assert_eq!(workspace, crate::grants::workspace_key(&cwd));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_bash_rules_detect_same_path_executable_mutation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("tool");
+        std::fs::write(&tool, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Scripts are refused because their interpreter is a second object.
+        assert!(bash_exact_rule_in("./tool", dir.path()).is_none());
+
+        std::fs::write(&tool, b"not a script").unwrap();
+        let rule = bash_exact_rule_in("./tool", dir.path()).unwrap();
+        assert!(bash_exact_matches_in(&rule, "./tool", dir.path()));
+        std::fs::write(&tool, b"not a script, mutated").unwrap();
+        assert!(!bash_exact_matches_in(&rule, "./tool", dir.path()));
+    }
+
+    #[test]
+    fn object_identity_detects_directory_replacement_at_the_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let first = object_identity(&workspace, false).unwrap();
+        let aside = dir.path().join("aside");
+        std::fs::rename(&workspace, &aside).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let second = object_identity(&workspace, false).unwrap();
+        assert_ne!(first, second);
     }
 
     #[test]
