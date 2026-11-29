@@ -188,6 +188,9 @@ fn grant_text_ok(rule: &str) -> bool {
     if rule.starts_with("web_fetch_scope:v1:") {
         return crate::agent::permission_rules::web_scope_label(rule).is_some();
     }
+    if rule.starts_with("mcp-tool:v1:") {
+        return crate::agent::permission_rules::mcp_tool_rule_identity(rule).is_some();
+    }
     if let Some(rest) = rule.strip_prefix("web_fetch:") {
         return !rest.is_empty() && !rest.chars().any(char::is_whitespace);
     }

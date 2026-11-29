@@ -524,6 +524,16 @@ pub(crate) fn migrate_exact_rules(rules: Vec<String>) -> (Vec<String>, Vec<Strin
             }
             continue;
         }
+        if rule.starts_with("mcp-tool:v1:") {
+            if crate::agent::permission_rules::mcp_tool_rule_identity(&rule).is_some() {
+                out.push(rule);
+            } else {
+                dropped.push(format!(
+                    "`{rule}`: malformed MCP tool grant; save the tool grant again"
+                ));
+            }
+            continue;
+        }
         if !rule.starts_with("bash:=") {
             out.push(rule);
             continue;
@@ -1146,6 +1156,9 @@ pub fn matches_with_exact(
 ) -> bool {
     if pattern.starts_with("exact:v") {
         return strict && crate::agent::exact_action_matches(pattern, tool, args, exact);
+    }
+    if pattern.starts_with("mcp-tool:v1:") {
+        return strict && crate::agent::mcp_tool_any_matches(pattern, tool, exact);
     }
     if pattern.starts_with("web_fetch_scope:v1:") {
         return strict

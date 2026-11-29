@@ -2368,6 +2368,7 @@ fn hex_decode(hex: &str) -> Option<String> {
 }
 
 const WEB_SCOPE_PREFIX: &str = "web_fetch_scope:v1:";
+const MCP_TOOL_PREFIX: &str = "mcp-tool:v1:";
 
 fn suspicious_url_segment(segment: &str) -> bool {
     let lower = segment.to_ascii_lowercase();
@@ -2475,17 +2476,21 @@ pub(crate) fn web_scope_label(rule: &str) -> Option<String> {
     ))
 }
 
+fn mcp_identity_json(mcp: &McpGrantContext, registration_key: &str) -> String {
+    canonical_json(&serde_json::json!({
+        "mcp": {
+            registration_key: mcp.schema_digest,
+            "server": mcp.server,
+            "tool": mcp.tool,
+            "trust": mcp.trust_digest,
+        }
+    }))
+}
+
 fn exact_identity_json(tool: &str, mcp: Option<&McpGrantContext>) -> Option<String> {
     let identity = if crate::tools::mcp_search::is_mcp(tool) {
         let mcp = mcp?;
-        serde_json::json!({
-            "mcp": {
-                "schema": mcp.schema_digest,
-                "server": mcp.server,
-                "tool": mcp.tool,
-                "trust": mcp.trust_digest,
-            }
-        })
+        serde_json::from_str(&mcp_identity_json(mcp, "schema")).ok()?
     } else if matches!(tool, "web_search" | "subagent") {
         serde_json::json!({"tool": tool})
     } else {
@@ -2516,6 +2521,39 @@ pub fn exact_action_matches(
     mcp: Option<&McpGrantContext>,
 ) -> bool {
     exact_action_rule(tool, args, mcp).is_some_and(|r| r == rule)
+}
+
+/// A durable grant for this MCP tool with any arguments. Unlike a bare
+/// `mcp__server__tool` glob, the durable identity is structural and pinned to
+/// the complete registration digest and effective server-configuration digest.
+/// Changing a description, schema, annotation, metadata or server configuration
+/// therefore makes the rule stop matching.
+pub fn mcp_tool_any_rule(mcp: &McpGrantContext) -> String {
+    let identity = mcp_identity_json(mcp, "registration");
+    format!("{MCP_TOOL_PREFIX}{}", hex_encode(&identity))
+}
+
+/// Whether an `mcp-tool:v1:` rule covers this tool registration. Arguments are
+/// deliberately irrelevant; everything that identifies the exposed tool is not.
+pub fn mcp_tool_any_matches(rule: &str, tool: &str, mcp: Option<&McpGrantContext>) -> bool {
+    crate::tools::mcp_search::is_mcp(tool)
+        && mcp.is_some_and(|mcp| mcp_tool_any_rule(mcp) == rule)
+}
+
+pub(crate) fn mcp_tool_rule_identity(rule: &str) -> Option<(String, String)> {
+    let hex = rule.strip_prefix(MCP_TOOL_PREFIX)?;
+    let json = hex_decode(hex)?;
+    let value: Value = serde_json::from_str(&json).ok()?;
+    let mcp = value.get("mcp")?;
+    let server = mcp.get("server").and_then(Value::as_str)?.to_string();
+    let tool = mcp.get("tool").and_then(Value::as_str)?.to_string();
+    let object = mcp.as_object()?;
+    (object.len() == 4
+        && !server.is_empty()
+        && !tool.is_empty()
+        && mcp.get("registration").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+        && mcp.get("trust").and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
+    .then_some((server, tool))
 }
 
 pub(crate) fn exact_rule_identity(rule: &str) -> Option<String> {
@@ -2647,6 +2685,14 @@ pub fn rule_label(rule: &str) -> String {
             }
             _ => format!("`{p} …` (same action path; extra flags ask again)"),
         };
+    }
+    if rule.starts_with(MCP_TOOL_PREFIX) {
+        if let Some((server, tool)) = mcp_tool_rule_identity(rule) {
+            return format!(
+                "MCP tool `{tool}` on server `{server}` with any arguments (pinned to the current registration and server configuration; any change asks again)"
+            );
+        }
+        return "an MCP tool with any arguments (pinned registration)".into();
     }
     if rule.starts_with(WEB_SCOPE_PREFIX) {
         if let Some(label) = web_scope_label(rule) {
@@ -4141,14 +4187,93 @@ mod tests {
     }
 
     #[test]
+    fn mcp_any_argument_rules_bind_registration_and_trust_identity() {
+        use serde_json::json;
+        let ctx = McpGrantContext {
+            server: "docs".into(),
+            tool: "read".into(),
+            schema_digest: "schema-a".into(),
+            trust_digest: "trust-a".into(),
+        };
+        let rule = mcp_tool_any_rule(&ctx);
+        assert!(rule.starts_with("mcp-tool:v1:"));
+        assert!(mcp_tool_any_matches(&rule, "mcp__docs__read", Some(&ctx)));
+        // Arguments are deliberately free for this separate grant kind.
+        assert!(mcp_tool_any_matches(&rule, "mcp__docs__read", Some(&ctx)));
+        assert_ne!(rule, exact_action_rule("mcp__docs__read", &json!({"path":"x"}), Some(&ctx)).unwrap());
+        // A display-name alias does not matter, but the structured server/tool does.
+        assert!(mcp_tool_any_matches(&rule, "mcp__alias__read", Some(&ctx)));
+        for changed in [
+            McpGrantContext { server: "other".into(), ..ctx.clone() },
+            McpGrantContext { tool: "write".into(), ..ctx.clone() },
+            McpGrantContext { schema_digest: "schema-b".into(), ..ctx.clone() },
+            McpGrantContext { trust_digest: "trust-b".into(), ..ctx.clone() },
+        ] {
+            assert!(
+                !mcp_tool_any_matches(&rule, "mcp__docs__read", Some(&changed)),
+                "{changed:?}"
+            );
+        }
+        assert!(!mcp_tool_any_matches(&rule, "web_fetch", Some(&ctx)));
+        let mut permissions = crate::permissions::Permissions::default();
+        permissions.allow.push(rule.clone());
+        let session = HashSet::new();
+        let cwd = std::path::Path::new("/workspace");
+        assert_eq!(
+            permissions.decide_in_with_exact(
+                &session,
+                "mcp__docs__read",
+                &json!({"path":"different"}),
+                cwd,
+                &[],
+                true,
+                crate::permissions::Mode::Ask,
+                Some(&ctx),
+            ),
+            crate::permissions::Decision::Run
+        );
+        let changed = McpGrantContext { schema_digest: "schema-b".into(), ..ctx.clone() };
+        assert_eq!(
+            permissions.decide_in_with_exact(
+                &session,
+                "mcp__docs__read",
+                &json!({"path":"different"}),
+                cwd,
+                &[],
+                true,
+                crate::permissions::Mode::Ask,
+                Some(&changed),
+            ),
+            crate::permissions::Decision::Ask { forced: None }
+        );
+        assert!(rule_label(&rule).contains("any arguments"));
+        assert!(rule_label(&rule).contains("`read`"));
+        assert!(rule_label(&rule).contains("`docs`"));
+        assert_eq!(
+            mcp_tool_rule_identity(&rule),
+            Some(("docs".into(), "read".into()))
+        );
+        assert_eq!(mcp_tool_rule_identity("mcp-tool:v1:not-hex"), None);
+    }
+
+    #[test]
     fn malformed_scoped_rules_are_dropped_on_load() {
         let good_web = web_fetch_scope_rule("https://example.com/docs/page").unwrap();
+        let ctx = McpGrantContext {
+            server: "docs".into(),
+            tool: "read".into(),
+            schema_digest: "schema-a".into(),
+            trust_digest: "trust-a".into(),
+        };
+        let good_mcp = mcp_tool_any_rule(&ctx);
         let (rules, dropped) = crate::permissions::migrate_exact_rules(vec![
             good_web.clone(),
             "web_fetch_scope:v1:not-a-url".into(),
+            good_mcp.clone(),
+            "mcp-tool:v1:not-hex".into(),
         ]);
-        assert_eq!(rules, vec![good_web]);
-        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert_eq!(rules, vec![good_web, good_mcp]);
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
     }
 
     #[test]

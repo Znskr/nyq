@@ -1622,6 +1622,12 @@ parameters: {}",
                         }
                     }
                 }
+                if let Some(mcp) = mcp_exact.as_ref() {
+                    let any = crate::agent::mcp_tool_any_rule(mcp);
+                    if !save_rules.contains(&any) {
+                        save_rules.push(any);
+                    }
+                }
             }
             let save_options: Vec<SaveOption> = save_rules
                 .iter()
@@ -3353,6 +3359,58 @@ mod tests {
         assert_eq!(agent.permissions.allow, [saved]);
         let (reloaded, _) = crate::permissions::Permissions::load(home.path(), home.path());
         assert_eq!(reloaded.allow, [saved]);
+    }
+
+    #[tokio::test]
+    async fn mcp_save_offers_exact_arguments_and_identity_bound_any_arguments() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let home = tempfile::tempdir().unwrap();
+        let runs = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut agent = calling_agent(&runs, 1);
+        agent.permissions =
+            std::sync::Arc::new(crate::permissions::Permissions::load(home.path(), home.path()).0);
+        let mut ui = ScriptUi {
+            answer: Approval::Yes,
+            asked: Vec::new(),
+        };
+        agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(ui.asked.len(), 1);
+        let choices = &ui.asked[0].2;
+        assert_eq!(choices.len(), 2, "{choices:?}");
+        assert!(choices[0].0.starts_with("exact:v3:"), "{choices:?}");
+        assert!(choices[0].1.contains("same arguments"), "{choices:?}");
+        assert!(choices[1].0.starts_with("mcp-tool:v1:"), "{choices:?}");
+        assert!(choices[1].1.contains("any arguments"), "{choices:?}");
+        assert!(choices[1].1.contains("registration"), "{choices:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn mcp_any_argument_save_installs_only_the_selected_identity_bound_rule() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let home = tempfile::tempdir().unwrap();
+        let runs = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut agent = calling_agent(&runs, 2);
+        agent.permissions =
+            std::sync::Arc::new(crate::permissions::Permissions::load(home.path(), home.path()).0);
+        let mut ui = ScriptUi {
+            answer: Approval::AlwaysSave(1),
+            asked: Vec::new(),
+        };
+        agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(ui.asked.len(), 1, "the durable any-argument grant covers the second call");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(agent.permissions.allow.len(), 1);
+        assert!(agent.permissions.allow[0].starts_with("mcp-tool:v1:"), "{:?}", agent.permissions.allow);
+        assert!(!agent.permissions.allow[0].starts_with("exact:v3:"));
+        let (reloaded, _) = crate::permissions::Permissions::load(home.path(), home.path());
+        assert_eq!(reloaded.allow, agent.permissions.allow);
     }
 
     #[tokio::test]

@@ -1527,7 +1527,9 @@ impl Asker {
             acp::PermissionOptionKind::AllowOnce,
         )];
         let save_id = |index: usize, rule: &str| {
-            if rule.starts_with("web_fetch_scope:v1:") {
+            if rule.starts_with("mcp-tool:v1:") {
+                "save_any_args".to_string()
+            } else if rule.starts_with("web_fetch_scope:v1:") {
                 "save_scope".to_string()
             } else if index == 0 {
                 "save_exact".to_string()
