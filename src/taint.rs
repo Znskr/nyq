@@ -1800,6 +1800,18 @@ impl Index {
         self.labels.contains_key(id)
     }
 
+    /// Whether untrusted-labelled content has entered this context. Result
+    /// labels remain known even when old text is evicted from the shingle
+    /// index, and the persisted input/file provenance is included too.
+    pub fn has_untrusted_content(&self, cwd: &Path, trust: Trust) -> bool {
+        self.labels
+            .values()
+            .flatten()
+            .chain(self.inputs.iter().flat_map(|i| i.labels.iter()))
+            .chain(self.written.values().flatten())
+            .any(|label| trust.untrusted(label, cwd))
+    }
+
     /// Add one result's text under its call id (once per id).
     pub fn ingest(&mut self, id: &str, labels: Labels, text: &str) {
         if self.labels.contains_key(id) {

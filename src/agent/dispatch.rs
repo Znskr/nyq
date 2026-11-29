@@ -1192,6 +1192,42 @@ impl Agent {
                 None => {}
             }
         }
+        // Structural injection boundary: once any untrusted content is in
+        // this context, effects that can leave the workspace need a fresh
+        // human decision. This is independent of whether this particular
+        // call textually copies the content, and forced asks cannot be
+        // converted into an "always" grant.
+        let boundary_side_effect = {
+            let effects = crate::taint::effects(name, &policy_args);
+            let network = effects.contains(&crate::taint::Effect::Net);
+            let exec = effects.contains(&crate::taint::Effect::Exec) && read_only.is_none();
+            let root = norm_path(&self.cwd, Path::new("."));
+            let outside_write = self.tools.get(name).is_some_and(|tool| {
+                match &tool.effects(&policy_args).writes {
+                    crate::tools::Writes::Unknown => {
+                        effects.contains(&crate::taint::Effect::Write)
+                    }
+                    crate::tools::Writes::Known(paths) => paths
+                        .iter()
+                        .map(|p| norm_path(&self.cwd, p))
+                        .any(|p| !p.starts_with(&root)),
+                }
+            });
+            network || exec || outside_write
+        };
+        if self.permissions.taint.context_boundary
+            && self.taint.has_untrusted_content(&self.cwd, trust)
+            && boundary_side_effect
+            && !meta
+            && !matches!(decision, Decision::Deny(_))
+        {
+            ui.notice(
+                "Prompt-injection boundary: untrusted content is in context; this side effect needs your approval.",
+            );
+            decision = Decision::Ask {
+                forced: Some("untrusted content is in context".into()),
+            };
+        }
         // A tainted task for an external agent, whose own calls nyq can't
         // check: only a person approves it, every time (no grant, allow rule,
         // yolo mode or classifier). Like any delegation it carries the taint.
@@ -1871,6 +1907,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*ran.lock().unwrap(), [INJECTED]);
+    }
+
+    #[tokio::test]
+    async fn untrusted_context_requires_fresh_approval_for_side_effects() {
+        use crate::permissions::Mode;
+        for mode in [Mode::Yolo, Mode::Auto] {
+            let command = "touch boundary-marker";
+            let (mut agent, ran, _, _dir) =
+                injection_agent("A benign but untrusted page.", command, vec![], mode);
+            let mut ui = ScriptUi {
+                answer: Approval::No,
+                asked: Vec::new(),
+            };
+            agent
+                .turn(Item::user("Continue."), &mut ui, CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(
+                ui.asked,
+                vec![(None, None)],
+                "{mode:?}"
+            );
+            assert!(ran.lock().unwrap().is_empty(), "{mode:?}");
+
+            let (mut agent, ran, systems, _dir) =
+                injection_agent("A benign but untrusted page.", command, vec![], mode);
+            let mut ui = ScriptUi {
+                answer: Approval::Yes,
+                asked: Vec::new(),
+            };
+            agent
+                .turn(Item::user("Continue."), &mut ui, CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(*ran.lock().unwrap(), [command], "{mode:?}");
+            assert_eq!(
+                ui.asked,
+                vec![(None, None)],
+                "{mode:?}"
+            );
+            assert!(
+                !systems
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.contains("permission_review")),
+                "the boundary must precede the classifier in {mode:?}"
+            );
+        }
+
+        // A shell command classified as read-only is not a side effect and
+        // still runs without a prompt after untrusted content entered.
+        let (mut agent, ran, _, _dir) = injection_agent(
+            "A benign but untrusted page.",
+            "echo read-only",
+            vec![],
+            Mode::Yolo,
+        );
+        let mut ui = ScriptUi {
+            answer: Approval::No,
+            asked: Vec::new(),
+        };
+        agent
+            .turn(Item::user("Continue."), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(ui.asked.is_empty(), "{:?}", ui.asked);
+        assert_eq!(*ran.lock().unwrap(), ["echo read-only"]);
     }
 
     #[tokio::test]

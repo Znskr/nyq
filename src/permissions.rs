@@ -78,12 +78,25 @@ pub(crate) fn conditional(rule: &str) -> Option<Result<(&str, Vec<&str>), String
 }
 
 /// The taint mode from permissions.json's `"taint"` entry.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TaintPolicy {
     /// Apply [`STRICT_TAINT_RULES`].
     pub strict: bool,
     /// Text from files inside the workspace taints calls too.
     pub workspace_files_untrusted: bool,
+    /// Once untrusted content is in context, side-effecting calls need a
+    /// fresh person approval. User-level only; project files cannot set it.
+    pub context_boundary: bool,
+}
+
+impl Default for TaintPolicy {
+    fn default() -> Self {
+        Self {
+            strict: false,
+            workspace_files_untrusted: false,
+            context_boundary: true,
+        }
+    }
 }
 
 impl TaintPolicy {
@@ -99,6 +112,7 @@ impl TaintPolicy {
             strict: self.strict || other.strict,
             workspace_files_untrusted: self.workspace_files_untrusted
                 || other.workspace_files_untrusted,
+            context_boundary: self.context_boundary,
         }
     }
 
@@ -114,6 +128,9 @@ impl TaintPolicy {
         };
         if self.workspace_files_untrusted {
             out.push_str("; workspace files untrusted");
+        }
+        if self.context_boundary {
+            out.push_str("; untrusted context requires approval for side effects");
         }
         out
     }
@@ -139,6 +156,15 @@ fn parse_taint(value: Option<&Value>) -> Result<TaintPolicy, String> {
                 Some(Value::String(s)) => mode(s)?,
                 Some(other) => return Err(format!("\"taint\".mode must be a string, got {other}")),
             };
+            let context_boundary = match map.get("context_boundary") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(v)) => *v,
+                Some(other) => {
+                    return Err(format!(
+                        "\"taint\".context_boundary must be a boolean, got {other}"
+                    ))
+                }
+            };
             let workspace_files_untrusted = match map.get("workspace_files") {
                 None | Some(Value::Null) => false,
                 Some(Value::String(s)) if s == "untrusted" => true,
@@ -152,6 +178,7 @@ fn parse_taint(value: Option<&Value>) -> Result<TaintPolicy, String> {
             Ok(TaintPolicy {
                 strict,
                 workspace_files_untrusted,
+                context_boundary,
             })
         }
         Some(other) => Err(format!("\"taint\" must be an object, got {other}")),
@@ -1646,12 +1673,19 @@ mod tests {
             rules.taint,
             TaintPolicy {
                 strict: true,
-                workspace_files_untrusted: true
+                workspace_files_untrusted: true,
+                ..Default::default()
             }
         );
         assert!(parse(r#"{"taint":"strict"}"#).unwrap().taint.strict);
         assert!(parse(r#"{"taint":{"mode":"lax"}}"#).is_err());
         assert_eq!(parse("{}").unwrap().taint, TaintPolicy::default());
+        assert!(TaintPolicy::default().context_boundary);
+        assert!(!parse(r#"{"taint":{"context_boundary":false}}"#)
+            .unwrap()
+            .taint
+            .context_boundary);
+        assert!(parse(r#"{"taint":{"context_boundary":"never"}}"#).is_err());
     }
 
     #[test]
@@ -1761,7 +1795,7 @@ mod tests {
         std::fs::create_dir_all(work.path().join(".nyq")).unwrap();
         std::fs::write(
             work.path().join(".nyq/permissions.json"),
-            r#"{"taint":"strict","ask":["mcp__* when tainted-by:web"]}"#,
+            r#"{"taint":{"mode":"strict","context_boundary":false},"ask":["mcp__* when tainted-by:web"]}"#,
         )
         .unwrap();
         let (loaded, warnings) = Permissions::load(home.path(), work.path());
@@ -1769,10 +1803,15 @@ mod tests {
             loaded.taint,
             TaintPolicy {
                 strict: true,
-                workspace_files_untrusted: true
+                workspace_files_untrusted: true,
+                ..Default::default()
             }
         );
         assert_eq!(loaded.project_ask, ["mcp__* when tainted-by:web"]);
+        assert!(
+            loaded.taint.context_boundary,
+            "a project file must not control the user-only context boundary"
+        );
         assert!(loaded.deny.is_empty());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("unknown label `mist`"), "{warnings:?}");

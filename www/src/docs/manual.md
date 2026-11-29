@@ -1151,6 +1151,19 @@ The part before `when` is any rule pattern or an effect (`exec`, `net`, `write`,
 `exec when tainted-by:web` and `net when tainted-by:mcp`), and
 `"workspace_files": "untrusted"` treats workspace files as untrusted too.
 
+There is also a structural boundary, on by default: once untrusted content has
+entered the context (a web page, MCP answer, extension or child report, external
+agent output, or an untrusted file), a later call with side effects needs a
+fresh approval from you even in auto or yolo mode. That covers network access,
+shell commands not classified as read-only, subagent delegation, and writes
+outside the workspace. It is deliberately independent of textual copy
+detection, so a paraphrase cannot bypass it. Workspace-local writes and
+read-only shell commands can still run unattended. The boundary is a
+user-level setting only: `"taint": {"context_boundary": false}` in
+`~/.nyq/permissions.json` disables it for people who explicitly accept that
+risk. A project `.nyq/permissions.json` cannot enable, disable, or otherwise
+control it.
+
 Taint follows work that is handed on. A `subagent` call has the `exec`, `net`
 and `write` effects; when its task copies untrusted text, the child starts out
 knowing that, so its own calls that copy the task are tainted the same way, and
