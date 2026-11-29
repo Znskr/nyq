@@ -77,6 +77,10 @@ pub struct Policy {
     /// stores too. The CI profile sets this because CI checkout actions often
     /// persist tokens in `.git/config`.
     pub hide_git_credentials: bool,
+    /// Let sandboxed macOS commands use the pasteboard. This is controlled by
+    /// the user-level `macos_allow_pasteboard` setting and defaults to false.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub macos_allow_pasteboard: bool,
     /// Extra writable roots besides the workspace (WorkspaceWrite only).
     pub writable: Vec<PathBuf>,
 }
@@ -91,6 +95,7 @@ impl Default for Policy {
             git_strict: env_flag("NYQ_SANDBOX_GIT_STRICT"),
             expose_credentials: env_flag("NYQ_SANDBOX_ALLOW_CREDENTIALS"),
             hide_git_credentials: false,
+            macos_allow_pasteboard: false,
             writable: Vec::new(),
         }
     }
@@ -1273,7 +1278,14 @@ fn wrap(policy: &Policy, cwd: &Path, argv: Vec<String>) -> anyhow::Result<Vec<St
     let mut v = vec![
         "/usr/bin/sandbox-exec".to_string(),
         "-p".into(),
-        seatbelt_profile_with_credentials(&writable, policy.network, &git, hide, &credentials),
+        seatbelt_profile_with_credentials(
+            &writable,
+            policy.network,
+            &git,
+            hide,
+            policy.macos_allow_pasteboard,
+            &credentials,
+        ),
     ];
     v.extend(argv);
     Ok(v)
@@ -1294,8 +1306,16 @@ fn seatbelt_profile(
     network: bool,
     git: &GitTargets,
     hide_credentials: bool,
+    macos_allow_pasteboard: bool,
 ) -> String {
-    seatbelt_profile_with_credentials(roots, network, git, hide_credentials, &credential_paths())
+    seatbelt_profile_with_credentials(
+        roots,
+        network,
+        git,
+        hide_credentials,
+        macos_allow_pasteboard,
+        &credential_paths(),
+    )
 }
 
 fn seatbelt_profile_with_credentials(
@@ -1303,6 +1323,7 @@ fn seatbelt_profile_with_credentials(
     network: bool,
     git: &GitTargets,
     hide_credentials: bool,
+    macos_allow_pasteboard: bool,
     credentials: &[PathBuf],
 ) -> String {
     let quote = |p: &Path| {
@@ -1364,6 +1385,19 @@ fn seatbelt_profile_with_credentials(
     s.push_str(
         "(deny mach-lookup (global-name-regex \"^com\\\\.apple\\\\.securityd\\\\..*\"))\n",
     );
+    if !macos_allow_pasteboard {
+        // The pasteboard is a user-session credential read and a silent
+        // exfiltration handoff. `com.apple.pasteboard.1` is the long-standing
+        // service; the family regex covers numbered variants without opening
+        // unrelated services. The user-level macos_allow_pasteboard setting
+        // omits these denies when a workflow genuinely needs clipboard IPC.
+        s.push_str(
+            "(deny mach-lookup (global-name \"com.apple.pasteboard.1\"))\n",
+        );
+        s.push_str(
+            "(deny mach-lookup (global-name-regex \"^com\\\\.apple\\\\.pasteboard\\\\..*\"))\n",
+        );
+    }
     // LaunchServices exposes a family of per-user lsd services rather than a
     // stable set of individual names. The family includes openurl/open and
     // the database mutation services; deny the whole prefix so a workspace
@@ -2665,7 +2699,7 @@ mod tests {
             }],
             notes: Vec::new(),
         };
-        let p = seatbelt_profile(&[PathBuf::from("/tmp/a\"b")], false, &git, true);
+        let p = seatbelt_profile(&[PathBuf::from("/tmp/a\"b")], false, &git, true, false);
         assert!(p.contains("(deny file-write*)"));
         assert!(p.contains(r#""/tmp/a\"b""#));
         assert!(p.contains("(deny network*)"));
@@ -2712,6 +2746,25 @@ mod tests {
         }
         assert!(!securityd.is_match("com.apple.securityd"));
         assert!(!securityd.is_match("com.apple.SecurityServer"));
+        assert!(
+            p.contains(r#"(deny mach-lookup (global-name "com.apple.pasteboard.1"))"#),
+            "pasteboard service deny missing from {p}"
+        );
+        let pasteboard_rule =
+            r#"(deny mach-lookup (global-name-regex "^com\\.apple\\.pasteboard\\..*"))"#;
+        assert!(
+            p.contains(pasteboard_rule),
+            "pasteboard family deny missing from {p}"
+        );
+        let pasteboard = regex::Regex::new(r"^com\.apple\.pasteboard\..*").unwrap();
+        assert!(pasteboard.is_match("com.apple.pasteboard.1"));
+        assert!(pasteboard.is_match("com.apple.pasteboard.2"));
+        assert!(!pasteboard.is_match("com.apple.pasteboard"));
+        let pasteboard_allowed = seatbelt_profile(&[], false, &GitTargets::default(), true, true);
+        assert!(
+            !pasteboard_allowed.contains("pasteboard"),
+            "user pasteboard opt-in must omit the denies: {pasteboard_allowed}"
+        );
         let lsd_rule =
             r#"(deny mach-lookup (global-name-regex "^com\\.apple\\.lsd\\..*"))"#;
         assert!(p.contains(lsd_rule), "LaunchServices family deny missing from {p}");
@@ -2758,7 +2811,7 @@ mod tests {
                 .any(|line| { line.starts_with("(allow process-exec") && line.contains("/tmp") }),
             "temp dir was executable: {p}"
         );
-        let workspace = seatbelt_profile(&[PathBuf::from("/work/repo")], false, &git, true);
+        let workspace = seatbelt_profile(&[PathBuf::from("/work/repo")], false, &git, true, false);
         assert!(
             workspace.contains(r#"(allow process-exec (subpath "/work/repo"))"#),
             "{workspace}"
@@ -2799,7 +2852,7 @@ mod tests {
             r#"(deny file-write-unlink (literal "/w") (literal "/w/.git") (literal "/w/.git"))"#
         ));
         let empty = GitTargets::default();
-        let networked = seatbelt_profile(&[], true, &empty, true);
+        let networked = seatbelt_profile(&[], true, &empty, true, false);
         assert!(!networked.contains("deny network"));
         assert!(
             !networked.contains(r#"(deny mach-lookup (global-name "com.apple.trustd"))"#),
@@ -2815,13 +2868,14 @@ mod tests {
                 && networked.contains(r#"(deny mach-lookup (global-name "com.apple.SecurityServer"))"#),
             "keychain IPC stays denied with the network on: {networked}"
         );
-        assert!(!seatbelt_profile(&[], false, &empty, true).contains(".git/hooks"));
+        assert!(!seatbelt_profile(&[], false, &empty, true, false).contains(".git/hooks"));
 
         let profile = seatbelt_profile_with_credentials(
             &[],
             true,
             &empty,
             true,
+            false,
             &[
                 PathBuf::from("/Users/u/.ssh"),
                 PathBuf::from("/private/var/credential-target/ssh"),

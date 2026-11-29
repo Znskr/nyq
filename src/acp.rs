@@ -115,6 +115,7 @@ fn sandbox_policy(opts: &Options) -> anyhow::Result<sandbox::Policy> {
             settings::sandbox_mode_or(opts.sandbox)
         },
         network: opts.allow_network,
+        macos_allow_pasteboard: settings::current().macos_allow_pasteboard,
         writable: Vec::new(),
         ..Default::default()
     };

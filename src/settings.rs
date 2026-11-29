@@ -319,6 +319,10 @@ pub struct Settings {
     /// by default because a CI checkout can carry persisted repo-local git
     /// credentials. A project settings file cannot set this.
     pub ci_allow_network_git: bool,
+    /// Let sandboxed macOS commands use the pasteboard (`pbpaste`/`pbcopy` or
+    /// NSPasteboard). Denied by default because the pasteboard can carry a
+    /// copied password or token. A project settings file cannot set this.
+    pub macos_allow_pasteboard: bool,
     /// Model round-trips per turn before nyq stops (default: unlimited; 0 is
     /// unlimited too; `NYQ_MAX_AGENT_STEPS` overrides it). With a cap, nyq
     /// warns at 80% and grants a short grace to finish.
@@ -416,6 +420,7 @@ impl Default for Settings {
             ci_env_passthrough: Vec::new(),
             ci_trust_repo: false,
             ci_allow_network_git: false,
+            macos_allow_pasteboard: false,
             max_agent_steps: None,
             max_agent_cost_usd: None,
             agent_effort: None,
@@ -1552,6 +1557,34 @@ mod tests {
         assert!(s.ci_trust_repo);
         assert_eq!(s.ci_env_passthrough, ["GITHUB_TOKEN"]);
         assert!(s.ci_allow_network_git);
+    }
+
+    #[test]
+    fn pasteboard_opt_in_is_user_only() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cwd.path().join(".nyq")).unwrap();
+        std::fs::write(
+            cwd.path().join(".nyq/settings.toml"),
+            "macos_allow_pasteboard = true\n",
+        )
+        .unwrap();
+        let (s, warnings) = load_layered(home.path(), cwd.path());
+        assert!(!s.macos_allow_pasteboard);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("macos_allow_pasteboard")),
+            "{warnings:?}"
+        );
+
+        std::fs::write(
+            file::user_path(home.path()),
+            "macos_allow_pasteboard = true\n",
+        )
+        .unwrap();
+        let (s, _) = load_layered(home.path(), cwd.path());
+        assert!(s.macos_allow_pasteboard);
     }
 
     #[test]

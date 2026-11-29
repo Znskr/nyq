@@ -1233,6 +1233,7 @@ fn sandbox_policy(cli: &Cli) -> Result<sandbox::Policy> {
         },
         network: cli.allow_network,
         hide_git_credentials: profiles::is_ci(),
+        macos_allow_pasteboard: settings::current().macos_allow_pasteboard,
         writable: Vec::new(),
         ..Default::default()
     };
