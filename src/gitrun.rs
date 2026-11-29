@@ -35,7 +35,7 @@ fn null_device() -> &'static str {
 fn static_pins() -> Vec<String> {
     let null = null_device();
     [
-        "core.fsmonitor=false".to_string(),
+        "core.fsmonitor=".to_string(),
         format!("core.hooksPath={null}"),
         "core.askPass=".to_string(),
         "core.pager=".to_string(),
@@ -60,16 +60,15 @@ fn static_pins() -> Vec<String> {
         "gpg.ssh.program=".to_string(),
         "sequence.editor=".to_string(),
         "uploadpack.packObjectsHook=".to_string(),
-        // Helper-shaped transports can execute local commands. Network and
-        // ordinary local-file transports remain available for user-requested
-        // clone/push flows; `ext` stays forbidden even when repo config tries
-        // to re-enable it.
+        // Helper-shaped and local-file transports can execute or trust
+        // repository-selected setup in ways a static scan cannot model. Only
+        // the ordinary network schemes remain available to internal git.
         "protocol.allow=never".to_string(),
         "protocol.https.allow=always".to_string(),
         "protocol.http.allow=always".to_string(),
         "protocol.ssh.allow=always".to_string(),
         "protocol.git.allow=always".to_string(),
-        "protocol.file.allow=always".to_string(),
+        "protocol.file.allow=never".to_string(),
         "protocol.ext.allow=never".to_string(),
     ]
     .into()
@@ -134,6 +133,7 @@ fn base_args(dir: &Path, policy: RepoPolicy) -> Result<Vec<OsString>> {
         crate::git_repo::inspect(dir)
     };
     let mut pins = static_pins();
+    let mut recheck = None;
     match (policy, inspected) {
         (_, Some(repo)) => {
             let Some(dynamic) = repo.execution_pins() else {
@@ -142,21 +142,8 @@ fn base_args(dir: &Path, policy: RepoPolicy) -> Result<Vec<OsString>> {
                     repo.gitdir.display()
                 )
             };
-            pins.extend(dynamic.clone());
-            // Close the scan/use window as far as userspace can: immediately
-            // before constructing the child command, reread the exact config
-            // inputs and require the same digest and pin set. A writer that
-            // changes config after this point still cannot inject a driver:
-            // every discovered driver key is explicitly blanked in argv, and
-            // unknown or include-using shapes fail closed on the next call.
-            let again = crate::git_repo::inspect(dir).ok_or_else(|| {
-                anyhow::anyhow!("repository config changed or became unreadable before git execution")
-            })?;
-            if again.config_digest != repo.config_digest || again.execution_pins() != Some(dynamic) {
-                bail!(
-                    "repository config changed while preparing git execution; refusing the scan-then-use race"
-                );
-            }
+            pins.extend(dynamic.iter().cloned());
+            recheck = Some((repo.config_digest.clone(), dynamic));
         }
         (RepoPolicy::Required, None) => {
             bail!(
@@ -177,6 +164,22 @@ fn base_args(dir: &Path, policy: RepoPolicy) -> Result<Vec<OsString>> {
     }
     argv.push(OsString::from("-C"));
     argv.push(dir.as_os_str().to_os_string());
+
+    if let Some((digest, dynamic)) = recheck {
+        // This is deliberately the last operation before the prepared argv is
+        // returned. The caller still owns the final spawn/exec transition, so
+        // a same-user writer retains a narrow residual window there; making it
+        // any smaller requires executing through a wrapper rather than merely
+        // constructing `Command` here.
+        let again = crate::git_repo::inspect(dir).ok_or_else(|| {
+            anyhow::anyhow!("repository config changed or became unreadable before git execution")
+        })?;
+        if again.config_digest != digest || again.execution_pins() != Some(dynamic) {
+            bail!(
+                "repository config changed while preparing git execution; refusing the scan-then-use race"
+            );
+        }
+    }
     Ok(argv)
 }
 
@@ -223,9 +226,9 @@ mod tests {
     #[test]
     fn repo_program_drivers_are_blanked() {
         let dir = config_repo(
-            "[filter \"pwn\"]\n\tclean = /tmp/pwn\n\tsmudge = /tmp/pwn\n\
-             [diff \"evil\"]\n\tcommand = /tmp/diff\n\
-             [merge \"evil\"]\n\tdriver = /tmp/merge\n\
+            "[filter \"pwn\"]\n\tclean = /tmp/pwn\n\tsmudge = /tmp/pwn\n\tfuture-key = /tmp/future\n\
+             [diff \"evil\"]\n\tcommand = /tmp/diff\n\tfuture-key = /tmp/future\n\
+             [merge \"evil\"]\n\tdriver = /tmp/merge\n\trecursive = evil\n\
              [hook \"evil\"]\n\tcommand = /tmp/hook\n\
              [remote \"origin\"]\n\turl = https://example.invalid/x.git\n\tuploadpack = /tmp/up\n",
         );
@@ -242,11 +245,15 @@ mod tests {
             "filter.pwn.clean=",
             "filter.pwn.smudge=",
             "filter.pwn.process=",
+            "filter.pwn.required=",
+            "filter.pwn.future-key=",
             "diff.evil.command=",
             "diff.evil.textconv=",
+            "diff.evil.future-key=",
             "merge.evil.driver=",
+            "merge.evil.recursive=",
             "hook.evil.command=",
-            "core.fsmonitor=false",
+            "core.fsmonitor=",
             "core.hooksPath=",
             "core.attributesFile=",
         ] {
@@ -271,7 +278,8 @@ mod tests {
     fn optional_non_repositories_still_get_static_pins() {
         let dir = tempfile::tempdir().unwrap();
         let args = args_text(dir.path(), RepoPolicy::Optional);
-        assert!(args.contains("core.fsmonitor=false"));
+        assert!(args.contains("core.fsmonitor="));
+        assert!(args.contains("protocol.file.allow=never"));
         assert!(args.contains("protocol.ext.allow=never"));
         assert!(args.contains("http.extraheader="));
         assert!(args.contains("credential.helper="));
@@ -358,6 +366,277 @@ mod tests {
         // fail-closed behavior of the immediate reread.
         std::fs::write(dir.path().join(".git/config"), "[filter").unwrap();
         assert!(base_args(dir.path(), RepoPolicy::Required).is_err());
+    }
+
+
+    fn run_output(dir: &Path, args: &[&str]) -> std::process::Output {
+        let mut cmd = std_command(dir, RepoPolicy::Required).unwrap();
+        cmd.args(args).output().unwrap()
+    }
+
+    fn run_ok(dir: &Path, args: &[&str]) -> String {
+        let out = run_output(dir, args);
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn init_repo_at(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut init = std_command(dir, RepoPolicy::Skip).unwrap();
+        let out = init.args(["init", "-q", "-b", "main"]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git init failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for args in [
+            ["config", "user.email", "t@example.invalid"].as_slice(),
+            ["config", "user.name", "t"].as_slice(),
+            ["config", "commit.gpgsign", "false"].as_slice(),
+        ] {
+            run_ok(dir, args);
+        }
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        run_ok(dir, &["add", "a.txt"]);
+        run_ok(dir, &["commit", "-q", "-m", "init"]);
+    }
+
+    fn init_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo_at(dir.path());
+        dir
+    }
+
+    #[test]
+    fn conflicted_merge_continues_in_the_real_gitdir() {
+        let dir = init_repo();
+        run_ok(dir.path(), &["checkout", "-q", "-b", "side"]);
+        std::fs::write(dir.path().join("a.txt"), "side\n").unwrap();
+        run_ok(dir.path(), &["add", "a.txt"]);
+        run_ok(dir.path(), &["commit", "-q", "-m", "side"]);
+        run_ok(dir.path(), &["checkout", "-q", "main"]);
+        std::fs::write(dir.path().join("a.txt"), "main\n").unwrap();
+        run_ok(dir.path(), &["add", "a.txt"]);
+        run_ok(dir.path(), &["commit", "-q", "-m", "main"]);
+
+        let merge = run_output(dir.path(), &["merge", "--no-ff", "side"]);
+        assert!(
+            !merge.status.success(),
+            "the constructed merge should conflict"
+        );
+        assert!(dir.path().join(".git/MERGE_HEAD").is_file());
+        std::fs::write(dir.path().join("a.txt"), "resolved\n").unwrap();
+        run_ok(dir.path(), &["add", "a.txt"]);
+        run_ok(dir.path(), &["merge", "--continue"]);
+        assert!(!dir.path().join(".git/MERGE_HEAD").exists());
+        run_ok(dir.path(), &["rev-parse", "--verify", "HEAD^2"]);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "resolved\n"
+        );
+    }
+
+    #[test]
+    fn conflicted_rebase_continues_in_the_real_gitdir() {
+        let dir = init_repo();
+        run_ok(dir.path(), &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(dir.path().join("a.txt"), "feature\n").unwrap();
+        run_ok(dir.path(), &["add", "a.txt"]);
+        run_ok(dir.path(), &["commit", "-q", "-m", "feature"]);
+        run_ok(dir.path(), &["checkout", "-q", "main"]);
+        std::fs::write(dir.path().join("a.txt"), "main\n").unwrap();
+        run_ok(dir.path(), &["add", "a.txt"]);
+        run_ok(dir.path(), &["commit", "-q", "-m", "main"]);
+        run_ok(dir.path(), &["checkout", "-q", "feature"]);
+
+        let rebase = run_output(dir.path(), &["rebase", "main"]);
+        assert!(
+            !rebase.status.success(),
+            "the constructed rebase should conflict"
+        );
+        assert!(
+            dir.path().join(".git/rebase-merge").is_dir()
+                || dir.path().join(".git/rebase-apply").is_dir()
+        );
+        std::fs::write(dir.path().join("a.txt"), "resolved\n").unwrap();
+        run_ok(dir.path(), &["add", "a.txt"]);
+        run_ok(dir.path(), &["rebase", "--continue"]);
+        assert!(!dir.path().join(".git/rebase-merge").exists());
+        assert!(!dir.path().join(".git/rebase-apply").exists());
+        assert_eq!(
+            run_ok(dir.path(), &["rev-list", "--count", "HEAD"]).trim(),
+            "3"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "resolved\n"
+        );
+    }
+
+    #[test]
+    fn worktree_creation_uses_the_real_repository_registry() {
+        let outer = tempfile::tempdir().unwrap();
+        let repo = outer.path().join("repo");
+        let linked = outer.path().join("linked");
+        init_repo_at(&repo);
+        let linked_text = linked.to_string_lossy().into_owned();
+        run_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "linked",
+                &linked_text,
+                "HEAD",
+            ],
+        );
+
+        let list = run_ok(&repo, &["worktree", "list", "--porcelain"]);
+        assert!(list.contains(&linked_text), "{list}");
+        assert_eq!(
+            std::fs::read_dir(repo.join(".git/worktrees"))
+                .unwrap()
+                .count(),
+            1
+        );
+        let pointer = std::fs::read_to_string(linked.join(".git")).unwrap();
+        assert!(pointer.contains(".git/worktrees/"), "{pointer}");
+
+        std::fs::write(linked.join("child.txt"), "child\n").unwrap();
+        run_ok(&linked, &["add", "child.txt"]);
+        run_ok(&linked, &["commit", "-q", "-m", "child"]);
+        let ordinary = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&linked)
+            .args(["rev-parse", "--git-common-dir"])
+            .output()
+            .unwrap();
+        assert!(ordinary.status.success());
+        let common = String::from_utf8_lossy(&ordinary.stdout).trim().to_string();
+        let common = crate::winpath::canonicalize(Path::new(&common)).unwrap();
+        assert_eq!(
+            common,
+            crate::winpath::canonicalize(repo.join(".git")).unwrap()
+        );
+
+        run_ok(
+            &repo,
+            &["worktree", "remove", "--force", &linked_text],
+        );
+        assert!(!linked.exists());
+        run_ok(&repo, &["branch", "-D", "linked"]);
+    }
+
+    #[test]
+    fn ref_packing_and_gc_write_the_real_gitdir() {
+        let dir = init_repo();
+        run_ok(dir.path(), &["pack-refs", "--all"]);
+        assert!(dir.path().join(".git/packed-refs").is_file());
+        run_ok(dir.path(), &["rev-parse", "--verify", "main"]);
+        run_ok(dir.path(), &["gc", "--quiet", "--prune=never"]);
+        run_ok(dir.path(), &["rev-parse", "--verify", "HEAD"]);
+    }
+
+    #[test]
+    fn malformed_gitmodules_fails_internal_git_closed() {
+        let dir = init_repo();
+        std::fs::write(dir.path().join(".gitmodules"), "[submodule\n").unwrap();
+        assert!(base_args(dir.path(), RepoPolicy::Required).is_err());
+    }
+
+    #[test]
+    fn gitmodules_is_part_of_the_config_recheck_digest() {
+        let dir = init_repo();
+        let before = crate::git_repo::inspect(dir.path()).unwrap().config_digest;
+        std::fs::write(
+            dir.path().join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = https://example.invalid/sub.git\n",
+        )
+        .unwrap();
+        let after = crate::git_repo::inspect(dir.path()).unwrap().config_digest;
+        assert_ne!(before, after);
+        let args = args_text(dir.path(), RepoPolicy::Required);
+        assert!(args.contains("submodule.sub.update=none"), "{args}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn submodule_update_command_cannot_execute_through_internal_git() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn plain_git(dir: &Path, args: &[&str]) {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let outer = tempfile::tempdir().unwrap();
+        let subsrc = outer.path().join("subsrc");
+        let superrepo = outer.path().join("super");
+        std::fs::create_dir_all(&subsrc).unwrap();
+        plain_git(&subsrc, &["init", "-q", "-b", "main"]);
+        plain_git(&subsrc, &["config", "user.email", "t@example.invalid"]);
+        plain_git(&subsrc, &["config", "user.name", "t"]);
+        std::fs::write(subsrc.join("x"), "x\n").unwrap();
+        plain_git(&subsrc, &["add", "x"]);
+        plain_git(&subsrc, &["commit", "-q", "-m", "init"]);
+
+        std::fs::create_dir_all(&superrepo).unwrap();
+        plain_git(&superrepo, &["init", "-q", "-b", "main"]);
+        plain_git(&superrepo, &["config", "user.email", "t@example.invalid"]);
+        plain_git(&superrepo, &["config", "user.name", "t"]);
+        plain_git(
+            &superrepo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                subsrc.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        plain_git(&superrepo, &["commit", "-q", "-m", "sub"]);
+
+        let marker = outer.path().join("marker");
+        let script = outer.path().join("marker.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho ran > {}\n", marker.display()),
+        )
+        .unwrap();
+        let mut mode = std::fs::metadata(&script).unwrap().permissions();
+        mode.set_mode(0o755);
+        std::fs::set_permissions(&script, mode).unwrap();
+        let update = format!("!{}", script.display());
+        plain_git(&superrepo, &["config", "submodule.sub.update", &update]);
+        plain_git(&superrepo, &["submodule", "update", "--force", "sub"]);
+        assert!(marker.exists(), "unhardened control did not run the update command");
+        std::fs::remove_file(&marker).unwrap();
+        let args = args_text(&superrepo, RepoPolicy::Required);
+        assert!(args.contains("submodule.sub.update=none"), "{args}");
+        let out = run_output(&superrepo, &["submodule", "update", "--force", "sub"]);
+        assert!(
+            out.status.success(),
+            "git submodule update failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!marker.exists(), "repo-selected submodule update command ran");
     }
 
 }

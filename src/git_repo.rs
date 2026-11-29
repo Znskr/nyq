@@ -63,15 +63,22 @@ pub(crate) struct RepoSafety {
     /// pinned explicitly because generic `http.extraheader=` does not
     /// override git's more-specific URL match.
     pub extraheader_subsections: BTreeSet<String>,
-    /// Filter driver names configured repo-locally. Their commands are
-    /// blanked when nyq invokes git itself.
-    pub filter_drivers: BTreeSet<String>,
+    /// Exact keys seen under each repo-local filter driver subsection.
+    /// Every observed key is blanked when nyq invokes git itself, not only the
+    /// driver keys git documents today.
+    pub filter_keys: BTreeMap<String, BTreeSet<String>>,
     /// Hook names configured through git's `hook.<name>.command` mechanism.
     pub configured_hooks: BTreeSet<String>,
-    /// External diff driver names configured repo-locally.
-    pub diff_drivers: BTreeSet<String>,
-    /// Merge driver names configured repo-locally.
-    pub merge_drivers: BTreeSet<String>,
+    /// Exact keys seen under each repo-local external diff driver subsection.
+    pub diff_keys: BTreeMap<String, BTreeSet<String>>,
+    /// Exact keys seen under each repo-local merge driver subsection.
+    pub merge_keys: BTreeMap<String, BTreeSet<String>>,
+    /// Submodule names seen in repo-local config or `.gitmodules`. Their
+    /// update mode is pinned to git's non-executing `none` mode internally.
+    pub submodule_names: BTreeSet<String>,
+    /// `.gitmodules` was unreadable or malformed, so submodule execution
+    /// surfaces cannot be enumerated completely.
+    pub gitmodules_unparseable: bool,
     /// Repo-local `include`/`includeIf` indirection was present. nyq does not
     /// execute git in such a repository itself: included files could define
     /// driver commands this static scan did not enumerate.
@@ -105,7 +112,7 @@ impl RepoSafety {
     /// scan can enumerate. `None` when includes or unusual subsection names
     /// make complete enumeration uncertain; callers must fail closed then.
     pub(crate) fn execution_pins(&self) -> Option<Vec<String>> {
-        if self.includes {
+        if self.includes || self.gitmodules_unparseable {
             return None;
         }
         fn pinnable(name: &str) -> bool {
@@ -119,12 +126,17 @@ impl RepoSafety {
         let mut push = |key: String| {
             out.push(key);
         };
-        for name in &self.filter_drivers {
+        for (name, keys) in &self.filter_keys {
             if !pinnable(name) {
                 return None;
             }
-            for key in ["clean", "smudge", "process"] {
+            for key in keys {
                 push(format!("filter.{name}.{key}="));
+            }
+            for key in ["clean", "smudge", "process", "required"] {
+                if !keys.contains(key) {
+                    push(format!("filter.{name}.{key}="));
+                }
             }
         }
         for name in &self.configured_hooks {
@@ -133,18 +145,35 @@ impl RepoSafety {
             }
             push(format!("hook.{name}.command="));
         }
-        for name in &self.diff_drivers {
+        for (name, keys) in &self.diff_keys {
             if !pinnable(name) {
                 return None;
             }
-            push(format!("diff.{name}.command="));
-            push(format!("diff.{name}.textconv="));
+            for key in keys {
+                push(format!("diff.{name}.{key}="));
+            }
+            for key in ["command", "textconv"] {
+                if !keys.contains(key) {
+                    push(format!("diff.{name}.{key}="));
+                }
+            }
         }
-        for name in &self.merge_drivers {
+        for (name, keys) in &self.merge_keys {
             if !pinnable(name) {
                 return None;
             }
-            push(format!("merge.{name}.driver="));
+            for key in keys {
+                push(format!("merge.{name}.{key}="));
+            }
+            if !keys.contains("driver") {
+                push(format!("merge.{name}.driver="));
+            }
+        }
+        for name in &self.submodule_names {
+            if !pinnable(name) {
+                return None;
+            }
+            push(format!("submodule.{name}.update=none"));
         }
         fn pinnable_url_subsection(name: &str) -> bool {
             !name.is_empty()
@@ -840,20 +869,11 @@ fn submodule_entry_safe(entry: &Entry, allow_relative: bool) -> bool {
 /// `.gitmodules` is repository-controlled input for submodule operations.
 /// Apply the same narrow submodule rules there as to repo-local config; in
 /// particular an `update = !…` command must never be treated as ordinary.
-fn gitmodules_safe(layout: &Layout, entries: &[Entry]) -> bool {
-    let Some(worktree) = layout.worktree.as_deref() else {
-        return true;
-    };
-    match std::fs::read_to_string(worktree.join(".gitmodules")) {
-        Ok(text) => parse_config(&text).is_some_and(|parsed| {
-            parsed.entries.iter().all(|entry| {
-                entry.section != "submodule"
-                    || submodule_entry_safe(entry, !fetch_remote_names(entries).is_empty())
-            })
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
-    }
+fn gitmodules_entries_safe(parsed: &ParsedConfig, entries: &[Entry]) -> bool {
+    parsed.entries.iter().all(|entry| {
+        entry.section != "submodule"
+            || submodule_entry_safe(entry, !fetch_remote_names(entries).is_empty())
+    })
 }
 
 fn entry_allowlisted(entry: &Entry, all: &[Entry]) -> bool {
@@ -1416,7 +1436,6 @@ pub(crate) fn content_safe(cwd: &Path, sub: &str) -> Option<RepoSafety> {
 pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
     let layout = discover_layout(cwd)?;
     let config = std::fs::read_to_string(layout.commondir.join("config")).ok()?;
-    let mut config_inputs = config.clone();
     let parsed = parse_config(&config)?;
     let mut entries = parsed.entries;
 
@@ -1424,18 +1443,58 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         .iter()
         .rfind(|e| e.section == "extensions" && e.key == "worktreeconfig")
         .is_some_and(|e| config_bool(e.value.as_deref()));
+    let mut worktree_text = None;
     if worktree_config {
         match std::fs::read_to_string(layout.gitdir.join("config.worktree")) {
             Ok(text) => {
-                config_inputs.push('\0');
-                config_inputs.push_str(&text);
                 let parsed = parse_config(&text)?;
                 entries.extend(parsed.entries);
+                worktree_text = Some(text);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return None,
         }
     }
+
+    let (gitmodules_read_error, gitmodules_text) = match layout.worktree.as_deref() {
+        Some(worktree) => match std::fs::read_to_string(worktree.join(".gitmodules")) {
+            Ok(text) => (false, Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, None),
+            Err(_) => (true, None),
+        },
+        None => (false, None),
+    };
+    let gitmodules_parsed = gitmodules_text.as_deref().map(parse_config);
+    let gitmodules_unparseable =
+        gitmodules_read_error || matches!(gitmodules_parsed.as_ref(), Some(None));
+
+    let config_digest = {
+        let mut digest = sha2::Sha256::new();
+        let mut feed = |label: &[u8], state: u8, text: Option<&str>| {
+            digest.update(label);
+            digest.update([state]);
+            if let Some(text) = text {
+                digest.update((text.len() as u64).to_be_bytes());
+                digest.update(text.as_bytes());
+            }
+        };
+        feed(b"config", 1, Some(&config));
+        feed(
+            b"config.worktree",
+            u8::from(worktree_text.is_some()),
+            worktree_text.as_deref(),
+        );
+        feed(
+            b"gitmodules",
+            if gitmodules_read_error {
+                2
+            } else {
+                u8::from(gitmodules_text.is_some())
+            },
+            gitmodules_text.as_deref(),
+        );
+        format!("{:x}", digest.finalize())
+    };
 
     let aliases = entries
         .iter()
@@ -1457,10 +1516,11 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
     let remotes = fetch_remote_names(&entries);
     let mut remote_names = BTreeSet::new();
     let mut extraheader_subsections = BTreeSet::new();
-    let mut filter_drivers = BTreeSet::new();
+    let mut filter_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut configured_hooks = BTreeSet::new();
-    let mut diff_drivers = BTreeSet::new();
-    let mut merge_drivers = BTreeSet::new();
+    let mut diff_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut merge_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut submodule_names = BTreeSet::new();
     let mut includes = false;
     for entry in &entries {
         if matches!(entry.section.as_str(), "include" | "includeif") {
@@ -1479,31 +1539,59 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
                 remote_names.insert(subsection.to_string());
             }
             "filter" => {
-                filter_drivers.insert(subsection.to_string());
+                filter_keys
+                    .entry(subsection.to_string())
+                    .or_default()
+                    .insert(entry.key.clone());
             }
             "hook" => {
                 configured_hooks.insert(subsection.to_string());
             }
             "diff" => {
-                diff_drivers.insert(subsection.to_string());
+                diff_keys
+                    .entry(subsection.to_string())
+                    .or_default()
+                    .insert(entry.key.clone());
             }
             "merge" => {
-                merge_drivers.insert(subsection.to_string());
+                merge_keys
+                    .entry(subsection.to_string())
+                    .or_default()
+                    .insert(entry.key.clone());
+            }
+            "submodule" => {
+                submodule_names.insert(subsection.to_string());
             }
             _ => {}
         }
     }
-    let risky = !entries_allowlisted(&entries) || !gitmodules_safe(&layout, &entries);
+    if let Some(Some(parsed)) = gitmodules_parsed.as_ref() {
+        for entry in &parsed.entries {
+            if entry.section == "submodule" {
+                if let Some(subsection) = entry.subsection.as_deref() {
+                    submodule_names.insert(subsection.to_string());
+                }
+            }
+        }
+    }
+    let gitmodules_clean = match gitmodules_parsed.as_ref() {
+        Some(Some(parsed)) => gitmodules_entries_safe(parsed, &entries),
+        Some(None) => false,
+        None => !gitmodules_read_error,
+    };
+    let risky = !entries_allowlisted(&entries) || !gitmodules_clean;
     Some(RepoSafety {
         remotes,
         aliases,
         risky,
         remote_names,
         extraheader_subsections,
-        filter_drivers,
+        filter_keys,
         configured_hooks,
-        diff_drivers,
-        merge_drivers,
+        diff_keys,
+        merge_keys,
+        submodule_names,
+        gitmodules_unparseable,
         includes,
         bare: layout.bare,
         gitdir: layout.gitdir,
@@ -1512,7 +1600,7 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         object_format,
         object_format_configured,
         ignorecase,
-        config_digest: format!("{:x}", sha2::Sha256::digest(config_inputs.as_bytes())),
+        config_digest,
     })
 }
 

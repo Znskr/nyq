@@ -546,10 +546,13 @@ configuration is treated as credential-bearing in this profile: `.git/config`,
 `config.worktree`, and credential/helper-shaped files in `.git` are unreadable
 to file tools and masked or denied inside the sandbox, while nyq's hardened
 git invocations clear credential helpers and `http.extraheader`, disable
-system git config, set `GIT_TERMINAL_PROMPT=0`, and execute with `GIT_DIR`
-pointed at a private mirror whose repo config files are frozen copies (while
-the object store and refs remain shared), so a concurrent writer cannot win a
-config scan/use race. GitHub Actions workflows
+system git config, set `GIT_TERMINAL_PROMPT=0`, pin enumerated executable
+drivers out of the child argv, and re-read the repo-local inputs immediately
+before the child command is constructed. They deliberately use the real gitdir
+rather than a metadata mirror, preserving ordinary merge, rebase, ref-packing
+and worktree behavior. A same-user writer still has the narrow residual window
+between that final re-read and the operating system's `exec`, so this is a
+close-the-race control rather than a proof of atomicity. GitHub Actions workflows
 should nevertheless check out with `persist-credentials: false`; nyq warns at
 startup when it detects a persisted `http.*.extraheader` (without printing its
 value). On Windows, where this sandbox cannot be enforced, the CI profile
@@ -1009,13 +1012,17 @@ ignored files and non-git workspaces are covered too; if that walk is
 truncated or unreadable, nyq reports that change detection was incomplete. Git commands nyq runs itself for worktrees, external-agent snapshots,
 diagnostics and pull-request metadata start with user/system git configuration
 detached and hooks, fsmonitor, credential/program helpers, external diff/textconv
-and every enumerated repo-local filter/diff/merge driver blanked. Local/file
-transports used by those internal commands run upload-pack or receive-pack with
-server-side hooks disabled, so a push cannot execute hooks in a receiving
-repository that is merely another path on this machine. A repo-local
-`include`/`includeIf` makes the internal operation fail closed because included
-files could hide a driver nyq did not enumerate; this does not change git commands
-you type yourself.
+and every enumerated repo-local filter/diff/merge driver key blanked. Submodule
+recursion is disabled, every submodule update mode visible in repo-local config or
+`.gitmodules` is pinned to non-executing `none`, and local-file transport is
+forbidden for these internal commands. They use the repository's real gitdir, so
+worktree registration, ref updates, and merge/rebase continuation state keep
+git's normal semantics. Before execution nyq re-reads the repo-local config,
+`config.worktree` when enabled, and `.gitmodules`; if those bytes or the
+executable-driver pins derived from them changed, it refuses to run. A repo-local
+`include`/`includeIf` or an unreadable/malformed `.gitmodules` also fails closed
+because either could hide a driver nyq did not enumerate. This does not change
+git commands you type yourself.
 
 ```toml
 [agents.external.claude]
@@ -1353,7 +1360,9 @@ sanitization is still heuristic and can miss a novel credential channel; macOS
 sandboxing depends on an enumerate-and-deny list of closed-source system
 mediators; nonce fencing and redaction do not make tool-result prompt injection
 impossible, especially in unattended CI use; scans of attacker-controlled files
-such as `.gitattributes` can race their later use; and user-level escape hatches
+such as `.gitattributes`, `.gitmodules` and repo-local git config can race their
+later use even when the last validation is immediately before command construction
+(the final construction-to-`exec` window remains); and user-level escape hatches
 collapse otherwise careful boundaries. Treat `ci_env_passthrough`,
 `ci_allow_network_git`, `macos_allow_pasteboard`,
 `NYQ_SANDBOX_ALLOW_CREDENTIALS=1` and `--sandbox off` as high-impact overrides:
