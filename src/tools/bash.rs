@@ -106,7 +106,7 @@ impl Tool for Bash {
         }
         match crate::gitpush::command_shape(command) {
             crate::gitpush::PushCommandShape::Evidence => Some(format!(
-                "{command}\n\nThis shell text could execute git push outside nyq's exactly resolved per-action push path, so nyq refuses to run it. Run one standalone `git push …` command instead."
+                "{command}\n\nThis shell text could execute git push outside nyq's exactly resolved per-action push path, so nyq refuses to run it. Run one standalone `git push …` command instead. If you intended a chained workflow such as `git push … && gh pr create …`, split it into separate actions: first run the standalone push, then create the PR in a second command after the push succeeds."
             )),
             crate::gitpush::PushCommandShape::Exact => {
                 match crate::gitpush::resolve(command, &ctx.cwd) {
@@ -148,7 +148,7 @@ impl Tool for Bash {
         match crate::gitpush::command_shape(command) {
             crate::gitpush::PushCommandShape::Evidence => {
                 return ToolOutput::err(
-                    "bash: this shell text could execute git push outside nyq's exactly resolved per-action push path, so it was not run. Run one standalone `git push …` command instead.",
+                    "bash: this shell text could execute git push outside nyq's exactly resolved per-action push path, so it was not run. Run one standalone `git push …` command instead. If you intended a chained workflow such as `git push … && gh pr create …`, split it into separate actions: first run the standalone push, then create the PR in a second command after the push succeeds.",
                 );
             }
             crate::gitpush::PushCommandShape::Exact => {
@@ -1136,6 +1136,22 @@ mod tests {
             out.content
         );
         assert!(!dir.path().join("executed").exists());
+    }
+
+    #[tokio::test]
+    async fn chained_push_pr_refusal_tells_the_model_to_split_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = make_ctx(dir.path(), &CancellationToken::new());
+        let out = Bash
+            .run(
+                json!({"command": "git push origin main && gh pr create --fill"}),
+                &ctx,
+            )
+            .await;
+        assert!(out.is_error);
+        assert!(out.content.contains("split it into separate actions"), "{}", out.content);
+        assert!(out.content.contains("first run the standalone push"), "{}", out.content);
+        assert!(out.content.contains("create the PR in a second command"), "{}", out.content);
     }
 
 
