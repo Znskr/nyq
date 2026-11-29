@@ -2433,7 +2433,7 @@ mod tests {
         assert_eq!(ui.asked.len(), 1);
         assert_eq!(
             ui.asked[0].1.as_deref(),
-            Some("bash:=touch exact-boundary-marker"),
+            Some(r#"bash:=v2:["touch","exact-boundary-marker"]"#),
             "{:?}",
             ui.asked
         );

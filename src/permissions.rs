@@ -461,6 +461,8 @@ fn parse_with(text: &str, limits: &LoadLimits) -> Result<Rules, String> {
                 false
             }
         });
+        let (rules, exact_dropped) = migrate_exact_rules(rules);
+        dropped.extend(exact_dropped);
         Ok(cap_rules(key, rules, limits, &mut dropped))
     };
     let allow = take("allow")?;
@@ -479,6 +481,51 @@ fn parse_with(text: &str, limits: &LoadLimits) -> Result<Rules, String> {
         ),
         dropped,
     })
+}
+
+/// Normalize exact-argv rules to their v2 JSON representation. Legacy v1
+/// rules joined argv with spaces, so any legacy rule containing whitespace is
+/// ambiguous (the spaces may have separated argv elements or been inside one
+/// quoted element) and is dropped with a warning. Only a single whitespace-free
+/// word has an unambiguous legacy meaning.
+pub(crate) fn migrate_exact_rules(rules: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut dropped = Vec::new();
+    for rule in rules {
+        let Some(exact) = rule.strip_prefix("bash:=") else {
+            out.push(rule);
+            continue;
+        };
+        if let Some(encoded) = exact.strip_prefix("v2:") {
+            match serde_json::from_str::<Value>(encoded)
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .and_then(|items| {
+                    let words: Option<Vec<String>> = items
+                        .iter()
+                        .map(|item| item.as_str().map(str::to_string))
+                        .collect();
+                    words.filter(|w| !w.is_empty())
+                })
+                .and_then(|words| serde_json::to_string(&words).ok())
+            {
+                Some(argv) => out.push(format!("bash:=v2:{argv}")),
+                None => dropped.push(format!(
+                    "`{rule}`: malformed exact argv rule (expected bash:=v2:<json argv array>)"
+                )),
+            }
+            continue;
+        }
+        if !exact.is_empty() && !exact.chars().any(char::is_whitespace) {
+            let argv = serde_json::to_string(&vec![exact.to_string()]).unwrap_or_default();
+            out.push(format!("bash:=v2:{argv}"));
+        } else {
+            dropped.push(format!(
+                "`{rule}`: legacy exact argv rules with whitespace are ambiguous; save the exact action again"
+            ));
+        }
+    }
+    (out, dropped)
 }
 
 fn cap_rules(
@@ -556,7 +603,12 @@ impl Permissions {
             Err(e) => warnings.push(format!("ignoring {}: {e}", perms.path.display())),
         }
         perms.workspace = crate::grants::workspace_key(cwd);
-        perms.local = crate::grants::read_local(&perms.path, &perms.workspace);
+        let (local, local_dropped) =
+            migrate_exact_rules(crate::grants::read_local(&perms.path, &perms.workspace));
+        for d in &local_dropped {
+            warnings.push(format!("ignoring a rule in {}: {d}", perms.path.display()));
+        }
+        perms.local = local;
         let project = project_path(cwd);
         // The workspace may be the profile directory itself.
         if project != perms.path {
@@ -2080,6 +2132,43 @@ mod tests {
         let (p, warnings) = Permissions::load(home.path(), cwd.path());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(p.allow.is_empty() && p.deny.is_empty());
+    }
+
+    #[test]
+    fn legacy_exact_bash_rules_migrate_conservatively() {
+        let parsed = parse(
+            r#"{"allow":["bash:=git","bash:=git commit","bash:=v2:[\"git\",\"commit\",\"-m\",\"x --amend\"]","bash:=v2:{bad}"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.allow,
+            [
+                r#"bash:=v2:["git"]"#,
+                r#"bash:=v2:["git","commit","-m","x --amend"]"#
+            ]
+        );
+        assert_eq!(parsed.dropped.len(), 2, "{:?}", parsed.dropped);
+        assert!(parsed.dropped.iter().any(|d| d.contains("ambiguous")));
+        assert!(parsed.dropped.iter().any(|d| d.contains("malformed")));
+
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let key = crate::grants::workspace_key(cwd.path());
+        std::fs::write(
+            user_path(home.path()),
+            serde_json::json!({
+                "allow": [],
+                "workspaces": {key: {"allow": ["bash:=cargo test", "bash:=cargo"]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (loaded, warnings) = Permissions::load(home.path(), cwd.path());
+        assert_eq!(loaded.local, [r#"bash:=v2:["cargo"]"#]);
+        assert!(
+            warnings.iter().any(|w| w.contains("legacy exact argv")),
+            "{warnings:?}"
+        );
     }
 
     #[test]

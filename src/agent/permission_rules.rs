@@ -453,13 +453,11 @@ pub fn bash_prefix(cmd: &str) -> Option<String> {
 
 
 /// The exact argv of a simple shell command as a durable boundary grant.
-/// The `=` marker means exact argv equality after static shell lexing, not a
-/// prefix grant; control operators, expansions and other dynamic words have
-/// no exact rule.
+/// The `=v2:` marker means exact element-wise argv equality after static
+/// shell lexing, encoded as a JSON list so whitespace and empty arguments
+/// round-trip losslessly; control operators, expansions and other dynamic
+/// words have no exact rule.
 pub fn bash_exact_rule(cmd: &str) -> Option<String> {
-    if has_control(cmd) {
-        return None;
-    }
     let tokens = crate::command_effect::lex(cmd)?;
     let mut words = Vec::new();
     for token in tokens {
@@ -468,13 +466,25 @@ pub fn bash_exact_rule(cmd: &str) -> Option<String> {
             _ => return None,
         }
     }
-    (!words.is_empty()).then(|| format!("bash:={}", words.join(" ")))
+    if words.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&words)
+        .ok()
+        .map(|argv| format!("bash:=v2:{argv}"))
 }
 
-/// The exact argv words a `bash:=…` rule names.
+/// The exact argv words a `bash:=v2:…` rule names.
 pub fn bash_exact_words(rule: &str) -> Option<Vec<String>> {
-    let exact = rule.strip_prefix("bash:=")?;
-    let words: Vec<String> = exact.split_whitespace().map(str::to_string).collect();
+    let exact = rule.strip_prefix("bash:=v2:")?;
+    let Value::Array(items) = serde_json::from_str::<Value>(exact).ok()? else {
+        return None;
+    };
+    let words: Option<Vec<String>> = items
+        .iter()
+        .map(|item| item.as_str().map(str::to_string))
+        .collect();
+    let words = words?;
     (!words.is_empty()).then_some(words)
 }
 
@@ -3230,6 +3240,43 @@ mod tests {
         ] {
             assert!(!bash_matches(grant, cmd), "{grant} ~ {cmd}");
         }
+    }
+
+    #[test]
+    fn exact_bash_rules_are_lossless_argv() {
+        let rule = bash_exact_rule("git commit -m 'x --amend'").unwrap();
+        assert_eq!(rule, r#"bash:=v2:["git","commit","-m","x --amend"]"#);
+        assert_eq!(
+            bash_exact_words(&rule),
+            Some(vec!["git".into(), "commit".into(), "-m".into(), "x --amend".into()])
+        );
+        assert!(bash_exact_matches(&rule, "git commit -m 'x --amend'"));
+        assert!(bash_exact_matches(&rule, "git commit -m \"x --amend\""));
+        assert!(!bash_exact_matches(&rule, "git commit -m x --amend"));
+        assert!(!bash_exact_matches(&rule, "git commit -m 'x --amend' extra"));
+
+        let empty = bash_exact_rule("printf 'a b' ''").unwrap();
+        assert_eq!(empty, r#"bash:=v2:["printf","a b",""]"#);
+        assert!(bash_exact_matches(&empty, "printf 'a b' ''"));
+        assert!(!bash_exact_matches(&empty, "printf a b"));
+        assert!(!bash_exact_matches(&empty, "printf 'a b'"));
+
+        let glob = bash_exact_rule("git log '*.rs'").unwrap();
+        assert!(bash_exact_matches(&glob, "git log '*.rs'"));
+        assert!(!bash_exact_matches(&glob, "git log *.rs"));
+        assert!(bash_exact_rule("git log *.rs").is_none());
+        assert!(bash_exact_rule("printf 'a\nb'").is_none());
+
+        // The lossy v1 spelling never matches, even for the command it used
+        // to cover; malformed v2 JSON fails closed too.
+        assert!(!bash_exact_matches(
+            "bash:=git commit -m x --amend",
+            "git commit -m x --amend"
+        ));
+        assert!(!bash_exact_matches(
+            r#"bash:=v2:["unterminated"#,
+            "unterminated"
+        ));
     }
 
     #[test]
