@@ -1971,7 +1971,45 @@ fn site(url: &str) -> Option<String> {
 
 /// A URL as parsed (lowercase host, explicit path).
 pub(crate) fn normalize_url(url: &str) -> Option<String> {
-    reqwest::Url::parse(url).ok().map(|u| u.to_string())
+    let mut u = reqwest::Url::parse(url).ok()?;
+    // Capability URLs often carry an opaque bearer token as a path segment.
+    // Keep the ordinary hierarchical repository prefix (`/owner/repo/...`),
+    // but truncate at the first segment that is shaped like a credential.
+    // Userinfo is handled separately by callers; an SSH username such as
+    // `git@` is not a credential and is never treated as one here.
+    fn suspicious(segment: &str) -> bool {
+        let lower = segment.to_ascii_lowercase();
+        const PREFIXES: &[&str] = &[
+            "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-",
+            "xoxb-", "xoxp-", "xoxa-", "sk-", "pat_", "eyj",
+        ];
+        if PREFIXES.iter().any(|p| lower.starts_with(p)) {
+            return true;
+        }
+        if segment.len() < 16
+            || !segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return false;
+        }
+        let distinct = segment.bytes().collect::<std::collections::BTreeSet<_>>().len();
+        let alpha = segment.bytes().any(|b| b.is_ascii_alphabetic());
+        let digit = segment.bytes().any(|b| b.is_ascii_digit());
+        distinct >= 8 && alpha && digit
+    }
+    let segments: Vec<String> = u
+        .path_segments()
+        .map(|parts| parts.map(str::to_string).collect())
+        .unwrap_or_default();
+    if let Some(cut) = segments.iter().position(|part| suspicious(part)) {
+        // URL path positions include a leading empty segment for `/`. Keep at
+        // least the leading slash and any ordinary repository hierarchy before
+        // the capability-shaped segment.
+        let kept = segments[..cut].join("/");
+        u.set_path(&kept);
+    }
+    Some(u.to_string())
 }
 
 /// How a rule reads in the approval menu.
@@ -3610,4 +3648,24 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn url_normalization_strips_path_capabilities_but_preserves_hierarchy() {
+        let stripped = normalize_url(
+            "https://example.com/owner/repo/Ab3dEf9012345678/more?x=1#frag",
+        )
+        .unwrap();
+        assert!(!stripped.contains("Ab3dEf9012345678"), "{stripped}");
+        assert!(stripped.starts_with("https://example.com/owner/repo"), "{stripped}");
+
+        let known = normalize_url("https://example.com/owner/repo/github_pat_11AAAAAA").unwrap();
+        assert!(!known.contains("github_pat_"), "{known}");
+        let ordinary = normalize_url("https://example.com/docs/getting-started").unwrap();
+        assert_eq!(ordinary, "https://example.com/docs/getting-started");
+        // A username is userinfo, not a path capability; in particular SSH's
+        // conventional `git` username is preserved rather than stripped as a secret.
+        let sshish = normalize_url("https://git@example.com/owner/repo").unwrap();
+        assert!(sshish.contains("git@"), "{sshish}");
+    }
+
 }
