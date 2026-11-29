@@ -664,29 +664,162 @@ fn resolve_launcher(program: &Path, tool: &str, cwd: &Path) -> Option<LauncherCh
     Some(chain)
 }
 
-fn workspace_config_fingerprint(cwd: &Path) -> Option<String> {
+fn hash_labelled_bytes(h: &mut sha2::Sha256, label: &str, bytes: &[u8]) {
+    use sha2::Digest;
+    h.update((label.len() as u64).to_be_bytes());
+    h.update(label.as_bytes());
+    h.update((bytes.len() as u64).to_be_bytes());
+    h.update(bytes);
+}
+
+fn hash_config_file(h: &mut sha2::Sha256, label: &str, path: &Path) -> Option<()> {
+    use sha2::Digest;
+    let label = format!("file:{label}:{}", path.display());
+    match std::fs::read(path) {
+        Ok(bytes) => hash_labelled_bytes(h, &label, &bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            h.update((label.len() as u64).to_be_bytes());
+            h.update(label.as_bytes());
+            h.update([0]);
+        }
+        Err(_) => return None,
+    }
+    Some(())
+}
+
+fn hash_env_value(
+    h: &mut sha2::Sha256,
+    name: &str,
+    getenv: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    use sha2::Digest;
+    let label = format!("env:{name}");
+    h.update((label.len() as u64).to_be_bytes());
+    h.update(label.as_bytes());
+    match getenv(name) {
+        Some(value) => hash_labelled_bytes(h, "present", value.as_encoded_bytes()),
+        None => h.update([0]),
+    }
+}
+
+fn non_empty_env(
+    getenv: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    names: &[&str],
+) -> Option<PathBuf> {
+    names
+        .iter()
+        .find_map(|name| getenv(name))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Fingerprint the launcher-configuration closure visible to exact bash
+/// grants: workspace files at the cwd and every ancestor, relevant user/global
+/// tool configuration, and the environment variables that select those files.
+/// Missingness is part of the hash. This deliberately over-approximates a few
+/// tool-specific lookup chains; an occasional unnecessary reprompt is safe,
+/// while a missed executable-altering config input is not.
+fn workspace_config_fingerprint_with(
+    cwd: &Path,
+    home: Option<&Path>,
+    getenv: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<String> {
     use sha2::{Digest, Sha256};
-    const INPUTS: &[&str] = &[
+    const TREE_INPUTS: &[&str] = &[
         ".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml",
         ".npmrc", "package.json", "pyproject.toml", "pytest.ini", "conftest.py",
         ".tool-versions", ".nvmrc", ".node-version", ".python-version", "mise.toml", ".mise.toml",
     ];
     let mut h = Sha256::new();
-    for rel in INPUTS {
-        let path = cwd.join(rel);
-        h.update(rel.as_bytes());
-        h.update([0]);
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                h.update([1]);
-                h.update((bytes.len() as u64).to_be_bytes());
-                h.update(bytes);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => h.update([0]),
-            Err(_) => return None,
+    for dir in cwd.ancestors() {
+        for rel in TREE_INPUTS {
+            hash_config_file(&mut h, "workspace-tree", &dir.join(rel))?;
         }
     }
+
+    // Cargo merges configuration up the workspace tree (covered above) and
+    // then reads `$CARGO_HOME/config*`; CARGO_HOME itself also changes the
+    // rustup/cargo installation closure.
+    hash_env_value(&mut h, "CARGO_HOME", getenv);
+    let cargo_home = non_empty_env(getenv, &["CARGO_HOME"])
+        .or_else(|| home.map(|home| home.join(".cargo")));
+    if let Some(cargo_home) = cargo_home {
+        hash_config_file(&mut h, "cargo-home", &cargo_home.join("config"))?;
+        hash_config_file(&mut h, "cargo-home", &cargo_home.join("config.toml"))?;
+    } else {
+        hash_labelled_bytes(&mut h, "cargo-home-missing", &[]);
+    }
+
+    // rustup proxies read their settings outside the workspace. Include the
+    // selecting environment variable and the settings file in the default or
+    // selected root.
+    hash_env_value(&mut h, "RUSTUP_HOME", getenv);
+    let rustup_home = non_empty_env(getenv, &["RUSTUP_HOME"])
+        .or_else(|| home.map(|home| home.join(".rustup")));
+    if let Some(root) = rustup_home {
+        hash_config_file(&mut h, "rustup", &root.join("settings.toml"))?;
+    }
+
+    // npm reads the nearest project `.npmrc` (covered through ancestors), a
+    // userconfig and one globalconfig. Honor the environment overrides and
+    // otherwise fingerprint the standard global locations as a conservative
+    // union because deriving npm's installation prefix would require running
+    // the very launcher being pinned.
+    for name in [
+        "NPM_CONFIG_USERCONFIG", "npm_config_userconfig",
+        "NPM_CONFIG_GLOBALCONFIG", "npm_config_globalconfig",
+        "NPM_CONFIG_PREFIX", "npm_config_prefix",
+    ] {
+        hash_env_value(&mut h, name, getenv);
+    }
+    let userconfig = non_empty_env(getenv, &["NPM_CONFIG_USERCONFIG", "npm_config_userconfig"])
+        .or_else(|| home.map(|home| home.join(".npmrc")));
+    if let Some(path) = userconfig {
+        hash_config_file(&mut h, "npm-user", &path)?;
+    } else {
+        hash_labelled_bytes(&mut h, "npm-user-missing", &[]);
+    }
+    let globalconfig = non_empty_env(getenv, &["NPM_CONFIG_GLOBALCONFIG", "npm_config_globalconfig"]);
+    let prefix = non_empty_env(getenv, &["NPM_CONFIG_PREFIX", "npm_config_prefix"]);
+    if let Some(path) = globalconfig {
+        hash_config_file(&mut h, "npm-global", &path)?;
+    } else if let Some(prefix) = prefix {
+        hash_config_file(&mut h, "npm-global", &prefix.join("etc/npmrc"))?;
+    } else {
+        for path in [
+            Path::new("/etc/npmrc"),
+            Path::new("/usr/etc/npmrc"),
+            Path::new("/usr/local/etc/npmrc"),
+            Path::new("/opt/homebrew/etc/npmrc"),
+        ] {
+            hash_config_file(&mut h, "npm-global", path)?;
+        }
+    }
+
+    // Common user-level version-manager state. Ancestor `.nvmrc`,
+    // `.tool-versions` and `.python-version` files are already covered above;
+    // these are fallback/global inputs used when the workspace chain ends
+    // before the user's home or outside it.
+    if let Some(home) = home {
+        for rel in [
+            ".tool-versions",
+            ".python-version",
+            ".pyenv/version",
+            ".config/mise/config.toml",
+        ] {
+            hash_config_file(&mut h, "version-manager-user", &home.join(rel))?;
+        }
+    } else {
+        hash_labelled_bytes(&mut h, "version-manager-home-missing", &[]);
+    }
+
     Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn workspace_config_fingerprint(cwd: &Path) -> Option<String> {
+    workspace_config_fingerprint_with(cwd, dirs::home_dir().as_deref(), &|name| {
+        std::env::var_os(name)
+    })
 }
 
 /// The exact argv of a simple shell command as a durable boundary grant,
@@ -4049,6 +4182,63 @@ mod tests {
         assert!(bash_exact_matches_in(&rule, "./tool", dir.path()));
         std::fs::write(&tool, b"not a script, mutated").unwrap();
         assert!(!bash_exact_matches_in(&rule, "./tool", dir.path()));
+    }
+
+    #[test]
+    fn launcher_fingerprint_includes_ancestor_user_and_global_config() {
+        use std::collections::HashMap;
+        use std::ffi::OsString;
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let root = t.path().join("repo");
+        let cwd = root.join("crates/member");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        fn fp(
+            cwd: &std::path::Path,
+            home: &std::path::Path,
+            env: &HashMap<&'static str, OsString>,
+        ) -> String {
+            workspace_config_fingerprint_with(cwd, Some(home), &|name| env.get(name).cloned()).unwrap()
+        }
+        let mut env = HashMap::new();
+        let base = fp(&cwd, &home, &env);
+
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        std::fs::write(root.join(".cargo/config.toml"), "[build]\n").unwrap();
+        let cargo_parent = fp(&cwd, &home, &env);
+        assert_ne!(base, cargo_parent);
+
+        std::fs::create_dir_all(home.join(".cargo")).unwrap();
+        std::fs::write(home.join(".cargo/config.toml"), "[build]\n").unwrap();
+        assert_ne!(cargo_parent, fp(&cwd, &home, &env));
+
+        env.insert("CARGO_HOME", OsString::from(t.path().join("cargo-home")));
+        let cargo_env = fp(&cwd, &home, &env);
+        assert_ne!(cargo_parent, cargo_env);
+        env.insert("CARGO_HOME", OsString::from(t.path().join("other-cargo-home")));
+        assert_ne!(cargo_env, fp(&cwd, &home, &env));
+
+        std::fs::write(home.join(".npmrc"), "save-exact=true\n").unwrap();
+        let npm_user = fp(&cwd, &home, &env);
+        assert_ne!(cargo_env, npm_user);
+        std::fs::write(home.join(".npmrc"), "save-exact=false\n").unwrap();
+        assert_ne!(npm_user, fp(&cwd, &home, &env));
+
+        std::fs::write(root.join(".npmrc"), "audit=false\n").unwrap();
+        assert_ne!(npm_user, fp(&cwd, &home, &env));
+        std::fs::write(root.join(".nvmrc"), "20\n").unwrap();
+        assert_ne!(npm_user, fp(&cwd, &home, &env));
+        std::fs::write(root.join(".tool-versions"), "nodejs 20\n").unwrap();
+        assert_ne!(npm_user, fp(&cwd, &home, &env));
+
+        let global = t.path().join("global npmrc");
+        std::fs::write(&global, "fund=false\n").unwrap();
+        env.insert("NPM_CONFIG_GLOBALCONFIG", OsString::from(&global));
+        let npm_global = fp(&cwd, &home, &env);
+        assert_ne!(npm_user, npm_global);
+        std::fs::write(&global, "fund=true\n").unwrap();
+        assert_ne!(npm_global, fp(&cwd, &home, &env));
     }
 
     #[test]
