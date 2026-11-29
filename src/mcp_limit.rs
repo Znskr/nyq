@@ -106,11 +106,32 @@ async fn capped_bytes(
 #[derive(Clone)]
 pub struct BoundedHttp {
     client: reqwest::Client,
+    header_timeout: std::time::Duration,
 }
 
 impl BoundedHttp {
     pub fn new(client: reqwest::Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            header_timeout: crate::http::HEADER_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_header_timeout(client: reqwest::Client, header_timeout: std::time::Duration) -> Self {
+        Self {
+            client,
+            header_timeout,
+        }
+    }
+
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, StreamableHttpError<BoundError>> {
+        crate::http::send_with_header_timeout(request, self.header_timeout)
+            .await
+            .map_err(|e| StreamableHttpError::Client(BoundError::from(e)))
     }
 }
 
@@ -148,6 +169,15 @@ impl From<reqwest::Error> for BoundError {
         Self {
             message,
             source: Some(error),
+        }
+    }
+}
+
+impl From<anyhow::Error> for BoundError {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            message: format!("{error:#}"),
+            source: None,
         }
     }
 }
@@ -301,11 +331,7 @@ impl StreamableHttpClient for BoundedHttp {
         if let Some(session_id) = session_id {
             request = request.header(HEADER_SESSION_ID, session_id.as_ref());
         }
-        let response = request
-            .json(&message)
-            .send()
-            .await
-            .map_err(|e| StreamableHttpError::Client(BoundError::from(e)))?;
+        let response = self.send(request.json(&message)).await?;
         if let Some(error) = auth_challenge(&response)? {
             return Err(error);
         }
@@ -401,10 +427,7 @@ impl StreamableHttpClient for BoundedHttp {
         }
         request = request.header(HEADER_SESSION_ID, session.as_ref());
         request = apply_headers(request, custom_headers)?;
-        let response = request
-            .send()
-            .await
-            .map_err(|e| StreamableHttpError::Client(BoundError::from(e)))?;
+        let response = self.send(request).await?;
         if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Ok(());
         }
@@ -464,10 +487,7 @@ impl StreamableHttpClient for BoundedHttp {
             request = request.bearer_auth(token);
         }
         request = apply_headers(request, custom_headers)?;
-        let response = request
-            .send()
-            .await
-            .map_err(|e| StreamableHttpError::Client(BoundError::from(e)))?;
+        let response = self.send(request).await?;
         if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
         }
@@ -570,6 +590,37 @@ mod tests {
             let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, &body).await;
         });
         format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn streamable_requests_have_a_response_header_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client = BoundedHttp::with_header_timeout(
+            crate::http::client(),
+            Duration::from_millis(30),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.delete_session(
+                Arc::from(url.as_str()),
+                Arc::from("session"),
+                None,
+                HashMap::new(),
+            ),
+        )
+        .await
+        .expect("the header deadline did not fire");
+        let err = result.expect_err("a silent server produced a response");
+        assert!(
+            format!("{err:?}").contains("response headers"),
+            "{err:?}"
+        );
+        task.abort();
     }
 
     #[tokio::test]
