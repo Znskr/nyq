@@ -451,40 +451,51 @@ fn drop_whole_buffer(p: &mut Proc) {
 
 /// Enforce the table-wide retained-output budget. Already-read bytes are
 /// evicted first because dropping them cannot violate the unread-output
-/// contract. If more space is needed, finished processes lose their buffers
-/// before running output is touched; memory-pressure eviction drops a whole
-/// sparse buffer so the allocation is actually released rather than merely
-/// reducing its logical fill. Base/read accounting reports the resulting gap.
-fn trim_output_budget(table: &mut Table, limits: Limits) {
+/// contract. A push that takes the table over budget drops its own ring first;
+/// remaining pressure is taken from the largest running rings because those
+/// processes are still producing output. Finished unread output is the fallback
+/// once running output cannot satisfy the budget. Memory-pressure eviction
+/// drops a whole sparse buffer so the allocation is actually released rather
+/// than merely reducing its logical fill. Base/read accounting reports the
+/// resulting gap.
+fn trim_output_budget_with_offender(table: &mut Table, limits: Limits, offender: Option<u32>) {
     for p in &mut table.procs {
         p.discard_read_prefix();
     }
     while table.output_bytes() > limits.max_output_bytes {
-        let Some(index) = table
-            .procs
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.state != State::Running && !p.buf.is_empty())
-            .max_by_key(|(_, p)| p.buf.allocated_bytes())
-            .map(|(i, _)| i)
-        else {
+        let offender_index = offender.and_then(|id| {
+            table
+                .procs
+                .iter()
+                .position(|p| p.id == id && !p.buf.is_empty())
+        });
+        let index = offender_index.or_else(|| {
+            table
+                .procs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.state == State::Running && !p.buf.is_empty())
+                .max_by_key(|(_, p)| p.buf.allocated_bytes())
+                .map(|(i, _)| i)
+        });
+        let index = index.or_else(|| {
+            table
+                .procs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !p.buf.is_empty())
+                .max_by_key(|(_, p)| p.buf.allocated_bytes())
+                .map(|(i, _)| i)
+        });
+        let Some(index) = index else {
             break;
         };
         drop_whole_buffer(&mut table.procs[index]);
     }
-    while table.output_bytes() > limits.max_output_bytes {
-        let Some(index) = table
-            .procs
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| !p.buf.is_empty())
-            .max_by_key(|(_, p)| p.buf.allocated_bytes())
-            .map(|(i, _)| i)
-        else {
-            break;
-        };
-        drop_whole_buffer(&mut table.procs[index]);
-    }
+}
+
+fn trim_output_budget(table: &mut Table, limits: Limits) {
+    trim_output_budget_with_offender(table, limits, None);
 }
 
 fn push_output(id: u32, chunk: &[u8]) {
@@ -493,7 +504,7 @@ fn push_output(id: u32, chunk: &[u8]) {
     if let Some(p) = t.procs.iter_mut().find(|p| p.id == id) {
         p.push(chunk);
     }
-    trim_output_budget(&mut t, limits());
+    trim_output_budget_with_offender(&mut t, limits(), Some(id));
 }
 
 fn duration(d: Duration) -> String {
@@ -1762,7 +1773,7 @@ mod retain {
     }
 
     #[test]
-    fn output_budget_evicts_dead_buffers_before_running_output() {
+    fn output_budget_evicts_running_buffers_before_finished_unread_output() {
         let mut dead = proc("dead", Some(Instant::now()), "abcdef", 0);
         dead.state = State::Exited(None);
         let mut running = proc("running", None, "123456", 0);
@@ -1780,10 +1791,84 @@ mod retain {
                 max_output_bytes: 64,
             },
         );
-        assert_eq!(table.procs[0].buf.len(), 0);
-        assert_eq!(table.procs[0].buf.allocated_bytes(), 0);
-        assert_eq!(table.procs[1].bytes(), b"123456");
+        assert_eq!(table.procs[0].bytes(), b"abcdef");
+        assert_eq!(table.procs[1].buf.len(), 0);
+        assert_eq!(table.procs[1].buf.allocated_bytes(), 0);
+        assert_eq!(table.procs[1].base, 6);
         assert!(table.output_bytes() <= 64);
+    }
+
+    #[test]
+    fn output_budget_keeps_finished_victim_ahead_of_multiple_noisy_running_processes() {
+        let victim_bytes = "v".repeat(2048);
+        let noisy_bytes = "n".repeat(1024);
+        let mut victim = proc("finished victim", Some(Instant::now()), &victim_bytes, 0);
+        victim.state = State::Exited(None);
+        let mut noisy_one = proc("noisy one", None, &noisy_bytes, 0);
+        noisy_one.id = 2;
+        noisy_one.state = State::Running;
+        let mut noisy_two = proc("noisy two", None, &noisy_bytes, 0);
+        noisy_two.id = 3;
+        noisy_two.state = State::Running;
+        let mut table = Table {
+            procs: vec![victim, noisy_one, noisy_two],
+            next: 3,
+        };
+        trim_output_budget(
+            &mut table,
+            Limits {
+                max_live: 10,
+                max_entries: 10,
+                max_output_bytes: 2048,
+            },
+        );
+        assert_eq!(table.procs[0].bytes(), victim_bytes.as_bytes());
+        assert_eq!(table.procs[1].buf.len(), 0);
+        assert_eq!(table.procs[2].buf.len(), 0);
+        assert_eq!(table.output_bytes(), 2048);
+
+        trim_output_budget(
+            &mut table,
+            Limits {
+                max_live: 10,
+                max_entries: 10,
+                max_output_bytes: 1,
+            },
+        );
+        assert_eq!(table.procs[0].buf.len(), 0);
+        assert_eq!(table.output_bytes(), 0);
+    }
+
+    #[test]
+    fn output_budget_trims_the_pushing_offender_first() {
+        let victim_bytes = "v".repeat(2048);
+        let quiet_bytes = "q".repeat(2048);
+        let mut victim = proc("finished victim", Some(Instant::now()), &victim_bytes, 0);
+        victim.state = State::Exited(None);
+        let mut quiet = proc("quiet running", None, &quiet_bytes, 0);
+        quiet.id = 2;
+        quiet.state = State::Running;
+        let mut offender = proc("offender", None, "x", 0);
+        offender.id = 3;
+        offender.state = State::Running;
+        let mut table = Table {
+            procs: vec![victim, quiet, offender],
+            next: 3,
+        };
+        trim_output_budget_with_offender(
+            &mut table,
+            Limits {
+                max_live: 10,
+                max_entries: 10,
+                max_output_bytes: 4096,
+            },
+            Some(3),
+        );
+        assert_eq!(table.procs[0].bytes(), victim_bytes.as_bytes());
+        assert_eq!(table.procs[1].bytes(), quiet_bytes.as_bytes());
+        assert_eq!(table.procs[2].buf.len(), 0);
+        assert_eq!(table.procs[2].base, 1);
+        assert!(table.output_bytes() <= 4096);
     }
 
     #[test]
