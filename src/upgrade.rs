@@ -490,7 +490,99 @@ fn check_binary(path: &Path) -> Result<()> {
     file.take(8192)
         .read_to_end(&mut bytes)
         .context("reading the downloaded binary")?;
-    validate_executable_format(&bytes, std::env::consts::OS, std::env::consts::ARCH)
+    validate_executable_format(&bytes, std::env::consts::OS, std::env::consts::ARCH)?;
+    verify_macos_signature(path, strict_signature_required())
+}
+
+/// Whether unsigned macOS releases stop installation. Release binaries are
+/// not signed/notarized yet, so verification is a warning by default; setting
+/// NYQ_REQUIRE_SIGNED_UPGRADES=1 makes verification mandatory.
+fn strict_signature_required() -> bool {
+    std::env::var("NYQ_REQUIRE_SIGNED_UPGRADES").is_ok_and(|v| {
+        matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    })
+}
+
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignatureOutcome {
+    Signed,
+    Unsigned,
+    Unavailable,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn signature_outcome(codesign: Option<bool>, spctl: Option<bool>) -> SignatureOutcome {
+    if codesign == Some(true) || spctl == Some(true) {
+        SignatureOutcome::Signed
+    } else if codesign.is_none() && spctl.is_none() {
+        SignatureOutcome::Unavailable
+    } else {
+        SignatureOutcome::Unsigned
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_macos_signature(_: &Path, _: bool) -> Result<()> {
+    Ok(())
+}
+
+/// The quarantine value applied to a staged replacement. macOS strips xattrs
+/// when a zip is re-created through Rust rather than Finder, so the installer
+/// preserves the trust decision point by setting the attribute explicitly.
+#[cfg(any(test, target_os = "macos"))]
+fn quarantine_value(now: u64) -> String {
+    format!("0083;{now:x};nyq;")
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_signature(path: &Path, strict: bool) -> Result<()> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let quarantine = quarantine_value(now);
+    let _ = Command::new("xattr")
+        .args(["-w", "com.apple.quarantine"])
+        .arg(&quarantine)
+        .arg(path)
+        .status();
+    let run = |program: &str, args: &[&str]| -> Option<bool> {
+        Command::new(program)
+            .args(args)
+            .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()
+            .map(|s| s.success())
+    };
+    let outcome = signature_outcome(
+        run("codesign", &["--verify", "--deep", "--strict"]),
+        run("spctl", &["--assess", "--type", "execute"]),
+    );
+    match outcome {
+        SignatureOutcome::Signed => Ok(()),
+        SignatureOutcome::Unavailable if strict => anyhow::bail!(
+            "neither codesign nor spctl is available to verify the downloaded macOS binary"
+        ),
+        SignatureOutcome::Unsigned if strict => anyhow::bail!(
+            "the downloaded macOS binary failed code-signature/notarization verification"
+        ),
+        SignatureOutcome::Unavailable => {
+            eprintln!(
+                "warning: codesign/spctl are unavailable; installing without publisher verification"
+            );
+            Ok(())
+        }
+        SignatureOutcome::Unsigned => {
+            eprintln!(
+                "warning: the downloaded macOS binary is not signed/notarized; installing anyway (set NYQ_REQUIRE_SIGNED_UPGRADES=1 to refuse)"
+            );
+            Ok(())
+        }
+    }
 }
 
 /// Find the `nyq` executable in an extracted archive (top level or one directory down).
@@ -673,6 +765,20 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn macos_signature_decision_is_signed_if_codesign_or_gatekeeper_accepts() {
+        assert_eq!(signature_outcome(Some(true), Some(false)), SignatureOutcome::Signed);
+        assert_eq!(signature_outcome(Some(false), Some(true)), SignatureOutcome::Signed);
+        assert_eq!(signature_outcome(Some(false), Some(false)), SignatureOutcome::Unsigned);
+        assert_eq!(signature_outcome(None, None), SignatureOutcome::Unavailable);
+        assert_eq!(signature_outcome(None, Some(false)), SignatureOutcome::Unsigned);
+    }
+
+    #[test]
+    fn macos_quarantine_value_has_the_gatekeeper_flags_and_origin() {
+        assert_eq!(quarantine_value(0x1234), "0083;1234;nyq;");
     }
 
     #[test]
