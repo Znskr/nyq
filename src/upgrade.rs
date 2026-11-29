@@ -540,23 +540,29 @@ fn is_adhoc_signature(display: &str) -> bool {
     lower.contains("signature=adhoc") || lower.contains("flags=0x2(adhoc)")
 }
 
-/// Developer ID Application authority for `team_id`, and not an ad-hoc signature.
+/// Developer ID Application leaf authority for `team_id`, and not an ad-hoc
+/// signature. `codesign -dvv` prints the certificate chain leaf first; only
+/// that first authority may carry the required identity. Both the team ID in
+/// the leaf common name and the `TeamIdentifier` line must match exactly:
+/// a substring is how a lookalike certificate or unrelated authority line
+/// would otherwise satisfy the check.
 #[cfg(any(test, target_os = "macos"))]
 fn developer_id_matches(display: &str, team_id: &str) -> bool {
     if team_id.is_empty() || is_adhoc_signature(display) {
         return false;
     }
-    let developer = display.lines().any(|line| {
-        line.trim()
-            .starts_with("Authority=Developer ID Application:")
-    });
-    let team = display.lines().any(|line| {
-        let line = line.trim();
-        line.strip_prefix("TeamIdentifier=")
-            .is_some_and(|id| id.trim() == team_id)
-            || (line.starts_with("Authority=") && line.contains(&format!("({team_id})")))
-    });
-    developer && team
+    let leaf = display
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("Authority="));
+    let Some(leaf) = leaf else {
+        return false;
+    };
+    let suffix = format!("({team_id})");
+    let leaf_matches = leaf.starts_with("Developer ID Application: ") && leaf.ends_with(&suffix);
+    let team_line = format!("TeamIdentifier={team_id}");
+    let identifier_matches = display.lines().map(str::trim).any(|line| line == team_line);
+    leaf_matches && identifier_matches
 }
 
 /// Strict acceptance needs Gatekeeper and a Developer ID for `team_id`.
@@ -964,6 +970,43 @@ mod tests {
         assert!(enforce_macos_signature(&no_quarantine, true, team).is_err());
         assert!(enforce_macos_signature(&no_quarantine, false, team).is_ok());
         assert!(enforce_macos_signature(&good, true, "").is_err());
+    }
+
+    #[test]
+    fn developer_id_parsing_requires_the_exact_leaf_team() {
+        let team = "ABCDE12345";
+        assert!(developer_id_matches(&developer_display(team), team));
+
+        // The team ID may not be a substring of either the leaf identity or
+        // the TeamIdentifier value.
+        let embedded_leaf =
+            format!("Authority=Developer ID Application: Evil (X{team})\nTeamIdentifier={team}\n");
+        assert!(!developer_id_matches(&embedded_leaf, team));
+        let embedded_identifier =
+            format!("Authority=Developer ID Application: Evil ({team})\nTeamIdentifier=X{team}\n");
+        assert!(!developer_id_matches(&embedded_identifier, team));
+
+        // A parent certificate or other non-leaf authority cannot supply the
+        // required Developer ID Application identity, even when its text
+        // happens to contain the team ID.
+        let non_leaf_only = format!(
+            "Authority=Developer ID Certification Authority ({team})\nAuthority=Apple Root CA\nTeamIdentifier={team}\n"
+        );
+        assert!(!developer_id_matches(&non_leaf_only, team));
+        let later_leaf = format!(
+            "Authority=Some Other Signing Identity\nAuthority=Developer ID Application: Nyq ({team})\nTeamIdentifier={team}\n"
+        );
+        assert!(!developer_id_matches(&later_leaf, team));
+
+        // Trailing text in either exact field is a mismatch.
+        let trailing_identifier = format!(
+            "Authority=Developer ID Application: Nyq ({team})\nTeamIdentifier={team} extra\n"
+        );
+        assert!(!developer_id_matches(&trailing_identifier, team));
+        let trailing_leaf = format!(
+            "Authority=Developer ID Application: Nyq ({team}) extra\nTeamIdentifier={team}\n"
+        );
+        assert!(!developer_id_matches(&trailing_leaf, team));
     }
 
     #[test]
