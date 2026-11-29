@@ -1167,8 +1167,9 @@ The part before `when` is any rule pattern or an effect (`exec`, `net`, `write`,
 `"workspace_files": "untrusted"` treats workspace files as untrusted too.
 
 There is also a structural boundary, on by default: once untrusted content has
-entered the context (a web page, MCP answer, extension or child report, external
-agent output, or an untrusted file), a later call with side effects needs a
+entered the context (a web page, MCP tool/resource/prompt answer—including a
+slash-expanded `/mcp:server:prompt`, extension or child report, external agent
+output, or an untrusted file), a later call with side effects needs a
 fresh approval from you even in auto or yolo mode. That covers network access,
 shell commands not classified as read-only, subagent delegation, writes
 outside the workspace, and writes to execution sinks such as repository git

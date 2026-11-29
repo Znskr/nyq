@@ -988,7 +988,7 @@ fn call_keys(tool: &str, args: &Value) -> Vec<String> {
         }
         // Resource tools are not named `mcp__<server>__…`, but server-wide
         // rules (`mcp__docs__*`, `mcp__*`) still cover the server they name.
-        "mcp_list_resources" | "mcp_read_resource" => {
+        "mcp_list_resources" | "mcp_read_resource" | "mcp_list_prompts" | "mcp_get_prompt" => {
             if let Some(server) = args
                 .get("server")
                 .and_then(Value::as_str)

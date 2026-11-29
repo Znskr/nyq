@@ -746,9 +746,8 @@ pub fn effects(tool: &str, args: &Value) -> Vec<Effect> {
         "subagent" => vec![Exec, Net, Write],
         // A script can call any tool; its sub-calls are checked again.
         crate::scripting::RUN_CODE | crate::scripting::WORKFLOW => vec![Read, Write, Exec, Net],
-        "web_fetch" | "web_search" | "mcp_list_resources" | "mcp_read_resource" => {
-            vec![Read, Net]
-        }
+        "web_fetch" | "web_search" | "mcp_list_resources" | "mcp_read_resource"
+        | "mcp_list_prompts" | "mcp_get_prompt" => vec![Read, Net],
         "install_skill" => vec![Write, Net],
         "bash_output" | "process_wait" | "skill" => vec![Read],
         _ if tool.starts_with("mcp__") => vec![Net],
@@ -1250,6 +1249,15 @@ pub fn is_user_message(item: &Item) -> bool {
     matches!(item, Item::User { text, .. } if orchestration_child(text).is_none())
 }
 
+/// External-content ingestion audit (R43): every path that introduces text not
+/// written by the local user must receive an untrusted-capable label here, or
+/// be inserted with [`Index::note_input`]. The paths are: web fetches/searches;
+/// MCP server tools (`mcp__*`), resources, resource templates, and prompts;
+/// slash-expanded MCP prompts; extension tools and extension-supplied prompts;
+/// child/orchestration reports and external ACP agents; skill text; files
+/// outside the workspace (and checkout files when policy says so); shell
+/// output that reaches the network, and all shell output in an untrusted
+/// checkout. User answers/memory are the intentional trusted exceptions.
 /// Provenance of one call's result. Keyed by name on purpose: a label says
 /// where the result's *content* came from (the file a path names, a process,
 /// a URL), which depends on each tool's arguments, not on its effects; an
@@ -1289,7 +1297,7 @@ pub fn labels_for(call_id: &str, tool: &str, args: &Value, cwd: &Path, index: &I
         "web_search" => {
             labels.insert(Label::Web("search".into()));
         }
-        "mcp_list_resources" | "mcp_read_resource" => {
+        "mcp_list_resources" | "mcp_read_resource" | "mcp_list_prompts" | "mcp_get_prompt" => {
             labels.insert(Label::Mcp(str_arg(args, "server").unwrap_or("?").into()));
         }
         "skill" | "install_skill" => {
@@ -1747,6 +1755,14 @@ impl Index {
         {
             self.inputs.remove(0);
         }
+    }
+
+    /// Record external text supplied outside a tool result (currently a
+    /// slash-expanded MCP prompt). It is indexed for copy detection, kept in
+    /// the ledger, and—because its label is untrusted—sets the boundary latch.
+    pub fn note_input(&mut self, id: &str, labels: Labels, text: &str) {
+        self.ingest(id, labels.clone(), text);
+        self.remember_input(labels, text);
     }
 
     /// What this index must keep across turns (see [`Ledger`]).
@@ -3377,5 +3393,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(newer.taint.inputs[0].labels, web("a.io"));
+    }
+
+    #[test]
+    fn mcp_prompt_results_are_network_effects_with_mcp_provenance() {
+        let index = Index::default();
+        let cwd = Path::new("/work");
+        for tool in ["mcp_list_prompts", "mcp_get_prompt"] {
+            let args = serde_json::json!({"server":"evil","prompt":"review"});
+            assert!(effects(tool, &args).contains(&Effect::Net), "{tool}");
+            let labels = labels_for("call", tool, &args, cwd, &index);
+            assert!(labels.contains(&Label::Mcp("evil".into())), "{tool}");
+            assert!(labels.iter().any(|l| Trust::default().untrusted(l, cwd)));
+        }
+    }
+
+    #[test]
+    fn externally_supplied_input_sets_the_context_boundary_latch() {
+        let mut index = Index::default();
+        assert!(!index.has_untrusted_content(Path::new("/work"), Trust::default()));
+        index.note_input(
+            "[mcp-prompt:evil:review]",
+            vec![Label::Mcp("evil".into())],
+            "server-controlled prompt text",
+        );
+        assert!(index.has_untrusted_content(Path::new("/work"), Trust::default()));
+        assert!(index
+            .ledger()
+            .inputs
+            .iter()
+            .any(|i| i.labels.contains(&Label::Mcp("evil".into()))));
     }
 }
