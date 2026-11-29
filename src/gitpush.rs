@@ -43,6 +43,7 @@ pub(crate) struct PushPlan {
     pub url: String,
     pub specs: Vec<PushSpec>,
     pub options: Vec<String>,
+    pub set_upstream: bool,
 }
 
 /// Direct argv and environment for the approved push mediation path.
@@ -50,6 +51,8 @@ pub(crate) struct PushExecution {
     pub argv: Vec<OsString>,
     pub env_remove: Vec<OsString>,
     pub env: Vec<(&'static str, String)>,
+    /// `(branch, remote, merge ref)` to write after the push succeeds.
+    pub upstream: Option<(String, String, String)>,
 }
 
 impl PushPlan {
@@ -77,8 +80,25 @@ impl PushPlan {
         if !self.options.is_empty() {
             out.push_str(&format!("\n  options: {}", self.options.join(" ")));
         }
+        if let Some((branch, remote, merge)) = self.upstream_target() {
+            out.push_str(&format!(
+                "\n  upstream after success: branch.{branch}.remote={remote}, branch.{branch}.merge={merge}"
+            ));
+        }
         out.push_str("\n  durable grant: none; approval runs only this resolved push");
         out
+    }
+
+    pub(crate) fn upstream_target(&self) -> Option<(String, String, String)> {
+        if !self.set_upstream || self.specs.len() != 1 {
+            return None;
+        }
+        let spec = &self.specs[0];
+        if spec.delete {
+            return None;
+        }
+        let branch = spec.source.strip_prefix("refs/heads/")?;
+        Some((branch.to_string(), self.remote.clone(), spec.destination.clone()))
     }
 
     /// Rebuild the push as one direct argv plus the environment pins needed
@@ -114,10 +134,12 @@ impl PushPlan {
             refspec.push_str(&spec.destination);
             argv.push(OsString::from(refspec));
         }
+        let upstream = self.upstream_target();
         Ok(PushExecution {
             argv,
             env_remove: prepared.env_remove,
             env: prepared.env,
+            upstream,
         })
     }
 
@@ -1129,10 +1151,19 @@ fn resolve_spec(spec: &str, cwd: &Path, branch_full: &str, force_option: bool) -
     let delete = src.is_empty();
     let source_oid = if delete { String::new() } else { object_id(src, cwd)? };
     let destination = if !dst.is_empty() {
-        if !valid_ref(dst) {
-            return None;
+        if valid_ref(dst) {
+            dst.to_string()
+        } else {
+            let full = format!("refs/heads/{dst}");
+            if !valid_ref(&full)
+                || full.split('/').skip(2).any(|part| {
+                    part.is_empty() || part.starts_with('.') || part.ends_with(".lock")
+                })
+            {
+                return None;
+            }
+            full
         }
-        dst.to_string()
     } else if src == "HEAD" || src == "@" {
         branch_full.to_string()
     } else {
@@ -1192,11 +1223,31 @@ pub(crate) fn resolve(cmd: &str, cwd: &Path) -> Result<PushPlan> {
     let mut positional = Vec::new();
     let mut options = Vec::new();
     let mut force_option = false;
+    let mut set_upstream = false;
+    let mut delete_mode = false;
+    let mut tags_mode = false;
+    let mut leases = Vec::new();
     for arg in &words[i + 1..] {
         match arg.as_str() {
             "-f" | "--force" => force_option = true,
             "--force-if-includes" => options.push("--force-if-includes".to_string()),
-            "-u" | "--set-upstream" => options.push("--set-upstream".to_string()),
+            "--force-with-lease" => {
+                bail!("--force-with-lease requires an explicit `<ref>:<expected-object>` value")
+            }
+            _ if arg.starts_with("--force-with-lease=") => {
+                let value = &arg["--force-with-lease=".len()..];
+                let Some((reference, expected)) = value.split_once(':') else {
+                    bail!("--force-with-lease requires an explicit `<ref>:<expected-object>` value")
+                };
+                if !valid_ref(reference) || expected.is_empty() {
+                    bail!("--force-with-lease requires a full ref and an explicit expected object")
+                }
+                leases.push((reference.to_string(), expected.to_string()));
+                force_option = true;
+            }
+            "-u" | "--set-upstream" => set_upstream = true,
+            "--delete" | "-d" => delete_mode = true,
+            "--tags" => tags_mode = true,
             "-q" | "--quiet" => options.push("--quiet".to_string()),
             "-v" | "--verbose" => options.push("--verbose".to_string()),
             "--atomic" | "--no-atomic" | "--ipv4" | "--ipv6" | "--progress" | "--no-progress" => {
@@ -1208,14 +1259,17 @@ pub(crate) fn resolve(cmd: &str, cwd: &Path) -> Result<PushPlan> {
             _ => positional.push(arg.clone()),
         }
     }
-    if positional.len() > 2 {
-        bail!("a push with more than one refspec operand is not modeled");
-    }
     let repo_cwd = crate::winpath::canonicalize(&dir)
         .map_err(|e| anyhow::anyhow!("cannot resolve the push repository directory: {e}"))?;
     let Some(repo_safety) = crate::git_repo::push_safe(&repo_cwd) else {
         bail!("repository-local git configuration affects push transport or execution and is not pinned safely");
     };
+    for (reference, expected) in leases {
+        let oid = object_id(&expected, &repo_cwd).ok_or_else(|| {
+            anyhow::anyhow!("--force-with-lease expected object `{expected}` cannot be resolved exactly")
+        })?;
+        options.push(format!("--force-with-lease={reference}:{oid}"));
+    }
     let gitdir = git_query(&repo_cwd, &["rev-parse", "--absolute-git-dir"])
         .ok_or_else(|| anyhow::anyhow!("the push directory is not a git repository"))?;
     let branch_full = git_query(
@@ -1246,19 +1300,63 @@ pub(crate) fn resolve(cmd: &str, cwd: &Path) -> Result<PushPlan> {
         bail!("push remote `{remote}` uses a transport nyq does not execute");
     }
 
-    let explicit = positional.get(1).cloned();
+    let explicit: Vec<String> = positional.iter().skip(1).cloned().collect();
     let configured = git_config_all(&repo_cwd, &format!("remote.{remote}.push"));
     let mut specs = Vec::new();
-    if let Some(spec) = explicit {
-        specs.push(
-            resolve_spec(
-                &spec,
-                &repo_cwd,
-                branch_full.as_deref().unwrap_or(""),
-                force_option,
-            )
-            .ok_or_else(|| anyhow::anyhow!("the push refspec cannot be resolved exactly"))?,
-        );
+    if delete_mode {
+        if tags_mode || !configured.is_empty() || explicit.is_empty() {
+            bail!("--delete needs one or more explicit branch or tag names and cannot combine with --tags or configured refspecs");
+        }
+        for target in &explicit {
+            let destination = if valid_ref(target) {
+                target.clone()
+            } else {
+                normalize_branch_dest(target, &repo_cwd)
+                    .ok_or_else(|| anyhow::anyhow!("delete target `{target}` cannot be resolved exactly"))?
+            };
+            specs.push(PushSpec {
+                source: String::new(),
+                source_oid: String::new(),
+                destination,
+                force: force_option,
+                delete: true,
+            });
+        }
+    } else if tags_mode {
+        if !explicit.is_empty() {
+            bail!("--tags cannot combine with explicit refspecs in the mediated push path");
+        }
+        let listing = git_query_raw(
+            &repo_cwd,
+            &["for-each-ref", "--format=%(refname) %(objectname)", "refs/tags"],
+        ).ok_or_else(|| anyhow::anyhow!("--tags found no local tags to push exactly"))?;
+        for line in listing.lines() {
+            let Some((reference, oid)) = line.split_once(' ') else {
+                bail!("git tag enumeration produced an unparseable row");
+            };
+            if !valid_ref(reference) || !(oid.len() == 40 || oid.len() == 64) {
+                bail!("git tag enumeration produced a ref or object nyq cannot pin");
+            }
+            specs.push(PushSpec {
+                source: reference.to_string(),
+                source_oid: oid.to_string(),
+                destination: reference.to_string(),
+                force: force_option,
+                delete: false,
+            });
+        }
+    } else if !explicit.is_empty() {
+        for spec in explicit {
+            specs.push(
+                resolve_spec(
+                    &spec,
+                    &repo_cwd,
+                    branch_full.as_deref().unwrap_or(""),
+                    force_option,
+                )
+                .ok_or_else(|| anyhow::anyhow!("the push refspec cannot be resolved exactly"))?,
+            );
+        }
     } else if !configured.is_empty() {
         for spec in configured {
             specs.push(
@@ -1325,6 +1423,13 @@ pub(crate) fn resolve(cmd: &str, cwd: &Path) -> Result<PushPlan> {
     if specs.is_empty() {
         bail!("the push has no resolved updates");
     }
+    if set_upstream
+        && (specs.len() != 1
+            || specs[0].delete
+            || specs[0].source.strip_prefix("refs/heads/").is_none())
+    {
+        bail!("--set-upstream is modeled only for exactly one non-delete branch update");
+    }
     Ok(PushPlan {
         repo_cwd,
         gitdir,
@@ -1332,6 +1437,7 @@ pub(crate) fn resolve(cmd: &str, cwd: &Path) -> Result<PushPlan> {
         url,
         specs,
         options,
+        set_upstream,
     })
 }
 
@@ -1748,5 +1854,39 @@ mod tests {
         assert_eq!(command_shape("git status --short"), PushCommandShape::None);
         assert_eq!(command_shape("git commit -m x"), PushCommandShape::None);
         assert_eq!(command_shape("git rev-parse HEAD"), PushCommandShape::None);
+    }
+
+    #[test]
+    fn shorthand_upstream_lease_delete_and_tags_resolve_exactly() {
+        let dir = repo();
+        git(dir.path(), &["remote", "add", "origin", "https://example.invalid/repo.git"]);
+        git(dir.path(), &["tag", "v1"]);
+
+        let plan = resolve("git push -u origin HEAD:main", dir.path()).unwrap();
+        assert!(plan.set_upstream);
+        assert_eq!(plan.specs[0].destination, "refs/heads/main");
+        assert_eq!(
+            plan.upstream_target(),
+            Some(("main".into(), "origin".into(), "refs/heads/main".into()))
+        );
+        assert!(plan.display().contains("upstream after success"), "{}", plan.display());
+
+        let oid = object_id("HEAD", dir.path()).unwrap();
+        let lease = format!(
+            "git push --force-with-lease=refs/heads/main:{oid} origin HEAD:main"
+        );
+        let plan = resolve(&lease, dir.path()).unwrap();
+        assert!(plan.options.iter().any(|o| o.starts_with("--force-with-lease=refs/heads/main:")));
+        assert!(plan.specs[0].force);
+        assert!(resolve("git push --force-with-lease origin main", dir.path()).is_err());
+
+        let plan = resolve("git push --delete origin main", dir.path()).unwrap();
+        assert!(plan.specs[0].delete);
+        assert_eq!(plan.specs[0].destination, "refs/heads/main");
+
+        let plan = resolve("git push --tags origin", dir.path()).unwrap();
+        assert_eq!(plan.specs.len(), 1);
+        assert_eq!(plan.specs[0].source, "refs/tags/v1");
+        assert_eq!(plan.specs[0].destination, "refs/tags/v1");
     }
 }

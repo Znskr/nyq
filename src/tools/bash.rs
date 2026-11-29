@@ -282,6 +282,7 @@ async fn run_command_full(
     // Records the .git symlinks a sandboxed command could swap; finish()
     // after the wait (Drop on the early-return paths) reverts a swap.
     let mut git_guard = crate::sandbox::GitLinkGuard::watch(sandbox, cwd);
+    let upstream_write = mediated_push.as_ref().and_then(|exec| exec.upstream.clone());
     let spawned = match (exact_exec, mediated_push) {
         (None, Some(exec)) => spawn_push_execution(exec, cwd),
         (Some(exec), None) => spawn_argv(exec, cwd, sandbox),
@@ -369,6 +370,41 @@ async fn run_command_full(
     };
     let mut is_error = timed_out || failed;
     let mut content = crate::sandbox::first_notes_only(bytes);
+    if !is_error
+        && status.as_ref().is_some_and(|s| s.success())
+        && upstream_write.is_some()
+    {
+        let (branch, remote, merge) = upstream_write.expect("checked above");
+        let mut upstream_error = None;
+        for (key, value) in [
+            (format!("branch.{branch}.remote"), remote),
+            (format!("branch.{branch}.merge"), merge.clone()),
+        ] {
+            let result = crate::gitrun::std_command(cwd, crate::gitrun::RepoPolicy::Required)
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|mut cmd| {
+                    cmd.args(["config", &key, &value])
+                        .output()
+                        .map_err(|e| e.to_string())
+                        .and_then(|out| {
+                            out.status.success().then_some(()).ok_or_else(|| {
+                                String::from_utf8_lossy(&out.stderr).trim().to_string()
+                            })
+                        })
+                });
+            if let Err(e) = result {
+                upstream_error = Some(format!("{key}: {e}"));
+                break;
+            }
+        }
+        match upstream_error {
+            None => push_line(&mut content, &format!("upstream configured: {branch} tracks {merge} on the push remote")),
+            Some(e) => {
+                is_error = true;
+                push_line(&mut content, &format!("push succeeded, but writing the upstream failed closed: {e}"));
+            }
+        }
+    }
     if timed_out {
         let secs = timeout.map(|d| d.as_secs()).unwrap_or(0);
         push_line(
@@ -392,7 +428,7 @@ async fn run_command_full(
         && sandbox.mode != crate::sandbox::Mode::Off
         && denied.iter().any(|d| content.contains(d))
     {
-        push_line(&mut content, "(The sandbox blocks writes outside the workspace and, unless allowed, network access. If this command needs that, ask the user to rerun nyq with --sandbox off or --allow-network.)");
+        push_line(&mut content, "(The sandbox blocks writes outside the workspace and, for this command, network access. If untrusted content is in context, ask the user to approve this exact action once or save a user/workspace exact bash grant; otherwise ask the user to rerun nyq with --allow-network. For Rust builds, use cached dependencies/offline mode where possible.)");
     }
     for warning in &link_warnings {
         push_line(&mut content, warning);
