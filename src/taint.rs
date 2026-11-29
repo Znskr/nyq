@@ -1700,6 +1700,10 @@ pub struct Index {
     delegation: Option<Delegation>,
     /// Shared latch token captured by background processes this context starts.
     network_latch: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mcp_stdio_warned: std::sync::atomic::AtomicBool,
+    unenforced_warned: std::sync::atomic::AtomicBool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    seatbelt_tested: std::sync::atomic::AtomicBool,
 }
 
 impl Index {
@@ -1891,6 +1895,34 @@ impl Index {
     /// refreshed by every visibility check, including reconciliation paths.
     pub fn network_latch(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.network_latch.clone()
+    }
+
+    fn warn_once_while_latched(
+        flag: &std::sync::atomic::AtomicBool,
+        active: bool,
+    ) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !active {
+            flag.store(false, SeqCst);
+            return false;
+        }
+        !flag.swap(true, SeqCst)
+    }
+
+    /// True once per latch period for the MCP stdio boundary warning.
+    pub fn take_mcp_stdio_warning(&self, active: bool) -> bool {
+        Self::warn_once_while_latched(&self.mcp_stdio_warned, active)
+    }
+
+    /// True once per latch period for the unenforced-network warning.
+    pub fn take_unenforced_warning(&self, active: bool) -> bool {
+        Self::warn_once_while_latched(&self.unenforced_warned, active)
+    }
+
+    /// True once per latch period for the macOS Seatbelt network self-test.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn take_seatbelt_selftest(&self, active: bool) -> bool {
+        Self::warn_once_while_latched(&self.seatbelt_tested, active)
     }
 
     /// A fresh user task is not a trust boundary. The method remains as the

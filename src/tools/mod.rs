@@ -732,6 +732,8 @@ pub struct Registry {
     /// Exposed MCP tool name → structured `(server, tool)` identity, recorded
     /// when the tool is registered. Never reconstructed from the lossy name.
     mcp_origins: BTreeMap<String, (String, String)>,
+    /// Connected MCP servers using a long-lived stdio child process.
+    mcp_stdio_servers: std::collections::BTreeSet<String>,
     /// Colliding MCP registrations quarantined by exposed name. While more
     /// than one structured identity claims a name, none is visible or callable;
     /// when all but one go away, the remaining registration is restored.
@@ -930,6 +932,14 @@ impl Registry {
     /// All registration-time MCP identities, keyed by exposed tool name.
     pub(crate) fn mcp_origins(&self) -> &BTreeMap<String, (String, String)> {
         &self.mcp_origins
+    }
+
+    pub(crate) fn set_mcp_stdio_servers(&mut self, names: Vec<String>) {
+        self.mcp_stdio_servers = names.into_iter().collect();
+    }
+
+    pub(crate) fn mcp_stdio_servers(&self) -> Vec<String> {
+        self.mcp_stdio_servers.iter().cloned().collect()
     }
 
     fn mcp_selection_key(&self, name: &str) -> Option<(String, String, String)> {

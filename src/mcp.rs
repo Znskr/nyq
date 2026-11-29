@@ -928,6 +928,19 @@ impl McpManager {
         lock(&self.shared.status).get(name).cloned()
     }
 
+    /// Connected servers whose transport is a long-lived stdio child process.
+    /// Server names are configuration identifiers, not secrets.
+    pub fn connected_stdio(&self) -> Vec<String> {
+        let connected = lock(&self.shared.servers);
+        lock(&self.shared.configs)
+            .iter()
+            .filter(|(name, cfg)| {
+                connected.contains_key(*name) && matches!(cfg.transport, Transport::Stdio { .. })
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Tool names currently registered for `name` (empty when it is not connected).
     pub fn registered_names(&self, name: &str) -> Vec<String> {
         lock(&self.shared.servers)

@@ -146,6 +146,10 @@ pub struct Hooks {
     ext: Option<crate::extensions::Extensions>,
     /// A subagent's hooks: extensions see its tool calls only.
     subagent: bool,
+    /// The agent's trust latch and ordinary shell policy, used to confine hook
+    /// commands while untrusted content is visible.
+    network_boundary:
+        std::sync::Arc<std::sync::Mutex<Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, crate::sandbox::Policy)>>>,
 }
 
 pub fn user_path(home: &Path) -> PathBuf {
@@ -161,6 +165,38 @@ fn trust_file(home: &Path) -> PathBuf {
 }
 
 impl Hooks {
+    /// Connect hook execution to the agent's trust latch. The policy is the
+    /// ordinary shell policy; network is removed at execution time only while
+    /// the latch is active.
+    pub fn set_network_boundary(
+        &self,
+        latch: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        policy: crate::sandbox::Policy,
+    ) {
+        *self
+            .network_boundary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((latch, policy));
+    }
+
+    fn hook_policy(&self) -> crate::sandbox::Policy {
+        let boundary = self
+            .network_boundary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some((latch, mut policy)) = boundary {
+            if latch.load(std::sync::atomic::Ordering::SeqCst) {
+                policy.network = false;
+                return policy;
+            }
+        }
+        crate::sandbox::Policy {
+            mode: crate::sandbox::Mode::Off,
+            ..Default::default()
+        }
+    }
+
     /// Read the user's hooks and the project's (trusted or not). Problems
     /// come back as warnings to show once; a malformed file is ignored.
     pub fn load(home: &Path, cwd: &Path) -> (Self, Vec<String>) {
@@ -268,6 +304,7 @@ impl Hooks {
             prompt_reviews: self.prompt_reviews.clone(),
             ext: self.ext.clone(),
             subagent: true,
+            network_boundary: self.network_boundary.clone(),
         }
     }
 
@@ -488,6 +525,7 @@ async fn run_hook(
     payload: &str,
     cwd: &Path,
     cancel: &CancellationToken,
+    policy: &crate::sandbox::Policy,
 ) -> RunOutcome {
     let failed = |error: String| RunOutcome {
         exit: None,
@@ -498,12 +536,10 @@ async fn run_hook(
         error: Some(error),
     };
     // Hooks are the user's own commands (project hooks only after trust),
-    // so they run unsandboxed, like `!cmd`.
-    let policy = crate::sandbox::Policy {
-        mode: crate::sandbox::Mode::Off,
-        ..Default::default()
-    };
-    let Ok(mut command) = crate::sandbox::shell_command(&policy, cwd, &hook.command) else {
+    // so they run unsandboxed while the context is trusted. Under the
+    // untrusted-content latch they use the caller's ordinary shell policy with
+    // network removed.
+    let Ok(mut command) = crate::sandbox::shell_command(policy, cwd, &hook.command) else {
         return failed("could not start a shell".into());
     };
     command
@@ -663,11 +699,12 @@ impl Hooks {
             return;
         }
         let text = serde_json::to_string(payload).unwrap_or_default();
+        let policy = self.hook_policy();
         for hook in hooks {
             if cancel.is_cancelled() {
                 return;
             }
-            let r = run_hook(hook, &text, cwd, cancel).await;
+            let r = run_hook(hook, &text, cwd, cancel, &policy).await;
             report(hook, &r);
             if done(&cut(&hook.command, 40), &r) {
                 return;
@@ -1091,6 +1128,10 @@ pub async fn session_start(agent: &crate::agent::Agent, source: &str) {
 /// Stop hooks after an agent's turn, with its final answer. Returns the
 /// reason a hook gave for continuing the turn.
 pub async fn stop(agent: &crate::agent::Agent, cancel: &CancellationToken) -> Option<String> {
+    agent.hooks.set_network_boundary(
+        agent.taint.network_latch(),
+        (*agent.sandbox).clone(),
+    );
     let last = agent.items.iter().rev().find_map(|i| match i {
         crate::types::Item::Assistant { text } => Some(text.as_str()),
         _ => None,
@@ -1110,6 +1151,10 @@ pub async fn prompt_submit(
     prompt: &str,
     cancel: &CancellationToken,
 ) -> Option<String> {
+    agent.hooks.set_network_boundary(
+        agent.taint.network_latch(),
+        (*agent.sandbox).clone(),
+    );
     let hooks = agent.hooks.clone();
     let session = agent.session.as_ref().map(|s| s.id.clone());
     match hooks
@@ -1136,6 +1181,10 @@ pub async fn pre_step(
     step: usize,
     cancel: &CancellationToken,
 ) -> Option<String> {
+    agent.hooks.set_network_boundary(
+        agent.taint.network_latch(),
+        (*agent.sandbox).clone(),
+    );
     let hooks = agent.hooks.clone();
     let session = agent.session.as_ref().map(|s| s.id.clone());
     match hooks
@@ -2018,6 +2067,26 @@ mod tests {
     }
 
     #[cfg(unix)]
+
+    #[test]
+    fn hook_policy_removes_network_only_while_the_latch_is_active() {
+        let hooks = Hooks::default();
+        let latch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let policy = crate::sandbox::Policy {
+            mode: crate::sandbox::Mode::WorkspaceWrite,
+            network: true,
+            ..Default::default()
+        };
+        hooks.set_network_boundary(latch.clone(), policy);
+        assert_eq!(hooks.hook_policy().mode, crate::sandbox::Mode::Off);
+        latch.store(true, std::sync::atomic::Ordering::SeqCst);
+        let latched = hooks.hook_policy();
+        assert_eq!(latched.mode, crate::sandbox::Mode::WorkspaceWrite);
+        assert!(!latched.network);
+        latch.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(hooks.hook_policy().mode, crate::sandbox::Mode::Off);
+    }
+
     #[tokio::test]
     async fn prompts_can_be_blocked_or_gain_context() {
         let dir = tempfile::tempdir().unwrap();
@@ -2075,7 +2144,7 @@ mod tests {
         // The runner reports the timeout, and it never blocks a call.
         let mut timed = hook(Event::Stop, None, "sleep 30");
         timed.timeout_secs = 1;
-        let r = run_hook(&timed, "{}", dir.path(), &live()).await;
+        let r = run_hook(&timed, "{}", dir.path(), &live(), &crate::sandbox::Policy { mode: crate::sandbox::Mode::Off, ..Default::default() }).await;
         assert!(r.timed_out);
         assert_eq!(r.exit, None);
         assert!(r.error.is_none());
@@ -2114,7 +2183,7 @@ mod tests {
         h.timeout_secs = 20;
         let started = std::time::Instant::now();
         let big = "x".repeat(1 << 20);
-        let r = run_hook(&h, &big, dir.path(), &live()).await;
+        let r = run_hook(&h, &big, dir.path(), &live(), &crate::sandbox::Policy { mode: crate::sandbox::Mode::Off, ..Default::default() }).await;
         assert_eq!(r.exit, Some(0));
         assert_eq!(r.stdout.trim(), "hi");
         assert!(started.elapsed() < Duration::from_secs(10));
@@ -2124,6 +2193,10 @@ mod tests {
             "{}",
             dir.path(),
             &live(),
+            &crate::sandbox::Policy {
+                mode: crate::sandbox::Mode::Off,
+                ..Default::default()
+            },
         )
         .await;
         assert_eq!(r.exit, Some(127));

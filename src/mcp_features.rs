@@ -36,6 +36,7 @@ pub fn sync(agent: &mut Agent, mcp: &McpManager) {
 }
 
 pub fn sync_tools(tools: &mut Registry, mcp: &McpManager) {
+    tools.set_mcp_stdio_servers(mcp.connected_stdio());
     tools.remove_names(&[
         LIST.to_string(),
         READ.to_string(),
