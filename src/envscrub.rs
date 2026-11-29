@@ -63,6 +63,22 @@ pub(crate) fn denied(name: &str) -> bool {
         return true;
     }
     let upper = name.to_ascii_uppercase();
+    if upper.starts_with("GIT_CONFIG")
+        || upper.starts_with("GIT_CONFIG_KEY_")
+        || upper.starts_with("GIT_CONFIG_VALUE_")
+        || upper.starts_with("GIT_CREDENTIAL_")
+        || matches!(
+            upper.as_str(),
+            "GIT_ASKPASS"
+                | "SSH_ASKPASS"
+                | "GIT_SSH"
+                | "GIT_SSH_COMMAND"
+                | "GIT_PROXY_COMMAND"
+                | "GIT_CREDENTIAL_HELPER"
+        )
+    {
+        return true;
+    }
     EXPLICIT.iter().any(|exact| *exact == upper) || upper.starts_with("ACTIONS_ID_TOKEN_REQUEST_")
 }
 
@@ -174,6 +190,47 @@ mod tests {
             "NODE_AUTH_TOKEN",
             "MY_CUSTOM_SECRET",
             "DATABASE_PASSWORD",
+        ] {
+            assert!(!kept.iter().any(|n| n == gone), "{gone} kept: {kept:?}");
+        }
+    }
+
+    #[test]
+    fn ci_scrub_drops_structured_git_config_and_helper_channels() {
+        let kept = names(
+            vec![
+                ("PATH", "/usr/bin"),
+                ("GIT_DIR", "/tmp/repo/.git"),
+                ("GIT_CONFIG_PARAMETERS", "'http.extraheader=AUTHORIZATION: basic x'"),
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "http.extraheader"),
+                ("GIT_CONFIG_VALUE_0", "AUTHORIZATION: basic x"),
+                ("GIT_CONFIG_GLOBAL", "/tmp/config"),
+                ("GIT_ASKPASS", "/tmp/askpass"),
+                ("SSH_ASKPASS", "/tmp/askpass"),
+                ("GIT_SSH", "/tmp/ssh"),
+                ("GIT_SSH_COMMAND", "ssh -i /tmp/key"),
+                ("GIT_PROXY_COMMAND", "/tmp/proxy"),
+                ("GIT_CREDENTIAL_HELPER", "store"),
+                ("GIT_CREDENTIAL_TEST", "x"),
+            ],
+            &[],
+        );
+        assert!(kept.iter().any(|n| n == "PATH"));
+        assert!(kept.iter().any(|n| n == "GIT_DIR"), "ordinary git plumbing stays: {kept:?}");
+        for gone in [
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "GIT_PROXY_COMMAND",
+            "GIT_CREDENTIAL_HELPER",
+            "GIT_CREDENTIAL_TEST",
         ] {
             assert!(!kept.iter().any(|n| n == gone), "{gone} kept: {kept:?}");
         }
