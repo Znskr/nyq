@@ -1151,6 +1151,18 @@ impl Agent {
         let projected = super::compact::project(&self.items, &self.compaction);
         self.taint.sync(projected.as_ref(), &self.cwd);
         self.taint.reconcile_context(projected.as_ref());
+        if crate::profiles::is_ci() {
+            // CI policy invariant: the checkout is untrusted for the whole
+            // session. This is deliberately re-armed after context
+            // reconciliation because startup instructions are part of every
+            // CI request even when no transcript item carries their text.
+            let checkout = self.cwd.to_string_lossy().into_owned();
+            self.taint.ingest(
+                "[untrusted-checkout]",
+                vec![crate::taint::Label::File(checkout)],
+                "",
+            );
+        }
         let trust = self.permissions.taint.trust();
         let mut taint = self.taint.assess(
             name,
@@ -2237,6 +2249,49 @@ mod tests {
                 .contains(&crate::taint::Label::Web("example.com".into())),
             "{:?}",
             delegation.taint
+        );
+    }
+
+    #[tokio::test]
+    async fn ci_checkout_latch_survives_every_outer_turn() {
+        crate::profiles::force_is_ci_for_test(Some(true));
+        let script = vec![
+            reply(vec![Item::Assistant {
+                text: "first done".into(),
+            }]),
+            reply(vec![call(
+                "b",
+                "bash",
+                serde_json::json!({"command": "touch second-turn-marker"}),
+            )]),
+            reply(vec![Item::Assistant {
+                text: "second done".into(),
+            }]),
+        ];
+        let (mut agent, ran, _dir) = shell_agent(&[], crate::permissions::Mode::Yolo);
+        agent.provider = Box::new(ScriptedTurns {
+            left: std::sync::Arc::new(std::sync::Mutex::new(script)),
+        });
+        agent
+            .turn(Item::user("first"), &mut QuietUi, CancellationToken::new())
+            .await
+            .unwrap();
+        agent
+            .turn(
+                Item::user("second"),
+                &mut QuietUi,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        crate::profiles::force_is_ci_for_test(None);
+        assert!(ran.lock().unwrap().is_empty());
+        assert!(
+            results(&agent)
+                .iter()
+                .any(|r| r.contains("Denied by the prompt-injection boundary")),
+            "{:?}",
+            results(&agent)
         );
     }
 
