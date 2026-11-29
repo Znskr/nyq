@@ -290,15 +290,11 @@ fn open_regular(path: &Path) -> Result<fs::File, ToolOutput> {
             display_path(path)
         )));
     }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    // A FIFO must not block before we can inspect the opened descriptor.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = match options.open(path) {
+    // Open once without following symlinks and read from exactly that fd.
+    // This closes the approval/classification-to-read swap race and means a
+    // workspace symlink cannot silently turn an inside-looking read into
+    // outside-workspace content.
+    let file = match crate::tools::safeio::open_read_no_symlinks(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(ToolOutput::err(format!(
@@ -648,7 +644,15 @@ impl Tool for ReadFile {
             ));
         }
         ctx.file_ledger.note(&path);
-        ToolOutput::ok(out)
+        let real = crate::winpath::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let mut output = ToolOutput::ok(out);
+        if !real.starts_with(&ctx.cwd) {
+            output.provenance = Some(Box::new(crate::taint::Provenance {
+                labels: vec![crate::taint::Label::File(real.to_string_lossy().into_owned())],
+                writes: Vec::new(),
+            }));
+        }
+        output
     }
 }
 
@@ -3668,4 +3672,31 @@ diff --git a/a.txt b/a.txt
             std::env::remove_var("NYQ_CODEX_AUTH");
         }
     }
+
+    #[tokio::test]
+    async fn read_file_refuses_symlink_swap_and_labels_outside_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("target.txt"), "outside\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            outside.path().join("target.txt"),
+            dir.path().join("link.txt"),
+        )
+        .unwrap();
+        let ctx = ctx(dir.path());
+        let tool = super::ReadFile;
+        let out = tool
+            .run(serde_json::json!({"path":"link.txt"}), &ctx)
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(out.content.contains("symlink") || out.content.contains("loop"), "{}", out.content);
+
+        let direct = outside.path().join("target.txt").to_string_lossy().into_owned();
+        let out = tool.run(serde_json::json!({"path": direct}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        let provenance = out.provenance.expect("outside canonical provenance");
+        assert!(provenance.labels.iter().any(|l| matches!(l, crate::taint::Label::File(_))));
+    }
+
 }

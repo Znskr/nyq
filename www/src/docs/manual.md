@@ -954,7 +954,9 @@ returns that text file of the skill completely; paths that leave the skill direc
 hidden files, links pointing out of it and binary files are refused. Long content comes
 in parts of `skill_chunk_bytes` (32 KiB), each ending with a
 `<context_limit name="skill_chunk_bytes" ... next_offset="N" />` marker; the model
-continues with `offset`. Skill text is untrusted: control characters, zero-width,
+continues with `offset`. General file reads are opened without following
+symlinks and are read from that same descriptor; outside-workspace content is
+labelled by its canonical target. Skill text is untrusted: control characters, zero-width,
 bidi-override and tag characters, which can hide instructions from a reader, are
 removed from instructions, resources and descriptions, and the model is told
 ("[context] Skill content was sanitized before delivery."). When MCP tools are
