@@ -1335,17 +1335,21 @@ mod tests {
     #[tokio::test]
     async fn output_is_read_incrementally_and_exit_status_reported() {
         let dir = tempfile::tempdir().unwrap();
+        // The child prints `one` and then blocks in `cat` until stdin closes.
+        // Unlike a sleep, that makes the first-read ordering deterministic:
+        // `two` cannot be produced before the test releases stdin.
         let id = start(
-            "echo one; sleep 0.3; echo two; exit 3",
+            "printf 'one\n'; cat >/dev/null; printf 'two\n'; exit 3",
             dir.path(),
             &policy(),
-            false,
+            true,
         )
         .unwrap();
         wait_until(id, |p| String::from_utf8_lossy(&p.bytes()).contains("one")).await;
         let first = read_new(id).unwrap();
         assert!(first.contains("running for"), "{first}");
         assert!(first.contains("one") && !first.contains("two"), "{first}");
+        write(id, "", true).await.unwrap();
         wait_until(id, |p| p.state != State::Running).await;
         let second = read_new(id).unwrap();
         assert!(second.contains("exited (exit code 3)"), "{second}");
