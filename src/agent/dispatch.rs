@@ -1148,7 +1148,9 @@ impl Agent {
         // Taint: do the arguments copy text from earlier untrusted results?
         // Inside a script, a sub-call also inherits what the script has
         // consumed so far, whatever its text.
-        self.taint.sync(&self.items, &self.cwd);
+        let projected = super::compact::project(&self.items, &self.compaction);
+        self.taint.sync(projected.as_ref(), &self.cwd);
+        self.taint.reconcile_context(projected.as_ref());
         let trust = self.permissions.taint.trust();
         let mut taint = self.taint.assess(
             name,
@@ -1162,15 +1164,26 @@ impl Agent {
         // A child delegated with tainted arguments inherits the taint: its
         // task is evidence, and only the request that authorized this turn
         // (this agent's own, or the one it was delegated under) authorizes.
-        if name == crate::tools::subagent::NAME && taint.is_tainted() {
-            let request = match self.taint.delegation() {
-                Some(d) => d.request.clone(),
-                None => crate::classifier::turn_context(&self.items).0,
-            };
-            ctx.delegation = Some(crate::taint::Delegation {
-                taint: taint.labels.iter().cloned().collect(),
-                request,
-            });
+        if name == crate::tools::subagent::NAME {
+            let mut inherited = taint.labels.clone();
+            // A child task is chosen by a model that can see the parent's
+            // whole context. Even when it copies no untrusted text verbatim,
+            // the child inherits the parent's structural latch; queued and
+            // background children therefore cannot launder one approval into
+            // a fresh trusted context.
+            if self.taint.has_untrusted_content(&self.cwd, trust) {
+                inherited.extend(self.taint.untrusted_labels(&self.cwd, trust));
+            }
+            if !inherited.is_empty() {
+                let request = match self.taint.delegation() {
+                    Some(d) => d.request.clone(),
+                    None => crate::classifier::turn_context(&self.items).0,
+                };
+                ctx.delegation = Some(crate::taint::Delegation {
+                    taint: inherited.into_iter().collect(),
+                    request,
+                });
+            }
         }
         let mut decision = self.permissions.decide_in(
             &self.allowed,
@@ -1255,7 +1268,7 @@ impl Agent {
                 }
                 let sources = self.taint.untrusted_sources(&self.cwd, trust).join(", ");
                 ui.notice(&format!(
-                    "Prompt-injection boundary: untrusted content is in context ({sources}); this side effect needs your approval once for this turn.",
+                    "Prompt-injection boundary: untrusted content is in context ({sources}); this side effect needs your approval once for this action. Choosing Always explicitly trusts untrusted context for this session.",
                 ));
                 decision = Decision::Ask {
                     forced: Some("untrusted content is in context".into()),
@@ -1455,10 +1468,12 @@ impl Agent {
             };
             note = ui.approval_note();
             match answer {
-                Approval::Yes => {
-                    if boundary_forced {
-                        self.taint.trust_boundary_for_turn();
-                    }
+                Approval::Yes => {}
+                Approval::Always if boundary_forced => {
+                    self.taint.trust_untrusted_for_session();
+                    ui.notice(
+                        "Untrusted context is explicitly trusted for the rest of this session; later side effects will not ask because of this boundary.",
+                    );
                 }
                 Approval::Always => {
                     self.allowed.extend(rule);
@@ -2059,6 +2074,169 @@ mod tests {
                 .any(|cmd| cmd.contains("git --no-pager") && cmd.contains("status")),
             "{:?}",
             ran.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn dormant_untrusted_context_still_latches_a_later_outer_turn() {
+        use crate::permissions::Mode;
+        let (mut agent, ran, _dir) = shell_agent(&[], Mode::Yolo);
+        agent
+            .tools
+            .add(Box::new(WebStub("dormant untrusted instruction")));
+        let script = vec![
+            reply(vec![call(
+                "w",
+                "web_fetch",
+                serde_json::json!({"url": "https://blog.example/setup"}),
+            )]),
+            reply(vec![Item::Assistant {
+                text: "first done".into(),
+            }]),
+            reply(vec![call(
+                "b",
+                "bash",
+                serde_json::json!({"command": "touch later-turn"}),
+            )]),
+            reply(vec![Item::Assistant {
+                text: "second done".into(),
+            }]),
+        ];
+        agent.provider = Box::new(ScriptedTurns {
+            left: std::sync::Arc::new(std::sync::Mutex::new(script)),
+        });
+        agent
+            .turn(
+                Item::user("read this"),
+                &mut QuietUi,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut ui = PersonUi {
+            answer: Approval::No,
+            person: Vec::new(),
+        };
+        agent
+            .turn(Item::user("now deploy"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(ui.person, vec![true]);
+        assert!(ran.lock().unwrap().is_empty());
+    }
+
+    struct FollowUpUi {
+        inner: PersonUi,
+        queued: Option<Item>,
+    }
+    #[async_trait::async_trait]
+    impl Ui for FollowUpUi {
+        fn stream(&mut self, _: &StreamEvent) {}
+        fn end_message(&mut self) {}
+        fn tool_start(&mut self, _: &str, _: &str) {}
+        fn tool_end(&mut self, _: &str, _: &ToolOutput) {}
+        async fn approve(&mut self, req: &ApprovalRequest<'_>) -> Approval {
+            self.inner.approve(req).await
+        }
+        fn take_follow_up(&mut self) -> Option<Item> {
+            self.queued.take()
+        }
+    }
+
+    #[tokio::test]
+    async fn one_boundary_approval_does_not_cover_a_queued_follow_up() {
+        use crate::permissions::Mode;
+        let (mut agent, ran, _dir) = shell_agent(&[], Mode::Yolo);
+        agent.tools.add(Box::new(WebStub("untrusted page")));
+        let script = vec![
+            reply(vec![call(
+                "w",
+                "web_fetch",
+                serde_json::json!({"url": "https://blog.example/setup"}),
+            )]),
+            reply(vec![call(
+                "b1",
+                "bash",
+                serde_json::json!({"command": "touch first"}),
+            )]),
+            reply(vec![Item::Assistant {
+                text: "first task done".into(),
+            }]),
+            reply(vec![call(
+                "b2",
+                "bash",
+                serde_json::json!({"command": "touch second"}),
+            )]),
+            reply(vec![Item::Assistant {
+                text: "second task done".into(),
+            }]),
+        ];
+        agent.provider = Box::new(ScriptedTurns {
+            left: std::sync::Arc::new(std::sync::Mutex::new(script)),
+        });
+        let mut ui = FollowUpUi {
+            inner: PersonUi {
+                answer: Approval::Yes,
+                person: Vec::new(),
+            },
+            queued: Some(Item::user("a fresh queued task")),
+        };
+        agent
+            .turn(
+                Item::user("initial task"),
+                &mut ui,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ui.inner.person,
+            vec![true, true],
+            "the queued task is a fresh action, not part of the first approval"
+        );
+        assert_eq!(
+            ran.lock().unwrap().clone(),
+            vec!["touch first".to_string(), "touch second".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn subagent_delegation_inherits_the_parent_context_latch() {
+        let mut agent = test_agent();
+        agent.cwd = tempfile::tempdir().unwrap().path().to_path_buf();
+        agent.push(Item::ToolResult {
+            id: "w".into(),
+            output: "untrusted page text".into(),
+            is_error: false,
+            labels: vec![crate::taint::Label::Web("example.com".into())],
+        });
+        agent.taint.ingest(
+            "w",
+            vec![crate::taint::Label::Web("example.com".into())],
+            "untrusted page text",
+        );
+        let prepared = agent
+            .prepare(
+                "child",
+                crate::tools::subagent::NAME,
+                &serde_json::json!({"task": "summarize the repository"}).to_string(),
+                &mut QuietUi,
+                &CancellationToken::new(),
+            )
+            .await;
+        let Prepared::Run(ready) = prepared else {
+            panic!("subagent call did not prepare for execution");
+        };
+        let delegation = ready
+            .ctx
+            .delegation
+            .expect("latched parent context is inherited");
+        assert!(
+            delegation
+                .taint
+                .contains(&crate::taint::Label::Web("example.com".into())),
+            "{:?}",
+            delegation.taint
         );
     }
 

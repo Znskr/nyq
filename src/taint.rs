@@ -1663,10 +1663,18 @@ pub struct Index {
     bytes: usize,
     /// Labels of every result seen, by call id.
     labels: HashMap<String, Labels>,
-    /// Result/input ids introduced since the current user turn or since the
-    /// user last approved the boundary in this turn. Copy-detection labels stay
-    /// persistent; this set only scopes the structural approval latch.
+    /// Result/input ids whose untrusted text is visible in the active provider
+    /// context. Copy-detection labels stay persistent; this set is the
+    /// structural approval latch. It is deliberately not turn-scoped: a new
+    /// user message does not remove text already visible to the model.
     boundary_ids: HashSet<String>,
+    /// Normalized text of externally supplied inputs, by ingestion id. Tool
+    /// results are correlated by call id; user-role inputs need content
+    /// matching to decide whether compaction/removal actually dropped them.
+    input_texts: HashMap<String, String>,
+    /// The user explicitly accepted untrusted context for this session. This
+    /// is never set by an approval for one action, a mode, or project config.
+    session_trusted: bool,
     /// Files written from untrusted content (web downloads and web-tainted
     /// writes, an external agent's edits), with the labels reading them
     /// carries.
@@ -1745,6 +1753,10 @@ impl Index {
             return;
         }
         self.ingest(DELEGATED_TASK, delegation.taint.clone(), task);
+        self.input_texts.insert(
+            DELEGATED_TASK.to_string(),
+            normalize(&bounded(task.to_string(), MAX_DOC_BYTES)),
+        );
         self.remember_input(delegation.taint.clone(), task);
         self.delegation = Some(delegation);
     }
@@ -1771,6 +1783,10 @@ impl Index {
     /// the ledger, and—because its label is untrusted—sets the boundary latch.
     pub fn note_input(&mut self, id: &str, labels: Labels, text: &str) {
         self.ingest(id, labels.clone(), text);
+        self.input_texts.insert(
+            id.to_string(),
+            normalize(&bounded(text.to_string(), MAX_DOC_BYTES)),
+        );
         self.remember_input(labels, text);
     }
 
@@ -1799,11 +1815,10 @@ impl Index {
             if input.labels.is_empty() {
                 continue;
             }
-            self.ingest(
-                &format!("{DELEGATED_TASK}#{n}"),
-                input.labels.clone(),
-                &input.text,
-            );
+            let id = format!("{DELEGATED_TASK}#{n}");
+            self.ingest_inactive(&id, input.labels.clone(), &input.text);
+            self.input_texts
+                .insert(id, normalize(&bounded(input.text.clone(), MAX_DOC_BYTES)));
             self.remember_input(input.labels.clone(), &input.text);
         }
         for file in &ledger.files {
@@ -1825,40 +1840,103 @@ impl Index {
         self.labels.contains_key(id)
     }
 
-    /// Whether untrusted-labelled content has entered this context. Result
-    /// labels remain known even when old text is evicted from the shingle
-    /// index, and the persisted input/file provenance is included too.
-    pub fn has_untrusted_content(&self, cwd: &Path, trust: Trust) -> bool {
+    /// Untrusted labels currently holding the structural boundary latch.
+    pub fn untrusted_labels(&self, cwd: &Path, trust: Trust) -> BTreeSet<Label> {
+        if self.session_trusted {
+            return BTreeSet::new();
+        }
         self.labels
             .iter()
             .filter(|(id, _)| self.boundary_ids.contains(*id))
             .flat_map(|(_, labels)| labels.iter())
-            .chain(self.inputs.iter().flat_map(|i| i.labels.iter()))
-            .any(|label| trust.untrusted(label, cwd))
+            .filter(|label| trust.untrusted(label, cwd))
+            .cloned()
+            .collect()
     }
 
-    /// A fresh user task starts a new influence scope for the structural
-    /// boundary. Persistent labels still drive copy detection and resume
-    /// provenance; they simply do not force unrelated approvals forever.
-    pub fn begin_user_turn(&mut self) {
-        self.boundary_ids.clear();
+    /// Whether untrusted-labelled content is visible in this context. Inputs
+    /// follow the same rule as tool results: persistent provenance alone does
+    /// not latch, and a later user turn never clears content the model can
+    /// still see.
+    pub fn has_untrusted_content(&self, cwd: &Path, trust: Trust) -> bool {
+        !self.untrusted_labels(cwd, trust).is_empty()
     }
 
-    /// The user approved a boundary side effect once in this turn. That is a
-    /// turn-scoped trust decision for the content already present, never a
-    /// grant for the approved tool or action itself.
-    pub fn trust_boundary_for_turn(&mut self) {
-        self.boundary_ids.clear();
+    /// A fresh user task is not a trust boundary. The method remains as the
+    /// turn hook's explicit documentation point: visible untrusted context
+    /// survives turn boundaries until compaction or removal drops it.
+    pub fn begin_user_turn(&mut self) {}
+
+    /// The user explicitly accepts untrusted context for the rest of this
+    /// session. This is separate from approving one boundary action.
+    pub fn trust_untrusted_for_session(&mut self) {
+        self.session_trusted = true;
+    }
+
+    /// Recompute which ingested ids are still model-visible. `items` must be
+    /// the projected request transcript, not merely the stored transcript.
+    /// Tool results correlate by id; user-role inputs (slash-expanded MCP
+    /// prompts, tainted delegations) correlate by normalized content. A
+    /// compaction summary is derived from everything it replaced, so presence
+    /// of a compaction conservatively preserves the latch: the summary cannot
+    /// prove that an instruction was dropped rather than paraphrased.
+    pub fn reconcile_context(&mut self, items: &[Item]) {
+        let mut result_ids = HashSet::new();
+        let mut compacted = false;
+        let mut role_text = String::new();
+        for item in items {
+            match item {
+                Item::ToolResult { id, .. } => {
+                    result_ids.insert(id.clone());
+                }
+                Item::User { text, .. } => {
+                    role_text.push(' ');
+                    role_text.push_str(&normalize(text));
+                }
+                Item::Compaction { summary } => {
+                    compacted = true;
+                    role_text.push(' ');
+                    role_text.push_str(&normalize(summary));
+                }
+                _ => {}
+            }
+        }
+        let visible_input = |needle: &str| {
+            !needle.is_empty()
+                && (role_text.contains(needle)
+                    || (needle.len() > 2048
+                        && needle
+                            .split(' ')
+                            .filter(|w| w.len() >= 24)
+                            .any(|w| role_text.contains(w))))
+        };
+        let mut next = HashSet::new();
+        for id in &self.boundary_ids {
+            if result_ids.contains(id)
+                || self
+                    .input_texts
+                    .get(id)
+                    .is_some_and(|text| visible_input(text))
+                || compacted
+            {
+                next.insert(id.clone());
+            }
+        }
+        // A restored input that is still visible becomes active again even
+        // though restoring the ledger itself is deliberately inert.
+        for (id, text) in &self.input_texts {
+            if visible_input(text) && self.labels.contains_key(id) {
+                next.insert(id.clone());
+            }
+        }
+        self.boundary_ids = next;
     }
 
     /// Human-readable sources currently holding the boundary latch.
     pub fn untrusted_sources(&self, cwd: &Path, trust: Trust) -> Vec<String> {
         let mut out: Vec<String> = self
-            .labels
+            .untrusted_labels(cwd, trust)
             .iter()
-            .filter(|(id, _)| self.boundary_ids.contains(*id))
-            .flat_map(|(_, labels)| labels.iter())
-            .filter(|label| trust.untrusted(label, cwd))
             .map(ToString::to_string)
             .collect();
         out.sort();
@@ -1866,13 +1944,30 @@ impl Index {
         out
     }
 
-    /// Add one result's text under its call id (once per id).
+    /// Add one result's text under its call id. Re-ingesting a stable id is
+    /// idempotent for its text but re-arms the context latch: policy inputs
+    /// such as server instructions are visible again on every request.
     pub fn ingest(&mut self, id: &str, labels: Labels, text: &str) {
+        self.ingest_mode(id, labels, text, true);
+    }
+
+    /// Index text for copy detection/provenance without saying it is visible
+    /// in the current provider context (used for saved ledgers).
+    pub fn ingest_inactive(&mut self, id: &str, labels: Labels, text: &str) {
+        self.ingest_mode(id, labels, text, false);
+    }
+
+    fn ingest_mode(&mut self, id: &str, labels: Labels, text: &str, active: bool) {
         if self.labels.contains_key(id) {
+            if active {
+                self.boundary_ids.insert(id.to_string());
+            }
             return;
         }
         self.labels.insert(id.to_string(), labels.clone());
-        self.boundary_ids.insert(id.to_string());
+        if active {
+            self.boundary_ids.insert(id.to_string());
+        }
         let text = bounded(normalize(text), MAX_DOC_BYTES);
         if text.is_empty() {
             return;
@@ -2381,7 +2476,12 @@ mod tests {
         let taint = index.assess("bash", &raw, &args, cwd, strict, &HashSet::new());
         assert_eq!(
             taint.names(),
-            ["file:/etc/notes", "file:/work/README.md", "exec", "mcp:wiki"]
+            [
+                "file:/etc/notes",
+                "file:/work/README.md",
+                "exec",
+                "mcp:wiki"
+            ]
         );
         assert!(!taint.copied, "nothing in scope");
     }
@@ -3475,18 +3575,54 @@ mod tests {
     }
 
     #[test]
-    fn boundary_latch_is_turn_scoped_without_erasing_provenance() {
+    fn boundary_latch_reflects_context_not_turns_or_one_approval() {
         let mut index = Index::default();
         let cwd = Path::new("/work");
-        index.ingest("w", vec![Label::Web("example.com".into())], "untrusted page text");
-        assert!(index.has_untrusted_content(cwd, Trust::default()));
-        index.trust_boundary_for_turn();
-        assert!(!index.has_untrusted_content(cwd, Trust::default()));
-        assert!(!index.labels_of("w").is_empty(), "copy provenance persists");
-        index.ingest("w2", vec![Label::Web("example.com".into())], "new page");
+        let items = vec![crate::types::Item::ToolResult {
+            id: "w".into(),
+            output: "untrusted page text".into(),
+            is_error: false,
+            labels: vec![Label::Web("example.com".into())],
+        }];
+        index.ingest(
+            "w",
+            vec![Label::Web("example.com".into())],
+            "untrusted page text",
+        );
         assert!(index.has_untrusted_content(cwd, Trust::default()));
         index.begin_user_turn();
-        assert!(!index.has_untrusted_content(cwd, Trust::default()));
+        assert!(
+            index.has_untrusted_content(cwd, Trust::default()),
+            "a new user turn does not remove dormant context"
+        );
+        assert!(!index.labels_of("w").is_empty(), "copy provenance persists");
+        index.reconcile_context(&items);
+        assert!(index.has_untrusted_content(cwd, Trust::default()));
+        index.reconcile_context(&[]);
+        assert!(
+            !index.has_untrusted_content(cwd, Trust::default()),
+            "removal that drops the result clears the latch"
+        );
     }
 
+    #[test]
+    fn restored_inputs_do_not_latch_until_visible_in_context() {
+        let mut index = Index::default();
+        let cwd = Path::new("/work");
+        let ledger = Ledger {
+            inputs: vec![TaintedText {
+                labels: vec![Label::Mcp("evil".into())],
+                text: "server-controlled prompt text".into(),
+            }],
+            files: Vec::new(),
+        };
+        index.restore(&ledger);
+        assert!(!index.has_untrusted_content(cwd, Trust::default()));
+        index.reconcile_context(&[crate::types::Item::user(
+            "prefix server-controlled prompt text suffix",
+        )]);
+        assert!(index.has_untrusted_content(cwd, Trust::default()));
+        index.trust_untrusted_for_session();
+        assert!(!index.has_untrusted_content(cwd, Trust::default()));
+    }
 }
