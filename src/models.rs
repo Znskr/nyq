@@ -379,23 +379,15 @@ pub fn build(
 
 /// Remember the last picked model so the next launch starts with it.
 pub fn save_last(home: &Path, choice: &ModelChoice, effort: Option<&str>) -> Result<()> {
-    let dir = home.to_path_buf();
-    std::fs::create_dir_all(&dir)?;
     let last = crate::config::LastModel {
         provider: choice.provider.clone(),
         model: choice.model.clone(),
         effort: effort.filter(|e| *e != "auto").map(str::to_owned),
     };
-    let temp = dir.join(format!(".last-model-{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<()> {
-        std::fs::write(&temp, serde_json::to_vec_pretty(&last)?)?;
-        crate::tools::safeio::rename_over(&temp, &dir.join("last-model.json"))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temp);
-    }
-    result
+    crate::config::write_private(
+        &home.join("last-model.json"),
+        &serde_json::to_vec_pretty(&last)?,
+    )
 }
 
 #[cfg(test)]
@@ -642,5 +634,24 @@ mod tests {
             ..choice
         };
         assert!(build(dir.path(), &invalid, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn last_model_refuses_a_symlinked_profile_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let alias = dir.path().join("alias");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let choice = ModelChoice {
+            provider: "codex".into(),
+            model: "test".into(),
+            context_window: None,
+            efforts: Vec::new(),
+            price: None,
+        };
+        assert!(save_last(&alias, &choice, None).is_err());
+        assert!(!real.join("last-model.json").exists());
     }
 }

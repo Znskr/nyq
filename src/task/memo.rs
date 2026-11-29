@@ -417,7 +417,6 @@ impl MemoStore {
         value: &T,
         evidence: &Evidence,
     ) -> io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
         let entry = Entry {
             version: VERSION,
             slot: key.slot.clone(),
@@ -427,9 +426,7 @@ impl MemoStore {
         };
         let text = serde_json::to_string(&entry).map_err(io::Error::other)?;
         let path = self.path(key);
-        let tmp = self.dir.join(format!("{}.tmp", key.key));
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &path)?;
+        crate::tools::safeio::write_private_atomic(&path, text.as_bytes())?;
         self.evict_stale(key);
         Ok(())
     }
@@ -523,6 +520,39 @@ mod tests {
         }
         let store = MemoStore::for_workspace(home.path(), &root);
         assert_eq!(store.get::<Value>(&key), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_cache_parents_are_refused() {
+        let (_d, root) = setup();
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let store = MemoStore::for_workspace(home.path(), &root);
+        let key = key(&root, "g", json!(null), &[PathBuf::from("a.rs")]);
+        std::os::unix::fs::symlink(outside.path(), home.path().join("cache")).unwrap();
+        assert!(store.put(&key, &json!("bad")).is_err());
+        assert!(!outside
+            .path()
+            .join(store.dir().file_name().unwrap())
+            .join(format!("{}.json", key.as_str()))
+            .exists());
+
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let store = MemoStore::for_workspace(home.path(), &root);
+        std::fs::create_dir_all(home.path().join("cache")).unwrap();
+        let workspace_dir = store.dir().file_name().unwrap().to_os_string();
+        std::os::unix::fs::symlink(
+            outside.path(),
+            home.path().join("cache").join(workspace_dir),
+        )
+        .unwrap();
+        assert!(store.put(&key, &json!("bad")).is_err());
+        assert!(!outside
+            .path()
+            .join(format!("{}.json", key.as_str()))
+            .exists());
     }
 
     #[test]
