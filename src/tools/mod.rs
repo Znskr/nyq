@@ -708,6 +708,7 @@ impl LiveTools {
 /// A registered tool plus its spec, cached once so lookups never rebuild
 /// the parameter JSON. A patch replaces the entry, so live tool changes
 /// refresh the cache without extra bookkeeping.
+#[derive(Clone)]
 struct Entry {
     tool: std::sync::Arc<dyn Tool>,
     spec: ToolSpec,
@@ -719,6 +720,10 @@ pub struct Registry {
     /// Exposed MCP tool name → structured `(server, tool)` identity, recorded
     /// when the tool is registered. Never reconstructed from the lossy name.
     mcp_origins: BTreeMap<String, (String, String)>,
+    /// Colliding MCP registrations quarantined by exposed name. While more
+    /// than one structured identity claims a name, none is visible or callable;
+    /// when all but one go away, the remaining registration is restored.
+    mcp_conflicts: BTreeMap<String, BTreeMap<(String, String), Entry>>,
     /// MCP tools picked with `mcp_select_tool` while MCP tools are deferred.
     selected: HashSet<String>,
     /// Deferred built-in tools loaded with `load_tools` (or by a direct call).
@@ -911,6 +916,59 @@ impl Registry {
     /// Like [`Registry::try_insert`], for a tool another registry also holds.
     pub fn try_insert_shared(&mut self, tool: std::sync::Arc<dyn Tool>) -> Result<(), String> {
         let spec = tool.spec();
+        let origin = tool.mcp_origin();
+        if let Some(conflicts) = self.mcp_conflicts.get_mut(&spec.name) {
+            if let Some(origin) = origin {
+                conflicts.insert(
+                    origin,
+                    Entry {
+                        tool,
+                        spec: spec.clone(),
+                    },
+                );
+            }
+            return Err(format!(
+                "MCP tool `{}` is ambiguous across multiple registrations; no registration is exposed",
+                spec.name
+            ));
+        }
+
+        let existing_pos = self.tools.iter().position(|e| e.spec.name == spec.name);
+        if let Some(origin) = origin {
+            if let Some(existing) = self.mcp_origins.get(&spec.name).cloned() {
+                if existing != origin {
+                    let Some(pos) = existing_pos else {
+                        self.mcp_origins.remove(&spec.name);
+                        return Err(format!(
+                            "MCP tool `{}` cannot be registered because its registration state is inconsistent",
+                            spec.name
+                        ));
+                    };
+                    let existing_entry = self.tools.remove(pos);
+                    self.mcp_origins.remove(&spec.name);
+                    let mut conflicts = BTreeMap::new();
+                    conflicts.insert(existing.clone(), existing_entry);
+                    conflicts.insert(
+                        origin.clone(),
+                        Entry {
+                            tool,
+                            spec: spec.clone(),
+                        },
+                    );
+                    self.mcp_conflicts.insert(spec.name.clone(), conflicts);
+                    let mut identities = vec![existing, origin];
+                    identities.sort();
+                    return Err(format!(
+                        "MCP tool `{}` is ambiguous between `{}`/`{}` and `{}`/`{}`; no registration is exposed",
+                        spec.name,
+                        identities[0].0,
+                        identities[0].1,
+                        identities[1].0,
+                        identities[1].1
+                    ));
+                }
+            }
+        }
         if self.tools.iter().any(|e| e.spec.name == spec.name) {
             return Err(format!(
                 "tool `{}` collides with an existing tool",
@@ -918,14 +976,6 @@ impl Registry {
             ));
         }
         if let Some(origin) = tool.mcp_origin() {
-            if let Some(existing) = self.mcp_origins.get(&spec.name) {
-                if existing != &origin {
-                    return Err(format!(
-                        "MCP tool `{}` is ambiguous between `{}`/`{}` and `{}`/`{}`",
-                        spec.name, existing.0, existing.1, origin.0, origin.1
-                    ));
-                }
-            }
             self.mcp_origins.insert(spec.name.clone(), origin);
         }
         self.tools.push(Entry { tool, spec });
@@ -956,11 +1006,57 @@ impl Registry {
             .retain(|e| !names.iter().any(|n| n == &e.spec.name));
         self.mcp_origins
             .retain(|name, _| !names.iter().any(|n| n == name));
+        self.mcp_conflicts
+            .retain(|name, _| !names.iter().any(|n| n == name));
     }
 
     pub fn remove_prefix(&mut self, prefix: &str) {
         self.tools.retain(|e| !e.spec.name.starts_with(prefix));
         self.mcp_origins.retain(|name, _| !name.starts_with(prefix));
+        self.mcp_conflicts
+            .retain(|name, _| !name.starts_with(prefix));
+    }
+
+    /// Remove every visible or collision-quarantined MCP registration owned
+    /// by `server`. Unlike prefix removal, this cannot touch another server
+    /// whose sanitized namespace happens to overlap. If removal leaves only
+    /// one claimant of a previously ambiguous exposed name, that claimant is
+    /// restored with its registration-time identity intact.
+    pub fn remove_mcp_server(&mut self, server: &str) {
+        let visible: Vec<String> = self
+            .mcp_origins
+            .iter()
+            .filter(|(_, (owner, _))| owner == server)
+            .map(|(name, _)| name.clone())
+            .collect();
+        self.tools
+            .retain(|e| !visible.iter().any(|name| name == &e.spec.name));
+        self.mcp_origins
+            .retain(|_, (owner, _)| owner != server);
+        for entries in self.mcp_conflicts.values_mut() {
+            entries.retain(|(owner, _), _| owner != server);
+        }
+        self.mcp_conflicts
+            .retain(|_, entries| !entries.is_empty());
+        let restore: Vec<String> = self
+            .mcp_conflicts
+            .iter()
+            .filter(|(_, entries)| entries.len() == 1)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in restore {
+            let Some(entries) = self.mcp_conflicts.remove(&name) else {
+                continue;
+            };
+            let Some((origin, entry)) = entries.into_iter().next() else {
+                continue;
+            };
+            if self.tools.iter().any(|e| e.spec.name == name) {
+                continue;
+            }
+            self.mcp_origins.insert(name, origin);
+            self.tools.push(entry);
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&dyn Tool> {

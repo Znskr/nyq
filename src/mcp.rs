@@ -913,7 +913,7 @@ impl McpManager {
                         let n = tools.len();
                         mcp.shared
                             .live
-                            .push(mcp.install_patch(&cfg.name, Vec::new(), tools));
+                            .push(mcp.install_patch(&cfg.name, tools));
                         if announce {
                             crate::ui::info(&format!("MCP {}: {n} tools", cfg.name));
                         }
@@ -926,17 +926,11 @@ impl McpManager {
 
     /// A patch replacing `server`'s tools with `tools` (and the resource and
     /// prompt tools); a no-op once the server is disconnected.
-    fn install_patch(
-        &self,
-        server: &str,
-        old: Vec<String>,
-        tools: Vec<Box<dyn Tool>>,
-    ) -> ToolPatch {
+    fn install_patch(&self, server: &str, tools: Vec<Box<dyn Tool>>) -> ToolPatch {
         let (server, mcp) = (server.to_string(), self.clone());
         Box::new(move |reg| {
-            reg.remove_names(&old);
+            reg.remove_mcp_server(&server);
             if mcp.is_connected(&server) {
-                reg.remove_prefix(&tool_prefix(&server));
                 for tool in tools {
                     if let Err(e) = reg.try_insert(tool) {
                         crate::ui::error(&format!("MCP {server}: {e}"));
@@ -1187,16 +1181,14 @@ impl McpManager {
                     Ok(t) => t,
                     Err(e) => return crate::ui::error(&format!("{e:#}")),
                 };
-                let old = {
+                {
                     let mut servers = lock(&self.shared.servers);
                     let Some(s) = servers.get_mut(server) else {
                         return;
                     };
-                    std::mem::replace(&mut s.names, names)
-                };
-                self.shared
-                    .live
-                    .push(self.install_patch(server, old, tools));
+                    s.names = names;
+                }
+                self.shared.live.push(self.install_patch(server, tools));
             }
             Refresh::Prompts => {
                 let Ok(Ok(prompts)) =
@@ -1248,24 +1240,20 @@ impl McpManager {
             .and_modify(|n| *n += 1)
             .or_insert(1);
         if tries > cfg.options.restart_limit {
-            let names = self.registered_names(server);
             let dead = lock(&self.shared.servers).remove(server);
             if let Some(dead) = dead {
                 close(dead).await;
             }
             self.shared
                 .live
-                .push(self.install_patch(server, names, Vec::new()));
+                .push(self.install_patch(server, Vec::new()));
             self.set_status(server, Status::Failed("the server exited".into()));
             self.changed();
             bail!("MCP server '{server}' exited (restart limit reached); reconnect it with /mcp connect {server}");
         }
         crate::ui::info(&format!("MCP {server}: the server exited; restarting it"));
-        let old = self.registered_names(server);
         let tools = self.connect_inner(&cfg).await?;
-        self.shared
-            .live
-            .push(self.install_patch(server, old, tools));
+        self.shared.live.push(self.install_patch(server, tools));
         self.peer(server)
             .ok_or_else(|| anyhow!("MCP server '{server}' is not connected"))
     }

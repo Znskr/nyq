@@ -943,17 +943,13 @@ async fn install_server(
 ) {
     match result {
         Ok(tools) => {
-            let mut added = Vec::new();
             for tool in tools {
-                let name = tool.spec().name.clone();
                 if let Err(e) = agent.tools.try_insert(tool) {
                     warn(format!("MCP {}: {e}", cfg.name));
-                    agent.tools.remove_names(&added);
-                    agent.tools.remove_prefix(&mcp::tool_prefix(&cfg.name));
+                    agent.tools.remove_mcp_server(&cfg.name);
                     let _ = mcp.disconnect(&cfg.name).await;
                     return;
                 }
-                added.push(name);
             }
         }
         Err(e) => warn(format!("MCP {}: {e:#}", cfg.name)),

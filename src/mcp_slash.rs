@@ -84,10 +84,8 @@ fn trace_result(cfg: &ServerConfig, result: &Result<Vec<Box<dyn tools::Tool>>>) 
     });
 }
 
-fn drop_server_tools(agent: &mut Agent, mcp: &McpManager, name: &str) {
-    let names = mcp.registered_names(name);
-    agent.tools.remove_names(&names);
-    agent.tools.remove_prefix(&mcp::tool_prefix(name));
+fn drop_server_tools(agent: &mut Agent, name: &str) {
+    agent.tools.remove_mcp_server(name);
 }
 
 fn install_mcp_tools(
@@ -95,21 +93,17 @@ fn install_mcp_tools(
     name: &str,
     tools: Vec<Box<dyn tools::Tool>>,
 ) -> Result<()> {
-    let mut added = Vec::new();
     for tool in tools {
-        let n = tool.spec().name.clone();
         if let Err(e) = agent.tools.try_insert(tool) {
-            agent.tools.remove_names(&added);
-            agent.tools.remove_prefix(&mcp::tool_prefix(name));
+            agent.tools.remove_mcp_server(name);
             anyhow::bail!("MCP {name}: {e}");
         }
-        added.push(n);
     }
     Ok(())
 }
 
 pub async fn connect(mcp: &mut McpManager, agent: &mut Agent, cfg: &ServerConfig, quiet: bool) {
-    drop_server_tools(agent, mcp, &cfg.name);
+    drop_server_tools(agent, &cfg.name);
     let result = mcp.connect(cfg).await;
     trace_result(cfg, &result);
     match result {
@@ -159,7 +153,7 @@ pub async fn reload(mcp: &mut McpManager, agent: &mut Agent, servers: &mut Vec<S
         match fresh.iter().find(|s| &s.name == name) {
             Some(cfg) if old.as_deref() == Some(fingerprint(cfg).as_str()) => {}
             found => {
-                drop_server_tools(agent, mcp, name);
+                drop_server_tools(agent, name);
                 let _ = mcp.disconnect(name).await;
                 match found {
                     Some(cfg) if cfg.options.enabled => start.push(cfg.clone()),
@@ -321,7 +315,7 @@ pub async fn command(
         }
         ["login", name] => {
             let cfg = find(servers, name)?.clone();
-            drop_server_tools(agent, mcp, name);
+            drop_server_tools(agent, name);
             let cancel = CancellationToken::new();
             tui.screen().set_busy(Some("Signing in"), Some(cancel.clone()));
             let result = mcp
@@ -338,12 +332,12 @@ pub async fn command(
         }
         ["logout", name] => {
             let endpoint = mcp::canonical_endpoint(&find(servers, name)?.transport)?;
-            drop_server_tools(agent, mcp, name);
+            drop_server_tools(agent, name);
             let existed = mcp.logout(name, &endpoint).await?;
             ui::info(&if existed { format!("Signed out of {name}.") } else { format!("No saved sign-in for {name}.") });
         }
         ["disconnect", name] => {
-            drop_server_tools(agent, mcp, name);
+            drop_server_tools(agent, name);
             mcp.disconnect(name).await?;
             ui::info(&format!("Disconnected {name}."));
         }

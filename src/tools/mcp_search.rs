@@ -520,6 +520,75 @@ mod tests {
     }
 
     #[test]
+    fn colliding_exposed_names_fail_closed_and_never_change_identity() {
+        let exposed = "mcp__alpha_beta__run";
+        let first = || {
+            Fake::mcp_exposed(
+                "alpha_beta",
+                "run",
+                exposed.into(),
+                "first registration".into(),
+            )
+        };
+        let second = || {
+            Fake::mcp_exposed(
+                "alpha/beta",
+                "run",
+                exposed.into(),
+                "second registration".into(),
+            )
+        };
+
+        let mut r = Registry::default();
+        r.add(Box::new(first()));
+        let err = r.try_insert(Box::new(second())).unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(err.contains("no registration is exposed"), "{err}");
+        assert!(
+            r.get(exposed).is_none() && r.mcp_origin(exposed).is_none(),
+            "an ambiguous exposed name must fail closed rather than keep either claimant"
+        );
+        assert!(r.try_insert(Box::new(first())).is_err());
+        assert!(
+            r.get(exposed).is_none() && r.mcp_origin(exposed).is_none(),
+            "retrying one claimant must not re-expose the ambiguous name"
+        );
+
+        // Registration order must not decide which server the shared display
+        // name belongs to: the reverse order fails closed the same way.
+        let mut reverse = Registry::default();
+        reverse.add(Box::new(second()));
+        assert!(reverse.try_insert(Box::new(first())).is_err());
+        assert!(
+            reverse.get(exposed).is_none() && reverse.mcp_origin(exposed).is_none(),
+            "reverse registration order exposed a colliding tool"
+        );
+
+        // Removal is keyed by structured identity, not by the ambiguous
+        // display prefix. Once one claimant is gone, the other comes back as
+        // itself and cannot be misattributed.
+        r.remove_mcp_server("alpha/beta");
+        assert!(r.get(exposed).is_some());
+        assert_eq!(
+            r.mcp_origin(exposed)
+                .map(|(server, tool)| (server.as_str(), tool.as_str())),
+            Some(("alpha_beta", "run"))
+        );
+    }
+
+    #[test]
+    fn colliding_tool_names_from_one_server_fail_closed() {
+        let exposed = "mcp__gh__a_b";
+        let dot = || Fake::mcp_exposed("gh", "a.b", exposed.into(), "dot".into());
+        let slash = || Fake::mcp_exposed("gh", "a/b", exposed.into(), "slash".into());
+        let mut r = Registry::default();
+        r.add(Box::new(dot()));
+        let err = r.try_insert(Box::new(slash())).unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(r.get(exposed).is_none() && r.mcp_origin(exposed).is_none());
+    }
+
+    #[test]
     fn search_finds_skills_too() {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join(".claude/skills/pdf-tools");
