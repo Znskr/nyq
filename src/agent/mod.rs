@@ -201,6 +201,7 @@ impl Agent {
         cancel: CancellationToken,
     ) -> Result<TurnEnd> {
         self.bind_conversation();
+        self.taint.begin_user_turn();
         if crate::profiles::is_ci() {
             // A CI checkout is attacker-controlled by contract. Latch before
             // the first tool or instruction file is read; an empty ingest

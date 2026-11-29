@@ -1663,6 +1663,10 @@ pub struct Index {
     bytes: usize,
     /// Labels of every result seen, by call id.
     labels: HashMap<String, Labels>,
+    /// Result/input ids introduced since the current user turn or since the
+    /// user last approved the boundary in this turn. Copy-detection labels stay
+    /// persistent; this set only scopes the structural approval latch.
+    boundary_ids: HashSet<String>,
     /// Files written from untrusted content (web downloads and web-tainted
     /// writes, an external agent's edits), with the labels reading them
     /// carries.
@@ -1826,11 +1830,40 @@ impl Index {
     /// index, and the persisted input/file provenance is included too.
     pub fn has_untrusted_content(&self, cwd: &Path, trust: Trust) -> bool {
         self.labels
-            .values()
-            .flatten()
+            .iter()
+            .filter(|(id, _)| self.boundary_ids.contains(*id))
+            .flat_map(|(_, labels)| labels.iter())
             .chain(self.inputs.iter().flat_map(|i| i.labels.iter()))
-            .chain(self.written.values().flatten())
             .any(|label| trust.untrusted(label, cwd))
+    }
+
+    /// A fresh user task starts a new influence scope for the structural
+    /// boundary. Persistent labels still drive copy detection and resume
+    /// provenance; they simply do not force unrelated approvals forever.
+    pub fn begin_user_turn(&mut self) {
+        self.boundary_ids.clear();
+    }
+
+    /// The user approved a boundary side effect once in this turn. That is a
+    /// turn-scoped trust decision for the content already present, never a
+    /// grant for the approved tool or action itself.
+    pub fn trust_boundary_for_turn(&mut self) {
+        self.boundary_ids.clear();
+    }
+
+    /// Human-readable sources currently holding the boundary latch.
+    pub fn untrusted_sources(&self, cwd: &Path, trust: Trust) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .labels
+            .iter()
+            .filter(|(id, _)| self.boundary_ids.contains(*id))
+            .flat_map(|(_, labels)| labels.iter())
+            .filter(|label| trust.untrusted(label, cwd))
+            .map(ToString::to_string)
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     /// Add one result's text under its call id (once per id).
@@ -1839,6 +1872,7 @@ impl Index {
             return;
         }
         self.labels.insert(id.to_string(), labels.clone());
+        self.boundary_ids.insert(id.to_string());
         let text = bounded(normalize(text), MAX_DOC_BYTES);
         if text.is_empty() {
             return;
@@ -3439,4 +3473,20 @@ mod tests {
         assert!(trust.untrusted(&Label::Exec, cwd));
         assert!(!Trust::default().untrusted(&Label::Exec, cwd));
     }
+
+    #[test]
+    fn boundary_latch_is_turn_scoped_without_erasing_provenance() {
+        let mut index = Index::default();
+        let cwd = Path::new("/work");
+        index.ingest("w", vec![Label::Web("example.com".into())], "untrusted page text");
+        assert!(index.has_untrusted_content(cwd, Trust::default()));
+        index.trust_boundary_for_turn();
+        assert!(!index.has_untrusted_content(cwd, Trust::default()));
+        assert!(!index.labels_of("w").is_empty(), "copy provenance persists");
+        index.ingest("w2", vec![Label::Web("example.com".into())], "new page");
+        assert!(index.has_untrusted_content(cwd, Trust::default()));
+        index.begin_user_turn();
+        assert!(!index.has_untrusted_content(cwd, Trust::default()));
+    }
+
 }

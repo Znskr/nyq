@@ -1253,9 +1253,10 @@ impl Agent {
                         ),
                     );
                 }
-                ui.notice(
-                    "Prompt-injection boundary: untrusted content is in context; this side effect needs your approval.",
-                );
+                let sources = self.taint.untrusted_sources(&self.cwd, trust).join(", ");
+                ui.notice(&format!(
+                    "Prompt-injection boundary: untrusted content is in context ({sources}); this side effect needs your approval once for this turn.",
+                ));
                 decision = Decision::Ask {
                     forced: Some("untrusted content is in context".into()),
                 };
@@ -1454,7 +1455,11 @@ impl Agent {
             };
             note = ui.approval_note();
             match answer {
-                Approval::Yes => {}
+                Approval::Yes => {
+                    if boundary_forced {
+                        self.taint.trust_boundary_for_turn();
+                    }
+                }
                 Approval::Always => {
                     self.allowed.extend(rule);
                 }
