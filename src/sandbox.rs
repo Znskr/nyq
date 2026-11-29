@@ -2518,6 +2518,55 @@ mod linux {
                 && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
         }
 
+        fn percent_decode_ascii(text: &str) -> String {
+            let bytes = text.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'%' && i + 2 < bytes.len() {
+                    let hex = |b: u8| (b as char).to_digit(16);
+                    if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                        out.push((hi * 16 + lo) as u8);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        fn suspicious_url_path(path: &str) -> bool {
+            let decoded = percent_decode_ascii(path).to_ascii_lowercase();
+            decoded.split('/').any(|segment| {
+                if segment.is_empty() {
+                    return false;
+                }
+                if [
+                    "token",
+                    "secret",
+                    "pass",
+                    "key",
+                    "credential",
+                    "signature",
+                    "sig",
+                    "auth",
+                ]
+                .iter()
+                .any(|needle| segment.contains(needle))
+                {
+                    return true;
+                }
+                segment.len() >= 32
+                    && segment
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
+                    && segment.chars().any(|c| c.is_ascii_alphabetic())
+                    && segment.chars().any(|c| c.is_ascii_digit())
+            })
+        }
+
         /// Strip URL userinfo rather than trying to distinguish people from
         /// tokens. The scp-like `git@host:path` form therefore becomes
         /// `host:path`: `git` is only a username, but token-as-username is
@@ -2527,6 +2576,8 @@ mod linux {
             if value.chars().any(char::is_whitespace) {
                 return None;
             }
+            let mut out = value.to_string();
+            let mut path_start = None;
             if let Some(pos) = value.find("://") {
                 if valid_url_scheme(&value[..pos]) {
                     let authority_start = pos + 3;
@@ -2535,36 +2586,48 @@ mod linux {
                         .find(['/', '?', '#'])
                         .unwrap_or(rest.len());
                     let authority = &rest[..authority_len];
-                    let mut out = value.to_string();
                     if let Some(at) = authority.rfind('@') {
                         let stripped = &authority[at + 1..];
                         if stripped.is_empty() {
                             return None;
                         }
+                        path_start = Some(authority_start + stripped.len());
                         out.replace_range(
                             authority_start..authority_start + authority_len,
                             stripped,
                         );
+                    } else {
+                        path_start = Some(authority_start + authority_len);
                     }
-                    return Some(out);
                 }
             }
-            if let Some(at) = value.find('@') {
-                let userinfo = &value[..at];
-                let rest = &value[at + 1..];
-                if !userinfo.is_empty() && !userinfo.contains('/') && !rest.is_empty() {
-                    if let Some(colon) = rest.find(':') {
-                        let scp_shape = rest.find('/').is_none_or(|slash| colon < slash);
-                        if scp_shape {
-                            if colon == 0 {
-                                return None;
+            if path_start.is_none() {
+                if let Some(at) = value.find('@') {
+                    let userinfo = &value[..at];
+                    let rest = &value[at + 1..];
+                    if !userinfo.is_empty() && !userinfo.contains('/') && !rest.is_empty() {
+                        if let Some(colon) = rest.find(':') {
+                            let scp_shape = rest.find('/').is_none_or(|slash| colon < slash);
+                            if scp_shape {
+                                if colon == 0 {
+                                    return None;
+                                }
+                                out = rest.to_string();
+                                path_start = Some(colon + 1);
                             }
-                            return Some(rest.to_string());
                         }
                     }
                 }
             }
-            Some(value.to_string())
+            if let Some(end) = out.find(['?', '#']) {
+                out.truncate(end);
+            }
+            if let Some(start) = path_start {
+                if suspicious_url_path(out.get(start..).unwrap_or_default()) {
+                    return None;
+                }
+            }
+            Some(out)
         }
 
         fn value_has_userinfo(text: &str) -> bool {
@@ -2950,6 +3013,11 @@ mod linux {
                 "remote.origin.pushurl\nhttps://oauth2:ghp_0123456789abcdefghij@example.test/push/repo.git\0",
                 "remote.origin.push\nrefs/heads/*\0",
                 "remote.query.url\nhttps://example.test/repo.git?access_token=ghp_0123456789abcdefghij\0",
+                "remote.signed.url\nhttps://example.test/repo.git?X-Amz-Signature=0123456789abcdef&x=1\0",
+                "remote.fragment.url\nhttps://example.test/repo.git#access_token=fragment-value\0",
+                "remote.capability.url\nhttps://example.test/x-access-token/capability-value/repo.git\0",
+                "remote.encoded.url\nhttps://example.test/%78-access-token/capability-value/repo.git\0",
+                "remote.random.url\nhttps://example.test/a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6/repo.git\0",
                 "remote.upstream.url\ngit@example.com:org/repo.git\0",
                 "submodule.dep.url\nhttps://oauth2:ghp_0123456789abcdefghij@example.test/dep.git\0",
                 "diff.word.xfuncname\n[[:alnum:]]\0",
@@ -2982,6 +3050,9 @@ mod linux {
                 "[remote \"origin\"]\n\turl = \"https://example.test/org/repo.git\"",
                 "[remote \"origin\"]\n\tpushurl = \"https://example.test/push/repo.git\"",
                 "[remote \"upstream\"]\n\turl = \"example.com:org/repo.git\"",
+                "[remote \"query\"]\n\turl = \"https://example.test/repo.git\"",
+                "[remote \"signed\"]\n\turl = \"https://example.test/repo.git\"",
+                "[remote \"fragment\"]\n\turl = \"https://example.test/repo.git\"",
                 "[submodule \"dep\"]\n\turl = \"https://example.test/dep.git\"",
                 "[diff \"word\"]\n\txfuncname = \"[[:alnum:]]\"",
                 "[merge]\n\tconflictstyle = \"zdiff3\"",
@@ -3016,7 +3087,20 @@ mod linux {
             ] {
                 assert!(!text.contains(forbidden), "{forbidden} survived in {text}");
             }
-            assert!(!text.contains("[remote \"query\"]"), "{text}");
+            for forbidden_section in ["capability", "encoded", "random"] {
+                assert!(
+                    !text.contains(&format!("[remote \"{forbidden_section}\"]")),
+                    "{forbidden_section} survived in {text}"
+                );
+            }
+            for forbidden in [
+                "X-Amz-Signature",
+                "fragment-value",
+                "capability-value",
+                "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+            ] {
+                assert!(!text.contains(forbidden), "{forbidden} survived in {text}");
+            }
         }
     }
 }
