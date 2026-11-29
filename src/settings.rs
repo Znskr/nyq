@@ -455,6 +455,15 @@ pub fn classifier_model() -> Option<String> {
 /// Only the changed keys are written to the user file; an overridden change
 /// is saved but the layer's value stays in effect here.
 pub fn update(home: &Path, f: impl FnOnce(&mut Settings)) -> Result<(Settings, Option<String>)> {
+    update_with_layers(home, &overrides(), f)
+}
+
+#[cfg(test)]
+fn update_with_layers(
+    home: &Path,
+    layers: &Overrides,
+    f: impl FnOnce(&mut Settings),
+) -> Result<(Settings, Option<String>)> {
     let before = serde_json::to_value(current())?;
     let mut wanted = current();
     f(&mut wanted);
@@ -462,10 +471,9 @@ pub fn update(home: &Path, f: impl FnOnce(&mut Settings)) -> Result<(Settings, O
     let mut changes = Vec::new();
     diff(&before, &effective, &mut Vec::new(), &mut changes);
     write_changes(home, &changes)?;
-    let overrides = overrides();
     let mut shadowed = Vec::new();
     for (path, _) in &changes {
-        if let Some(layer) = overrides.layer(path) {
+        if let Some(layer) = layers.layer(path) {
             shadowed.push(format!("{} ({})", path.join("."), layer.describe()));
             set_path(&mut effective, path, get_path(&before, path).cloned());
         }
@@ -1044,8 +1052,12 @@ fn flatten(v: &Value, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, Value)
     }
 }
 
-/// The layer that sets a setting's value, when it isn't the user file.
-pub fn source(id: Id) -> Option<Layer> {
+#[cfg(test)]
+fn source_in(layers: &Overrides, id: Id) -> Option<Layer> {
+    id_path(id).and_then(|path| layers.layer(&path))
+}
+
+fn id_path(id: Id) -> Option<Vec<String>> {
     let path: Vec<String> = match id {
         Id::Model => return None,
         Id::Effort => vec!["effort".into()],
@@ -1067,7 +1079,12 @@ pub fn source(id: Id) -> Option<Layer> {
         Id::CollapseToolCalls => vec!["collapse_tool_calls".into()],
         Id::StartupScrollback => vec!["startup_scrollback".into()],
     };
-    overrides().layer(&path)
+    Some(path)
+}
+
+/// The layer that sets a setting's value, when it isn't the user file.
+pub fn source(id: Id) -> Option<Layer> {
+    id_path(id).and_then(|path| overrides().layer(&path))
 }
 
 /// Read the user's settings file. Problems are returned as a warning and
@@ -1514,7 +1531,7 @@ mod tests {
             "sound = \"max\"\nauto_compact = 60\nstatusline = { branch = false }\npermission_mode = \"yolo\"\ntheme_colors = { light = { blue = \"#005f87\" } }\n",
         )
         .unwrap();
-        let (s, warnings) = load_layered(home.path(), cwd.path());
+        let (s, warnings, layers) = load_layered_parts(home.path(), cwd.path(), None);
         assert_eq!(s.sound, "max");
         assert_eq!(s.auto_compact, 50);
         assert!(!s.statusline.tokens && !s.statusline.branch && s.statusline.model);
@@ -1527,13 +1544,13 @@ mod tests {
         assert_eq!(s.permission_mode, "ask");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("permission_mode"));
-        assert_eq!(source(Id::Sound), Some(Layer::Project));
-        assert_eq!(source(Id::AutoCompact), Some(Layer::Workspace));
-        assert_eq!(source(Id::Segment(Segment::Branch)), Some(Layer::Project));
-        assert_eq!(source(Id::Segment(Segment::Tokens)), None);
-        assert_eq!(source(Id::Notifications), None);
+        assert_eq!(source_in(&layers, Id::Sound), Some(Layer::Project));
+        assert_eq!(source_in(&layers, Id::AutoCompact), Some(Layer::Workspace));
+        assert_eq!(source_in(&layers, Id::Segment(Segment::Branch)), Some(Layer::Project));
+        assert_eq!(source_in(&layers, Id::Segment(Segment::Tokens)), None);
+        assert_eq!(source_in(&layers, Id::Notifications), None);
         // Saving writes only the changed key, and overridden keys are reported.
-        let o = overrides();
+        let o = &layers;
         let mut changes = Vec::new();
         let mut next = s.clone();
         next.sound = "off".into();
@@ -1558,7 +1575,7 @@ mod tests {
         assert_eq!(o.layer(&["notifications".to_string()]), None);
         // A broken project file is skipped with a warning.
         std::fs::write(cwd.path().join(".nyq/settings.toml"), "sound = ").unwrap();
-        let (s, warnings) = load_layered(home.path(), cwd.path());
+        let (s, warnings, _layers) = load_layered_parts(home.path(), cwd.path(), None);
         assert_eq!((s.sound.as_str(), s.auto_compact), ("off", 50));
         assert_eq!(warnings.len(), 1);
 
@@ -1574,7 +1591,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let (s, warnings) = load_layered(home.path(), cwd.path());
+        let (s, warnings, layers) = load_layered_parts(home.path(), cwd.path(), None);
         assert_eq!(s.sound, "on");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
@@ -1582,13 +1599,13 @@ mod tests {
             "{warnings:?}"
         );
         assert_eq!(
-            source(Id::Sound),
+            source_in(&layers, Id::Sound),
             None,
             "a dropped layer must not be a source"
         );
-        assert_eq!(source(Id::AutoCompact), None);
+        assert_eq!(source_in(&layers, Id::AutoCompact), None);
         install(s);
-        let (effective, notice) = update(home.path(), |s| s.sound = "off".into()).unwrap();
+        let (effective, notice) = update_with_layers(home.path(), &layers, |s| s.sound = "off".into()).unwrap();
         assert_eq!(effective.sound, "off");
         assert!(notice.is_none(), "{notice:?}");
         assert_eq!(user_file(home.path())["sound"], "off");
@@ -1604,7 +1621,7 @@ mod tests {
             "disabled_tools = [\"web_fetch\", \"bash\", \"mcp__gh__create_issue\", \"no_such_tool\"]\n",
         )
         .unwrap();
-        let (s, warnings) = load_layered(home.path(), cwd.path());
+        let (s, warnings, _layers) = load_layered_parts(home.path(), cwd.path(), None);
         assert_eq!(
             s.disabled_tools,
             [
@@ -1632,7 +1649,7 @@ mod tests {
             "disabled_skills = [\"review\", \"pdf\"]\ndisabled_tools = [\"web_fetch\"]\n",
         )
         .unwrap();
-        let (s, _) = load_layered(home.path(), cwd.path());
+        let (s, _, _layers) = load_layered_parts(home.path(), cwd.path(), None);
         assert_eq!(s.disabled_skills, ["pdf", "review"]);
         assert_eq!(s.disabled_tools, ["bash", "web_fetch"]);
         *CURRENT.lock().unwrap() = None;
