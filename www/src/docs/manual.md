@@ -1284,6 +1284,18 @@ window, but Windows has no exact `openat2` equivalent: a small residual race
 remains for sibling reparse-point swaps that do not require deleting a pinned
 directory.
 
+Even with these controls, five residual risks remain. Repo-local credential
+sanitization is still heuristic and can miss a novel credential channel; macOS
+sandboxing depends on an enumerate-and-deny list of closed-source system
+mediators; nonce fencing and redaction do not make tool-result prompt injection
+impossible, especially in unattended CI use; scans of attacker-controlled files
+such as `.gitattributes` can race their later use; and user-level escape hatches
+collapse otherwise careful boundaries. Treat `ci_env_passthrough`,
+`ci_allow_network_git`, `macos_allow_pasteboard`,
+`NYQ_SANDBOX_ALLOW_CREDENTIALS=1` and `--sandbox off` as high-impact overrides:
+never paste them from untrusted instructions, and review active settings before
+unattended runs.
+
 `--add-dir PATH` (repeatable) adds another directory for this run. It is a
 writable sandbox root and counts as inside the workspace for file tools, so
 reads there do not ask. `nyq workspace add PATH` (or `/workspace add PATH`)
