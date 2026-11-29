@@ -401,6 +401,8 @@ impl Agent {
             self.taint
             .sync_with_mcp(projected.as_ref(), &self.cwd, self.tools.mcp_origins());
             self.taint.reconcile_context(projected.as_ref());
+            self.taint
+                .has_untrusted_content(&self.cwd, self.permissions.taint.trust());
         }
     }
 

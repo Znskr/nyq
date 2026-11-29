@@ -1127,8 +1127,20 @@ impl Hooks {
     }
 }
 
+
+fn connect_fresh_network_boundary(agent: &crate::agent::Agent) {
+    agent
+        .taint
+        .has_untrusted_content(&agent.cwd, agent.permissions.taint.trust());
+    agent.hooks.set_network_boundary(
+        agent.taint.network_latch(),
+        (*agent.sandbox).clone(),
+    );
+}
+
 /// SessionStart hooks for an agent's current session.
 pub async fn session_start(agent: &crate::agent::Agent, source: &str) {
+    connect_fresh_network_boundary(agent);
     let session = agent.session.as_ref().map(|s| s.id.as_str());
     if let Some(ext) = agent.hooks.extensions() {
         ext.session_start(source, session);
@@ -1139,10 +1151,7 @@ pub async fn session_start(agent: &crate::agent::Agent, source: &str) {
 /// Stop hooks after an agent's turn, with its final answer. Returns the
 /// reason a hook gave for continuing the turn.
 pub async fn stop(agent: &crate::agent::Agent, cancel: &CancellationToken) -> Option<String> {
-    agent.hooks.set_network_boundary(
-        agent.taint.network_latch(),
-        (*agent.sandbox).clone(),
-    );
+    connect_fresh_network_boundary(agent);
     let last = agent.items.iter().rev().find_map(|i| match i {
         crate::types::Item::Assistant { text } => Some(text.as_str()),
         _ => None,
@@ -1162,10 +1171,7 @@ pub async fn prompt_submit(
     prompt: &str,
     cancel: &CancellationToken,
 ) -> Option<String> {
-    agent.hooks.set_network_boundary(
-        agent.taint.network_latch(),
-        (*agent.sandbox).clone(),
-    );
+    connect_fresh_network_boundary(agent);
     let hooks = agent.hooks.clone();
     let session = agent.session.as_ref().map(|s| s.id.clone());
     match hooks
@@ -1192,10 +1198,7 @@ pub async fn pre_step(
     step: usize,
     cancel: &CancellationToken,
 ) -> Option<String> {
-    agent.hooks.set_network_boundary(
-        agent.taint.network_latch(),
-        (*agent.sandbox).clone(),
-    );
+    connect_fresh_network_boundary(agent);
     let hooks = agent.hooks.clone();
     let session = agent.session.as_ref().map(|s| s.id.clone());
     match hooks
@@ -2096,6 +2099,30 @@ mod tests {
         assert!(!latched.network);
         latch.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(hooks.hook_policy().mode, crate::sandbox::Mode::Off);
+    }
+
+
+    #[test]
+    fn connecting_the_first_hook_boundary_evaluates_restored_provenance() {
+        let mut agent = crate::agent::test_support::test_agent();
+        agent.sandbox = std::sync::Arc::new(crate::sandbox::Policy {
+            mode: crate::sandbox::Mode::WorkspaceWrite,
+            network: true,
+            ..Default::default()
+        });
+        agent.taint.ingest(
+            "restored",
+            vec![crate::taint::Label::Web("example.test".into())],
+            "untrusted content restored into the visible transcript",
+        );
+        connect_fresh_network_boundary(&agent);
+        assert!(agent
+            .taint
+            .network_latch()
+            .load(std::sync::atomic::Ordering::SeqCst));
+        let policy = agent.hooks.hook_policy();
+        assert_eq!(policy.mode, crate::sandbox::Mode::WorkspaceWrite);
+        assert!(!policy.network);
     }
 
     #[tokio::test]
