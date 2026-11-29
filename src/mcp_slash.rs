@@ -261,11 +261,16 @@ fn list_lines(agent: &Agent, mcp: &McpManager, servers: &[ServerConfig]) -> Vec<
             },
         };
         lines.push(format!("{:<20} {scope:<8} {state}", s.name));
-        let prefix = mcp::tool_prefix(&s.name);
         let tools: Vec<String> = mcp
             .registered_names(&s.name)
             .iter()
-            .map(|t| t.strip_prefix(&prefix).unwrap_or(t).to_string())
+            .map(|t| {
+                agent
+                    .tools
+                    .mcp_origin(t)
+                    .map(|(_, tool)| tool.clone())
+                    .unwrap_or_else(|| t.clone())
+            })
             .collect();
         if !tools.is_empty() {
             lines.push(format!("  tools: {}", tools.join(", ")));

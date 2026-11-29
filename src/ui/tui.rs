@@ -571,13 +571,9 @@ fn describe_tool(tool: &str, summary: &str) -> (String, String) {
         _ => "",
     };
     if verb.is_empty() {
-        let name = match tool.strip_prefix("mcp__").and_then(|r| r.split_once("__")) {
-            Some((server, t)) => format!("{server}.{t}"),
-            None => tool.to_string(),
-        };
         return (
             "Called".into(),
-            format!("{name} {}", one_line(summary, 200)),
+            format!("{tool} {}", one_line(summary, 200)),
         );
     }
     (verb.into(), one_line(summary, 400))
@@ -4896,7 +4892,7 @@ mod tests {
         assert_eq!(describe_tool("mcp__wiki__ask", "{}").0, "Called");
         assert!(describe_tool("mcp__wiki__ask", "{}")
             .1
-            .starts_with("wiki.ask"));
+            .starts_with("mcp__wiki__ask"));
         assert_eq!(
             diff_stat("--- a/x\n+++ b/x\n@@\n-old\n+new\n+more\n"),
             "+2 / -1"
@@ -5597,6 +5593,7 @@ mod tests {
         let perms = crate::permissions::Permissions::default();
         let entries = super::super::tools_menu::entries(
             vec![(spec, false, true)],
+            &Default::default(),
             &perms,
             &Default::default(),
             std::path::Path::new("/w"),

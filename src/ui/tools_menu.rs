@@ -5,7 +5,7 @@
 //! Ctrl+T turns a tool off or on, Ctrl+A always allows it (after a
 //! confirmation) or takes that back, Esc closes.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -31,9 +31,8 @@ pub struct Entry {
 }
 
 /// The group a tool is listed under.
-pub fn group_of(name: &str) -> String {
-    if let Some(rest) = name.strip_prefix("mcp__") {
-        let server = rest.split_once("__").map_or(rest, |(s, _)| s);
+pub fn group_of(name: &str, mcp_origin: Option<&(String, String)>) -> String {
+    if let Some((server, _)) = mcp_origin {
         return format!("MCP {server}");
     }
     if name.starts_with(crate::extensions::TOOL_PREFIX) {
@@ -46,6 +45,7 @@ pub fn group_of(name: &str) -> String {
 /// their approval worked out by the permission rules.
 pub fn entries(
     catalog: Vec<(ToolSpec, bool, bool)>,
+    mcp_origins: &BTreeMap<String, (String, String)>,
     perms: &Permissions,
     session: &HashSet<String>,
     cwd: &Path,
@@ -54,7 +54,7 @@ pub fn entries(
     catalog
         .into_iter()
         .map(|(spec, disabled, needs_approval)| Entry {
-            group: group_of(&spec.name),
+            group: group_of(&spec.name, mcp_origins.get(&spec.name)),
             approval: perms.tool_approval(session, &spec.name, cwd, needs_approval, mode),
             trusted: perms.allows_exactly(&spec.name),
             disabled,
@@ -512,8 +512,23 @@ mod tests {
             (spec("mcp__db__query", "Run SQL"), false, true),
             (spec("ext__notes__save", "Save a note"), false, true),
         ];
+        let origins = BTreeMap::from([
+            (
+                "mcp__gh__list_issues".to_string(),
+                ("gh".to_string(), "list_issues".to_string()),
+            ),
+            (
+                "mcp__gh__delete_repo".to_string(),
+                ("gh".to_string(), "delete_repo".to_string()),
+            ),
+            (
+                "mcp__db__query".to_string(),
+                ("db".to_string(), "query".to_string()),
+            ),
+        ]);
         ToolsMenu::new(entries(
             catalog,
+            &origins,
             &perms,
             &HashSet::new(),
             Path::new("/w"),

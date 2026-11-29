@@ -894,7 +894,6 @@ impl Registry {
         &self.mcp_origins
     }
 
-
     /// Whether a deferred MCP tool's schema was explicitly selected into context.
     pub(crate) fn mcp_selected(&self, name: &str) -> bool {
         self.selected.contains(name)
@@ -1031,7 +1030,7 @@ impl Registry {
             })
             .collect();
         if defer_mcp {
-            out.extend(mcp_search::meta_specs(&mcp));
+            out.extend(mcp_search::meta_specs(&mcp, &self.mcp_origins));
         }
         if !held.is_empty() {
             out.push(deferred::load_spec(&held));
@@ -1104,17 +1103,23 @@ impl Registry {
         let args: Value = serde_json::from_str(arguments).unwrap_or_default();
         if name == mcp_search::SEARCH {
             return Some(
-                mcp_search::search(&mcp, &self.skills, &args, &self.mcp_notes())
-                    .map_or_else(ToolOutput::err, |(text, labels)| {
-                        let mut out = ToolOutput::ok(text);
-                        if !labels.is_empty() {
-                            out.provenance = Some(Box::new(crate::taint::Provenance {
-                                labels,
-                                writes: Vec::new(),
-                            }));
-                        }
-                        out
-                    }),
+                mcp_search::search(
+                    &mcp,
+                    &self.skills,
+                    &args,
+                    &self.mcp_notes(),
+                    &self.mcp_origins,
+                )
+                .map_or_else(ToolOutput::err, |(text, labels)| {
+                    let mut out = ToolOutput::ok(text);
+                    if !labels.is_empty() {
+                        out.provenance = Some(Box::new(crate::taint::Provenance {
+                            labels,
+                            writes: Vec::new(),
+                        }));
+                    }
+                    out
+                }),
             );
         }
         let wanted = args

@@ -4,7 +4,7 @@
 //! available for the rest of the session. The search also finds installed
 //! skills that match, so one query covers both kinds of capability.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
@@ -34,16 +34,16 @@ pub(crate) fn should_defer(mcp: &[ToolSpec]) -> bool {
     mcp.len() > MAX_DIRECT_TOOLS || mcp.iter().map(spec_tokens).sum::<usize>() > MAX_DIRECT_TOKENS
 }
 
-fn server_of(name: &str) -> &str {
-    name.strip_prefix("mcp__")
-        .and_then(|r| r.split("__").next())
-        .unwrap_or("")
-}
-
 /// The two meta-tools, describing what is hidden.
-pub(crate) fn meta_specs(mcp: &[ToolSpec]) -> [ToolSpec; 2] {
-    let mut servers: Vec<&str> = mcp.iter().map(|s| server_of(&s.name)).collect();
-    servers.dedup();
+pub(crate) fn meta_specs(
+    mcp: &[ToolSpec],
+    origins: &BTreeMap<String, (String, String)>,
+) -> [ToolSpec; 2] {
+    let servers: BTreeSet<&str> = mcp
+        .iter()
+        .filter_map(|s| origins.get(&s.name).map(|(server, _)| server.as_str()))
+        .collect();
+    let servers: Vec<&str> = servers.into_iter().collect();
     let search = ToolSpec {
         name: SEARCH.into(),
         description: format!(
@@ -84,8 +84,14 @@ fn words(s: &str) -> Vec<String> {
         .collect()
 }
 
-fn score(spec: &ToolSpec, terms: &[String]) -> usize {
-    let name = words(&spec.name.replace("__", " "));
+fn score(spec: &ToolSpec, origin: Option<&(String, String)>, terms: &[String]) -> usize {
+    // The exposed name remains useful as display text, but the structured
+    // registration identity is what makes the real server and tool searchable.
+    let mut name = words(&spec.name);
+    if let Some((server, tool)) = origin {
+        name.extend(words(server));
+        name.extend(words(tool));
+    }
     let desc = spec.description.to_lowercase();
     let params: Vec<String> = spec
         .parameters
@@ -173,6 +179,7 @@ pub(crate) fn search(
     skills: &[crate::skills::Skill],
     args: &Value,
     notes: &BTreeMap<String, String>,
+    origins: &BTreeMap<String, (String, String)>,
 ) -> Result<(String, Labels), String> {
     let query = args
         .get("query")
@@ -190,7 +197,7 @@ pub(crate) fn search(
         .clamp(1, MAX_RESULTS);
     let mut hits: Vec<(usize, &ToolSpec)> = mcp
         .iter()
-        .map(|s| (score(s, &terms), s))
+        .map(|s| (score(s, origins.get(&s.name), &terms), s))
         .filter(|(n, _)| *n > 0)
         .collect();
     hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
@@ -212,18 +219,12 @@ pub(crate) fn search(
     let mut matched: Vec<&str> = Vec::new();
     let mut labels: Vec<Label> = Vec::new();
     for (_, spec) in hits.into_iter().take(limit) {
-        let hit_server = server_of(&spec.name);
-        if !hit_server.is_empty() {
-            let label = Label::Mcp(hit_server.to_string());
+        if let Some((server, _)) = origins.get(&spec.name) {
+            let label = Label::Mcp(server.clone());
             if !labels.contains(&label) {
                 labels.push(label);
             }
-        }
-        if let Some((server, _)) = notes
-            .iter()
-            .find(|(s, _)| spec.name.starts_with(&crate::mcp::tool_prefix(s)))
-        {
-            if !matched.contains(&server.as_str()) {
+            if notes.contains_key(server) && !matched.contains(&server.as_str()) {
                 matched.push(server);
             }
         }
@@ -301,16 +302,55 @@ mod tests {
     use super::*;
     use crate::tools::{Registry, Tool, ToolCtx, ToolOutput};
 
-    struct Fake(String, String);
+    struct Fake {
+        name: String,
+        description: String,
+        origin: Option<(String, String)>,
+    }
+
+    impl Fake {
+        fn builtin(name: &str, description: &str) -> Self {
+            Self {
+                name: name.into(),
+                description: description.into(),
+                origin: None,
+            }
+        }
+
+        fn mcp(server: &str, tool: &str, description: String) -> Self {
+            Self::mcp_exposed(
+                server,
+                tool,
+                format!("mcp__{server}__{tool}"),
+                description,
+            )
+        }
+
+        fn mcp_exposed(
+            server: &str,
+            tool: &str,
+            exposed: String,
+            description: String,
+        ) -> Self {
+            Self {
+                name: exposed,
+                description,
+                origin: Some((server.into(), tool.into())),
+            }
+        }
+    }
 
     #[async_trait::async_trait]
     impl Tool for Fake {
         fn spec(&self) -> ToolSpec {
             ToolSpec {
-                name: self.0.clone(),
-                description: self.1.clone(),
+                name: self.name.clone(),
+                description: self.description.clone(),
                 parameters: json!({"type": "object", "properties": {"q": {}}}),
             }
+        }
+        fn mcp_origin(&self) -> Option<(String, String)> {
+            self.origin.clone()
         }
         fn summary(&self, _: &Value) -> String {
             String::new()
@@ -322,15 +362,17 @@ mod tests {
 
     fn registry(n: usize) -> Registry {
         let mut r = Registry::default();
-        r.add(Box::new(Fake("read_file".into(), "builtin".into())));
+        r.add(Box::new(Fake::builtin("read_file", "builtin")));
         for i in 0..n {
-            r.add(Box::new(Fake(
-                format!("mcp__gh__tool_{i}"),
+            r.add(Box::new(Fake::mcp(
+                "gh",
+                &format!("tool_{i}"),
                 format!("Does thing number {i}"),
             )));
         }
-        r.add(Box::new(Fake(
-            "mcp__gh__create_issue".into(),
+        r.add(Box::new(Fake::mcp(
+            "gh",
+            "create_issue",
             "Create a GitHub issue in a repository".into(),
         )));
         r
@@ -361,10 +403,7 @@ mod tests {
             "mcp__gh__later".into(),
         ]);
         // Also a tool that arrives after the setting was applied.
-        r.add(Box::new(Fake(
-            "mcp__gh__later".into(),
-            "added later".into(),
-        )));
+        r.add(Box::new(Fake::mcp("gh", "later", "added later".into())));
         assert_eq!(names(&r), ["mcp__gh__tool_0", "mcp__gh__tool_1"]);
         assert!(r.get("read_file").is_none() && r.get("mcp__gh__later").is_none());
         assert!(r.get("mcp__gh__tool_0").is_some());
@@ -440,6 +479,44 @@ mod tests {
         // All tools are still listed (for /tools) and callable.
         assert_eq!(r.specs().len(), 62 - 11);
         assert!(r.get("mcp__gh__tool_5").is_some());
+    }
+
+    #[test]
+    fn search_uses_registration_identity_not_the_lossy_exposed_name() {
+        let live = crate::tools::LiveTools::default();
+        let mut r = registry(60);
+        r.attach(live.clone());
+        r.add(Box::new(Fake::mcp_exposed(
+            "git/hub",
+            "deep.search",
+            "mcp__git_hub__deep_search".into(),
+            "Search the internal index".into(),
+        )));
+        live.set_note("git/hub", Some("Use the exact project slug.".into()));
+
+        let search = r
+            .advertised()
+            .into_iter()
+            .find(|s| s.name == SEARCH)
+            .unwrap();
+        assert!(
+            search.description.contains("git/hub"),
+            "{}",
+            search.description
+        );
+        let found = r.handle_meta(SEARCH, r#"{"query": "deep search"}"#).unwrap();
+        assert!(
+            found.content.contains("Instructions from MCP server git/hub:"),
+            "{}",
+            found.content
+        );
+        assert!(
+            found
+                .provenance
+                .as_ref()
+                .is_some_and(|p| p.labels.contains(&crate::taint::Label::Mcp("git/hub".into()))),
+            "provenance must use the registered server identity"
+        );
     }
 
     #[test]

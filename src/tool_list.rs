@@ -46,6 +46,7 @@ pub fn entries(agent: &mut Agent) -> Vec<tools_menu::Entry> {
     agent.tools.refresh();
     tools_menu::entries(
         agent.tools.catalog(&agent.cwd),
+        agent.tools.mcp_origins(),
         &agent.permissions,
         &agent.allowed,
         &agent.cwd,

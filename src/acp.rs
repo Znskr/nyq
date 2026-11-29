@@ -1827,10 +1827,7 @@ fn title(tool: &str, summary: &str) -> String {
         "web_fetch" => format!("Fetch {s}"),
         "web_search" => format!("Search the web: {s}"),
         "subagent" => format!("Subagent: {s}"),
-        _ => match tool.strip_prefix("mcp__").and_then(|t| t.split_once("__")) {
-            Some((server, name)) => format!("{server}: {name} {s}"),
-            None => format!("{tool} {s}"),
-        },
+        _ => format!("{tool} {s}"),
     }
 }
 
