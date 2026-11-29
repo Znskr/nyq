@@ -90,6 +90,8 @@ pub(crate) struct RepoSafety {
     pub object_format: ObjectFormat,
     pub object_format_configured: bool,
     pub ignorecase: bool,
+    /// Hash of the exact repo-local config inputs this scan parsed.
+    pub config_digest: String,
 }
 
 impl RepoSafety {
@@ -1414,6 +1416,7 @@ pub(crate) fn content_safe(cwd: &Path, sub: &str) -> Option<RepoSafety> {
 pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
     let layout = discover_layout(cwd)?;
     let config = std::fs::read_to_string(layout.commondir.join("config")).ok()?;
+    let mut config_inputs = config.clone();
     let parsed = parse_config(&config)?;
     let mut entries = parsed.entries;
 
@@ -1424,6 +1427,8 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
     if worktree_config {
         match std::fs::read_to_string(layout.gitdir.join("config.worktree")) {
             Ok(text) => {
+                config_inputs.push('\0');
+                config_inputs.push_str(&text);
                 let parsed = parse_config(&text)?;
                 entries.extend(parsed.entries);
             }
@@ -1507,6 +1512,7 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         object_format,
         object_format_configured,
         ignorecase,
+        config_digest: format!("{:x}", sha2::Sha256::digest(config_inputs.as_bytes())),
     })
 }
 

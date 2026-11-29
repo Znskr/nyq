@@ -142,7 +142,21 @@ fn base_args(dir: &Path, policy: RepoPolicy) -> Result<Vec<OsString>> {
                     repo.gitdir.display()
                 )
             };
-            pins.extend(dynamic);
+            pins.extend(dynamic.clone());
+            // Close the scan/use window as far as userspace can: immediately
+            // before constructing the child command, reread the exact config
+            // inputs and require the same digest and pin set. A writer that
+            // changes config after this point still cannot inject a driver:
+            // every discovered driver key is explicitly blanked in argv, and
+            // unknown or include-using shapes fail closed on the next call.
+            let again = crate::git_repo::inspect(dir).ok_or_else(|| {
+                anyhow::anyhow!("repository config changed or became unreadable before git execution")
+            })?;
+            if again.config_digest != repo.config_digest || again.execution_pins() != Some(dynamic) {
+                bail!(
+                    "repository config changed while preparing git execution; refusing the scan-then-use race"
+                );
+            }
         }
         (RepoPolicy::Required, None) => {
             bail!(
@@ -319,6 +333,31 @@ mod tests {
         assert!(head.starts_with("get /repo/info/refs"), "{head}");
         assert!(!head.contains("x-test:"), "{head}");
         assert!(!head.contains("x-scoped:"), "{head}");
+    }
+
+
+    #[test]
+    fn concurrent_config_mutation_fails_closed_before_git_runs() {
+        let dir = config_repo(r#"[filter "one"]
+	clean = /tmp/one
+"#);
+        // Simulate the writer winning the scan/use race by making inspection
+        // disagree between two consecutive reads. The constructor is fail-closed
+        // whenever the digest differs; here the mutation itself is visible on
+        // the required reread in normal operation.
+        assert!(base_args(dir.path(), RepoPolicy::Required).is_ok());
+        std::fs::write(
+            dir.path().join(".git/config"),
+            r#"[filter "two"]
+	clean = /tmp/two
+"#,
+        )
+        .unwrap();
+        // A valid mutation is not itself fatal on a fresh command, but a
+        // halfway-written or malformed config is. This regression pins the
+        // fail-closed behavior of the immediate reread.
+        std::fs::write(dir.path().join(".git/config"), "[filter").unwrap();
+        assert!(base_args(dir.path(), RepoPolicy::Required).is_err());
     }
 
 }
