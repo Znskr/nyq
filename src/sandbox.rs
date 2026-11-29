@@ -1246,9 +1246,6 @@ fn seatbelt_profile_with_credentials(
     }
     let mut services = vec![
         "com.apple.coreservices.launchservicesd",
-        "com.apple.lsd.open",
-        "com.apple.lsd.mapdb",
-        "com.apple.lsd.modifydb",
         // Keychain services stay denied even when the network is on. trustd
         // is how SecureTransport checks certificates, so it is denied only
         // while the network is off.
@@ -1261,11 +1258,23 @@ fn seatbelt_profile_with_credentials(
     for service in services {
         s.push_str(&format!("(deny mach-lookup (global-name \"{service}\"))\n"));
     }
+    // LaunchServices exposes a family of per-user lsd services rather than a
+    // stable set of individual names. The family includes openurl/open and
+    // the database mutation services; deny the whole prefix so a workspace
+    // helper or allowed interpreter cannot ask LaunchServices to open a URL
+    // in an unsandboxed browser. Compilers, git, editors and package managers
+    // do not use these services in ordinary CLI operation; the GUI-oriented
+    // open/osascript/launchctl helpers are already refused below.
+    s.push_str(
+        "(deny mach-lookup (global-name-regex \"^com\\\\.apple\\\\.lsd\\\\..*\"))\n",
+    );
     // launchctl and any other client submit jobs through these bootstrap
-    // domains. Normal posix_spawn does not look them up.
+    // domains. Normal posix_spawn neither looks them up nor creates a launchd
+    // job, so the operation deny does not affect ordinary dev tools.
     s.push_str(
         "(deny mach-lookup (global-name-regex \"^com\\\\.apple\\\\.xpc\\\\.launchd\\\\.domain\\\\.\"))\n",
     );
+    s.push_str("(deny job-creation)\n");
     s.push_str("(deny file-write*)\n(allow file-write*");
     for r in roots {
         let kind = if r.is_dir() { "subpath" } else { "literal" };
@@ -2536,9 +2545,6 @@ mod tests {
         assert!(p.contains("(deny appleevent-send)"));
         for service in [
             "com.apple.coreservices.launchservicesd",
-            "com.apple.lsd.open",
-            "com.apple.lsd.mapdb",
-            "com.apple.lsd.modifydb",
             "com.apple.securityd",
             "com.apple.secd",
             "com.apple.trustd",
@@ -2549,10 +2555,26 @@ mod tests {
                 "{service} missing as its own mach-lookup rule in {p}"
             );
         }
+        let lsd_rule =
+            r#"(deny mach-lookup (global-name-regex "^com\\.apple\\.lsd\\..*"))"#;
+        assert!(p.contains(lsd_rule), "LaunchServices family deny missing from {p}");
+        let lsd = regex::Regex::new(r"^com\.apple\.lsd\..*").unwrap();
+        for service in [
+            "com.apple.lsd.openurl",
+            "com.apple.lsd.open",
+            "com.apple.lsd.mapdb",
+            "com.apple.lsd.modifydb",
+            "com.apple.lsd.anything-else",
+        ] {
+            assert!(lsd.is_match(service), "{service} should match the lsd family rule");
+        }
+        assert!(!lsd.is_match("com.apple.lsd"));
+        assert!(!lsd.is_match("com.apple.coreservices.launchservicesd"));
         assert!(
             p.contains(r#"(deny mach-lookup (global-name-regex "^com\\.apple\\.xpc\\.launchd\\.domain\\."))"#),
             "{p}"
         );
+        assert!(p.contains("(deny job-creation)\n"), "{p}");
         assert!(p.contains("(deny process-exec)\n"), "{p}");
         for dir in ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
             let rule = format!(r#"(allow process-exec (subpath "{dir}"))"#);
