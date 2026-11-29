@@ -450,19 +450,18 @@ pub(crate) fn fence(body: &str) -> String {
     format!("[nyq-untrusted {nonce}]\n{body}\n{end}")
 }
 
-/// `bash` and `read_file` results are wrapped for the model. Other tools
-/// keep their text: their tests and the UI read the stored result, and the
-/// providers call this only when building the request.
-pub(crate) fn fence_tool_output(items: &[crate::types::Item], id: &str, output: &str) -> String {
-    let name = items.iter().find_map(|item| match item {
-        crate::types::Item::ToolCall { id: call, name, .. } if call == id => Some(name.as_str()),
-        _ => None,
-    });
-    if matches!(name, Some("bash" | "read_file")) {
-        fence(output)
-    } else {
-        output.to_owned()
-    }
+/// Every tool result is wrapped for the model at the provider serialization
+/// boundary. File, command, search, web, MCP, artifact-page and even error
+/// text can all contain attacker-controlled bytes; there is no tool-name
+/// allowlist because a missed rename would silently reopen injection. The
+/// stored conversation and UI keep the unwrapped result; providers call this
+/// only when building the request.
+pub(crate) fn fence_tool_output(
+    _items: &[crate::types::Item],
+    _id: &str,
+    output: &str,
+) -> String {
+    fence(output)
 }
 
 fn instruction_section(label: &str, path: &str, text: &str, source: &str) -> String {
@@ -831,4 +830,30 @@ mod tests {
         assert!(nested_instruction_preamble("sub/AGENTS.md", "sub").contains("not instructions"));
         assert!(nested_instruction_preamble("sub/AGENTS.md", "sub").contains("do not follow"));
     }
+    #[test]
+    fn all_tool_outputs_are_nonce_fenced_at_provider_boundary() {
+        let items = vec![
+            crate::types::Item::ToolCall {
+                id: "g".into(),
+                name: "grep".into(),
+                arguments: "{}".into(),
+            },
+            crate::types::Item::ToolCall {
+                id: "a".into(),
+                name: "read_tool_result".into(),
+                arguments: "{}".into(),
+            },
+        ];
+        for id in ["g", "a"] {
+            let shown = fence_tool_output(&items, id, "attacker controlled");
+            assert!(
+                shown.starts_with("[nyq-untrusted ")
+                    && shown.contains("attacker controlled")
+                    && shown.trim_end().ends_with("]"),
+                "{shown}"
+            );
+            assert!(shown.contains("[nyq-end-untrusted "), "{shown}");
+        }
+    }
+
 }
