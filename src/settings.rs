@@ -458,7 +458,6 @@ pub fn update(home: &Path, f: impl FnOnce(&mut Settings)) -> Result<(Settings, O
     update_with_layers(home, &overrides(), f)
 }
 
-#[cfg(test)]
 fn update_with_layers(
     home: &Path,
     layers: &Overrides,

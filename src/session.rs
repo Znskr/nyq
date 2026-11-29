@@ -1287,7 +1287,7 @@ fn latest_permissions(data: &[u8]) -> Option<serde_json::Value> {
     let mut state = last?;
     let last_is_signed = state
         .get(TAINT_FIELD)
-        .and_then(|taint| crate::grants::verified_taint(taint))
+        .and_then(crate::grants::verified_taint)
         .is_some();
     if !last_is_signed {
         if let Some(obj) = state.as_object_mut() {
