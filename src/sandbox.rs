@@ -87,6 +87,10 @@ pub struct Policy {
     /// the user-level `macos_allow_pasteboard` setting and defaults to false.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub macos_allow_pasteboard: bool,
+    /// Whether network denial is known to be enforced. On macOS a failed or
+    /// inconclusive runtime self-test clears only this bit, preserving the
+    /// filesystem, credential, exec and .git parts of Seatbelt.
+    pub network_enforcement: bool,
     /// Extra writable roots besides the workspace (WorkspaceWrite only).
     pub writable: Vec<PathBuf>,
 }
@@ -103,6 +107,7 @@ impl Default for Policy {
             push_credential_isolation: true,
             hide_git_credentials: false,
             macos_allow_pasteboard: false,
+            network_enforcement: true,
             writable: Vec::new(),
         }
     }
@@ -1392,11 +1397,42 @@ fn confinement_active(policy: &Policy) -> bool {
 }
 
 
+/// Result of the macOS runtime network-denial probe. Only an EPERM/EACCES
+/// connect error is proof of denial; every other outcome is unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatbeltNetworkSelftest {
+    Denied,
+    Connected,
+    Unknown,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn classify_seatbelt_probe(output: &std::process::Output) -> SeatbeltNetworkSelftest {
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if text.contains("NYQ_PROBE_CONNECTED") {
+        return SeatbeltNetworkSelftest::Connected;
+    }
+    // Python exposes EPERM as 1 and EACCES as 13. The probe prints the errno
+    // itself so shell exit status, missing bash features and harness errors
+    // cannot masquerade as sandbox denial.
+    if text.contains("NYQ_PROBE_ERRNO 1") || text.contains("NYQ_PROBE_ERRNO 13") {
+        return SeatbeltNetworkSelftest::Denied;
+    }
+    SeatbeltNetworkSelftest::Unknown
+}
+
 /// Runtime probe that Seatbelt really denies a network connect when network
-/// is off. Returns Ok(true) when the connect is blocked. Only macOS needs the
-/// probe: Linux network denial is exercised by the integration suite.
+/// is off. Only macOS needs the probe: Linux network denial is exercised by
+/// the integration suite.
 #[cfg(target_os = "macos")]
-pub async fn seatbelt_network_selftest(policy: &Policy, cwd: &Path) -> Result<bool, String> {
+pub async fn seatbelt_network_selftest(
+    policy: &Policy,
+    cwd: &Path,
+) -> Result<SeatbeltNetworkSelftest, String> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("could not open the self-test listener: {e}"))?;
     let port = listener
@@ -1406,18 +1442,23 @@ pub async fn seatbelt_network_selftest(policy: &Policy, cwd: &Path) -> Result<bo
     let mut probe_policy = policy.clone();
     probe_policy.network = false;
     if probe_policy.mode == Mode::Off {
-        return Ok(false);
+        return Ok(SeatbeltNetworkSelftest::Unknown);
     }
-    let probe = format!("/bin/bash -c 'echo x >/dev/tcp/127.0.0.1/{port}'");
+    let py = format!(
+        "import socket\ns=socket.socket()\ns.settimeout(2)\ntry:\n s.connect(('127.0.0.1',{port}))\n print('NYQ_PROBE_CONNECTED')\nexcept OSError as e:\n print('NYQ_PROBE_ERRNO', e.errno)"
+    );
+    let probe = format!(
+        "/usr/bin/python3 -c {}",
+        crate::permissions::shell_single_quote(&py)
+    );
     let mut command = shell_command(&probe_policy, cwd, &probe).map_err(|e| e.to_string())?;
-    let output = match tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await
-    {
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await {
         Ok(Ok(output)) => output,
         Ok(Err(e)) => return Err(format!("could not run the Seatbelt self-test: {e}")),
-        Err(_) => return Err("Seatbelt network self-test timed out".into()),
+        Err(_) => return Ok(SeatbeltNetworkSelftest::Unknown),
     };
     drop(listener);
-    Ok(!output.status.success())
+    Ok(classify_seatbelt_probe(&output))
 }
 
 /// A shell command running `script` in `cwd`, confined according to the policy.
@@ -1458,6 +1499,12 @@ pub(crate) fn shell_command_with_containment(
         Mode::Off => argv,
         _ => wrap(policy, cwd, argv, containment)?,
     };
+    #[cfg(target_os = "macos")]
+    if !policy.network && !policy.network_enforcement && crate::profiles::is_ci() {
+        anyhow::bail!(
+            "macOS Seatbelt network enforcement is unavailable; CI fails closed rather than running a network-isolated command unenforced"
+        );
+    }
     let mut c = shell_process(&argv);
     c.current_dir(cwd);
     if crate::envscrub::enabled() {
@@ -1930,7 +1977,7 @@ pub fn unavailable_action(
 /// This is deliberately cheaper than [`status`]: it checks only the network
 /// mechanism, not mount-based `.git` protection.
 pub fn network_control_available(policy: &Policy) -> bool {
-    if policy.mode == Mode::Off {
+    if policy.mode == Mode::Off || !policy.network_enforcement {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -3531,6 +3578,7 @@ mod linux {
                 &[PathBuf::from("/w s")],
                 &policy,
                 argv.clone(),
+                None,
             );
             assert_eq!(&v[..2], ["/bin/nyq", "__sandbox"]);
             let spec = parse(&v[2..]).unwrap();
@@ -4357,6 +4405,39 @@ mod tests {
     }
 
     #[test]
+
+    #[test]
+    fn seatbelt_probe_classification_is_exact_about_denial() {
+        let out = |stdout: &str, code| std::process::Output {
+            status: std::process::Command::new("sh")
+                .args(["-c", &format!("exit {code}")])
+                .status()
+                .unwrap(),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(
+            classify_seatbelt_probe(&out("NYQ_PROBE_ERRNO 1\n", 2)),
+            SeatbeltNetworkSelftest::Denied
+        );
+        assert_eq!(
+            classify_seatbelt_probe(&out("NYQ_PROBE_ERRNO 13\n", 2)),
+            SeatbeltNetworkSelftest::Denied
+        );
+        assert_eq!(
+            classify_seatbelt_probe(&out("NYQ_PROBE_CONNECTED\n", 0)),
+            SeatbeltNetworkSelftest::Connected
+        );
+        assert_eq!(
+            classify_seatbelt_probe(&out("python missing\n", 127)),
+            SeatbeltNetworkSelftest::Unknown
+        );
+        assert_eq!(
+            classify_seatbelt_probe(&out("", 1)),
+            SeatbeltNetworkSelftest::Unknown
+        );
+    }
+
     fn status_off_is_not_enforced() {
         let st = status(&Policy {
             mode: Mode::Off,

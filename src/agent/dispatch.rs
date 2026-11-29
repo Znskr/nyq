@@ -1044,13 +1044,15 @@ impl Agent {
         #[cfg(target_os = "macos")]
         if network_enforced && self.taint.take_seatbelt_selftest(true) {
             match crate::sandbox::seatbelt_network_selftest(&self.sandbox, &self.cwd).await {
-                Ok(true) => {}
-                Ok(false) | Err(_) => {
+                Ok(crate::sandbox::SeatbeltNetworkSelftest::Denied) => {}
+                Ok(crate::sandbox::SeatbeltNetworkSelftest::Connected)
+                | Ok(crate::sandbox::SeatbeltNetworkSelftest::Unknown)
+                | Err(_) => {
                     let mut degraded = (*self.sandbox).clone();
-                    degraded.mode = crate::sandbox::Mode::Off;
+                    degraded.network_enforcement = false;
                     self.sandbox = std::sync::Arc::new(degraded);
                     ui.notice(
-                        "SECURITY: the macOS Seatbelt network self-test failed; treating this run as no-sandbox. Network-follows-trust is not enforced.",
+                        "SECURITY: the macOS Seatbelt network self-test did not prove connect denial. Filesystem, credential, exec and .git protections remain enabled, but network-follows-trust is unavailable. CI runs fail closed for network-isolated commands.",
                     );
                 }
             }
