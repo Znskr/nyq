@@ -3553,7 +3553,7 @@ fn modal_blocks_editor(s: &Screen) -> bool {
 
 fn insert_untrusted(s: &mut Screen, text: Option<String>) {
     if shield_open(s) {
-        s.hint = Some("Input ignored. Press Alt or Ctrl, then confirm.".into());
+        s.hint = Some("Input ignored. Press Alt or Ctrl to start recovery.".into());
         s.redraw();
         return;
     }
@@ -3573,9 +3573,26 @@ fn insert_untrusted(s: &mut Screen, text: Option<String>) {
         return;
     }
     if text == "\n" {
-        s.hint = Some("Paste is still active. Press Alt or Ctrl, then Enter.".into());
+        s.hint = Some("Paste is still active. Press Alt or Ctrl to start recovery.".into());
     }
     s.editor.paste(&text);
+    s.redraw();
+}
+
+/// Show a gate state change that can only appear after a quiet input window.
+/// In particular the recovery code did not exist when pasted bytes were chosen.
+fn apply_gate_effect(s: &mut Screen, effect: crate::ui::admit::Effect) {
+    match effect {
+        crate::ui::admit::Effect::ShowRecovery { code } => {
+            let code = code.to_uppercase();
+            s.hint = Some(format!(
+                "Input ignored. Press the recovery letters again: {code}. Then confirm."
+            ));
+        }
+        crate::ui::admit::Effect::Recovered => {
+            s.hint = Some("Input restored. Confirm your choice.".into());
+        }
+    }
     s.redraw();
 }
 
@@ -3609,7 +3626,9 @@ fn apply_terminal_input(
                         }
                         s.on_key(key, commands);
                     }
-                    crate::ui::admit::Decision::Hold { .. } => {}
+                    crate::ui::admit::Decision::Hold { .. }
+                    | crate::ui::admit::Decision::Recovery { .. }
+                    | crate::ui::admit::Decision::Ignore => {}
                 }
             }
             Event::Paste(text) => {
@@ -3763,8 +3782,12 @@ impl Tui {
                     }
                     let Some(batch) = batch else {
                         let now = Instant::now();
-                        // A quiet poll does not end a burst latch. See `admit::Gate::settle`.
-                        gate.settle(now);
+                        // A quiet poll does not end a burst latch. It can only
+                        // advance the explicit recovery challenge.
+                        if let Some(effect) = gate.settle(now) {
+                            let mut s = lock(&screen);
+                            apply_gate_effect(&mut s, effect);
+                        }
                         if gate.held_until().is_some_and(|until| now >= until) {
                             if let Some(key) = gate.release(now) {
                                 let mut s = lock(&screen);
@@ -4459,7 +4482,7 @@ mod tests {
         assert!(s.approval.is_some());
         assert_eq!(
             s.hint.as_deref(),
-            Some("Input ignored. Press Alt or Ctrl, then confirm.")
+            Some("Input ignored. Press Alt or Ctrl to start recovery.")
         );
         assert!(gate.release(base + Duration::from_secs(2)).is_none());
     }
