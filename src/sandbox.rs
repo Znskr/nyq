@@ -73,6 +73,12 @@ pub struct Policy {
     /// Let sandboxed commands read credential stores. Hidden by default;
     /// `NYQ_SANDBOX_ALLOW_CREDENTIALS=1` is the documented override.
     pub expose_credentials: bool,
+    /// Strip git/forge credentials from the environment of every sandboxed
+    /// command and pin git's credential prompts/helpers off. This is the
+    /// structural push boundary: indirect pushes through scripts, build tools
+    /// or aliases have no usable ambient credentials. Controlled only by the
+    /// user-level `sandbox_push_credential_isolation` setting.
+    pub push_credential_isolation: bool,
     /// Treat repository-local git config and helper files as credential
     /// stores too. The CI profile sets this because CI checkout actions often
     /// persist tokens in `.git/config`.
@@ -94,6 +100,7 @@ impl Default for Policy {
             git_writable: env_flag("NYQ_SANDBOX_GIT_WRITABLE"),
             git_strict: env_flag("NYQ_SANDBOX_GIT_STRICT"),
             expose_credentials: env_flag("NYQ_SANDBOX_ALLOW_CREDENTIALS"),
+            push_credential_isolation: true,
             hide_git_credentials: false,
             macos_allow_pasteboard: false,
             writable: Vec::new(),
@@ -1193,6 +1200,127 @@ fn shell(script: &str) -> Vec<String> {
     shell_argv(script, false, None, find_in_path("bash").is_some())
 }
 
+/// Environment variables that can carry or select push credentials. `GIT_CONFIG*`
+/// is a prefix because `GIT_CONFIG_PARAMETERS` and numbered key/value pairs can
+/// re-enable credential helpers; `BITBUCKET_*` follows the same forge-token shape.
+fn push_credential_env_key(key: &std::ffi::OsStr) -> bool {
+    let key = key.to_string_lossy();
+    key.starts_with("GIT_CONFIG")
+        || key.starts_with("GIT_CREDENTIAL")
+        || key.starts_with("BITBUCKET_")
+        || matches!(
+            key.as_ref(),
+            "SSH_AUTH_SOCK"
+                | "SSH_AGENT_PID"
+                | "GIT_SSH"
+                | "GIT_SSH_COMMAND"
+                | "GIT_ASKPASS"
+                | "SSH_ASKPASS"
+                | "GIT_TERMINAL_PROMPT"
+                | "GH_TOKEN"
+                | "GITHUB_TOKEN"
+                | "GH_ENTERPRISE_TOKEN"
+                | "GITHUB_ENTERPRISE_TOKEN"
+                | "GITLAB_TOKEN"
+                | "GL_TOKEN"
+                | "CI_JOB_TOKEN"
+        )
+}
+
+/// The environment removal/set pairs enforcing the credential-isolation
+/// boundary. Values never contain credentials; they only close ambient
+/// authentication paths for the child command.
+pub(crate) fn push_credential_environment<I>(
+    vars: I,
+) -> (Vec<std::ffi::OsString>, Vec<(&'static str, String)>)
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    let mut remove: Vec<_> = vars
+        .into_iter()
+        .filter_map(|(key, _)| push_credential_env_key(&key).then_some(key))
+        .collect();
+    for key in [
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_TERMINAL_PROMPT",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "GITLAB_TOKEN",
+        "GL_TOKEN",
+        "CI_JOB_TOKEN",
+    ] {
+        let key = std::ffi::OsString::from(key);
+        if !remove.iter().any(|k| k == &key) {
+            remove.push(key);
+        }
+    }
+    let null = crate::git_repo::null_device();
+    let set = vec![
+        ("GIT_CONFIG_COUNT", "3".to_string()),
+        ("GIT_CONFIG_KEY_0", "credential.helper".to_string()),
+        ("GIT_CONFIG_VALUE_0", String::new()),
+        ("GIT_CONFIG_KEY_1", "core.sshCommand".to_string()),
+        ("GIT_CONFIG_VALUE_1", "false".to_string()),
+        ("GIT_CONFIG_KEY_2", "core.askpass".to_string()),
+        (
+            "GIT_CONFIG_VALUE_2",
+            if cfg!(windows) {
+                "false".into()
+            } else {
+                "/bin/false".into()
+            },
+        ),
+        ("GIT_CONFIG_GLOBAL", null.to_string()),
+        ("GIT_CONFIG_SYSTEM", null.to_string()),
+        ("GIT_CONFIG_NOSYSTEM", "1".to_string()),
+        ("GIT_TERMINAL_PROMPT", "0".to_string()),
+        (
+            "GIT_ASKPASS",
+            if cfg!(windows) {
+                "false".into()
+            } else {
+                "/bin/false".into()
+            },
+        ),
+        (
+            "SSH_ASKPASS",
+            if cfg!(windows) {
+                "false".into()
+            } else {
+                "/bin/false".into()
+            },
+        ),
+        ("GIT_SSH_COMMAND", "false".to_string()),
+        ("GIT_SSH", "false".to_string()),
+    ];
+    (remove, set)
+}
+
+/// Apply the structural push-credential boundary to a child command. It is
+/// deliberately applied after the CI env scrub: even an explicitly passed
+/// through forge token must not turn an indirect script push into an
+/// authenticated one.
+fn apply_push_credential_isolation(command: &mut tokio::process::Command) {
+    let (remove, set) = push_credential_environment(std::env::vars_os());
+    for key in remove {
+        command.env_remove(key);
+    }
+    for (key, value) in set {
+        command.env(key, value);
+    }
+}
+
+fn confinement_active(policy: &Policy) -> bool {
+    policy.mode != Mode::Off && policy.push_credential_isolation
+}
+
 /// A shell command running `script` in `cwd`, confined according to the policy.
 pub fn shell_command(
     policy: &Policy,
@@ -1221,6 +1349,9 @@ pub fn shell_command(
     if crate::envscrub::enabled() {
         // The helper process and the shell it spawns both inherit this set.
         crate::envscrub::apply(&mut c, &crate::envscrub::passthrough());
+    }
+    if confinement_active(policy) {
+        apply_push_credential_isolation(&mut c);
     }
     Ok(c)
 }
@@ -1254,6 +1385,9 @@ pub fn direct_command(
     c.current_dir(cwd);
     if crate::envscrub::enabled() {
         crate::envscrub::apply(&mut c, &crate::envscrub::passthrough());
+    }
+    if confinement_active(policy) {
+        apply_push_credential_isolation(&mut c);
     }
     Ok(c)
 }
@@ -3969,6 +4103,46 @@ mod tests {
             assert!(paths.contains(&expected), "missing {expected:?}");
         }
         assert!(paths.contains(&kube_a) && paths.contains(&kube_b));
+    }
+
+    #[test]
+    fn push_credential_environment_strips_forge_and_git_credential_inputs() {
+        let vars = [
+            (std::ffi::OsString::from("SSH_AUTH_SOCK"), std::ffi::OsString::from("/tmp/agent")),
+            (std::ffi::OsString::from("GITHUB_TOKEN"), std::ffi::OsString::from("token")),
+            (std::ffi::OsString::from("BITBUCKET_ACCESS_TOKEN"), std::ffi::OsString::from("token")),
+            (std::ffi::OsString::from("GIT_CONFIG_PARAMETERS"), std::ffi::OsString::from("evil")),
+            (std::ffi::OsString::from("PATH"), std::ffi::OsString::from("/bin")),
+        ];
+        let (remove, set) = push_credential_environment(vars);
+        for key in ["SSH_AUTH_SOCK", "GITHUB_TOKEN", "BITBUCKET_ACCESS_TOKEN", "GIT_CONFIG_PARAMETERS"] {
+            assert!(remove.iter().any(|k| k == std::ffi::OsStr::new(key)), "missing {key}");
+        }
+        assert!(!remove.iter().any(|k| k == std::ffi::OsStr::new("PATH")));
+        let value = |key: &str| set.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
+        assert_eq!(value("GIT_CONFIG_COUNT"), Some("3"));
+        assert_eq!(value("GIT_CONFIG_KEY_0"), Some("credential.helper"));
+        assert_eq!(value("GIT_CONFIG_VALUE_0"), Some(""));
+        assert_eq!(value("GIT_CONFIG_KEY_1"), Some("core.sshCommand"));
+        assert_eq!(value("GIT_CONFIG_VALUE_1"), Some("false"));
+        assert_eq!(value("GIT_TERMINAL_PROMPT"), Some("0"));
+        assert!(value("GIT_ASKPASS").is_some_and(|v| v.ends_with("false")));
+    }
+
+    #[test]
+    fn sandboxed_shell_command_carries_push_credential_isolation_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::default();
+        let c = shell_command(&policy, dir.path(), "true").unwrap();
+        let envs: std::collections::HashMap<_, _> = c.as_std().get_envs().collect();
+        let value = |key| envs.get(std::ffi::OsStr::new(key)).copied().flatten().and_then(|v| v.to_str());
+        assert_eq!(value("GIT_CONFIG_COUNT"), Some("3"));
+        assert_eq!(value("GIT_CONFIG_VALUE_1"), Some("false"));
+        assert_eq!(value("GIT_TERMINAL_PROMPT"), Some("0"));
+        assert_eq!(envs.get(std::ffi::OsStr::new("GITHUB_TOKEN")), Some(&None));
+        let off = shell_command(&Policy { mode: Mode::Off, ..Default::default() }, dir.path(), "true").unwrap();
+        let off_envs: std::collections::HashMap<_, _> = off.as_std().get_envs().collect();
+        assert!(!off_envs.contains_key(std::ffi::OsStr::new("GIT_CONFIG_COUNT")));
     }
 
     #[test]

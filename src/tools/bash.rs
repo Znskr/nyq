@@ -144,7 +144,7 @@ impl Tool for Bash {
         if let Some(error) = ci_network_git_block(command) {
             return ToolOutput::err(error);
         }
-        let mut rebuilt_push = None;
+        let mut mediated_push = None;
         match crate::gitpush::command_shape(command) {
             crate::gitpush::PushCommandShape::Evidence => {
                 return ToolOutput::err(
@@ -186,14 +186,13 @@ impl Tool for Bash {
                     }
                     None => {}
                 }
-                match current.hardened_shell_command() {
-                    Ok(command) => rebuilt_push = Some(command),
+                match current.hardened_execution() {
+                    Ok(execution) => mediated_push = Some(execution),
                     Err(e) => return ToolOutput::err(format!("bash: {e:#}")),
                 }
             }
             crate::gitpush::PushCommandShape::None => {}
         }
-        let command = rebuilt_push.as_deref().unwrap_or(command);
         if args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
             let interactive = args
                 .get("interactive")
@@ -206,7 +205,9 @@ impl Tool for Bash {
                 interactive,
             );
         }
-        let exact_exec = if args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+        let exact_exec = if args.get("run_in_background").and_then(Value::as_bool) == Some(true)
+            || mediated_push.is_some()
+        {
             None
         } else {
             let mut rules: Vec<String> = ctx.allowed.iter().cloned().collect();
@@ -226,7 +227,7 @@ impl Tool for Bash {
             crate::config::home(),
             super::artifacts::session_key(ctx.session_id.as_deref()),
         ));
-        run_command(
+        run_command_full(
             command,
             &ctx.cwd,
             &ctx.sandbox,
@@ -234,6 +235,7 @@ impl Tool for Bash {
             Some(timeout),
             store,
             exact_exec,
+            mediated_push,
         )
         .await
     }
@@ -260,13 +262,33 @@ async fn run_command(
     store: Option<(std::path::PathBuf, String)>,
     exact_exec: Option<crate::agent::BashExactExec>,
 ) -> ToolOutput {
+    run_command_full(command, cwd, sandbox, cancel, timeout, store, exact_exec, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_command_full(
+    command: &str,
+    cwd: &std::path::Path,
+    sandbox: &crate::sandbox::Policy,
+    cancel: &tokio_util::sync::CancellationToken,
+    timeout: Option<Duration>,
+    store: Option<(std::path::PathBuf, String)>,
+    exact_exec: Option<crate::agent::BashExactExec>,
+    mediated_push: Option<crate::gitpush::PushExecution>,
+) -> ToolOutput {
     if let Some(error) = ci_network_git_block(command) {
         return ToolOutput::err(error);
     }
     // Records the .git symlinks a sandboxed command could swap; finish()
     // after the wait (Drop on the early-return paths) reverts a swap.
     let mut git_guard = crate::sandbox::GitLinkGuard::watch(sandbox, cwd);
-    let child = match exact_exec.map_or_else(|| spawn(command, cwd, sandbox, false), |exec| spawn_argv(exec, cwd, sandbox)) {
+    let spawned = match (exact_exec, mediated_push) {
+        (None, Some(exec)) => spawn_push_execution(exec, cwd),
+        (Some(exec), None) => spawn_argv(exec, cwd, sandbox),
+        (None, None) => spawn(command, cwd, sandbox, false),
+        (Some(_), Some(_)) => unreachable!("exact and mediated execution are mutually exclusive"),
+    };
+    let child = match spawned {
         Ok((child, job)) => (child, job),
         Err(e) => return ToolOutput::err(format!("bash: {e}")),
     };
@@ -652,6 +674,28 @@ fn fd_pinned_argv(exec: &crate::agent::BashExactExec) -> io::Result<(Vec<String>
     // Non-Linux platforms fall back to the pinned canonical paths. Validation
     // and exec are adjacent, but there is a residual replacement race there.
     Ok((exec.argv.clone(), Vec::new()))
+}
+
+fn spawn_push_execution(
+    exec: crate::gitpush::PushExecution,
+    cwd: &std::path::Path,
+) -> io::Result<(Child, Option<WinJob>)> {
+    let Some((program, args)) = exec.argv.split_first() else {
+        return Err(io::Error::other("mediated git push has an empty argv"));
+    };
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args).current_dir(cwd);
+    for key in exec.env_remove {
+        cmd.env_remove(key);
+    }
+    for (key, value) in exec.env {
+        cmd.env(key, value);
+    }
+    // Deliberately no sandbox here: this is nyq's explicitly approved,
+    // rebuilt push mediation path. Its argv is fixed to the approved object
+    // and URL, while repo-local executable/transport configuration has
+    // already failed closed during resolution.
+    spawn_configured(cmd, false)
 }
 
 fn spawn_argv(

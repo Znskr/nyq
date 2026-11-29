@@ -32,9 +32,18 @@ fn null_device() -> &'static str {
     crate::git_repo::null_device()
 }
 
-fn static_pins() -> Vec<String> {
+/// Whether git's ordinary user/system credential configuration participates.
+/// Internal unattended git detaches it; an explicitly approved push may use it
+/// after repo-local executable/transport configuration has been fail-closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CredentialMode {
+    Detached,
+    User,
+}
+
+fn static_pins(credentials: CredentialMode) -> Vec<String> {
     let null = null_device();
-    [
+    let pins: Vec<String> = [
         "core.fsmonitor=".to_string(),
         format!("core.hooksPath={null}"),
         "core.askPass=".to_string(),
@@ -71,11 +80,26 @@ fn static_pins() -> Vec<String> {
         "protocol.file.allow=never".to_string(),
         "protocol.ext.allow=never".to_string(),
     ]
-    .into()
+    .into();
+    if credentials == CredentialMode::User {
+        pins.into_iter()
+            .filter(|pin| {
+                !matches!(
+                    pin.as_str(),
+                    "core.askPass="
+                        | "core.sshCommand=ssh"
+                        | "credential.helper="
+                        | "http.extraheader="
+                )
+            })
+            .collect()
+    } else {
+        pins
+    }
 }
 
-fn env_assignments() -> Vec<(&'static str, String)> {
-    vec![
+fn env_assignments(credentials: CredentialMode) -> Vec<(&'static str, String)> {
+    let env = vec![
         ("GIT_CONFIG_GLOBAL", null_device().to_string()),
         ("GIT_CONFIG_SYSTEM", null_device().to_string()),
         ("GIT_CONFIG_NOSYSTEM", "1".to_string()),
@@ -88,7 +112,19 @@ fn env_assignments() -> Vec<(&'static str, String)> {
         ("GIT_EXTERNAL_DIFF", String::new()),
         ("VISUAL", "true".to_string()),
         ("EDITOR", "true".to_string()),
-    ]
+    ];
+    if credentials == CredentialMode::User {
+        env.into_iter()
+            .filter(|(key, _)| {
+                !matches!(
+                    *key,
+                    "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_CONFIG_NOSYSTEM"
+                )
+            })
+            .collect()
+    } else {
+        env
+    }
 }
 
 fn inherited_git_env_keys() -> Vec<OsString> {
@@ -102,8 +138,10 @@ fn inherited_git_env_keys() -> Vec<OsString> {
         .collect()
 }
 
-fn scrub_env_assignments() -> (Vec<OsString>, Vec<(&'static str, String)>) {
-    (inherited_git_env_keys(), env_assignments())
+fn scrub_env_assignments(
+    credentials: CredentialMode,
+) -> (Vec<OsString>, Vec<(&'static str, String)>) {
+    (inherited_git_env_keys(), env_assignments(credentials))
 }
 
 /// A hardened git invocation before its final arguments are appended.
@@ -135,17 +173,27 @@ impl PreparedGit {
 
 /// The hardened argv prefix and scrubbed environment for an internal git invocation.
 pub(crate) fn prepared(dir: &Path, policy: RepoPolicy) -> Result<PreparedGit> {
-    prepared_file(dir, policy, false)
+    prepared_mode(dir, policy, false, CredentialMode::Detached)
 }
 
 /// [`prepared`] with a one-shot file-transport exception.
 pub(crate) fn prepared_file(dir: &Path, policy: RepoPolicy, allow_file: bool) -> Result<PreparedGit> {
+    prepared_mode(dir, policy, allow_file, CredentialMode::Detached)
+}
+
+/// Prepared git with an explicit credential-configuration boundary.
+pub(crate) fn prepared_mode(
+    dir: &Path,
+    policy: RepoPolicy,
+    allow_file: bool,
+    credentials: CredentialMode,
+) -> Result<PreparedGit> {
     let inspected = if policy == RepoPolicy::Skip {
         None
     } else {
         crate::git_repo::inspect(dir)
     };
-    let mut pins = static_pins();
+    let mut pins = static_pins(credentials);
     if allow_file {
         for pin in &mut pins {
             if pin == "protocol.file.allow=never" {
@@ -200,7 +248,7 @@ pub(crate) fn prepared_file(dir: &Path, policy: RepoPolicy, allow_file: bool) ->
             );
         }
     }
-    let (env_remove, env) = scrub_env_assignments();
+    let (env_remove, env) = scrub_env_assignments(credentials);
     Ok(PreparedGit { argv, env_remove, env })
 }
 
@@ -320,11 +368,28 @@ mod tests {
         assert!(args.contains("protocol.ext.allow=never"));
         assert!(args.contains("http.extraheader="));
         assert!(args.contains("credential.helper="));
-        let env = env_assignments();
+        let env = env_assignments(CredentialMode::Detached);
         assert!(env.iter().any(|(k, v)| *k == "GIT_CONFIG_NOSYSTEM" && v == "1"));
         assert!(env.iter().any(|(k, v)| *k == "GIT_TERMINAL_PROMPT" && v == "0"));
         assert!(base_args(dir.path(), RepoPolicy::Required).is_err());
     }
+    #[test]
+    fn user_credential_mode_allows_user_config_without_repo_execution_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = prepared_mode(dir.path(), RepoPolicy::Optional, false, CredentialMode::User).unwrap();
+        let args = prepared.argv.iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join("\n");
+        for removed in ["credential.helper=", "core.sshCommand=ssh", "core.askPass=", "http.extraheader="] {
+            assert!(!args.contains(removed), "user mode must not pin {removed}: {args}");
+        }
+        for retained in ["core.hooksPath=", "core.fsmonitor=", "protocol.file.allow=never"] {
+            assert!(args.contains(retained), "missing safety pin {retained}: {args}");
+        }
+        for removed in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"] {
+            assert!(!prepared.env.iter().any(|(k, _)| *k == removed), "user mode must not neutralize {removed}");
+        }
+        assert!(prepared.env.iter().any(|(k, v)| *k == "GIT_TERMINAL_PROMPT" && v == "0"));
+    }
+
     #[test]
     fn empty_extraheader_pins_reset_real_http_transport_headers() {
         use std::io::{Read, Write};

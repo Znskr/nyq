@@ -325,6 +325,12 @@ pub struct Settings {
     /// A project settings file cannot set this.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ci_allowed_commands: Vec<String>,
+    /// Isolate sandboxed commands from git and forge push credentials. This
+    /// is the structural push boundary and defaults to true; disabling it is
+    /// a user-only security-policy decision. A project settings file cannot
+    /// set this.
+    #[serde(default = "yes")]
+    pub sandbox_push_credential_isolation: bool,
     /// Let sandboxed macOS commands use the pasteboard (`pbpaste`/`pbcopy` or
     /// NSPasteboard). Denied by default because the pasteboard can carry a
     /// copied password or token. A project settings file cannot set this.
@@ -427,6 +433,7 @@ impl Default for Settings {
             ci_trust_repo: false,
             ci_allow_network_git: false,
             ci_allowed_commands: Vec::new(),
+            sandbox_push_credential_isolation: true,
             macos_allow_pasteboard: false,
             max_agent_steps: None,
             max_agent_cost_usd: None,
@@ -1564,6 +1571,20 @@ mod tests {
         assert!(s.ci_trust_repo);
         assert_eq!(s.ci_env_passthrough, ["GITHUB_TOKEN"]);
         assert!(s.ci_allow_network_git);
+    }
+
+    #[test]
+    fn push_credential_isolation_is_user_only_and_defaults_on() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cwd.path().join(".nyq")).unwrap();
+        std::fs::write(cwd.path().join(".nyq/settings.toml"), "sandbox_push_credential_isolation = false\n").unwrap();
+        let (s, warnings) = load_layered(home.path(), cwd.path());
+        assert!(s.sandbox_push_credential_isolation);
+        assert!(warnings.iter().any(|w| w.contains("sandbox_push_credential_isolation")), "{warnings:?}");
+        std::fs::write(file::user_path(home.path()), "sandbox_push_credential_isolation = false\n").unwrap();
+        let (s, _) = load_layered(home.path(), cwd.path());
+        assert!(!s.sandbox_push_credential_isolation);
     }
 
     #[test]

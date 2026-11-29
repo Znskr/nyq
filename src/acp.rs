@@ -116,6 +116,7 @@ fn sandbox_policy(opts: &Options) -> anyhow::Result<sandbox::Policy> {
         },
         network: opts.allow_network,
         macos_allow_pasteboard: settings::current().macos_allow_pasteboard,
+        push_credential_isolation: settings::current().sandbox_push_credential_isolation,
         writable: Vec::new(),
         ..Default::default()
     };

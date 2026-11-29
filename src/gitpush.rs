@@ -3,11 +3,15 @@
 //! Push is deliberately not a durable permission-grant shape. The approval
 //! preview resolves the repository's push semantics once, execution resolves
 //! them again, and any semantic difference refuses the push. The command that
-//! runs is rebuilt from the final rewritten push URL, the exact source object
-//! and normalized destination refs through the same config/environment pins as
-//! nyq's internal git invocations.
+//! runs is rebuilt as direct argv from the final rewritten push URL, the exact
+//! source object and normalized destination refs. It runs outside the command
+//! sandbox so the user's own credential configuration can authenticate this
+//! one approved action, while repository-local execution and transport inputs
+//! remain fail-closed.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
+#[cfg(test)]
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -41,6 +45,13 @@ pub(crate) struct PushPlan {
     pub options: Vec<String>,
 }
 
+/// Direct argv and environment for the approved push mediation path.
+pub(crate) struct PushExecution {
+    pub argv: Vec<OsString>,
+    pub env_remove: Vec<OsString>,
+    pub env: Vec<(&'static str, String)>,
+}
+
 impl PushPlan {
     /// User-facing semantic target. Credentials embedded in a remote URL are
     /// never shown; the unredacted URL is used only inside the rebuilt argv.
@@ -70,48 +81,28 @@ impl PushPlan {
         out
     }
 
-    /// Rebuild the push as one shell command with git's environment and config
-    /// pinned. POSIX shell quoting is exact; the cmd.exe fallback has no safe
-    /// quoting contract, so pushes are refused there rather than re-parsed.
-    pub(crate) fn hardened_shell_command(&self) -> Result<String> {
-        if crate::sandbox::shell_is_cmd_fallback() {
-            bail!("git push is refused when only the cmd.exe shell fallback is available");
-        }
-        let prepared = crate::gitrun::prepared(&self.repo_cwd, crate::gitrun::RepoPolicy::Required)?;
-        let mut out = String::new();
-        for key in &prepared.env_remove {
-            if let Some(key) = key.to_str() {
-                if shell_identifier(key) {
-                    out.push_str("unset ");
-                    out.push_str(key);
-                    out.push_str("; ");
-                }
-            }
-        }
-        for (key, value) in &prepared.env {
-            out.push_str(key);
-            out.push('=');
-            out.push_str(&shell_quote(value));
-            out.push(' ');
-        }
-        out.push_str("git");
-        for arg in &prepared.argv {
-            out.push(' ');
-            out.push_str(&shell_quote_os(arg)?);
-        }
+    /// Rebuild the push as one direct argv plus the environment pins needed
+    /// for exactly the resolved target. Unlike ordinary sandboxed commands,
+    /// this explicitly approved action runs outside the command sandbox and
+    /// may use the user's own credential configuration; repo-local executable
+    /// and transport configuration remains fail-closed by `push_safe`.
+    pub(crate) fn hardened_execution(&self) -> Result<PushExecution> {
+        let prepared = crate::gitrun::prepared_mode(
+            &self.repo_cwd,
+            crate::gitrun::RepoPolicy::Required,
+            false,
+            crate::gitrun::CredentialMode::User,
+        )?;
+        let mut argv = vec![OsString::from("git")];
+        argv.extend(prepared.argv.iter().cloned());
         for pin in url_stabilizer_pins(&self.url) {
-            out.push_str(" -c ");
-            out.push_str(&shell_quote(&pin));
+            argv.push(OsString::from("-c"));
+            argv.push(OsString::from(pin));
         }
-        out.push_str(" push");
-        for option in &self.options {
-            out.push(' ');
-            out.push_str(&shell_quote(option));
-        }
-        out.push(' ');
-        out.push_str(&shell_quote(&self.url));
+        argv.push(OsString::from("push"));
+        argv.extend(self.options.iter().map(OsString::from));
+        argv.push(OsString::from(&self.url));
         for spec in &self.specs {
-            out.push(' ');
             let mut refspec = String::new();
             if spec.force {
                 refspec.push('+');
@@ -121,21 +112,59 @@ impl PushPlan {
             }
             refspec.push(':');
             refspec.push_str(&spec.destination);
-            out.push_str(&shell_quote(&refspec));
+            argv.push(OsString::from(refspec));
+        }
+        Ok(PushExecution {
+            argv,
+            env_remove: prepared.env_remove,
+            env: prepared.env,
+        })
+    }
+
+    /// Shell rendering of the same rebuilt push, retained for tests.
+    /// Execution uses [`Self::hardened_execution`] directly rather than
+    /// reparsing this text.
+    #[cfg(test)]
+    pub(crate) fn hardened_shell_command(&self) -> Result<String> {
+        let execution = self.hardened_execution()?;
+        let mut out = String::new();
+        for key in &execution.env_remove {
+            if let Some(key) = key.to_str() {
+                if shell_identifier(key) {
+                    out.push_str("unset ");
+                    out.push_str(key);
+                    out.push_str("; ");
+                }
+            }
+        }
+        for (key, value) in &execution.env {
+            out.push_str(key);
+            out.push('=');
+            out.push_str(&shell_quote(value));
+            out.push(' ');
+        }
+        for (i, arg) in execution.argv.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push_str(&shell_quote_os(arg)?);
         }
         Ok(out)
     }
 }
 
+#[cfg(test)]
 fn shell_identifier(s: &str) -> bool {
     s.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+#[cfg(test)]
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+#[cfg(test)]
 fn shell_quote_os(value: &OsStr) -> Result<String> {
     let Some(value) = value.to_str() else {
         bail!("a repository path is not valid Unicode; refusing to rebuild git push through the shell");
@@ -535,41 +564,276 @@ enum GitInvocation {
     Unknown,
 }
 
+/// Git's built-in subcommands that cannot resolve to the push transport.
+/// Anything absent from this list is unproven: git first asks its alias table
+/// and then searches PATH for a `git-<name>` executable, so an unrecognized
+/// word is evidence rather than a benign non-push command.
+fn builtin_nonpush_subcommand(name: &str) -> bool {
+    matches!(
+        name,
+        "add"
+            | "am"
+            | "annotate"
+            | "apply"
+            | "archive"
+            | "backfill"
+            | "bisect"
+            | "blame"
+            | "branch"
+            | "bugreport"
+            | "bundle"
+            | "cat-file"
+            | "check-attr"
+            | "check-ignore"
+            | "check-mailmap"
+            | "check-ref-format"
+            | "checkout"
+            | "checkout-index"
+            | "cherry"
+            | "cherry-pick"
+            | "citool"
+            | "clean"
+            | "clone"
+            | "column"
+            | "commit"
+            | "commit-graph"
+            | "commit-tree"
+            | "config"
+            | "count-objects"
+            | "credential"
+            | "credential-cache"
+            | "credential-store"
+            | "cvsexportcommit"
+            | "cvsimport"
+            | "cvsserver"
+            | "daemon"
+            | "describe"
+            | "diagnose"
+            | "diff"
+            | "diff-files"
+            | "diff-index"
+            | "diff-pairs"
+            | "diff-tree"
+            | "difftool"
+            | "fast-export"
+            | "fast-import"
+            | "fetch"
+            | "fetch-pack"
+            | "filter-branch"
+            | "fmt-merge-msg"
+            | "for-each-ref"
+            | "for-each-repo"
+            | "format-patch"
+            | "format-rev"
+            | "fsck"
+            | "gc"
+            | "get-tar-commit-id"
+            | "gitk"
+            | "gitweb"
+            | "grep"
+            | "gui"
+            | "hash-object"
+            | "help"
+            | "history"
+            | "hook"
+            | "http-backend"
+            | "imap-send"
+            | "index-pack"
+            | "init"
+            | "instaweb"
+            | "interpret-trailers"
+            | "last-modified"
+            | "log"
+            | "ls-files"
+            | "ls-remote"
+            | "ls-tree"
+            | "mailinfo"
+            | "mailsplit"
+            | "maintenance"
+            | "merge"
+            | "merge-base"
+            | "merge-file"
+            | "merge-index"
+            | "merge-one-file"
+            | "merge-tree"
+            | "mergetool"
+            | "mktag"
+            | "mktree"
+            | "multi-pack-index"
+            | "mv"
+            | "name-rev"
+            | "notes"
+            | "p4"
+            | "pack-objects"
+            | "pack-redundant"
+            | "pack-refs"
+            | "patch-id"
+            | "prune"
+            | "prune-packed"
+            | "pull"
+            | "quiltimport"
+            | "range-diff"
+            | "read-tree"
+            | "rebase"
+            | "reflog"
+            | "refs"
+            | "remote"
+            | "repack"
+            | "replace"
+            | "replay"
+            | "repo"
+            | "request-pull"
+            | "rerere"
+            | "reset"
+            | "restore"
+            | "rev-list"
+            | "rev-parse"
+            | "revert"
+            | "rm"
+            | "scalar"
+            | "send-email"
+            | "sh-i18n"
+            | "sh-setup"
+            | "shortlog"
+            | "show"
+            | "show-branch"
+            | "show-index"
+            | "show-ref"
+            | "sparse-checkout"
+            | "stage"
+            | "stash"
+            | "status"
+            | "stripspace"
+            | "submodule"
+            | "svn"
+            | "switch"
+            | "symbolic-ref"
+            | "tag"
+            | "unpack-file"
+            | "unpack-objects"
+            | "update-index"
+            | "update-ref"
+            | "update-server-info"
+            | "url-parse"
+            | "var"
+            | "verify-commit"
+            | "verify-pack"
+            | "verify-tag"
+            | "version"
+            | "whatchanged"
+            | "worktree"
+            | "write-tree"
+    )
+}
+
+fn note_inline_alias(
+    aliases: &mut HashSet<String>,
+    opaque_aliases: &mut HashSet<String>,
+    config: &str,
+    value_from_env: bool,
+) {
+    let Some((key, value)) = config.split_once('=') else {
+        return;
+    };
+    let key = key.trim().to_ascii_lowercase();
+    let Some(name) = key.strip_prefix("alias.") else {
+        return;
+    };
+    if name.is_empty() {
+        return;
+    }
+    if value_from_env {
+        opaque_aliases.insert(name.to_string());
+    } else {
+        aliases.insert(name.to_string());
+        // Even an innocent-looking alias is not a proof of what will run: the
+        // expansion can itself be shell (`!…`) or indirect. The conservative
+        // outcome below is therefore Unknown for every inline alias invocation.
+        let _ = value;
+    }
+}
+
 /// Classify argv beginning after the `git` program. Global options that
-/// consume values are skipped; a dynamic or unrecognized subcommand position
-/// is unknown because the parser cannot prove it is not `push`.
+/// consume values are skipped; inline alias configuration is remembered. A
+/// dynamic, aliased or unrecognized subcommand position is unknown because
+/// the parser cannot prove it is not a route to `push`.
 fn classify_git_invocation(args: &[crate::command_effect::Word]) -> GitInvocation {
     let mut i = 0;
+    let mut inline_aliases = HashSet::new();
+    let mut opaque_aliases = HashSet::new();
     while i < args.len() {
         let word = &args[i];
         if word.dynamic {
             return GitInvocation::Unknown;
         }
         match word.text.as_str() {
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
-            | "--config-env" => {
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" => {
                 if i + 1 >= args.len() {
                     return GitInvocation::Unknown;
                 }
                 i += 2;
             }
-            "--no-pager" | "--paginate" | "-P" | "--no-replace-objects" | "--bare"
-            | "--literal-pathspecs" | "--glob-pathspecs" | "--noglob-pathspecs"
-            | "--icase-pathspecs" | "--no-optional-locks" => i += 1,
-            text
-                if text.starts_with("--git-dir=")
-                    || text.starts_with("--work-tree=")
-                    || text.starts_with("--namespace=")
-                    || text.starts_with("--exec-path=")
-                    || text.starts_with("--config-env=")
-                    || text.starts_with("-c") =>
+            "-c" | "--config-env" => {
+                if i + 1 >= args.len() {
+                    return GitInvocation::Unknown;
+                }
+                let value = &args[i + 1];
+                if value.dynamic {
+                    return GitInvocation::Unknown;
+                }
+                note_inline_alias(
+                    &mut inline_aliases,
+                    &mut opaque_aliases,
+                    &value.text,
+                    word.text == "--config-env",
+                );
+                i += 2;
+            }
+            "--no-pager"
+            | "--paginate"
+            | "-P"
+            | "--no-replace-objects"
+            | "--bare"
+            | "--literal-pathspecs"
+            | "--glob-pathspecs"
+            | "--noglob-pathspecs"
+            | "--icase-pathspecs"
+            | "--no-optional-locks" => i += 1,
+            text if text.starts_with("--git-dir=")
+                || text.starts_with("--work-tree=")
+                || text.starts_with("--namespace=")
+                || text.starts_with("--exec-path=") =>
             {
+                i += 1;
+            }
+            text if text.starts_with("--config-env=") => {
+                note_inline_alias(
+                    &mut inline_aliases,
+                    &mut opaque_aliases,
+                    &text["--config-env=".len()..],
+                    true,
+                );
+                i += 1;
+            }
+            text if text.starts_with("-c") && text.len() > 2 => {
+                note_inline_alias(&mut inline_aliases, &mut opaque_aliases, &text[2..], false);
                 i += 1;
             }
             "--version" | "--help" | "-h" => return GitInvocation::NotPush,
             text if text.starts_with('-') => return GitInvocation::Unknown,
             "push" => return GitInvocation::Push,
-            _ => return GitInvocation::NotPush,
+            text => {
+                let folded = text.to_ascii_lowercase();
+                if inline_aliases.contains(folded.as_str())
+                    || opaque_aliases.contains(folded.as_str())
+                {
+                    return GitInvocation::Unknown;
+                }
+                if builtin_nonpush_subcommand(text) {
+                    return GitInvocation::NotPush;
+                }
+                return GitInvocation::Unknown;
+            }
         }
     }
     GitInvocation::Incomplete
@@ -1378,9 +1642,28 @@ mod tests {
         git(dir.path(), &["remote", "add", "origin", "https://example.invalid/repo.git"]);
         let plan = resolve("git push --force origin main", dir.path()).unwrap();
         let command = plan.hardened_shell_command().unwrap();
-        assert!(command.contains("credential.helper="), "{command}");
+        assert!(!command.contains("credential.helper="), "{command}");
         assert!(command.contains("'https://example.invalid/repo.git'"), "{command}");
         assert!(command.contains(&format!("'+{}:refs/heads/main'", plan.specs[0].source_oid)), "{command}");
+    }
+
+    #[test]
+    fn hardened_execution_is_direct_and_leaves_user_credentials_available() {
+        let dir = repo();
+        git(dir.path(), &["remote", "add", "origin", "https://example.invalid/repo.git"]);
+        let plan = resolve("git push --force origin main", dir.path()).unwrap();
+        let execution = plan.hardened_execution().unwrap();
+        assert_eq!(execution.argv.first().and_then(|a| a.to_str()), Some("git"));
+        let argv: Vec<_> = execution.argv.iter().map(|a| a.to_string_lossy()).collect();
+        assert!(argv.iter().any(|a| a == "push"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "https://example.invalid/repo.git"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == &format!("+{}:refs/heads/main", plan.specs[0].source_oid)), "{argv:?}");
+        for pin in ["credential.helper=", "core.sshCommand=ssh", "core.askPass=", "http.extraheader="] {
+            assert!(!argv.iter().any(|a| a == pin), "mediated push unexpectedly pins {pin}: {argv:?}");
+        }
+        for key in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"] {
+            assert!(!execution.env.iter().any(|(k, _)| *k == key), "mediated push must not neutralize {key}");
+        }
     }
 
     #[test]
@@ -1444,5 +1727,26 @@ mod tests {
             command_shape("git -C repo push origin main"),
             PushCommandShape::Exact
         );
+    }
+
+    #[test]
+    fn inline_alias_configuration_is_push_evidence() {
+        for cmd in [
+            "git -c alias.p=push p origin main",
+            "git -calias.p=push p origin main",
+            "git --config-env=alias.p=PUSH_ALIAS p origin main",
+            "git --config-env alias.p=PUSH_ALIAS p origin main",
+        ] {
+            assert_eq!(command_shape(cmd), PushCommandShape::Evidence, "{cmd} should be push evidence");
+        }
+    }
+
+    #[test]
+    fn unknown_external_git_subcommands_are_evidence_but_builtins_are_not() {
+        assert_eq!(command_shape("git definitely-not-builtin"), PushCommandShape::Evidence);
+        assert_eq!(command_shape("git create-pr --fill"), PushCommandShape::Evidence);
+        assert_eq!(command_shape("git status --short"), PushCommandShape::None);
+        assert_eq!(command_shape("git commit -m x"), PushCommandShape::None);
+        assert_eq!(command_shape("git rev-parse HEAD"), PushCommandShape::None);
     }
 }
