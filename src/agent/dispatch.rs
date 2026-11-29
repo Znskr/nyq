@@ -1564,7 +1564,7 @@ parameters: {}",
                     policy_args
                         .get("command")
                         .and_then(serde_json::Value::as_str)
-                        .and_then(crate::agent::bash_exact_rule)
+                        .and_then(|cmd| crate::agent::bash_exact_rule_in(cmd, &self.cwd))
                         .filter(|_| {
                             policy_args
                                 .get("command")
@@ -2471,7 +2471,7 @@ mod tests {
     async fn boundary_prompt_offers_an_exact_durable_action() {
         use crate::permissions::Mode;
         let command = "touch exact-boundary-marker";
-        let (mut agent, ran, _, _dir) =
+        let (mut agent, ran, _, dir) =
             injection_agent("A benign but untrusted page.", command, vec![], Mode::Yolo);
         let mut ui = ScriptUi {
             answer: Approval::AlwaysSave,
@@ -2486,6 +2486,8 @@ mod tests {
         let saved = ui.asked[0].1.as_deref().unwrap_or("");
         assert!(saved.starts_with("bash:=v3:"), "{:?}", ui.asked);
         assert!(saved.contains("exact-boundary-marker"), "{saved}");
+        let (_, _, workspace) = crate::agent::bash_exact_binding(saved).unwrap();
+        assert_eq!(workspace, crate::grants::workspace_key(dir.path()));
     }
 
     #[tokio::test]

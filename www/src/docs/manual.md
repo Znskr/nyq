@@ -532,7 +532,7 @@ commands—its conservative command prefix is listed in your own settings:
 ci_allowed_commands = ["cargo test", "cargo build", "npm run build"]
 ```
 
-Entries match the exact argv after shell quote removal, and are also bound to the workspace and the executable the PATH lookup resolved at approval time. `cargo test` allows
+Entries match the exact argv after shell quote removal, and are also bound to the agent's workspace root (never the process cwd, including ACP sessions and linked worktrees) and the executable the PATH lookup resolved at approval time. `cargo test` allows
 only `cargo test`: it does not allow unlisted flags, extra operands, or
 anything after `--`. To broaden an entry deliberately, write `*` yourself. A
 `*` inside a word matches text within that one argv word (for example

@@ -514,13 +514,10 @@ fn resolve_program(program: &str, cwd: &Path) -> Option<PathBuf> {
 }
 
 /// The exact argv of a simple shell command as a durable boundary grant,
-/// bound to the workspace root and the executable PATH resolution current
-/// when it is approved.
-pub fn bash_exact_rule(cmd: &str) -> Option<String> {
-    let cwd = std::env::current_dir().ok()?;
-    bash_exact_rule_in(cmd, &cwd)
-}
-
+/// bound to the agent workspace root and the executable PATH resolution
+/// current when it is approved. There is deliberately no cwd-less production
+/// constructor: process cwd is not the workspace identity for ACP sessions
+/// or linked worktrees.
 pub fn bash_exact_rule_in(cmd: &str, cwd: &Path) -> Option<String> {
     bash_exact_rule_for_shell(cmd, cwd, crate::sandbox::shell_is_cmd_fallback())
 }
@@ -2660,6 +2657,11 @@ mod tests {
     use proptest::{prop_assert, prop_assert_eq};
     use serde_json::json;
     use super::*;
+
+    fn bash_exact_rule(cmd: &str) -> Option<String> {
+        let cwd = std::env::current_dir().ok()?;
+        bash_exact_rule_in(cmd, &cwd)
+    }
 
     #[test]
     fn bash_prefixes() {
