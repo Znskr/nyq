@@ -1179,14 +1179,12 @@ mod tests {
         git(&["commit", "-q", "-m", "init"]);
         let url = format!("file://{}", slash_path(&repo));
         let dest = t.path().join("home/skills");
-        let names = install(&url, None, &dest, t.path()).await.unwrap();
-        assert_eq!(names, ["deploy"]);
-        assert!(dest.join("deploy/SKILL.md").exists());
-        let left: Vec<_> = fs::read_dir(&dest)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(left.len(), 1, "the clone is cleaned up: {left:?}");
+        let err = install(&url, None, &dest, t.path())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("transport 'file' not allowed"), "{err}");
+        assert!(!dest.join("deploy/SKILL.md").exists());
     }
 
     #[tokio::test]

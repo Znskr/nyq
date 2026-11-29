@@ -859,14 +859,11 @@ mod tests {
             &["remote", "add", "origin", remote.to_str().unwrap()],
         );
 
-        push(&work, "main").unwrap();
+        let err = push(&work, "main").unwrap_err().to_string();
+        assert!(err.contains("transport 'file' not allowed"), "{err}");
         assert!(
             !proof.exists(),
-            "the local remote's pre-receive hook executed"
-        );
-        assert_eq!(
-            git(&work, &["rev-parse", "--abbrev-ref", "@{u}"]).as_deref(),
-            Some("origin/main")
+            "the refused local remote's pre-receive hook executed"
         );
     }
 

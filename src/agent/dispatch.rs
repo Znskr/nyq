@@ -3271,6 +3271,9 @@ mod tests {
             &runs,
             vec![call(), decision("allow", "read only lookup"), done()],
         );
+        // This test compares classifier decisions; accept the fixture MCP
+        // schema's control-plane taint explicitly so it is not a third input.
+        agent.taint.trust_untrusted_for_session();
         let mut ui = ScriptUi {
             answer: Approval::Yes,
             asked: Vec::new(),
@@ -3291,6 +3294,7 @@ mod tests {
             &runs,
             vec![call(), decision("deny", "touches production"), done()],
         );
+        agent.taint.trust_untrusted_for_session();
         let mut ui = ScriptUi {
             answer: Approval::Yes,
             asked: Vec::new(),

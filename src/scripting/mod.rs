@@ -395,6 +395,10 @@ mod tests {
     fn counting_agent(runs: &Arc<AtomicUsize>) -> crate::agent::Agent {
         let mut agent = builtin();
         agent.permission_mode = crate::permissions::Mode::Ask;
+        // These tests exercise script approval plumbing, not MCP control-plane
+        // trust. The fake MCP schema is intentionally untrusted now, so the
+        // fixture explicitly accepts that context for the session.
+        agent.taint.trust_untrusted_for_session();
         agent.tools.add(Box::new(CountTool(runs.clone())));
         agent
     }
