@@ -508,43 +508,26 @@ pub(crate) fn migrate_exact_rules(rules: Vec<String>) -> (Vec<String>, Vec<Strin
             ));
             continue;
         }
-        let Some(exact) = rule.strip_prefix("bash:=") else {
+        if !rule.starts_with("bash:=") {
             out.push(rule);
             continue;
-        };
-        if let Some(encoded) = exact.strip_prefix("v2:") {
-            if crate::sandbox::shell_is_cmd_fallback() {
-                dropped.push(format!(
-                    "`{rule}`: exact shell argv rules cannot be restored through the Windows cmd fallback"
-                ));
-                continue;
-            }
-            match serde_json::from_str::<Value>(encoded)
-                .ok()
-                .and_then(|v| v.as_array().cloned())
-                .and_then(|items| {
-                    let words: Option<Vec<String>> = items
-                        .iter()
-                        .map(|item| item.as_str().map(str::to_string))
-                        .collect();
-                    words.filter(|w| !w.is_empty())
-                })
-                .and_then(|words| serde_json::to_string(&words).ok())
-            {
-                Some(argv) => out.push(format!("bash:=v2:{argv}")),
-                None => dropped.push(format!(
-                    "`{rule}`: malformed exact argv rule (expected bash:=v2:<json argv array>)"
-                )),
-            }
+        }
+        if !rule.starts_with("bash:=v3:") {
+            dropped.push(format!(
+                "`{rule}`: pre-v3 exact shell rules were not bound to workspace and executable resolution; save the exact action again"
+            ));
             continue;
         }
-        if !exact.is_empty() && !exact.chars().any(char::is_whitespace) {
-            let argv = serde_json::to_string(&vec![exact.to_string()]).unwrap_or_default();
-            out.push(format!("bash:=v2:{argv}"));
-        } else {
+        if crate::sandbox::shell_is_cmd_fallback() {
             dropped.push(format!(
-                "`{rule}`: legacy exact argv rules with whitespace are ambiguous; save the exact action again"
+                "`{rule}`: exact shell argv rules cannot be restored through the Windows cmd fallback"
             ));
+            continue;
+        }
+        if crate::agent::bash_exact_binding(&rule).is_some() {
+            out.push(rule);
+        } else {
+            dropped.push(format!("`{rule}`: malformed exact argv rule"));
         }
     }
     (out, dropped)
@@ -689,7 +672,7 @@ impl Permissions {
                     .and_then(Value::as_str)
                     .is_some_and(|cmd| crate::agent::git_push_matches(p, cmd, cwd));
             conditional(p).is_none()
-                && (push_hit || path_rule_matches(p, tool, args, cwd, strict) || matches_with_exact(p, tool, args, strict, exact))
+                && (push_hit || path_rule_matches(p, tool, args, cwd, strict) || matches_with_exact(p, tool, args, strict, exact, cwd))
         };
         if let Some(r) = user.iter().find(hit) {
             return Some(format!("{} {r}", action.as_str()));
@@ -1140,7 +1123,7 @@ fn call_keys(tool: &str, args: &Value) -> Vec<String> {
 /// Whether `pattern` covers this call. `strict` selects allow semantics for
 /// `bash:` rules (see [`bash_matches`]); otherwise [`bash_mentions`].
 pub fn matches(pattern: &str, tool: &str, args: &Value, strict: bool) -> bool {
-    matches_with_exact(pattern, tool, args, strict, None)
+    matches_with_exact(pattern, tool, args, strict, None, &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
 }
 
 /// [`matches`] with registration-time MCP identity for exact action rules.
@@ -1150,6 +1133,7 @@ pub fn matches_with_exact(
     args: &Value,
     strict: bool,
     exact: Option<&crate::agent::McpGrantContext>,
+    cwd: &Path,
 ) -> bool {
     if pattern.starts_with("exact:v") {
         return strict && crate::agent::exact_action_matches(pattern, tool, args, exact);
@@ -1161,7 +1145,7 @@ pub fn matches_with_exact(
         let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
         return if strict {
             if prefix.starts_with('=') {
-                crate::agent::bash_exact_matches(pattern, cmd)
+                crate::agent::bash_exact_matches_in(pattern, cmd, cwd)
             } else {
                 bash_matches(prefix, cmd)
             }
@@ -2225,16 +2209,9 @@ mod tests {
             r#"{"allow":["bash:=git","bash:=git commit","bash:=v2:[\"git\",\"commit\",\"-m\",\"x --amend\"]","bash:=v2:{bad}"]}"#,
         )
         .unwrap();
-        assert_eq!(
-            parsed.allow,
-            [
-                r#"bash:=v2:["git"]"#,
-                r#"bash:=v2:["git","commit","-m","x --amend"]"#
-            ]
-        );
-        assert_eq!(parsed.dropped.len(), 2, "{:?}", parsed.dropped);
-        assert!(parsed.dropped.iter().any(|d| d.contains("ambiguous")));
-        assert!(parsed.dropped.iter().any(|d| d.contains("malformed")));
+        assert!(parsed.allow.is_empty(), "{:?}", parsed.allow);
+        assert_eq!(parsed.dropped.len(), 4, "{:?}", parsed.dropped);
+        assert!(parsed.dropped.iter().all(|d| d.contains("pre-v3")), "{:?}", parsed.dropped);
 
         let home = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
@@ -2249,9 +2226,9 @@ mod tests {
         )
         .unwrap();
         let (loaded, warnings) = Permissions::load(home.path(), cwd.path());
-        assert_eq!(loaded.local, [r#"bash:=v2:["cargo"]"#]);
+        assert!(loaded.local.is_empty(), "{warnings:?}");
         assert!(
-            warnings.iter().any(|w| w.contains("legacy exact argv")),
+            warnings.iter().filter(|w| w.contains("pre-v3")).count() == 2,
             "{warnings:?}"
         );
     }

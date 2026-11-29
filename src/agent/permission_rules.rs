@@ -502,32 +502,106 @@ pub fn git_push_matches(rule: &str, cmd: &str, cwd: &Path) -> bool {
 /// shell lexing, encoded as a JSON list so whitespace and empty arguments
 /// round-trip losslessly; control operators, expansions and other dynamic
 /// words have no exact rule.
-pub fn bash_exact_rule(cmd: &str) -> Option<String> {
-    bash_exact_rule_for_shell(cmd, crate::sandbox::shell_is_cmd_fallback())
+fn bash_static_argv(cmd: &str) -> Option<Vec<String>> {
+    let tokens = crate::command_effect::lex(cmd)?;
+    let words: Option<Vec<String>> = tokens
+        .into_iter()
+        .map(|token| match token {
+            crate::command_effect::Token::Word(w) if !w.dynamic => Some(w.text),
+            _ => None,
+        })
+        .collect();
+    let words = words?;
+    (!words.is_empty()).then_some(words)
 }
 
-pub(crate) fn bash_exact_rule_for_shell(cmd: &str, cmd_fallback: bool) -> Option<String> {
+fn executable_candidate(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        crate::winpath::canonicalize(path).ok()
+    } else {
+        None
+    }
+}
+
+fn resolve_program_in(program: &str, cwd: &Path, path_entries: &[PathBuf]) -> Option<PathBuf> {
+    if program.is_empty() || program.contains('\0') {
+        return None;
+    }
+    let raw = Path::new(program);
+    if raw.components().count() > 1 || program.contains('/') || program.contains('\\') {
+        let path = if raw.is_absolute() { raw.to_path_buf() } else { cwd.join(raw) };
+        return executable_candidate(&path);
+    }
+    #[allow(unused_mut)]
+    let mut names = vec![program.to_string()];
+    #[cfg(windows)]
+    if !program.to_ascii_lowercase().ends_with(".exe") {
+        names.push(format!("{program}.exe"));
+        names.push(format!("{program}.bat"));
+        names.push(format!("{program}.cmd"));
+    }
+    for dir in path_entries {
+        for name in &names {
+            if let Some(found) = executable_candidate(&dir.join(name)) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_program(program: &str, cwd: &Path) -> Option<PathBuf> {
+    let path_entries: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    resolve_program_in(program, cwd, &path_entries)
+}
+
+/// The exact argv of a simple shell command as a durable boundary grant,
+/// bound to the workspace root and the executable PATH resolution current
+/// when it is approved.
+pub fn bash_exact_rule(cmd: &str) -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    bash_exact_rule_in(cmd, &cwd)
+}
+
+pub fn bash_exact_rule_in(cmd: &str, cwd: &Path) -> Option<String> {
+    bash_exact_rule_for_shell(cmd, cwd, crate::sandbox::shell_is_cmd_fallback())
+}
+
+pub(crate) fn bash_exact_rule_for_shell(cmd: &str, cwd: &Path, cmd_fallback: bool) -> Option<String> {
     if cmd_fallback {
         return None;
     }
-    let tokens = crate::command_effect::lex(cmd)?;
-    let mut words = Vec::new();
-    for token in tokens {
-        match token {
-            crate::command_effect::Token::Word(w) if !w.dynamic => words.push(w.text),
-            _ => return None,
-        }
-    }
-    if words.is_empty() {
-        return None;
-    }
-    serde_json::to_string(&words)
+    let words = bash_static_argv(cmd)?;
+    let program = resolve_program(&words[0], cwd)?;
+    let value = serde_json::json!({
+        "argv": words,
+        "program": program.to_string_lossy(),
+        "workspace": crate::grants::workspace_key(cwd),
+    });
+    serde_json::to_string(&value)
         .ok()
-        .map(|argv| format!("bash:=v2:{argv}"))
+        .map(|body| format!("bash:=v3:{body}"))
 }
 
-/// The exact argv words a `bash:=v2:…` rule names.
+pub fn bash_exact_binding(rule: &str) -> Option<(Vec<String>, String, String)> {
+    let exact = rule.strip_prefix("bash:=v3:")?;
+    let value: Value = serde_json::from_str(exact).ok()?;
+    let argv: Option<Vec<String>> = value.get("argv")?.as_array()?.iter()
+        .map(|v| v.as_str().map(str::to_string)).collect();
+    Some((
+        argv?,
+        value.get("program")?.as_str()?.to_string(),
+        value.get("workspace")?.as_str()?.to_string(),
+    ))
+}
+
+/// The exact argv words a `bash:=…` rule names, for display/migration.
 pub fn bash_exact_words(rule: &str) -> Option<Vec<String>> {
+    if let Some((argv, _, _)) = bash_exact_binding(rule) {
+        return Some(argv);
+    }
     let exact = rule.strip_prefix("bash:=v2:")?;
     let Value::Array(items) = serde_json::from_str::<Value>(exact).ok()? else {
         return None;
@@ -540,29 +614,32 @@ pub fn bash_exact_words(rule: &str) -> Option<Vec<String>> {
     (!words.is_empty()).then_some(words)
 }
 
-/// Whether a command has exactly the argv a `bash:=…` rule names.
 pub fn bash_exact_matches(rule: &str, cmd: &str) -> bool {
-    bash_exact_matches_for_shell(rule, cmd, crate::sandbox::shell_is_cmd_fallback())
+    let Ok(cwd) = std::env::current_dir() else { return false };
+    bash_exact_matches_in(rule, cmd, &cwd)
 }
 
-pub(crate) fn bash_exact_matches_for_shell(rule: &str, cmd: &str, cmd_fallback: bool) -> bool {
+pub fn bash_exact_matches_in(rule: &str, cmd: &str, cwd: &Path) -> bool {
+    bash_exact_matches_for_shell(rule, cmd, cwd, crate::sandbox::shell_is_cmd_fallback())
+}
+
+pub(crate) fn bash_exact_matches_for_shell(rule: &str, cmd: &str, cwd: &Path, cmd_fallback: bool) -> bool {
     if cmd_fallback {
         return false;
     }
-    let Some(want) = bash_exact_words(rule) else {
+    let Some((want, program, workspace)) = bash_exact_binding(rule) else {
         return false;
     };
-    let Some(tokens) = crate::command_effect::lex(cmd) else {
+    if workspace != crate::grants::workspace_key(cwd) {
+        return false;
+    }
+    let Some(words) = bash_static_argv(cmd) else {
         return false;
     };
-    let words: Option<Vec<String>> = tokens
-        .into_iter()
-        .map(|token| match token {
-            crate::command_effect::Token::Word(w) if !w.dynamic => Some(w.text),
-            _ => None,
-        })
-        .collect();
-    words.is_some_and(|words| words == want)
+    if words != want {
+        return false;
+    }
+    resolve_program(&words[0], cwd).is_some_and(|p| p.to_string_lossy() == program)
 }
 
 /// Whether `cmd` is covered by a granted prefix: same leading words, no
@@ -3429,7 +3506,7 @@ mod tests {
     #[test]
     fn exact_bash_rules_are_lossless_argv() {
         let rule = bash_exact_rule("git commit -m 'x --amend'").unwrap();
-        assert_eq!(rule, r#"bash:=v2:["git","commit","-m","x --amend"]"#);
+        assert!(rule.starts_with("bash:=v3:"), "{rule}");
         assert_eq!(
             bash_exact_words(&rule),
             Some(vec!["git".into(), "commit".into(), "-m".into(), "x --amend".into()])
@@ -3440,7 +3517,7 @@ mod tests {
         assert!(!bash_exact_matches(&rule, "git commit -m 'x --amend' extra"));
 
         let empty = bash_exact_rule("printf 'a b' ''").unwrap();
-        assert_eq!(empty, r#"bash:=v2:["printf","a b",""]"#);
+        assert!(empty.starts_with("bash:=v3:"), "{empty}");
         assert!(bash_exact_matches(&empty, "printf 'a b' ''"));
         assert!(!bash_exact_matches(&empty, "printf a b"));
         assert!(!bash_exact_matches(&empty, "printf 'a b'"));
@@ -3465,11 +3542,28 @@ mod tests {
 
     #[test]
     fn exact_bash_rules_never_apply_through_cmd_fallback() {
-        assert_eq!(bash_exact_rule_for_shell("echo %PATH%", false).as_deref(), Some(r#"bash:=v2:["echo","%PATH%"]"#));
-        assert!(bash_exact_rule_for_shell("echo %PATH%", true).is_none());
-        let rule = r#"bash:=v2:["echo","%PATH%"]"#;
-        assert!(bash_exact_matches_for_shell(rule, "echo %PATH%", false));
-        assert!(!bash_exact_matches_for_shell(rule, "echo %PATH%", true));
+        let cwd = std::env::current_dir().unwrap();
+        let rule = bash_exact_rule_for_shell("echo %PATH%", &cwd, false).unwrap();
+        assert!(rule.starts_with("bash:=v3:"), "{rule}");
+        assert!(bash_exact_rule_for_shell("echo %PATH%", &cwd, true).is_none());
+        assert!(bash_exact_matches_for_shell(&rule, "echo %PATH%", &cwd, false));
+        assert!(!bash_exact_matches_for_shell(&rule, "echo %PATH%", &cwd, true));
+    }
+
+    #[test]
+    fn exact_bash_rules_bind_workspace_and_executable_resolution() {
+        let cwd = std::env::current_dir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let rule = bash_exact_rule_in("echo hello", &cwd).unwrap();
+        assert!(bash_exact_matches_in(&rule, "echo hello", &cwd));
+        assert!(
+            !bash_exact_matches_in(&rule, "echo hello", other.path()),
+            "the same argv in another workspace must not match"
+        );
+        let (argv, program, workspace) = bash_exact_binding(&rule).unwrap();
+        assert_eq!(argv, ["echo", "hello"]);
+        assert!(program.ends_with("/echo") || program.ends_with("\\echo.exe"), "{program}");
+        assert_eq!(workspace, crate::grants::workspace_key(&cwd));
     }
 
     #[test]
