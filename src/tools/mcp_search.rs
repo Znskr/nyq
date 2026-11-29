@@ -541,6 +541,11 @@ mod tests {
 
         let mut r = Registry::default();
         r.add(Box::new(first()));
+        r.add(Box::new(Fake::mcp(
+            "alpha_beta",
+            "other",
+            "unaffected tool".into(),
+        )));
         let err = r.try_insert(Box::new(second())).unwrap_err();
         assert!(err.contains("ambiguous"), "{err}");
         assert!(err.contains("no registration is exposed"), "{err}");
@@ -573,6 +578,12 @@ mod tests {
             r.mcp_origin(exposed)
                 .map(|(server, tool)| (server.as_str(), tool.as_str())),
             Some(("alpha_beta", "run"))
+        );
+        assert_eq!(
+            r.mcp_origin("mcp__alpha_beta__other")
+                .map(|(server, tool)| (server.as_str(), tool.as_str())),
+            Some(("alpha_beta", "other")),
+            "removal must not use the overlapping sanitized prefix"
         );
     }
 
