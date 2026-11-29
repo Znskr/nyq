@@ -290,6 +290,12 @@ impl crate::tools::Tool for Probe {
             parameters: serde_json::json!({}),
         }
     }
+    fn mcp_origin(&self) -> Option<(String, String)> {
+        let rest = self.name.strip_prefix("mcp__")?;
+        let (server, tool) = rest.split_once("__")?;
+        Some((server.into(), tool.into()))
+    }
+
     fn effects(&self, args: &Value) -> crate::tools::Effects {
         (self.effects)(args)
     }

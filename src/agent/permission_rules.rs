@@ -462,7 +462,20 @@ fn git_push_words(cmd: &str) -> Option<Vec<String>> {
             _ => return None,
         }
     }
-    (words.len() >= 2 && program_base(&words[0]) == "git").then_some(words)
+    if words.len() < 2 || program_base(&words[0]) != "git" {
+        return None;
+    }
+    let mut i = 1;
+    while i < words.len() {
+        match words[i].as_str() {
+            "push" => return Some(words),
+            "-C" => i += 2,
+            "--no-pager" | "-P" | "--no-optional-locks" => i += 1,
+            _ if words[i].starts_with("--git-dir") || words[i].starts_with("--work-tree") => return Some(words),
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn git_query(cwd: &Path, args: &[&str]) -> Option<String> {
@@ -517,7 +530,9 @@ fn object_id(expr: &str, cwd: &Path) -> Option<String> {
         .then(|| oid.bytes().all(|b| b.is_ascii_hexdigit()).then_some(oid))?
 }
 
-fn parse_push(words: &[String], cwd: &Path) -> Option<(PathBuf, Option<String>, Option<String>, Vec<String>)> {
+type ParsedPush = (PathBuf, Option<String>, Option<String>, Vec<String>);
+
+fn parse_push(words: &[String], cwd: &Path) -> Option<ParsedPush> {
     let mut dir = cwd.to_path_buf();
     let mut i = 1;
     while i < words.len() {
@@ -2285,7 +2300,7 @@ fn hex_encode(text: &str) -> String {
 }
 
 fn hex_decode(hex: &str) -> Option<String> {
-    if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let bytes: Option<Vec<u8>> = hex
@@ -2475,6 +2490,14 @@ pub(crate) fn normalize_url(url: &str) -> Option<String> {
 
 /// How a rule reads in the approval menu.
 pub fn rule_label(rule: &str) -> String {
+    if let Some((argv, _, _)) = bash_exact_binding(rule) {
+        let shown = argv
+            .iter()
+            .map(|w| crate::task::shell_quote(w))
+            .collect::<Vec<_>>()
+            .join(" ");
+        return format!("`{shown}` exactly (same workspace and resolved executable; any change asks again)");
+    }
     if let Some(p) = rule.strip_prefix("bash:") {
         let words: Vec<&str> = p.split_whitespace().collect();
         let base = words.first().map(|w| program_base(w)).unwrap_or("");

@@ -2466,12 +2466,9 @@ mod tests {
             .unwrap();
         assert_eq!(ran.lock().unwrap().as_slice(), [command]);
         assert_eq!(ui.asked.len(), 1);
-        assert_eq!(
-            ui.asked[0].1.as_deref(),
-            Some(r#"bash:=v2:["touch","exact-boundary-marker"]"#),
-            "{:?}",
-            ui.asked
-        );
+        let saved = ui.asked[0].1.as_deref().unwrap_or("");
+        assert!(saved.starts_with("bash:=v3:"), "{:?}", ui.asked);
+        assert!(saved.contains("exact-boundary-marker"), "{saved}");
     }
 
     #[tokio::test]
@@ -3334,7 +3331,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ui.asked.len(), 2);
-        assert!(ui.asked.iter().all(|(_, save)| save.as_deref().is_some_and(|r| r.starts_with("exact:v1:mcp:wiki:ask:"))), "{:?}", ui.asked);
+        assert!(ui.asked.iter().all(|(_, save)| save.as_deref().is_some_and(|r| r.starts_with("exact:v2:"))), "{:?}", ui.asked);
         assert_eq!(runs.load(Ordering::SeqCst), 2);
 
         // allow: runs without asking.
