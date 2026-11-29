@@ -202,6 +202,7 @@ async fn fetch(raw: &str, allow_loopback: bool) -> Result<Fetched> {
         // public-address checks below would never see it. Connect directly.
         .no_proxy()
         .build()?;
+    let original_origin = url.origin();
     let mut redirects = 0;
     let resp = loop {
         let resp = client
@@ -229,6 +230,9 @@ async fn fetch(raw: &str, allow_loopback: bool) -> Result<Fetched> {
             .join(location)
             .map_err(|e| anyhow!("bad redirect target {location:?}: {e}"))?;
         url.set_fragment(None);
+        if url.origin() != original_origin {
+            bail!("redirect crossed origin to {url}; fetch that URL explicitly so it can be approved separately");
+        }
         check_url(&url, allow_loopback).with_context(|| format!("redirected to {url}"))?;
     };
     let status = resp.status();
@@ -815,6 +819,15 @@ impl Tool for WebSearch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn redirect_origins_compare_scheme_host_and_port() {
+        let a = Url::parse("https://example.com:443/a").unwrap();
+        assert_eq!(a.origin(), Url::parse("https://example.com/b").unwrap().origin());
+        assert_ne!(a.origin(), Url::parse("https://other.example.com/a").unwrap().origin());
+        assert_ne!(a.origin(), Url::parse("http://example.com/a").unwrap().origin());
+        assert_ne!(a.origin(), Url::parse("https://example.com:444/a").unwrap().origin());
+    }
+
     use super::*;
     use std::collections::HashMap;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
