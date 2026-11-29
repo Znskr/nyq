@@ -1323,19 +1323,15 @@ parameters: {}",
         }
         // Network follows trust. Once attacker-influenced text is visible in
         // context, a sandboxed shell command is network-isolated even when the
-        // session was started with --allow-network. The only unattended
-        // exception is a user/workspace exact bash grant (not a prefix grant,
-        // session grant, mode decision or classifier judgment). A fresh person
-        // approval below enables networking for that one approved invocation.
+        // session was started with --allow-network. Durable exact bash grants
+        // still make the command unattended, but they do not confer network:
+        // they pin launch objects, not the mutable behavior of everything the
+        // command may run. A fresh person approval below enables networking
+        // for that one approved invocation.
         let untrusted_context = self.taint.has_untrusted_content(&self.cwd, trust);
         let push_command = command
             .as_deref()
             .is_some_and(crate::gitpush::is_push_command);
-        let network_exact_grant = command.as_deref().is_some_and(|cmd| {
-            let mut rules: Vec<String> = self.permissions.allow.to_vec();
-            rules.extend(self.permissions.local.iter().cloned());
-            crate::agent::bash_exact_exec_for_rules(rules.iter(), cmd, &self.cwd).is_some()
-        });
         let network_isolated = name == "bash"
             && command.is_some()
             && !push_command
@@ -1343,15 +1339,9 @@ parameters: {}",
             && self.sandbox.mode != crate::sandbox::Mode::Off
             && self.sandbox.network;
         if network_isolated {
-            if network_exact_grant {
-                ui.notice(
-                    "Network remains enabled for this command because a user/workspace exact bash grant covers it while untrusted content is in context.",
-                );
-            } else {
-                let mut isolated = (*self.sandbox).clone();
-                isolated.network = false;
-                ctx.sandbox = std::sync::Arc::new(isolated);
-            }
+            let mut isolated = (*self.sandbox).clone();
+            isolated.network = false;
+            ctx.sandbox = std::sync::Arc::new(isolated);
         }
         let mut person_approved_network = false;
 
@@ -1598,14 +1588,14 @@ parameters: {}",
                 .get(name)
                 .and_then(|tool| tool.preview(&policy_args, &ctx))
         });
-        if network_isolated && !network_exact_grant {
+        if network_isolated {
             let base = preview.take().unwrap_or_else(|| {
                 command.clone().unwrap_or_else(|| summary.clone())
             });
             preview = Some(format!(
                 "{base}
 
-network isolation: untrusted content is in context, so this command is network-disabled by default even though nyq was started with network access. Approving this action once enables network for this invocation only; a user/workspace exact bash grant enables matching commands without another approval."
+network isolation: untrusted content is in context, so this command is network-disabled even though nyq was started with network access. Approving this action once enables network for this invocation only; durable exact bash grants do not confer network."
             ));
         }
         let mut note = None;
@@ -2505,6 +2495,64 @@ mod tests {
             panic!("approved bash did not prepare for execution")
         };
         assert!(ready.ctx.sandbox.network, "person approval did not enable this invocation");
+    }
+
+    #[tokio::test]
+    async fn durable_exact_bash_grant_does_not_confer_network_under_the_latch() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = "touch exact-network-isolated";
+        let rule = crate::agent::bash_exact_rule_in(command, dir.path())
+            .expect("exact grant for a simple command");
+        let mut agent = test_agent();
+        agent.cwd = dir.path().to_path_buf();
+        agent.permission_mode = crate::permissions::Mode::Yolo;
+        agent.sandbox = std::sync::Arc::new(crate::sandbox::Policy {
+            network: true,
+            ..Default::default()
+        });
+        std::sync::Arc::make_mut(&mut agent.permissions).allow.push(rule);
+
+        let prepared = agent
+            .prepare(
+                "trusted",
+                "bash",
+                &serde_json::json!({"command": command}).to_string(),
+                &mut QuietUi,
+                &CancellationToken::new(),
+            )
+            .await;
+        let Prepared::Run(ready) = prepared else {
+            panic!("trusted exact-granted bash did not prepare for execution")
+        };
+        assert!(ready.ctx.sandbox.network, "trusted exact grant lost network access");
+
+        agent.push(crate::types::Item::ToolResult {
+            id: "w".into(),
+            output: "untrusted page text".into(),
+            is_error: false,
+            labels: vec![crate::taint::Label::Web("example.com".into())],
+        });
+        agent.taint.ingest(
+            "w",
+            vec![crate::taint::Label::Web("example.com".into())],
+            "untrusted page text",
+        );
+        let prepared = agent
+            .prepare(
+                "latched",
+                "bash",
+                &serde_json::json!({"command": command}).to_string(),
+                &mut QuietUi,
+                &CancellationToken::new(),
+            )
+            .await;
+        let Prepared::Run(ready) = prepared else {
+            panic!("latched exact-granted bash did not prepare for execution")
+        };
+        assert!(
+            !ready.ctx.sandbox.network,
+            "a durable exact grant conferred network while untrusted content was visible"
+        );
     }
 
     #[tokio::test]

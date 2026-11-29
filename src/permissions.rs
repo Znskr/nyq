@@ -538,9 +538,9 @@ pub(crate) fn migrate_exact_rules(rules: Vec<String>) -> (Vec<String>, Vec<Strin
             out.push(rule);
             continue;
         }
-        if !rule.starts_with("bash:=v3:") {
+        if !rule.starts_with("bash:=v4:") {
             dropped.push(format!(
-                "`{rule}`: pre-v3 exact shell rules were not bound to workspace and executable resolution; save the exact action again"
+                "`{rule}`: pre-v4 exact shell rules were not bound to the current launcher and workspace closure; save the exact action again"
             ));
             continue;
         }
@@ -2253,7 +2253,7 @@ mod tests {
         .unwrap();
         assert!(parsed.allow.is_empty(), "{:?}", parsed.allow);
         assert_eq!(parsed.dropped.len(), 4, "{:?}", parsed.dropped);
-        assert!(parsed.dropped.iter().all(|d| d.contains("pre-v3")), "{:?}", parsed.dropped);
+        assert!(parsed.dropped.iter().all(|d| d.contains("pre-v4")), "{:?}", parsed.dropped);
 
         let home = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
@@ -2270,9 +2270,13 @@ mod tests {
         let (loaded, warnings) = Permissions::load(home.path(), cwd.path());
         assert!(loaded.local.is_empty(), "{warnings:?}");
         assert!(
-            warnings.iter().filter(|w| w.contains("pre-v3")).count() == 2,
+            warnings.iter().filter(|w| w.contains("pre-v4")).count() == 2,
             "{warnings:?}"
         );
+
+        let current = r#"bash:=v4:{"argv":["tool"],"program":"/tool","programObject":"object","config":"config","workspace":"workspace","workspaceObject":"workspace-object"}"#;
+        let parsed = parse(&serde_json::json!({"allow": [current]}).to_string()).unwrap();
+        assert_eq!(parsed.allow, [current], "{:?}", parsed.dropped);
     }
 
     #[test]

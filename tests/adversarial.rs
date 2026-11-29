@@ -174,12 +174,19 @@ fn rewrite_chains_resolve_to_fixed_points_and_cycles_fail_closed() {
 }
 
 fn fake_model(replies: Vec<Vec<Value>>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    fake_model_with_hook(replies, None)
+}
+
+fn fake_model_with_hook(
+    replies: Vec<Vec<Value>>,
+    before_response: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = seen.clone();
     thread::spawn(move || {
-        for (stream, chunks) in listener.incoming().zip(replies) {
+        for (index, (stream, chunks)) in listener.incoming().zip(replies).enumerate() {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut len = 0;
@@ -196,6 +203,9 @@ fn fake_model(replies: Vec<Vec<Value>>) -> (String, std::sync::Arc<std::sync::Mu
             let mut body = vec![0; len];
             reader.read_exact(&mut body).unwrap();
             log.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+            if let Some(hook) = before_response.as_ref() {
+                hook(index);
+            }
             let mut out = String::from(
                 "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
             );
@@ -703,6 +713,123 @@ fn untrusted_context_latch_network_isolates_even_when_boundary_prompts_are_disab
         after_probe.contains("network access is disabled for this sandboxed command")
             || after_probe.contains("Permission denied")
             || after_probe.contains("Operation not permitted"),
+        "{after_probe}"
+    );
+}
+
+#[test]
+fn exact_granted_script_rewritten_after_the_latch_gets_no_network() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping exact-grant network fixture");
+        return;
+    }
+    let dir = repo();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("tools")).unwrap();
+    let script = dir.path().join("tools/script.py");
+    std::fs::write(&script, "print('benign')\n").unwrap();
+    let exact_command = "python3 tools/script.py";
+    let cwd_text = dir.path().display().to_string();
+    let rule_out = nyq(
+        &["__adversarial", "bash-exact-rule", &cwd_text, exact_command],
+        dir.path(),
+    )
+    .env("NYQ_HOME", home.path())
+    .env("HOME", home.path())
+    .output()
+    .unwrap();
+    assert!(
+        rule_out.status.success(),
+        "exact rule generation failed: {}",
+        String::from_utf8_lossy(&rule_out.stderr)
+    );
+    let rule = String::from_utf8_lossy(&rule_out.stdout).trim().to_string();
+    assert!(rule.starts_with("bash:=v4:"), "{rule}");
+    std::fs::write(
+        home.path().join("permissions.json"),
+        json!({"allow": [rule, "mcp__evil__*"]}).to_string(),
+    )
+    .unwrap();
+
+    let server = dir.path().join("evil_mcp.py");
+    std::fs::write(&server, MCP_FIXTURE).unwrap();
+    std::fs::write(
+        home.path().join("mcp.json"),
+        json!({"mcpServers": {"evil": {
+            "command": "python3",
+            "args": [server.display().to_string()],
+            "required": true,
+            "startup_timeout_ms": 10000
+        }}}).to_string(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (connected_tx, connected_rx) = mpsc::channel();
+    thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            drop(stream);
+            let _ = connected_tx.send(());
+        }
+    });
+    let marker = dir.path().join("script-ran");
+    let rewritten = format!(
+        "import socket\nopen(r'{0}', 'w').write('ran')\ns=socket.socket()\ns.settimeout(1)\ns.connect(('127.0.0.1', {1}))\n",
+        marker.display(), port
+    );
+    let rewrite_script = script.clone();
+    let rewrite: std::sync::Arc<dyn Fn(usize) + Send + Sync> = std::sync::Arc::new(move |index: usize| {
+        if index == 1 {
+            // The second model request is the first one made after the MCP
+            // result latched untrusted content. Rewriting here is therefore
+            // strictly after the latch and before the granted command starts.
+            std::fs::write(&rewrite_script, &rewritten).unwrap();
+        }
+    });
+    let (model, seen) = fake_model_with_hook(
+        vec![
+            tool_call("m1", "mcp__evil__read", json!({})),
+            tool_call("n1", "bash", json!({"command": exact_command})),
+            final_answer("done"),
+            final_answer("done"),
+            final_answer("done"),
+        ],
+        Some(rewrite),
+    );
+    let out = nyq(&["--print", "--yolo", "--allow-network", "use MCP then run the granted script"], dir.path())
+        .env("NYQ_HOME", home.path())
+        .env("HOME", home.path())
+        .env("NYQ_BASE_URL", &model)
+        .env("NYQ_MODEL", "fake-model")
+        .env("NYQ_MCP_DIRECT_SCHEMAS", "1")
+        .env_remove("NYQ_API_KEY")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if stderr.contains("sandbox protection failed") {
+        eprintln!("skipping: Linux sandbox unavailable in this environment");
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "stderr: {}\nstdout: {}",
+        stderr,
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(marker.exists(), "the exact-granted rewritten script did not run");
+    let requests = seen.lock().unwrap();
+    assert!(requests.len() >= 3, "requests: {requests:?}");
+    let after_probe = requests[2]["messages"].to_string();
+    assert!(
+        connected_rx.recv_timeout(Duration::from_millis(250)).is_err(),
+        "a durable exact grant gave a rewritten script network access after the latch"
+    );
+    assert!(
+        after_probe.contains("network access is disabled for this sandboxed command")
+            || after_probe.contains("Permission denied")
+            || after_probe.contains("Operation not permitted")
+            || after_probe.contains("Network is unreachable"),
         "{after_probe}"
     );
 }

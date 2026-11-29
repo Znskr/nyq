@@ -1121,7 +1121,7 @@ Standalone `git push` is deliberately excluded from every durable shell grant, i
 
 The approval prompt resolves and displays exactly what will happen: selected remote, fixed-point rewritten push URL, every source object and destination ref, force/delete state, canonical force-with-lease expectations, tag expansions and any upstream write. Explicit refspecs including shorthand forms such as `HEAD:main`, configured `remote.<name>.push` refspecs, `push.default` (`simple`, `current` and `upstream`), `remote.pushDefault`, upstream metadata and URL rewrites are resolved with git itself plus nyq's iterative rewrite fixed-point check. `--force-with-lease` is accepted only with an explicit full `<ref>:<expected-object>` value; `--delete` and `--tags` are expanded to exact full refs at approval rather than re-expanded at execution. `-u/--set-upstream` is shown as the exact `branch.<name>.remote` and `branch.<name>.merge` writes and, after a successful push, is written through nyq's hardened internal git. Ambiguous or cyclic rewrites, unmodelled forms such as `push.default=matching`, helper-shaped transports, local file transport, transport-altering repo-local configuration and the Windows `cmd` shell fallback fail closed rather than approximating. The push that runs is not the model's shell string: nyq rebuilds it with internal git config/environment pins, exact identity rewrite pins for the final URL, the exact source object id and normalized refspecs. A fresh resolution must match the approved target exactly or nothing is pushed. Legacy `gitpush:v1:`/`gitpush:v2:` rules are inert.
 
-Known gaps are explicit rather than silently papered over: a person-approved network invocation can of course use the network; a saved exact grant intentionally bypasses the untrusted-context network default for that exact action; scripts can set environment variables in their own children even though nyq pins git's ssh configuration; macOS lacks the Linux AF_UNIX broker-socket filter while network is enabled; macOS masks rather than sanitizes repository config; and with `--sandbox off` the boundary degrades to textual detection plus the per-action push mediation. The user-only setting `sandbox_push_credential_isolation = false` disables the credential-isolation layer for compatibility, but does not disable network-follows-trust or mediated pushes.
+Known gaps are explicit rather than silently papered over: a person-approved network invocation can of course use the network; scripts can set environment variables in their own children even though nyq pins git's ssh configuration; macOS lacks the Linux AF_UNIX broker-socket filter while network is enabled; macOS masks rather than sanitizes repository config; and with `--sandbox off` the boundary degrades to textual detection plus the per-action push mediation. A saved exact grant remains useful for unattended execution while untrusted content is present, but it is network-disabled like every other unattended shell command. The user-only setting `sandbox_push_credential_isolation = false` disables the credential-isolation layer for compatibility, but does not disable network-follows-trust or mediated pushes.
 
 Path-scoped rules limit file tools to paths: `edit_file:src/**`,
 `write_file:docs/*.md`, `read_file:secrets/*`, `read:~/notes/**`,
@@ -1360,12 +1360,15 @@ MCP, extension, external-agent or untrusted-checkout content is visible in the
 conversation, sandboxed shell commands run network-disabled even if nyq was
 started with `--allow-network`. CI treats the checkout as untrusted in every
 turn. A fresh person approval can enable network for that one invocation only,
-and the approval preview says so; a user/workspace exact bash grant is the only
-unattended exception. Trusted-context behavior is unchanged. This means a
-prompt-injected script cannot exfiltrate whatever credential nyq failed to
-mask, and cannot make an indirect authenticated push, while the latch is
-active. With `--sandbox off`, or on a platform without command sandboxing,
-this structural boundary is not present and only approval/mediation remains.
+and the approval preview says so. A durable user/workspace exact bash grant can
+still run its exact command unattended, but it never confers network while the
+latch is active: pinning the launcher and its configuration cannot pin the
+mutable behavior of project code or scripts that command may run. Trusted-context
+behavior is unchanged. This means a prompt-injected script cannot exfiltrate
+whatever credential nyq failed to mask, and cannot make an indirect authenticated
+push, while the latch is active. With `--sandbox off`, or on a platform without
+command sandboxing, this structural boundary is not present and only
+approval/mediation remains.
 
 Push-credential isolation independently strips secret-shaped environment
 variables by pattern (`TOKEN`, `_PAT`, `SECRET`, `PASSWORD`, `API_KEY`,

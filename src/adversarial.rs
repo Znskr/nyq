@@ -33,6 +33,7 @@ pub(crate) async fn run(args: &[std::ffi::OsString]) -> Result<()> {
         "mcp-config-hash" => mcp_config_hash(&text[1..]),
         "transport-identity" => transport_identity(&text[1..]),
         "env-scrub" => env_scrub(&text[1..]),
+        "bash-exact-rule" => bash_exact_rule(&text[1..]),
         other => bail!("unknown adversarial test command `{other}`"),
     }
 }
@@ -229,5 +230,17 @@ fn env_scrub(args: &[String]) -> Result<()> {
         .unwrap_or_default();
     let (remove, _) = crate::sandbox::push_credential_environment_with_passthrough(vars, &passthrough);
     println!("{}", remove.iter().map(|v| v.to_string_lossy()).collect::<Vec<_>>().join(","));
+    Ok(())
+}
+
+fn bash_exact_rule(args: &[String]) -> Result<()> {
+    if args.len() != 2 {
+        bail!("usage: nyq __adversarial bash-exact-rule CWD COMMAND");
+    }
+    let cwd = crate::winpath::canonicalize(Path::new(&args[0]))?;
+    let Some(rule) = crate::agent::bash_exact_rule_in(&args[1], &cwd) else {
+        bail!("no exact bash rule")
+    };
+    println!("{rule}");
     Ok(())
 }
