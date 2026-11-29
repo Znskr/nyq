@@ -1379,6 +1379,9 @@ fn seatbelt_profile_with_credentials(
         "com.apple.authd",
         "com.apple.CoreAuthentication.agent",
         "com.apple.CoreAuthentication.daemon",
+        // The setuid authorization trampoline is the remaining path around
+        // authd/CoreAuthentication: deny both its Mach endpoint and executable.
+        "com.apple.security.authtrampoline",
         // Smartcard/token keychain items are exposed through ctkd rather than
         // by reading a keychain file in the client process.
         "com.apple.ctkd.token-client",
@@ -1503,7 +1506,7 @@ fn seatbelt_profile_with_credentials(
         s.push_str(&format!("(deny process-exec (subpath \"{scratch}\"))\n"));
     }
     s.push_str(
-        "(deny process-exec (regex \"^/.*/(open|lsopen|osascript|launchctl|lsappinfo|shortcuts|automator|security)$\"))\n",
+        "(deny process-exec (regex \"^/.*/(open|lsopen|osascript|launchctl|lsappinfo|shortcuts|automator|security|security_authtrampoline)$\"))\n",
     );
     s
 }
@@ -3249,6 +3252,7 @@ mod tests {
             "com.apple.authd",
             "com.apple.CoreAuthentication.agent",
             "com.apple.CoreAuthentication.daemon",
+            "com.apple.security.authtrampoline",
             "com.apple.ctkd.token-client",
             "com.apple.trustd",
             "com.apple.trustd.agent",
@@ -3264,6 +3268,13 @@ mod tests {
             p.contains(securityd_rule),
             "securityd family deny missing from {p}"
         );
+        let exec_rule = regex::Regex::new(
+            r"^/.*/(open|lsopen|osascript|launchctl|lsappinfo|shortcuts|automator|security|security_authtrampoline)$",
+        )
+        .unwrap();
+        assert!(exec_rule.is_match("/usr/libexec/security_authtrampoline"));
+        assert!(exec_rule.is_match("/workspace/copy/security_authtrampoline"));
+        assert!(!exec_rule.is_match("/usr/libexec/security_authtrampoline-copy"));
         let securityd = regex::Regex::new(r"^com\.apple\.securityd\..*").unwrap();
         for service in [
             "com.apple.securityd.xpc",
@@ -3322,7 +3333,7 @@ mod tests {
             assert!(p.contains(&rule), "{rule} missing from {p}");
         }
         assert!(p.contains(".cargo/bin"), "cargo bin dir missing from {p}");
-        let basename = r#"(deny process-exec (regex "^/.*/(open|lsopen|osascript|launchctl|lsappinfo|shortcuts|automator|security)$"))"#;
+        let basename = r#"(deny process-exec (regex "^/.*/(open|lsopen|osascript|launchctl|lsappinfo|shortcuts|automator|security|security_authtrampoline)$"))"#;
         let allow_usr = p
             .find(r#"(allow process-exec (subpath "/usr/bin"))"#)
             .unwrap();
