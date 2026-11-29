@@ -414,10 +414,36 @@ fn push(cwd: &Path, branch: &str) -> Result<()> {
     if has_upstream {
         cmd.args(["push", &receive_pack]);
     } else {
-        cmd.args(["push", "-u", "origin", branch, &receive_pack]);
+        // `git push -u` writes upstream configuration. The hardened command's
+        // local config is a frozen private mirror, so write those two keys
+        // explicitly after the push instead of letting git write the mirror.
+        cmd.args(["push", &receive_pack, "origin", branch]);
     }
     let status = cmd.status().context("running git push")?;
     anyhow::ensure!(status.success(), "git push failed");
+    if !has_upstream {
+        let config = crate::git_repo::inspect(cwd)
+            .map(|repo| repo.commondir.join("config"))
+            .context("locating repository config")?;
+        for (key, value) in [
+            (format!("branch.{branch}.remote"), "origin".to_string()),
+            (format!("branch.{branch}.merge"), format!("refs/heads/{branch}")),
+        ] {
+            let mut write = crate::gitrun::std_command(cwd, crate::gitrun::RepoPolicy::Skip)?;
+            // `--file` is direct file manipulation, not repository discovery:
+            // no repo-selected program or include can execute while recording
+            // the upstream git itself just created.
+            write.args(["config", "--file"]);
+            write.arg(&config);
+            write.args([&key, &value]);
+            let out = write.output().context("recording git upstream")?;
+            anyhow::ensure!(
+                out.status.success(),
+                "recording git upstream failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
     Ok(())
 }
 
