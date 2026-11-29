@@ -1117,7 +1117,11 @@ backticks, including `$'…'` and `$"…"` quoting); in `ask`/`deny` it also
 catches the words anywhere in the command (`ls; git push`, `sh -c 'git push'`) —
 best effort, the sandbox is the real boundary. Multi-action CLI grants capture the whole action path (`gh pr list`, `aws ec2 describe-instances`, `terraform workspace list`), not just the first namespace; a read-action grant never covers mutating verbs such as `merge`, `delete`, `apply`, `push`, `publish`, `deploy`, `rm`, `destroy`, `close`, `checkout`, `review`, or `comment`. For a CLI without an argv model, trailing flags always ask again — so no durable grant is offered when the approved invocation itself already uses them — and when no action verb is recognizable the complete positional command shape is the grant.
 
-Standalone `git push` is deliberately excluded from every durable shell grant, including broad `bash` rules and yolo-style unattended paths. It needs a person decision once for that action. Ordinary sandboxed commands are structurally separated from push credentials: the SSH agent socket, forge tokens and git config/credential inputs are removed, credential helpers and terminal prompts are disabled, and SSH/askpass are pinned to false helpers. Thus an indirect push attempted by a repository script, Makefile or npm lifecycle command cannot authenticate merely because the sandbox has network access. The approved push is rebuilt as direct argv outside the ordinary command sandbox and only there uses the user's normal credential configuration. Unknown external `git-*` subcommands and aliases that can expand to push (including inline `-c alias.*` and `--config-env` forms) fail closed as push evidence. Other shell text that could execute a push — redirections, chains, subshells, pipelines, `env`/`command` prefixes, nested shells, aliases or `eval` — is refused rather than run as an ordinary bash command. For a chained workflow such as `git push … && gh pr create …`, split it into separate actions: run the standalone push first and create the PR in a second command after it succeeds. The prompt resolves and displays the selected remote, fixed-point rewritten push URL, each source object and destination ref, force/delete state, and relevant push mode. Configured `remote.<name>.push` refspecs, `push.default` (`simple`, `current` and `upstream`), `remote.pushDefault`, upstream metadata and URL rewrites are resolved with git itself plus nyq's iterative rewrite fixed-point check; ambiguous or cyclic rewrites, unmodelled forms such as `push.default=matching`, helper-shaped transports, local file transport, transport-altering repo-local configuration and the Windows `cmd` shell fallback fail closed rather than approximating. The push that runs is not the model's shell string: nyq rebuilds it with internal git config/environment pins, exact identity rewrite pins for the final URL, the exact source object id and normalized refspecs. A fresh resolution must match the approved target exactly or nothing is pushed. Legacy `gitpush:v1:`/`gitpush:v2:` rules are inert. The user-only setting `sandbox_push_credential_isolation = false` disables the structural credential isolation for compatibility; a project settings file cannot change it. With `--sandbox off` or on platforms/configurations where command sandboxing is not active, the boundary necessarily degrades to textual detection of push-shaped shell text.
+Standalone `git push` is deliberately excluded from every durable shell grant, including broad `bash` rules and yolo-style unattended paths. It needs a person decision once for that action. The structural safety boundary for ordinary sandboxed commands is network-follows-trust, with credential masking as defense in depth. Thus an indirect push attempted by a repository script, Makefile or npm lifecycle command has neither network nor usable ambient credentials while untrusted content is in context. The approved push itself is rebuilt as direct argv outside the ordinary command sandbox and only there uses the user's normal credential configuration. Unknown external `git-*` subcommands and aliases that can expand to push (including inline `-c alias.*` and `--config-env` forms) fail closed as push evidence. Other shell text that could execute a push — redirections, chains, subshells, pipelines, `env`/`command` prefixes, nested shells, aliases or `eval` — is refused rather than run as an ordinary bash command. For a chained workflow such as `git push … && gh pr create …`, split it into separate actions: run the standalone push first and create the PR in a second command after it succeeds.
+
+The approval prompt resolves and displays exactly what will happen: selected remote, fixed-point rewritten push URL, every source object and destination ref, force/delete state, canonical force-with-lease expectations, tag expansions and any upstream write. Explicit refspecs including shorthand forms such as `HEAD:main`, configured `remote.<name>.push` refspecs, `push.default` (`simple`, `current` and `upstream`), `remote.pushDefault`, upstream metadata and URL rewrites are resolved with git itself plus nyq's iterative rewrite fixed-point check. `--force-with-lease` is accepted only with an explicit full `<ref>:<expected-object>` value; `--delete` and `--tags` are expanded to exact full refs at approval rather than re-expanded at execution. `-u/--set-upstream` is shown as the exact `branch.<name>.remote` and `branch.<name>.merge` writes and, after a successful push, is written through nyq's hardened internal git. Ambiguous or cyclic rewrites, unmodelled forms such as `push.default=matching`, helper-shaped transports, local file transport, transport-altering repo-local configuration and the Windows `cmd` shell fallback fail closed rather than approximating. The push that runs is not the model's shell string: nyq rebuilds it with internal git config/environment pins, exact identity rewrite pins for the final URL, the exact source object id and normalized refspecs. A fresh resolution must match the approved target exactly or nothing is pushed. Legacy `gitpush:v1:`/`gitpush:v2:` rules are inert.
+
+Known gaps are explicit rather than silently papered over: a person-approved network invocation can of course use the network; a saved exact grant intentionally bypasses the untrusted-context network default for that exact action; scripts can set environment variables in their own children even though nyq pins git's ssh configuration; macOS lacks the Linux AF_UNIX broker-socket filter while network is enabled; macOS masks rather than sanitizes repository config; and with `--sandbox off` the boundary degrades to textual detection plus the per-action push mediation. The user-only setting `sandbox_push_credential_isolation = false` disables the credential-isolation layer for compatibility, but does not disable network-follows-trust or mediated pushes.
 
 Path-scoped rules limit file tools to paths: `edit_file:src/**`,
 `write_file:docs/*.md`, `read_file:secrets/*`, `read:~/notes/**`,
@@ -1337,23 +1341,61 @@ inject input into your tty through `/dev/tty` or `/dev/pts`.
 Credential stores are hidden as well: the standard stores under both the
 process-home and passwd-account home (`~/.ssh`, `~/.aws`, `~/.gnupg`,
 `~/.config/gcloud`, `~/.kube`, `~/.docker/config.json`, `~/.netrc`,
-`~/.git-credentials`, `~/.config/gh`, `~/.codex`), override locations selected
-through `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`, `KUBECONFIG`,
-`DOCKER_CONFIG`, `GNUPGHOME`, `CLOUDSDK_CONFIG`, `GH_CONFIG_DIR`,
-`XDG_CONFIG_HOME`, `NETRC`, `GIT_CONFIG_GLOBAL` and `SSH_AUTH_SOCK`, and nyq's
-profile directory (`$NYQ_HOME`, normally `~/.nyq`) cannot be read by sandboxed
-commands. Symlinked credential paths are protected both under their link
-spelling and at their canonical target. Linux masks them with private mounts
-and refuses the command when that protection cannot be established; macOS
-denies the reads in the Seatbelt profile.
-`NYQ_SANDBOX_ALLOW_CREDENTIALS=1` is the explicit override. Independently, push-credential isolation strips `SSH_AUTH_SOCK`, forge token variables and ambient git config/environment inputs from ordinary sandboxed commands, then injects an empty `credential.helper`, `core.sshCommand=false`, `GIT_TERMINAL_PROMPT=0` and a false askpass helper. This is enabled by default and can only be disabled in user-level settings with `sandbox_push_credential_isolation = false`.
-`--allow-network` lifts the network block, `--sandbox read-only` also protects the
+`~/.git-credentials`, the default and XDG `git/credentials` stores,
+`~/.config/gh`, `glab`, `tea` and `hub` stores, common SSH key directories
+outside `~/.ssh`, 1Password/Secretive agent socket paths, and `~/.codex`),
+override locations selected through the corresponding environment variables,
+and nyq's profile directory (`$NYQ_HOME`, normally `~/.nyq`) cannot be read by
+sandboxed commands. Override-selected and default stores are masked together:
+changing an environment variable inside the command cannot make the fallback
+store visible again. Symlinked credential paths are protected both under their
+link spelling and at their canonical target. Linux masks them with private
+mounts and refuses the command when that protection cannot be established;
+macOS denies the reads in the Seatbelt profile.
+`NYQ_SANDBOX_ALLOW_CREDENTIALS=1` is the explicit override.
+
+This masking is defense in depth, not the primary trust boundary. The
+structural boundary is that network access follows trust: when untrusted web,
+MCP, extension, external-agent or untrusted-checkout content is visible in the
+conversation, sandboxed shell commands run network-disabled even if nyq was
+started with `--allow-network`. CI treats the checkout as untrusted in every
+turn. A fresh person approval can enable network for that one invocation only,
+and the approval preview says so; a user/workspace exact bash grant is the only
+unattended exception. Trusted-context behavior is unchanged. This means a
+prompt-injected script cannot exfiltrate whatever credential nyq failed to
+mask, and cannot make an indirect authenticated push, while the latch is
+active. With `--sandbox off`, or on a platform without command sandboxing,
+this structural boundary is not present and only approval/mediation remains.
+
+Push-credential isolation independently strips secret-shaped environment
+variables by pattern (`TOKEN`, `_PAT`, `SECRET`, `PASSWORD`, `API_KEY`,
+`ACCESS_KEY` and `CREDENTIAL`, case-insensitive) plus transport-control inputs,
+then injects an empty `credential.helper`, `core.sshCommand=false`,
+`GIT_TERMINAL_PROMPT=0` and a false askpass helper. The user-only
+`sandbox_env_passthrough` list can deliberately exempt exact variable names;
+it is empty by default. Scripts can still assign ordinary environment variables
+inside their own process tree, so these pins are not a proof that a child
+cannot type `GIT_SSH_COMMAND=...`; the network-follows-trust boundary and the
+absence of usable agent/key material are what make that override ineffective.
+Linux closes AF_UNIX in the seccomp filter even when TCP/UDP networking is
+allowed, so ssh-agent, gpg-agent, Secret Service and the D-Bus session bus are
+not ambient credential brokers unless `NYQ_SANDBOX_UNIX=1` is explicitly set.
+macOS cannot express that same selective Unix-socket rule while outbound
+networking remains enabled; its file masks and keychain denials are only
+partial coverage, and the network-off latch is the meaningful boundary there.
+On Linux, repository `.git/config` is replaced with a readable sanitized copy
+whose credential-bearing keys, URL userinfo, includes and executable/transport
+settings are stripped whenever push-credential isolation is active. Seatbelt
+cannot bind that sanitized copy in place, so on macOS the config is denied
+rather than sanitized; ordinary local git operations that require reading it
+are a known compatibility gap.
+`--allow-network` sets the trusted-context network default, `--sandbox read-only` also protects the
 workspace, and `--sandbox off` runs commands with your full permissions. Linux uses
-Landlock (kernel 5.13+, TCP rules need 6.7+) plus a seccomp filter that fails
-`socket()` with EACCES for IPv4 and IPv6 of any type — UDP included — and for
-Unix-domain sockets, and fails the `io_uring` syscalls with EPERM so the
-socket filter cannot be bypassed through `IORING_OP_SOCKET`.
-`NYQ_SANDBOX_UNIX=1` re-allows Unix-domain sockets only.
+Landlock (kernel 5.13+, TCP rules need 6.7+) plus a seccomp filter. When network is off it fails IPv4 and IPv6 `socket()`
+calls of any type — UDP included. Whether or not network is on, it fails
+Unix-domain sockets unless `NYQ_SANDBOX_UNIX=1` is set, and fails the
+`io_uring` syscalls with EPERM so `IORING_OP_SOCKET` cannot bypass either
+family check.
 macOS uses `sandbox-exec`. The profile denies process execution by default and
 allows it only under the system toolchain (`/bin`, `/usr/bin`, `/usr/local/bin`,
 `/opt/homebrew/bin`, Cargo, rustup and npm bin directories) and the workspace.
