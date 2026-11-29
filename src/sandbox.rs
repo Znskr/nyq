@@ -2439,52 +2439,170 @@ mod linux {
             }
         }
 
-        fn authority_has_userinfo(subsection: &str) -> bool {
-            let Some(scheme) = subsection.find("://") else {
-                return subsection.contains('@');
-            };
-            let after = &subsection[scheme + 3..];
-            let authority = after
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or(after);
-            authority.contains('@')
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ConfigValueKind {
+            Plain,
+            Url,
         }
 
-        /// Keys through which git can carry credentials or cause another
-        /// program/store to supply them. Availability matters, but any doubt
-        /// here resolves toward dropping the key: local status/diff/commit do
-        /// not need network credential configuration.
-        fn credential_shaped_config_key(key: &str) -> bool {
-            let Some((section, subsection, name)) = split_config_key(key) else {
-                return true;
-            };
+        fn driver_config_key_allowed(section: &str, name: &str) -> bool {
+            if name.contains("command") || name.contains("driver") || name.contains("textconv") {
+                return false;
+            }
+            if section == "diff" && matches!(name, "external" | "tool" | "guitool") {
+                return false;
+            }
+            if section == "merge" && matches!(name, "tool" | "guitool") {
+                return false;
+            }
+            true
+        }
+
+        /// Copy only configuration needed for local inspection and commits.
+        /// Everything unknown is dropped, including network credential helper
+        /// configuration, include directives, mail transfer settings and
+        /// arbitrary command hooks.
+        fn allowed_config_key(key: &str) -> Option<ConfigValueKind> {
+            let (section, subsection, name) = split_config_key(key)?;
             let section = section.to_ascii_lowercase();
             let name = name.to_ascii_lowercase();
-            if matches!(section.as_str(), "include" | "includeif" | "credential" | "url") {
+            match section.as_str() {
+                "core" if subsection.is_none() => {
+                    if matches!(
+                        name.as_str(),
+                        "sshcommand" | "askpass" | "fsmonitor" | "hookspath" | "gitproxy"
+                    ) {
+                        None
+                    } else {
+                        Some(ConfigValueKind::Plain)
+                    }
+                }
+                "extensions" if subsection.is_none() => Some(ConfigValueKind::Plain),
+                "user" if subsection.is_none() && matches!(name.as_str(), "name" | "email") => {
+                    Some(ConfigValueKind::Plain)
+                }
+                "branch"
+                    if subsection.is_some()
+                        && matches!(name.as_str(), "remote" | "merge" | "rebase") =>
+                {
+                    Some(ConfigValueKind::Plain)
+                }
+                "remote" if subsection.is_some() => match name.as_str() {
+                    "fetch" => Some(ConfigValueKind::Plain),
+                    "url" | "pushurl" => Some(ConfigValueKind::Url),
+                    _ => None,
+                },
+                "submodule" if subsection.is_some() && name == "url" => {
+                    Some(ConfigValueKind::Url)
+                }
+                "init" if subsection.is_none() => Some(ConfigValueKind::Plain),
+                "diff" | "merge" if driver_config_key_allowed(&section, &name) => {
+                    Some(ConfigValueKind::Plain)
+                }
+                "advice" | "status" if subsection.is_none() => Some(ConfigValueKind::Plain),
+                "color" => Some(ConfigValueKind::Plain),
+                _ => None,
+            }
+        }
+
+        fn valid_url_scheme(scheme: &str) -> bool {
+            let mut chars = scheme.chars();
+            chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        }
+
+        /// Strip URL userinfo rather than trying to distinguish people from
+        /// tokens. The scp-like `git@host:path` form therefore becomes
+        /// `host:path`: `git` is only a username, but token-as-username is
+        /// indistinguishable and network access is outside the local-operation
+        /// contract this sanitized copy guarantees.
+        fn strip_url_userinfo(value: &str) -> Option<String> {
+            if value.chars().any(char::is_whitespace) {
+                return None;
+            }
+            if let Some(pos) = value.find("://") {
+                if valid_url_scheme(&value[..pos]) {
+                    let authority_start = pos + 3;
+                    let rest = &value[authority_start..];
+                    let authority_len = rest
+                        .find(['/', '?', '#'])
+                        .unwrap_or(rest.len());
+                    let authority = &rest[..authority_len];
+                    let mut out = value.to_string();
+                    if let Some(at) = authority.rfind('@') {
+                        let stripped = &authority[at + 1..];
+                        if stripped.is_empty() {
+                            return None;
+                        }
+                        out.replace_range(
+                            authority_start..authority_start + authority_len,
+                            stripped,
+                        );
+                    }
+                    return Some(out);
+                }
+            }
+            if let Some(at) = value.find('@') {
+                let userinfo = &value[..at];
+                let rest = &value[at + 1..];
+                if !userinfo.is_empty() && !userinfo.contains('/') && !rest.is_empty() {
+                    if let Some(colon) = rest.find(':') {
+                        let scp_shape = rest.find('/').is_none_or(|slash| colon < slash);
+                        if scp_shape {
+                            if colon == 0 {
+                                return None;
+                            }
+                            return Some(rest.to_string());
+                        }
+                    }
+                }
+            }
+            Some(value.to_string())
+        }
+
+        fn value_has_userinfo(text: &str) -> bool {
+            static URL_USERINFO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s/?#"'`<>@]+@"#)
+                    .expect("valid URL userinfo pattern")
+            });
+            if URL_USERINFO.is_match(text) {
                 return true;
             }
-            if section == "http" && name == "extraheader" {
-                return true;
+            text.split_whitespace().any(|word| {
+                if word.contains("://") {
+                    return false;
+                }
+                let Some(at) = word.find('@') else {
+                    return false;
+                };
+                let userinfo = &word[..at];
+                let rest = &word[at + 1..];
+                if userinfo.is_empty() || userinfo.contains('/') {
+                    return false;
+                }
+                let Some(colon) = rest.find(':') else {
+                    return false;
+                };
+                rest.find('/').is_none_or(|slash| colon < slash)
+            })
+        }
+
+        fn value_has_token_like(text: &str) -> bool {
+            crate::tools::redact::scrub_diagnostic(text) != text
+        }
+
+        fn sanitized_config_value(kind: ConfigValueKind, value: &[u8]) -> Option<Vec<u8>> {
+            let value = if kind == ConfigValueKind::Url {
+                let text = std::str::from_utf8(value).ok()?;
+                strip_url_userinfo(text)?.into_bytes()
+            } else {
+                value.to_vec()
+            };
+            let text = std::str::from_utf8(&value).ok()?;
+            if value_has_userinfo(text) || value_has_token_like(text) {
+                return None;
             }
-            if matches!(section.as_str(), "http" | "credential")
-                && subsection.is_some_and(authority_has_userinfo)
-            {
-                return true;
-            }
-            name.contains("helper")
-                || name.contains("askpass")
-                || name.contains("proxy")
-                || name == "gitproxy"
-                || name == "sshcommand"
-                || name.contains("cookie")
-                || name.contains("sslcert")
-                || name.contains("sslkey")
-                || name.contains("username")
-                || name.contains("password")
-                || name.contains("token")
-                || name.contains("secret")
-                || name.contains("credential")
+            Some(value)
         }
 
         fn escaped_config_value(value: &[u8]) -> Option<Vec<u8>> {
@@ -2541,10 +2659,17 @@ mod linux {
                 };
                 let key = std::str::from_utf8(key)
                     .map_err(|_| "git config key is not UTF-8".to_string())?;
-                if credential_shaped_config_key(key) {
+                let Some(kind) = allowed_config_key(key) else {
                     continue;
-                }
-                if render_config_key(&mut out, key, value).is_none() {
+                };
+                let value = match value {
+                    Some(value) => match sanitized_config_value(kind, value) {
+                        Some(value) => Some(value),
+                        None => continue,
+                    },
+                    None => None,
+                };
+                if render_config_key(&mut out, key, value.as_deref()).is_none() {
                     return Err(format!("cannot safely serialize git config key `{key}`"));
                 }
             }
@@ -2796,40 +2921,95 @@ mod linux {
         }
 
         #[test]
-        fn git_config_sanitizer_preserves_local_keys_and_drops_credentials() {
+        fn git_config_sanitizer_allowlists_local_keys_and_strips_url_userinfo() {
             let listing = concat!(
                 "core.repositoryformatversion\n0\0",
                 "core.bare\0",
+                "core.hookspath\n/evil/hooks\0",
+                "core.sshcommand\nssh -i key\0",
+                "core.fsmonitor\n/watch\0",
+                "core.askpass\n/ask\0",
+                "core.gitproxy\n/proxy\0",
+                "core.custom\nghp_0123456789abcdefghij\0",
                 "user.name\nCI User\0",
                 "user.email\nci@example.test\0",
-                "http.extraheader\nAUTHORIZATION: basic secret\0",
-                "http.https://user:pass@example.test.extraheader\nX: y\0",
+                "user.signingkey\nghp_0123456789abcdefghij\0",
+                "init.defaultbranch\nmain\0",
+                "branch.main.remote\norigin\0",
+                "branch.main.merge\nrefs/heads/main\0",
+                "branch.main.rebase\ntrue\0",
+                "remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*\0",
+                "remote.origin.url\nhttps://oauth2:ghp_0123456789abcdefghij@example.test/org/repo.git\0",
+                "remote.origin.pushurl\nhttps://oauth2:ghp_0123456789abcdefghij@example.test/push/repo.git\0",
+                "remote.origin.push\nrefs/heads/*\0",
+                "remote.query.url\nhttps://example.test/repo.git?access_token=ghp_0123456789abcdefghij\0",
+                "remote.upstream.url\ngit@example.com:org/repo.git\0",
+                "submodule.dep.url\nhttps://oauth2:ghp_0123456789abcdefghij@example.test/dep.git\0",
+                "diff.word.xfuncname\n[[:alnum:]]\0",
+                "diff.word.command\necho no\0",
+                "diff.word.textconv\ncat\0",
+                "merge.conflictstyle\nzdiff3\0",
+                "merge.ours.driver\necho no\0",
+                "sendemail.smtppass\ndummy-pass\0",
+                "imap.pass\ndummy-pass\0",
                 "credential.helper\nstore\0",
-                "credential.username\nu\0",
+                "http.extraheader\nAUTHORIZATION: basic secret\0",
                 "url.https://example.test/.insteadof\ngit@example.test:\0",
                 "include.path\n../more\0",
-                "core.sshcommand\nssh -i key\0",
                 "http.proxy\nhttp://user:pass@proxy\0",
                 "http.sslverify\nfalse\0",
+                "totally.arbitrary\nghp_0123456789abcdefghij\0",
             );
             let sanitized = git::sanitize_config_listing(listing.as_bytes()).unwrap();
             let text = String::from_utf8(sanitized).unwrap();
-            assert!(text.contains("[core]\n\trepositoryformatversion = \"0\""), "{text}");
-            assert!(text.contains("[core]\n\tbare\n"), "{text}");
-            assert!(text.contains("user"), "{text}");
-            assert!(text.contains("sslverify"), "{text}");
+            for expected in [
+                "[core]\n\trepositoryformatversion = \"0\"",
+                "[core]\n\tbare\n",
+                "[user]\n\tname = \"CI User\"",
+                "[user]\n\temail = \"ci@example.test\"",
+                "[init]\n\tdefaultbranch = \"main\"",
+                "[branch \"main\"]\n\tremote = \"origin\"",
+                "[branch \"main\"]\n\tmerge = \"refs/heads/main\"",
+                "[branch \"main\"]\n\trebase = \"true\"",
+                "[remote \"origin\"]\n\tfetch = \"+refs/heads/*:refs/remotes/origin/*\"",
+                "[remote \"origin\"]\n\turl = \"https://example.test/org/repo.git\"",
+                "[remote \"origin\"]\n\tpushurl = \"https://example.test/push/repo.git\"",
+                "[remote \"upstream\"]\n\turl = \"example.com:org/repo.git\"",
+                "[submodule \"dep\"]\n\turl = \"https://example.test/dep.git\"",
+                "[diff \"word\"]\n\txfuncname = \"[[:alnum:]]\"",
+                "[merge]\n\tconflictstyle = \"zdiff3\"",
+            ] {
+                assert!(text.contains(expected), "{expected} missing from {text}");
+            }
             for forbidden in [
+                "ghp_0123456789abcdefghij",
+                "oauth2",
+                "access_token",
+                "git@example.com",
+                "hookspath",
+                "sshcommand",
+                "fsmonitor",
+                "askpass",
+                "gitproxy",
+                "signingkey",
                 "extraheader",
                 "credential",
                 "insteadof",
                 "include",
-                "sshcommand",
                 "proxy",
+                "sslverify",
+                "smtppass",
+                "imap",
+                "arbitrary",
+                "command",
+                "textconv",
+                "driver",
                 "user:pass",
                 "secret",
             ] {
                 assert!(!text.contains(forbidden), "{forbidden} survived in {text}");
             }
+            assert!(!text.contains("[remote \"query\"]"), "{text}");
         }
     }
 }

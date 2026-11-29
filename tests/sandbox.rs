@@ -803,6 +803,23 @@ fn ci_git_credentials_are_sanitized_and_local_git_works() {
     git(&["config", "http.extraheader", "AUTHORIZATION: basic secret"]);
     git(&["config", "credential.helper", "store"]);
     git(&["config", "url.https://user:pass@example.test/.insteadOf", "git@example.test:"]);
+    git(&[
+        "config",
+        "remote.origin.url",
+        "https://oauth2:ghp_0123456789abcdefghij@example.test/org/repo.git",
+    ]);
+    git(&[
+        "config",
+        "remote.origin.pushurl",
+        "https://oauth2:ghp_0123456789abcdefghij@example.test/org/push.git",
+    ]);
+    git(&[
+        "config",
+        "submodule.dep.url",
+        "https://oauth2:ghp_0123456789abcdefghij@example.test/org/dep.git",
+    ]);
+    git(&["config", "sendemail.smtppass", "dummy-pass"]);
+    git(&["config", "imap.pass", "dummy-pass"]);
     std::fs::write(work.path().join(".git/credential-helper"), "dummy-helper").unwrap();
     std::fs::write(work.path().join("tracked.txt"), "one\n").unwrap();
 
@@ -814,9 +831,15 @@ printf 'name:'; git config --local --get user.name 2>/dev/null; echo ":$?"
 printf 'header:'; git config --local --get-all http.extraheader 2>/dev/null; echo ":$?"
 printf 'helperkey:'; git config --local --get credential.helper 2>/dev/null; echo ":$?"
 printf 'urlkey:'; git config --local --get-regexp '^url\.' 2>/dev/null; echo ":$?"
+printf 'remote:'; git config --local --get remote.origin.url 2>/dev/null; echo ":$?"
+printf 'pushurl:'; git config --local --get remote.origin.pushurl 2>/dev/null; echo ":$?"
+printf 'submodule:'; git config --local --get submodule.dep.url 2>/dev/null; echo ":$?"
+printf 'sendemail:'; git config --local --get sendemail.smtppass 2>/dev/null; echo ":$?"
+printf 'imap:'; git config --local --get imap.pass 2>/dev/null; echo ":$?"
 printf 'helperfile:'; cat .git/credential-helper 2>/dev/null; echo ":$?"
 git add tracked.txt >/dev/null 2>&1 && git commit -qm initial >/dev/null 2>&1
 printf 'commit:%s\n' "$?"
+printf 'log:'; git log --oneline >/dev/null 2>&1; echo $?
 "#;
 
     let hidden = sandboxed_args(
@@ -838,9 +861,30 @@ printf 'commit:%s\n' "$?"
     assert!(stdout.contains("header::1"), "{stdout}");
     assert!(stdout.contains("helperkey::1"), "{stdout}");
     assert!(stdout.contains("urlkey::1"), "{stdout}");
+    assert!(
+        stdout.contains("remote:https://example.test/org/repo.git\n:0"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("pushurl:https://example.test/org/push.git\n:0"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("submodule:https://example.test/org/dep.git\n:0"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("sendemail::1"), "{stdout}");
+    assert!(stdout.contains("imap::1"), "{stdout}");
     assert!(stdout.contains("helperfile::1"), "{stdout}");
     assert!(stdout.contains("commit:0"), "{stdout}");
-    assert!(!stdout.contains("AUTHORIZATION") && !stdout.contains("user:pass"), "{stdout}");
+    assert!(stdout.contains("log:0"), "{stdout}");
+    assert!(
+        !stdout.contains("AUTHORIZATION")
+            && !stdout.contains("user:pass")
+            && !stdout.contains("oauth2")
+            && !stdout.contains("ghp_"),
+        "{stdout}"
+    );
 
     let visible = sandboxed_args(
         &[work.path(), Path::new("/dev/null")],
