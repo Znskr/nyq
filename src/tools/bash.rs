@@ -276,6 +276,7 @@ pub(crate) async fn run_shell_with_latch(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_command(
     command: &str,
     cwd: &std::path::Path,
