@@ -1830,6 +1830,87 @@ fn openat2(
 }
 
 #[cfg(unix)]
+pub(crate) fn open_read_no_symlinks(path: &Path) -> io::Result<File> {
+    use std::os::unix::ffi::OsStrExt;
+
+    crate::winpath::validate_path(path)?;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let absolute = normalize(&absolute);
+    #[cfg(target_os = "linux")]
+    {
+        let c = std::ffi::CString::new(absolute.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+        match openat2(
+            libc::AT_FDCWD,
+            &c,
+            libc::O_RDONLY | libc::O_CLOEXEC,
+            0,
+            RESOLVE_NO_SYMLINKS,
+        ) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {}
+            other => return map_loop(other),
+        }
+    }
+    let mut names = Vec::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => names.push(name.to_os_string()),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path escapes the sandbox root",
+                ))
+            }
+        }
+    }
+    if names.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing file name",
+        ));
+    }
+    let mut dir = open_directory(Path::new("/"))?;
+    for (index, name) in names.iter().enumerate() {
+        if index + 1 == names.len() {
+            return open_read(&dir, name);
+        }
+        dir = open_subdir(&dir, name)?;
+    }
+    unreachable!()
+}
+
+#[cfg(windows)]
+pub(crate) fn open_read_no_symlinks(path: &Path) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, OPEN_EXISTING};
+
+    crate::winpath::validate_path(path)?;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let parents = private_parent_spellings(&absolute.to_string_lossy()).map_err(io::Error::other)?;
+    let mut pins = Vec::with_capacity(parents.len());
+    for parent in parents {
+        pins.push(open_private_dir(Path::new(&parent))?);
+    }
+    let (file, _) = create_private_file(&absolute, FILE_GENERIC_READ, OPEN_EXISTING, false)?;
+    verify_private_windows(&file, &absolute)?;
+    drop(pins);
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn open_read_no_symlinks(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+#[cfg(unix)]
 fn mkdir_at(parent: &File, name: &std::ffi::OsStr) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;

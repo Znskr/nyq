@@ -26,7 +26,6 @@ pub mod web;
 pub(crate) mod workset;
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -234,9 +233,13 @@ pub(crate) fn read_rooted_text(root: &Path, path: &Path) -> Result<String, Strin
     if secrets.blocks_path(&real) && !secrets.blocks_path(&root_real) {
         return Err("refusing to read credential files".into());
     }
-    let file = File::open(&real).map_err(|e| e.to_string())?;
-    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+    let file = safeio::open_read_no_symlinks(&real).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
         return Err("not a regular file".into());
+    }
+    if meta.len() > MAX_ROOTED_TEXT {
+        return Err(format!("file exceeds {MAX_ROOTED_TEXT} bytes"));
     }
     let mut buf = Vec::new();
     file.take(MAX_ROOTED_TEXT.saturating_add(1))
@@ -1318,6 +1321,52 @@ mod registry_tests {
 }
 
 #[cfg(test)]
+mod rooted_text_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rooted_text_refuses_a_final_component_swapped_to_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("outside.txt");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&outside, "outside").unwrap();
+        let file = root.join("AGENTS.md");
+        std::fs::write(&file, "project").unwrap();
+        assert_eq!(read_rooted_text(&root, &file).unwrap(), "project");
+
+        let replacement = root.join("replacement");
+        std::os::unix::fs::symlink(&outside, &replacement).unwrap();
+        std::fs::rename(&replacement, &file).unwrap();
+        let err = read_rooted_text(&root, &file).unwrap_err();
+        assert!(
+            err.contains("symlink") || err.contains("Too many levels") || err.contains("loop"),
+            "{err}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_read_no_symlinks_refuses_parent_and_final_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("file.txt"), "x").unwrap();
+        let file = root.join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(safeio::open_read_no_symlinks(&file).is_ok());
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(real.join("file.txt"), &file).unwrap();
+        assert!(safeio::open_read_no_symlinks(&file).is_err());
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&real, root.join("parent")).unwrap();
+        assert!(safeio::open_read_no_symlinks(&root.join("parent/file.txt")).is_err());
+    }
+}
+
 mod secret_tests {
     use super::*;
 
