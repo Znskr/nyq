@@ -36,17 +36,58 @@ impl std::fmt::Display for WindowsPathError {
 #[cfg(any(windows, test))]
 impl std::error::Error for WindowsPathError {}
 
+/// Console and DOS device names, plus the NTFS metadata filenames that
+/// `CreateFile` treats as filesystem objects rather than ordinary files.
+/// Matching is case-insensitive. A trailing dot or space is not part of the
+/// name (`CONOUT$.` and `CONOUT$ ` still name the device).
 #[cfg(any(windows, test))]
 fn device_stem(stem: &str) -> bool {
+    let stem = stem.trim_end_matches(['.', ' ']);
+    if stem.is_empty() {
+        return false;
+    }
     let stem = stem.to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && matches!(stem.as_bytes()[3], b'1'..=b'9')
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.len() == 4
+        && matches!(stem.as_bytes()[3], b'1'..=b'9'))
         || matches!(
             stem.as_str(),
             "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³"
         )
+        || ntfs_metadata(&stem)
+}
+
+/// Root NTFS metafiles and the well-known children of `$Extend`. These names
+/// are reserved by the filesystem, with or without an extension.
+#[cfg(any(windows, test))]
+fn ntfs_metadata(stem: &str) -> bool {
+    matches!(
+        stem,
+        "$MFT"
+            | "$MFTMIRR"
+            | "$LOGFILE"
+            | "$VOLUME"
+            | "$ATTRDEF"
+            | "$BITMAP"
+            | "$BOOT"
+            | "$BADCLUS"
+            | "$SECURE"
+            | "$UPCASE"
+            | "$EXTEND"
+            | "$OBJID"
+            | "$QUOTA"
+            | "$REPARSE"
+            | "$USNJRNL"
+            | "$RMMETADATA"
+            | "$REPAIR"
+            | "$DELETED"
+            | "$TXF"
+            | "$TXFLOG"
+            | "$TOPS"
+    )
 }
 
 /// Validate one Windows component. DOS devices are reserved even when an
@@ -124,7 +165,10 @@ pub(crate) fn normalize_spelling(input: &str) -> Result<String, WindowsPathError
             validate_component(component)?;
         }
     } else {
-        for component in s.split('\\').filter(|c| !c.is_empty() && *c != "." && *c != "..") {
+        for component in s
+            .split('\\')
+            .filter(|c| !c.is_empty() && *c != "." && *c != "..")
+        {
             validate_component(component)?;
         }
     }
@@ -198,9 +242,18 @@ mod tests {
 
     #[test]
     fn windows_spellings_normalize_and_reject_aliases() {
-        assert_eq!(normalize_spelling(r"\\?\c:\work\dir").unwrap(), r"C:\work\dir");
-        assert_eq!(normalize_spelling(r"\\?\UNC\server\share\x").unwrap(), r"\\server\share\x");
-        assert_eq!(comparison_key(r"C:/WORK/File.txt").unwrap(), r"c:\work\file.txt");
+        assert_eq!(
+            normalize_spelling(r"\\?\c:\work\dir").unwrap(),
+            r"C:\work\dir"
+        );
+        assert_eq!(
+            normalize_spelling(r"\\?\UNC\server\share\x").unwrap(),
+            r"\\server\share\x"
+        );
+        assert_eq!(
+            comparison_key(r"C:/WORK/File.txt").unwrap(),
+            r"c:\work\file.txt"
+        );
         assert_eq!(normalize_spelling(r"C:\work\").unwrap(), r"C:\work");
     }
 
@@ -224,6 +277,60 @@ mod tests {
             r"C:relative",
         ] {
             assert!(normalize_spelling(bad).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn console_and_ntfs_metadata_names_are_rejected() {
+        for bad in [
+            r"C:\CONIN$",
+            r"C:\CONOUT$",
+            r"C:\conout$",
+            r"C:\ConIn$",
+            r"C:\CONOUT$.txt",
+            r"C:\conin$.TXT",
+            r"C:\dir\CONIN$.log",
+            r"C:\CONOUT$.",
+            r"C:\CONOUT$ ",
+            r"C:\CONOUT$.txt.",
+            r"C:\CONIN$.txt ",
+            r"CONOUT$",
+            r"foo\CONIN$.dat",
+            r"C:\CLOCK$",
+            r"C:\$Extend",
+            r"C:\$extend",
+            r"C:\$EXTEND",
+            r"C:\$Extend.txt",
+            r"C:\work\$MFT",
+            r"C:\work\$MFTMirr",
+            r"C:\$LogFile",
+            r"C:\$Bitmap.dat",
+            r"C:\$UpCase",
+            r"C:\$Volume",
+            r"C:\$Secure",
+            r"C:\$AttrDef",
+            r"C:\$BadClus",
+            r"C:\$Boot",
+            r"C:\work\$Extend\$Quota",
+            r"C:\work\$Extend\$UsnJrnl",
+            r"C:\$ObjId",
+            r"C:\$Reparse",
+            r"C:\$RmMetadata",
+            r"\\server\share\CONOUT$.txt",
+            r"\\server\share\$Extend",
+        ] {
+            assert!(normalize_spelling(bad).is_err(), "{bad} was accepted");
+        }
+        // Ordinary names that merely resemble the reserved ones stay usable.
+        for ok in [
+            r"C:\work\CONSOLE",
+            r"C:\work\CONOUT",
+            r"C:\work\CONIN",
+            r"C:\work\$notes.txt",
+            r"C:\work\extended",
+            r"C:\work\file.txt",
+        ] {
+            assert!(normalize_spelling(ok).is_ok(), "{ok} was rejected");
         }
     }
 
