@@ -1320,13 +1320,21 @@ fn seatbelt_profile_with_credentials(
     // is then denied and re-opened only for toolchain directories. Later rules
     // win, so the basename deny after those allows covers a copy in the
     // workspace as well as the original path.
-    let mut s =
-        String::from("(version 1)\n(allow default)\n(deny appleevent-send)\n(deny process-exec)\n");
+    let mut s = String::from(
+        "(version 1)\n(allow default)\n(deny appleevent-send)\n(deny lsopen)\n(deny process-exec)\n",
+    );
     for dir in exec_allow_dirs(roots) {
         s.push_str(&format!("(allow process-exec (subpath {}))\n", quote(&dir)));
     }
     let mut services = vec![
         "com.apple.coreservices.launchservicesd",
+        // Modern LaunchServices open requests are proxied through
+        // CoreServices/CoreServicesUIAgent even when the legacy lsd endpoints
+        // are unreachable. These service denies are the confinement boundary;
+        // process-name denies below are only defense in depth.
+        "com.apple.CoreServices.coreservicesd",
+        "com.apple.coreservices.quarantine-resolver",
+        "com.apple.coreservices.code-evaluation",
         // Keychain services stay denied even when the network is on. trustd
         // is how SecureTransport checks certificates, so it is denied only
         // while the network is off.
@@ -1429,7 +1437,7 @@ fn seatbelt_profile_with_credentials(
         s.push_str(&format!("(deny process-exec (subpath \"{scratch}\"))\n"));
     }
     s.push_str(
-        "(deny process-exec (regex \"^/.*/(open|osascript|launchctl|lsappinfo|shortcuts|automator|security)$\"))\n",
+        "(deny process-exec (regex \"^/.*/(open|lsopen|osascript|launchctl|lsappinfo|shortcuts|automator|security)$\"))\n",
     );
     s
 }
@@ -2646,8 +2654,12 @@ mod tests {
         assert!(p.contains("(deny network*)"));
         assert!(!p.contains("unix-socket"));
         assert!(p.contains("(deny appleevent-send)"));
+        assert!(p.contains("(deny lsopen)"), "lsopen operation deny missing from {p}");
         for service in [
             "com.apple.coreservices.launchservicesd",
+            "com.apple.CoreServices.coreservicesd",
+            "com.apple.coreservices.quarantine-resolver",
+            "com.apple.coreservices.code-evaluation",
             "com.apple.securityd",
             "com.apple.secd",
             "com.apple.trustd",
@@ -2684,7 +2696,7 @@ mod tests {
             assert!(p.contains(&rule), "{rule} missing from {p}");
         }
         assert!(p.contains(".cargo/bin"), "cargo bin dir missing from {p}");
-        let basename = r#"(deny process-exec (regex "^/.*/(open|osascript|launchctl|lsappinfo|shortcuts|automator|security)$"))"#;
+        let basename = r#"(deny process-exec (regex "^/.*/(open|lsopen|osascript|launchctl|lsappinfo|shortcuts|automator|security)$"))"#;
         let allow_usr = p
             .find(r#"(allow process-exec (subpath "/usr/bin"))"#)
             .unwrap();
