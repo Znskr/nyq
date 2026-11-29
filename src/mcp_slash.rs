@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::Agent;
-use crate::mcp::{self, McpManager, Scope, ServerConfig, Transport};
+use crate::mcp::{self, McpManager, Scope, ServerConfig};
 use crate::ui::{self, tui::Tui};
 use crate::{config, mcp_cli, mcp_features, tools};
 
@@ -120,21 +120,6 @@ pub async fn connect(mcp: &mut McpManager, agent: &mut Agent, cfg: &ServerConfig
     }
 }
 
-/// Everything that decides how a server is started (values included, so a
-/// changed secret counts as a change).
-fn fingerprint(cfg: &ServerConfig) -> String {
-    let transport = match &cfg.transport {
-        Transport::Stdio {
-            command,
-            args,
-            env,
-            cwd,
-        } => format!("stdio {command:?} {args:?} {env:?} {cwd:?}"),
-        Transport::Http { url, headers } => format!("http {url} {headers:?}"),
-        Transport::Sse { url, headers } => format!("sse {url} {headers:?}"),
-    };
-    format!("{:?} {transport} {:?}", cfg.scope, cfg.options)
-}
 
 /// Re-read the MCP configs. Servers that are gone are disconnected, changed
 /// ones reconnect, new ones that start on their own connect; the rest keep
@@ -149,9 +134,12 @@ pub async fn reload(mcp: &mut McpManager, agent: &mut Agent, servers: &mut Vec<S
     let connected: Vec<String> = mcp.connected().into_iter().map(|(n, _)| n).collect();
     let mut start = Vec::new();
     for name in &connected {
-        let old = servers.iter().find(|s| &s.name == name).map(fingerprint);
+        let old = servers
+            .iter()
+            .find(|s| &s.name == name)
+            .and_then(|cfg| mcp.trust_digest(cfg).ok());
         match fresh.iter().find(|s| &s.name == name) {
-            Some(cfg) if old.as_deref() == Some(fingerprint(cfg).as_str()) => {}
+            Some(cfg) if old.as_deref() == mcp.trust_digest(cfg).ok().as_deref() => {}
             found => {
                 drop_server_tools(agent, name);
                 let _ = mcp.disconnect(name).await;
@@ -378,19 +366,4 @@ mod tests {
         assert!(parse_add(&["--bogus", "a", "b"]).is_err());
     }
 
-    #[test]
-    fn fingerprints_see_secret_changes() {
-        let cfg = |token: &str| {
-            ServerConfig::new(
-                "w",
-                Transport::Http {
-                    url: "https://x".into(),
-                    headers: [("Authorization".to_string(), token.to_string())].into(),
-                },
-                Scope::Profile,
-            )
-        };
-        assert_eq!(fingerprint(&cfg("a")), fingerprint(&cfg("a")));
-        assert_ne!(fingerprint(&cfg("a")), fingerprint(&cfg("b")));
-    }
 }

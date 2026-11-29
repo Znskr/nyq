@@ -1241,7 +1241,7 @@ impl McpManager {
     /// and endpoint without placing any configuration value in the grant.
     /// Changing transport, endpoint, command, environment content, or OAuth
     /// scope therefore invalidates durable exact grants.
-    fn trust_digest(&self, cfg: &ServerConfig) -> Result<String> {
+    pub(crate) fn trust_digest(&self, cfg: &ServerConfig) -> Result<String> {
         let key = crate::grants::grant_key(&crate::config::key_dir())?;
         Ok(self.trust_digest_with_key(cfg, &key))
     }
@@ -1337,9 +1337,41 @@ impl McpManager {
         }));
     }
 
+    /// A connected server's tools and exact grants are bound to the effective
+    /// trust digest captured at connection time. Secret files, OAuth client
+    /// secrets and startup inputs can change while the transport stays alive,
+    /// so recompute that digest before every use. A mismatch disconnects and
+    /// drops the stale tools rather than letting an old grant reach new state.
+    async fn invalidate_changed_trust(&self, server: &str) -> Result<()> {
+        let (cfg, connected_digest) = {
+            let cfg = lock(&self.shared.configs).get(server).cloned();
+            let digest = lock(&self.shared.servers)
+                .get(server)
+                .map(|s| s.trust_digest.clone());
+            (cfg, digest)
+        };
+        let (Some(cfg), Some(connected_digest)) = (cfg, connected_digest) else {
+            return Ok(());
+        };
+        let fresh = self.trust_digest(&cfg)?;
+        if fresh == connected_digest {
+            return Ok(());
+        }
+        let dead = lock(&self.shared.servers).remove(server);
+        if let Some(dead) = dead {
+            close(dead).await;
+        }
+        self.shared.live.push(self.install_patch(server, Vec::new()));
+        let message = "effective trust state changed; reconnect and re-trust it";
+        self.set_status(server, Status::Failed(message.into()));
+        self.changed();
+        bail!("MCP server '{server}' {message}; its tools were disconnected")
+    }
+
     /// The server's peer, restarting it first when it has exited (up to its
     /// `restart_limit`).
     async fn ready_peer(&self, server: &str) -> Result<Peer<RoleClient>> {
+        self.invalidate_changed_trust(server).await?;
         match self.peer(server) {
             Some(peer) if !peer.is_transport_closed() => Ok(peer),
             Some(_) => self.restart(server).await,
@@ -2617,6 +2649,28 @@ mod tests {
         let cred_two = mgr.trust_digest_with_key(&cfg, &key);
         assert_ne!(no_cred, cred_one);
         assert_ne!(cred_one, cred_two);
+    }
+
+    #[test]
+    fn live_trust_invalidation_uses_the_effective_secret_state_digest() {
+        let home = tempfile::tempdir().unwrap();
+        let mgr = McpManager::new(home.path().into());
+        let key = [11u8; 32];
+        let cfg = ServerConfig::new(
+            "docs",
+            Transport::Http {
+                url: "https://example.com/mcp".into(),
+                headers: BTreeMap::new(),
+            },
+            Scope::Profile,
+        );
+        let connected = mgr.trust_digest_with_key(&cfg, &key);
+        let endpoint = canonical_endpoint(&cfg.transport).unwrap();
+        let path = credential_path(home.path(), "docs", &endpoint).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(connected, mgr.trust_digest_with_key(&cfg, &key));
+        std::fs::write(&path, r#"{"access_token":"changed"}"#).unwrap();
+        assert_ne!(connected, mgr.trust_digest_with_key(&cfg, &key));
     }
 
     #[test]
