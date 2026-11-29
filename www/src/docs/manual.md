@@ -1239,6 +1239,9 @@ even at this boundary. Plain-terminal boundary prompts accept session-wide trust
 only when you type the full phrase `trust session`; `a`, `always`, `t` and
 `trust` are rejected there with a corrective message. Saving that rule is a person-approved
 user-level grant and continues to apply while untrusted context is present.
+A choice labeled “exact action” never falls back to a broader prefix, site,
+or directory rule: tools without an exact representation simply do not offer
+the save choice.
 Choosing `Always` remains the separate, visibly labelled broad decision to
 trust all untrusted context for the rest of the session. In the CI profile boundary side effects fail closed unless your own
 explicit allow rule covers the exact action or the command is in user-level

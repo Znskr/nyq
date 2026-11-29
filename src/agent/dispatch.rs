@@ -1579,8 +1579,16 @@ parameters: {}",
             } else {
                 grant_rule_in(name, &policy_args, &self.cwd, &self.sandbox.writable)
             };
+            // A choice labeled "exact action" never falls back to the broader
+            // session rule (`bash:<prefix>`, a web site, or a directory tree).
+            // Tools without an exact representation simply do not offer save.
+            let exact_shell = (name == "bash")
+                .then(|| policy_args.get("command").and_then(Value::as_str))
+                .flatten()
+                .filter(|cmd| !crate::gitpush::is_push_command(cmd))
+                .and_then(|cmd| crate::agent::bash_exact_rule_in(cmd, &self.cwd));
             let save_rule = crate::agent::exact_action_rule(name, &policy_args, mcp_exact.as_ref())
-                .or_else(|| rule.clone())
+                .or(exact_shell)
                 .filter(|_| {
                     crate::permissions::saveable_in(
                         name,
@@ -3301,6 +3309,28 @@ mod tests {
         assert_eq!(agent.permissions.allow, [saved]);
         let (reloaded, _) = crate::permissions::Permissions::load(home.path(), home.path());
         assert_eq!(reloaded.allow, [saved]);
+    }
+
+    #[tokio::test]
+    async fn non_boundary_shell_exact_save_is_not_a_broad_prefix() {
+        use crate::permissions::Mode;
+        let command = "touch exact-save-marker";
+        let (mut agent, ran, dir) = shell_agent(&[command], Mode::Ask);
+        let mut ui = ScriptUi {
+            answer: Approval::AlwaysSave,
+            asked: Vec::new(),
+        };
+        agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(ran.lock().unwrap().as_slice(), [command]);
+        assert_eq!(ui.asked.len(), 1);
+        let saved = ui.asked[0].1.as_deref().unwrap_or("");
+        assert!(saved.starts_with("bash:=v3:"), "{:?}", ui.asked);
+        assert!(!saved.starts_with("bash:touch"), "{saved}");
+        let (_, _, workspace) = crate::agent::bash_exact_binding(saved).unwrap();
+        assert_eq!(workspace, crate::grants::workspace_key(dir.path()));
     }
 
     #[tokio::test]
