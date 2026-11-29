@@ -1225,6 +1225,39 @@ pub fn shell_command(
     Ok(c)
 }
 
+/// A direct argv command running in `cwd`, confined according to the policy.
+/// Unlike [`shell_command`], argv[0] is the executable actually spawned; no
+/// shell PATH lookup or shell re-parsing takes place.
+pub fn direct_command(
+    policy: &Policy,
+    cwd: &Path,
+    argv: &[String],
+) -> anyhow::Result<tokio::process::Command> {
+    if argv.is_empty() || argv[0].is_empty() {
+        anyhow::bail!("direct execution needs a non-empty argv");
+    }
+    let effective;
+    let policy = if crate::profiles::is_ci() && !policy.hide_git_credentials {
+        effective = Policy {
+            hide_git_credentials: true,
+            ..policy.clone()
+        };
+        &effective
+    } else {
+        policy
+    };
+    let argv = match policy.mode {
+        Mode::Off => argv.to_vec(),
+        _ => wrap(policy, cwd, argv.to_vec())?,
+    };
+    let mut c = shell_process(&argv);
+    c.current_dir(cwd);
+    if crate::envscrub::enabled() {
+        crate::envscrub::apply(&mut c, &crate::envscrub::passthrough());
+    }
+    Ok(c)
+}
+
 fn shell_process(argv: &[String]) -> tokio::process::Command {
     let mut c = tokio::process::Command::new(&argv[0]);
     #[cfg(windows)]

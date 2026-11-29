@@ -532,7 +532,7 @@ commands—its conservative command prefix is listed in your own settings:
 ci_allowed_commands = ["cargo test", "cargo build", "npm run build"]
 ```
 
-Entries match the exact argv after shell quote removal, and are also bound to the agent's workspace root (never the process cwd, including ACP sessions and linked worktrees) and the executable the PATH lookup resolved at approval time. The workspace directory and executable are re-stat'ed when a rule is evaluated: canonical path, device/inode, executable size and executable content hash must all match, so same-path replacement or in-place mutation invalidates the grant. Interpreter scripts and version-manager-style `#!` shims are not durable executable identity and receive no exact shell grant. `cargo test` allows
+Entries match the exact argv after shell quote removal, and are also bound to the agent's workspace root (never the process cwd, including ACP sessions and linked worktrees), the executable resolution current at approval time, and the launcher chain underneath it. The workspace directory, shim/executable, resolved version-manager target, interpreter and script object are revalidated: canonical path, device/inode, size and content hash must all match, so same-path replacement or in-place mutation invalidates the grant. Interpreter scripts such as npm/pnpm launchers are pinned as interpreter plus script. rustup/pyenv/mise/asdf-style shims are resolved through the manager's own `which` output where available and both shim and final target are pinned; nvm/fnm installations that resolve directly to a versioned binary pin that canonical target. Workspace launcher inputs (`.cargo/config*`, `rust-toolchain*`, `.npmrc`, `package.json`, `pyproject.toml`, `pytest.ini`, `conftest.py` and version files) are part of the fingerprint and any change asks again. Exact-granted commands execute directly from the pinned argv rather than through shell re-parsing. On Linux the executable objects are rechecked and executed through inherited `/proc/self/fd` descriptors; other platforms use the adjacent revalidation/canonical-path execution fallback and retain a small replacement race. `cargo test` allows
 only `cargo test`: it does not allow unlisted flags, extra operands, or
 anything after `--`. To broaden an entry deliberately, write `*` yourself. A
 `*` inside a word matches text within that one argv word (for example
@@ -1227,7 +1227,7 @@ these calls, with allow-once and reject only; print/headless mode denies them
 unless `--prompt-permissions` can reach a terminal. Approval is scoped to the
 one pending action: it never covers queued follow-ups, steering input, later
 turns or background tasks. The mandatory-person prompt offers narrow durable approval first when the
-action can be scoped: exact shell argv (`bash:=v3:<JSON binding>`), an exact MCP
+action can be scoped: exact shell argv (`bash:=v4:<JSON binding>`), an exact MCP
 `(server, tool, arguments)` rule, an exact `web_search`/`subagent` argument
 rule. An MCP exact rule is also bound to a keyed HMAC of the effective server
 configuration: transport, URL/command, all header and environment values

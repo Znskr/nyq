@@ -526,31 +526,29 @@ fn device_inode(meta: &std::fs::Metadata) -> Option<String> {
     None
 }
 
-fn file_sha256(path: &Path) -> Option<String> {
+
+/// Stable object identity for an exact grant. File identity, size and hash
+/// come from one open descriptor (through `fstat`/the same read stream on
+/// Unix-like platforms), so they describe one object rather than a sequence of
+/// pathname re-stats. Directory identity uses metadata because directories are
+/// pinned as containers, not hashed byte streams.
+fn object_identity(path: &Path, file_content: bool) -> Option<String> {
     use sha2::{Digest, Sha256};
     const MAX_EXECUTABLE_HASH_BYTES: u64 = 256 * 1024 * 1024;
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_EXECUTABLE_HASH_BYTES {
-        return None;
+    if file_content {
+        let mut file = std::fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if meta.len() > MAX_EXECUTABLE_HASH_BYTES {
+            return None;
+        }
+        let object = device_inode(&meta)?;
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut file, &mut hasher).ok()?;
+        let hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        return Some(format!("{object}:{}:{}", meta.len(), hash));
     }
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).ok()?;
-    Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
-}
-
-/// Stable object identity for an exact grant: device/inode plus canonical
-/// path, with executable content included so same-path in-place mutation and
-/// atomic replacement both invalidate the rule.
-fn object_identity(path: &Path, file_content: bool) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
-    let object = device_inode(&meta)?;
-    let content = if file_content {
-        format!(":{}:{}", meta.len(), file_sha256(path)?)
-    } else {
-        String::new()
-    };
-    Some(format!("{object}{content}"))
+    device_inode(&meta)
 }
 
 fn resolve_program(program: &str, cwd: &Path) -> Option<PathBuf> {
@@ -560,11 +558,140 @@ fn resolve_program(program: &str, cwd: &Path) -> Option<PathBuf> {
     resolve_program_in(program, cwd, &path_entries)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LauncherChain {
+    shim: PathBuf,
+    shim_object: String,
+    interpreter: Option<PathBuf>,
+    interpreter_object: Option<String>,
+    target: Option<PathBuf>,
+    target_object: Option<String>,
+}
+
+fn canonical_executable(path: &Path) -> Option<PathBuf> {
+    crate::winpath::canonicalize(path).ok().filter(|p| p.is_file())
+}
+
+fn script_interpreter(script: &Path, cwd: &Path) -> Option<Option<PathBuf>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(script).ok()?;
+    let mut bytes = Vec::new();
+    file.by_ref().take(512).read_to_end(&mut bytes).ok()?;
+    if !bytes.starts_with(b"#!") {
+        return Some(None);
+    }
+    let end = bytes.iter().position(|b| *b == b'\n').unwrap_or(bytes.len());
+    let line = std::str::from_utf8(&bytes[2..end]).ok()?.trim();
+    let mut parts = line.split_whitespace();
+    let interp = parts.next()?;
+    let resolve = |name: &str| {
+        let path = Path::new(name);
+        if path.is_absolute() {
+            canonical_executable(path)
+        } else {
+            resolve_program(name, cwd).and_then(|p| canonical_executable(&p))
+        }
+    };
+    let interpreter = if program_base(interp) == "env" {
+        resolve(parts.next()?)
+    } else {
+        resolve(interp)
+    }?;
+    Some(Some(interpreter))
+}
+
+fn tool_which(tool: &str, manager: &str, cwd: &Path) -> Option<PathBuf> {
+    resolve_program(manager, cwd)?;
+    let out = std::process::Command::new(manager)
+        .arg("which")
+        .arg(tool)
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    canonical_executable(Path::new(text.lines().next()?.trim()))
+}
+
+fn looks_like_rustup_proxy(program: &Path, cwd: &Path) -> bool {
+    program
+        .parent()
+        .is_some_and(|p| p.ends_with(".cargo/bin"))
+        && resolve_program("rustup", cwd).is_some()
+}
+
+fn resolve_launcher(program: &Path, tool: &str, cwd: &Path) -> Option<LauncherChain> {
+    let shim = canonical_executable(program)?;
+    let shim_object = object_identity(&shim, true)?;
+    let mut chain = LauncherChain {
+        shim: shim.clone(),
+        shim_object,
+        interpreter: None,
+        interpreter_object: None,
+        target: None,
+        target_object: None,
+    };
+    match script_interpreter(&shim, cwd)? {
+        Some(interpreter) => {
+            chain.interpreter_object = object_identity(&interpreter, true);
+            chain.interpreter = chain.interpreter_object.as_ref().map(|_| interpreter);
+        }
+        None => {
+            // Resolve the common binary-proxy version managers. nvm/fnm often
+            // resolve directly to a versioned binary; that canonical binary is
+            // already the final object. rustup/pyenv/mise/asdf are asked for
+            // their own resolution whenever the shim shape or manager is present.
+            let managers: &[&str] = if looks_like_rustup_proxy(&shim, cwd) {
+                &["rustup"]
+            } else if shim.components().any(|c| c.as_os_str() == "shims") {
+                &["pyenv", "mise", "asdf"]
+            } else {
+                &[]
+            };
+            for manager in managers {
+                if let Some(target) = tool_which(tool, manager, cwd) {
+                    if target != shim {
+                        chain.target_object = object_identity(&target, true);
+                        chain.target = chain.target_object.as_ref().map(|_| target);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Some(chain)
+}
+
+fn workspace_config_fingerprint(cwd: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    const INPUTS: &[&str] = &[
+        ".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml",
+        ".npmrc", "package.json", "pyproject.toml", "pytest.ini", "conftest.py",
+        ".tool-versions", ".nvmrc", ".node-version", ".python-version", "mise.toml", ".mise.toml",
+    ];
+    let mut h = Sha256::new();
+    for rel in INPUTS {
+        let path = cwd.join(rel);
+        h.update(rel.as_bytes());
+        h.update([0]);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                h.update([1]);
+                h.update((bytes.len() as u64).to_be_bytes());
+                h.update(bytes);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => h.update([0]),
+            Err(_) => return None,
+        }
+    }
+    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// The exact argv of a simple shell command as a durable boundary grant,
-/// bound to the agent workspace root and the executable PATH resolution
-/// current when it is approved. There is deliberately no cwd-less production
-/// constructor: process cwd is not the workspace identity for ACP sessions
-/// or linked worktrees.
+/// including the final launcher chain and workspace configuration inputs that
+/// can change what the launcher executes.
 pub fn bash_exact_rule_in(cmd: &str, cwd: &Path) -> Option<String> {
     bash_exact_rule_for_shell(cmd, cwd, crate::sandbox::shell_is_cmd_fallback())
 }
@@ -575,40 +702,46 @@ pub(crate) fn bash_exact_rule_for_shell(cmd: &str, cwd: &Path, cmd_fallback: boo
     }
     let words = bash_static_argv(cmd)?;
     let program = resolve_program(&words[0], cwd)?;
-    // Interpreter scripts and version-manager shims can re-dispatch to objects
-    // outside the pinned file. They are not durable executable identity.
-    let interpreter_script = std::fs::File::open(&program).ok().and_then(|mut file| {
-        use std::io::Read;
-        let mut magic = [0; 2];
-        file.read_exact(&mut magic).ok().map(|_| magic == *b"#!")
-    }) == Some(true);
-    if interpreter_script {
-        return None;
-    }
+    let chain = resolve_launcher(&program, &words[0], cwd)?;
     let workspace_object = object_identity(cwd, false)?;
-    let program_object = object_identity(&program, true)?;
+    let config = workspace_config_fingerprint(cwd)?;
     let value = serde_json::json!({
         "argv": words,
-        "program": program.to_string_lossy(),
-        "programObject": program_object,
+        "program": chain.shim.to_string_lossy(),
+        "programObject": chain.shim_object,
+        "interpreter": chain.interpreter.as_ref().map(|p| p.to_string_lossy()),
+        "interpreterObject": chain.interpreter_object,
+        "target": chain.target.as_ref().map(|p| p.to_string_lossy()),
+        "targetObject": chain.target_object,
+        "config": config,
         "workspace": crate::grants::workspace_key(cwd),
         "workspaceObject": workspace_object,
     });
     serde_json::to_string(&value)
         .ok()
-        .map(|body| format!("bash:=v3:{body}"))
+        .map(|body| format!("bash:=v4:{body}"))
 }
 
+#[derive(Clone, Debug)]
 struct ExactBinding {
     argv: Vec<String>,
     program: String,
     program_object: String,
+    interpreter: Option<String>,
+    interpreter_object: Option<String>,
+    target: Option<String>,
+    target_object: Option<String>,
+    config: String,
     workspace: String,
     workspace_object: String,
 }
 
+fn opt_string(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
 fn bash_exact_binding_full(rule: &str) -> Option<ExactBinding> {
-    let exact = rule.strip_prefix("bash:=v3:")?;
+    let exact = rule.strip_prefix("bash:=v4:")?;
     let value: Value = serde_json::from_str(exact).ok()?;
     let argv: Option<Vec<String>> = value.get("argv")?.as_array()?.iter()
         .map(|v| v.as_str().map(str::to_string)).collect();
@@ -616,6 +749,11 @@ fn bash_exact_binding_full(rule: &str) -> Option<ExactBinding> {
         argv: argv?,
         program: value.get("program")?.as_str()?.to_string(),
         program_object: value.get("programObject")?.as_str()?.to_string(),
+        interpreter: opt_string(&value, "interpreter"),
+        interpreter_object: opt_string(&value, "interpreterObject"),
+        target: opt_string(&value, "target"),
+        target_object: opt_string(&value, "targetObject"),
+        config: value.get("config")?.as_str()?.to_string(),
         workspace: value.get("workspace")?.as_str()?.to_string(),
         workspace_object: value.get("workspaceObject")?.as_str()?.to_string(),
     })
@@ -649,6 +787,24 @@ pub fn bash_exact_matches(rule: &str, cmd: &str) -> bool {
     bash_exact_matches_in(rule, cmd, &cwd)
 }
 
+fn exact_binding_matches(bound: &ExactBinding, words: &[String], cwd: &Path) -> bool {
+    if bound.workspace != crate::grants::workspace_key(cwd)
+        || object_identity(cwd, false).as_deref() != Some(bound.workspace_object.as_str())
+        || workspace_config_fingerprint(cwd).as_deref() != Some(bound.config.as_str())
+        || words != bound.argv
+    {
+        return false;
+    }
+    let Some(program) = resolve_program(&words[0], cwd) else { return false };
+    let Some(chain) = resolve_launcher(&program, &words[0], cwd) else { return false };
+    chain.shim.to_string_lossy() == bound.program
+        && chain.shim_object == bound.program_object
+        && chain.interpreter.as_ref().map(|p| p.to_string_lossy().into_owned()) == bound.interpreter
+        && chain.interpreter_object == bound.interpreter_object
+        && chain.target.as_ref().map(|p| p.to_string_lossy().into_owned()) == bound.target
+        && chain.target_object == bound.target_object
+}
+
 pub fn bash_exact_matches_in(rule: &str, cmd: &str, cwd: &Path) -> bool {
     bash_exact_matches_for_shell(rule, cmd, cwd, crate::sandbox::shell_is_cmd_fallback())
 }
@@ -657,24 +813,58 @@ pub(crate) fn bash_exact_matches_for_shell(rule: &str, cmd: &str, cwd: &Path, cm
     if cmd_fallback {
         return false;
     }
-    let Some(bound) = bash_exact_binding_full(rule) else {
-        return false;
-    };
-    if bound.workspace != crate::grants::workspace_key(cwd)
-        || object_identity(cwd, false).as_deref() != Some(bound.workspace_object.as_str())
-    {
-        return false;
+    let Some(bound) = bash_exact_binding_full(rule) else { return false };
+    let Some(words) = bash_static_argv(cmd) else { return false };
+    exact_binding_matches(&bound, &words, cwd)
+}
+
+/// Direct execution plan for an exact grant. `fd_slots` identifies the argv
+/// positions naming executable objects so Linux can execute those objects
+/// through inherited `/proc/self/fd` descriptors instead of re-opening paths.
+#[derive(Clone, Debug)]
+pub struct BashExactExec {
+    pub argv: Vec<String>,
+    pub fd_slots: Vec<(usize, PathBuf, String)>,
+}
+
+/// Rebuild the direct execution argv for an exact grant. Script launchers run
+/// their pinned interpreter with the pinned script; version-manager shims run
+/// their resolved final target; ordinary executables run the pinned canonical
+/// executable. No shell PATH resolution is involved.
+pub fn bash_exact_exec_argv_in(rule: &str, cmd: &str, cwd: &Path) -> Option<BashExactExec> {
+    let bound = bash_exact_binding_full(rule)?;
+    let words = bash_static_argv(cmd)?;
+    if !exact_binding_matches(&bound, &words, cwd) {
+        return None;
     }
-    let Some(words) = bash_static_argv(cmd) else {
-        return false;
-    };
-    if words != bound.argv {
-        return false;
+    if let Some(target) = bound.target {
+        let mut argv = vec![target.clone()];
+        argv.extend(words.iter().skip(1).cloned());
+        return Some(BashExactExec { argv, fd_slots: vec![(0, PathBuf::from(target), bound.target_object.clone().unwrap_or_default())] });
     }
-    resolve_program(&words[0], cwd).is_some_and(|p| {
-        p.to_string_lossy() == bound.program
-            && object_identity(&p, true).as_deref() == Some(bound.program_object.as_str())
-    })
+    if let Some(interpreter) = bound.interpreter {
+        let mut argv = vec![interpreter.clone(), bound.program.clone()];
+        argv.extend(words.iter().skip(1).cloned());
+        return Some(BashExactExec {
+            argv,
+            fd_slots: vec![
+                (0, PathBuf::from(interpreter), bound.interpreter_object.clone().unwrap_or_default()),
+                (1, PathBuf::from(bound.program.clone()), bound.program_object.clone()),
+            ],
+        });
+    }
+    let mut argv = vec![bound.program.clone()];
+    argv.extend(words.iter().skip(1).cloned());
+    Some(BashExactExec { argv, fd_slots: vec![(0, PathBuf::from(bound.program.clone()), bound.program_object.clone())] })
+}
+
+/// Find a usable exact execution argv among durable/session allow rules.
+pub fn bash_exact_exec_for_rules<'a>(
+    rules: impl IntoIterator<Item = &'a String>,
+    cmd: &str,
+    cwd: &Path,
+) -> Option<BashExactExec> {
+    rules.into_iter().find_map(|rule| bash_exact_exec_argv_in(rule, cmd, cwd))
 }
 
 /// Whether `cmd` is covered by a granted prefix: same leading words, no
@@ -3562,7 +3752,7 @@ mod tests {
     #[test]
     fn exact_bash_rules_are_lossless_argv() {
         let rule = bash_exact_rule("git commit -m 'x --amend'").unwrap();
-        assert!(rule.starts_with("bash:=v3:"), "{rule}");
+        assert!(rule.starts_with("bash:=v4:"), "{rule}");
         assert_eq!(
             bash_exact_words(&rule),
             Some(vec!["git".into(), "commit".into(), "-m".into(), "x --amend".into()])
@@ -3573,7 +3763,7 @@ mod tests {
         assert!(!bash_exact_matches(&rule, "git commit -m 'x --amend' extra"));
 
         let empty = bash_exact_rule("printf 'a b' ''").unwrap();
-        assert!(empty.starts_with("bash:=v3:"), "{empty}");
+        assert!(empty.starts_with("bash:=v4:"), "{empty}");
         assert!(bash_exact_matches(&empty, "printf 'a b' ''"));
         assert!(!bash_exact_matches(&empty, "printf a b"));
         assert!(!bash_exact_matches(&empty, "printf 'a b'"));
@@ -3600,7 +3790,7 @@ mod tests {
     fn exact_bash_rules_never_apply_through_cmd_fallback() {
         let cwd = std::env::current_dir().unwrap();
         let rule = bash_exact_rule_for_shell("echo %PATH%", &cwd, false).unwrap();
-        assert!(rule.starts_with("bash:=v3:"), "{rule}");
+        assert!(rule.starts_with("bash:=v4:"), "{rule}");
         assert!(bash_exact_rule_for_shell("echo %PATH%", &cwd, true).is_none());
         assert!(bash_exact_matches_for_shell(&rule, "echo %PATH%", &cwd, false));
         assert!(!bash_exact_matches_for_shell(&rule, "echo %PATH%", &cwd, true));
@@ -3630,10 +3820,12 @@ mod tests {
         let tool = dir.path().join("tool");
         std::fs::write(&tool, b"#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Scripts are refused because their interpreter is a second object.
-        assert!(bash_exact_rule_in("./tool", dir.path()).is_none());
+        // Scripts are granted by pinning both their interpreter and script.
+        let scripted = bash_exact_rule_in("./tool", dir.path()).unwrap();
+        assert!(bash_exact_matches_in(&scripted, "./tool", dir.path()));
 
         std::fs::write(&tool, b"not a script").unwrap();
+        assert!(!bash_exact_matches_in(&scripted, "./tool", dir.path()));
         let rule = bash_exact_rule_in("./tool", dir.path()).unwrap();
         assert!(bash_exact_matches_in(&rule, "./tool", dir.path()));
         std::fs::write(&tool, b"not a script, mutated").unwrap();

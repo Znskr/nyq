@@ -206,6 +206,14 @@ impl Tool for Bash {
                 interactive,
             );
         }
+        let exact_exec = if args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+            None
+        } else {
+            let mut rules: Vec<String> = ctx.allowed.iter().cloned().collect();
+            rules.extend(ctx.permissions.allow.iter().cloned());
+            rules.extend(ctx.permissions.local.iter().cloned());
+            crate::agent::bash_exact_exec_for_rules(rules.iter(), command, &ctx.cwd)
+        };
         let timeout = Duration::from_secs(
             args.get("timeout_secs")
                 .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
@@ -225,6 +233,7 @@ impl Tool for Bash {
             &ctx.cancel,
             Some(timeout),
             store,
+            exact_exec,
         )
         .await
     }
@@ -239,7 +248,7 @@ pub(crate) async fn run_shell(
     cancel: &tokio_util::sync::CancellationToken,
     timeout: Option<Duration>,
 ) -> ToolOutput {
-    run_command(command, cwd, sandbox, cancel, timeout, None).await
+    run_command(command, cwd, sandbox, cancel, timeout, None, None).await
 }
 
 async fn run_command(
@@ -249,6 +258,7 @@ async fn run_command(
     cancel: &tokio_util::sync::CancellationToken,
     timeout: Option<Duration>,
     store: Option<(std::path::PathBuf, String)>,
+    exact_exec: Option<crate::agent::BashExactExec>,
 ) -> ToolOutput {
     if let Some(error) = ci_network_git_block(command) {
         return ToolOutput::err(error);
@@ -256,7 +266,7 @@ async fn run_command(
     // Records the .git symlinks a sandboxed command could swap; finish()
     // after the wait (Drop on the early-return paths) reverts a swap.
     let mut git_guard = crate::sandbox::GitLinkGuard::watch(sandbox, cwd);
-    let child = match spawn(command, cwd, sandbox, false) {
+    let child = match exact_exec.map_or_else(|| spawn(command, cwd, sandbox, false), |exec| spawn_argv(exec, cwd, sandbox)) {
         Ok((child, job)) => (child, job),
         Err(e) => return ToolOutput::err(format!("bash: {e}")),
     };
@@ -545,13 +555,7 @@ fn benign_exit(command: &str, code: i32) -> Option<&'static str> {
     }
 }
 
-pub(super) fn spawn(
-    command: &str,
-    cwd: &std::path::Path,
-    sandbox: &crate::sandbox::Policy,
-    stdin: bool,
-) -> io::Result<(Child, Option<WinJob>)> {
-    let mut cmd = crate::sandbox::shell_command(sandbox, cwd, command).map_err(io::Error::other)?;
+fn spawn_configured(mut cmd: tokio::process::Command, stdin: bool) -> io::Result<(Child, Option<WinJob>)> {
     let input = if stdin { Stdio::piped() } else { Stdio::null() };
     cmd.stdin(input)
         .stdout(Stdio::piped())
@@ -577,8 +581,6 @@ pub(super) fn spawn(
     }
     #[cfg(windows)]
     {
-        // Suspended until the job assignment succeeds, so the process cannot
-        // spawn a grandchild in the window before it is killable as a tree.
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
         cmd.creation_flags(CREATE_SUSPENDED);
         let child = cmd.spawn()?;
@@ -595,6 +597,73 @@ pub(super) fn spawn(
         }
         Ok((child, Some(job)))
     }
+}
+
+pub(super) fn spawn(
+    command: &str,
+    cwd: &std::path::Path,
+    sandbox: &crate::sandbox::Policy,
+    stdin: bool,
+) -> io::Result<(Child, Option<WinJob>)> {
+    let cmd = crate::sandbox::shell_command(sandbox, cwd, command).map_err(io::Error::other)?;
+    spawn_configured(cmd, stdin)
+}
+
+#[cfg(target_os = "linux")]
+fn same_file_identity(file: &mut std::fs::File) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    let mut hasher = Sha256::new();
+    std::io::copy(file, &mut hasher)?;
+    let hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{}:{}:{}:{}", meta.dev(), meta.ino(), meta.len(), hash))
+}
+
+#[cfg(target_os = "linux")]
+fn fd_pinned_argv(exec: &crate::agent::BashExactExec) -> io::Result<(Vec<String>, Vec<std::fs::File>)> {
+    use std::os::unix::io::AsRawFd;
+    let mut argv = exec.argv.clone();
+    let mut files = Vec::new();
+    for (slot, path, expected) in &exec.fd_slots {
+        let mut file = std::fs::File::open(path)?;
+        if same_file_identity(&mut file)? != *expected {
+            return Err(io::Error::other(
+                "bash exact grant executable changed after validation; refusing to execute it",
+            ));
+        }
+        let fd = file.as_raw_fd();
+        // Rust opens files close-on-exec. For this one deliberate inheritance,
+        // clear that flag so `/proc/self/fd/<n>` in the child is the same open
+        // object whose bytes were hashed above.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if let Some(arg) = argv.get_mut(*slot) {
+            *arg = format!("/proc/self/fd/{fd}");
+            files.push(file);
+        }
+    }
+    Ok((argv, files))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fd_pinned_argv(exec: &crate::agent::BashExactExec) -> io::Result<(Vec<String>, Vec<std::fs::File>)> {
+    // Non-Linux platforms fall back to the pinned canonical paths. Validation
+    // and exec are adjacent, but there is a residual replacement race there.
+    Ok((exec.argv.clone(), Vec::new()))
+}
+
+fn spawn_argv(
+    exec: crate::agent::BashExactExec,
+    cwd: &std::path::Path,
+    sandbox: &crate::sandbox::Policy,
+) -> io::Result<(Child, Option<WinJob>)> {
+    let (argv, pinned_files) = fd_pinned_argv(&exec)?;
+    let cmd = crate::sandbox::direct_command(sandbox, cwd, &argv).map_err(io::Error::other)?;
+    let spawned = spawn_configured(cmd, false);
+    drop(pinned_files);
+    spawned
 }
 
 async fn pump<R: tokio::io::AsyncRead + Unpin>(
@@ -1025,6 +1094,46 @@ mod tests {
         assert!(!dir.path().join("executed").exists());
     }
 
+
+    #[tokio::test]
+    async fn exact_shell_grant_executes_the_pinned_argv_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = make_ctx(dir.path(), &CancellationToken::new());
+        let command = "/bin/echo exact-direct";
+        let rule = crate::agent::bash_exact_rule_in(command, dir.path()).unwrap();
+        ctx.allowed.insert(rule);
+        let out = Bash.run(json!({"command": command}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.content.trim(), "exact-direct");
+    }
+
+    #[tokio::test]
+    async fn exact_shell_grant_revalidation_refuses_a_replaced_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("tool");
+        std::fs::write(&tool, "#!/bin/sh\necho approved\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let command = "./tool";
+        let rule = crate::agent::bash_exact_rule_in(command, dir.path()).unwrap();
+        assert!(crate::agent::bash_exact_matches_in(&rule, command, dir.path()));
+        std::fs::write(&tool, "#!/bin/sh\necho replaced\n").unwrap();
+        assert!(!crate::agent::bash_exact_matches_in(&rule, command, dir.path()));
+    }
+
+    #[tokio::test]
+    async fn exact_shell_grant_revalidates_workspace_launcher_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = "/bin/echo exact-config";
+        let rule = crate::agent::bash_exact_rule_in(command, dir.path()).unwrap();
+        assert!(crate::agent::bash_exact_matches_in(&rule, command, dir.path()));
+        std::fs::write(dir.path().join(".npmrc"), "script-shell=/bin/sh\n").unwrap();
+        assert!(!crate::agent::bash_exact_matches_in(&rule, command, dir.path()));
+    }
+
     #[tokio::test]
     async fn cwd_is_respected() {
         let dir = tempfile::tempdir().unwrap();
@@ -1129,7 +1238,7 @@ mod tests {
         let ctx = make_ctx(dir.path(), &CancellationToken::new());
         let store = Some((home.path().to_path_buf(), "s1".to_string()));
         let command = "echo FIRST-ERROR; seq 1 20000; echo LAST-LINE";
-        let out = run_command(command, dir.path(), &ctx.sandbox, &ctx.cancel, None, store).await;
+        let out = run_command(command, dir.path(), &ctx.sandbox, &ctx.cancel, None, store, None).await;
         assert!(!out.is_error);
         assert!(
             out.content.starts_with("FIRST-ERROR\n1\n"),
@@ -1164,7 +1273,7 @@ mod tests {
         let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
         let command =
             format!("seq 1 3000; printf 'aws_secret_access_key = %s\n' '{secret}'; seq 1 1000");
-        let out = run_command(&command, dir.path(), &ctx.sandbox, &ctx.cancel, None, store).await;
+        let out = run_command(&command, dir.path(), &ctx.sandbox, &ctx.cancel, None, store, None).await;
         assert!(!out.is_error);
         let id = out
             .content
