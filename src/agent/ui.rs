@@ -32,8 +32,12 @@ pub struct ApprovalRequest<'a> {
     /// mode with yolo, the `ci` profile) denies instead, and ACP must still
     /// send a permission request in yolo mode. Set for the untrusted-context
     /// boundary, a tainted call to an external agent, and their permission
-    /// requests. Always/save options are not valid for these requests.
+    /// requests. Rule-saving options are not valid for these requests.
     pub needs_person: bool,
+    /// `Always` means the explicit session-wide untrusted-context trust
+    /// choice, not a durable or per-action grant. Frontends must label it as
+    /// such rather than as "always allow" for the tool rule.
+    pub trust_session: bool,
 }
 
 /// Everything the loop needs from a frontend.

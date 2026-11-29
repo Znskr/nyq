@@ -1480,6 +1480,7 @@ impl Agent {
                 rule: rule.as_deref().map(rule_label),
                 save_rule: save_rule.clone(),
                 needs_person,
+                trust_session: boundary_forced,
             };
             self.attention("approval", &format!("Approve {name}: {summary}"));
             let decision = tokio::select! {

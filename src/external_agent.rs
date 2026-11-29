@@ -505,6 +505,7 @@ impl Permissions {
             rule: None,
             save_rule: None,
             needs_person: self.tainted,
+            trust_session: false,
         };
         let answer = {
             let _turn = APPROVALS.lock().await;

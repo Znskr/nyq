@@ -151,6 +151,8 @@ struct PendingApproval {
     rule: Option<String>,
     /// The raw rule "always, and save" writes to permissions.json; None hides `s`.
     save_rule: Option<String>,
+    /// Always is the explicit session trust decision, not a tool grant.
+    trust_session: bool,
     /// Who asks when it isn't the main agent, e.g. "subagent · Count files".
     origin: Option<String>,
     /// A note for the model, typed after Tab; sent with the answer.
@@ -167,9 +169,13 @@ struct PendingApproval {
 
 /// The approval choices: key, answer and label.
 fn approval_choices(a: &PendingApproval) -> Vec<(char, Approval, String)> {
-    let always = match &a.rule {
-        Some(r) => format!("Always allow {r}"),
-        None => "Always: can't be scoped to a rule here, approves once".into(),
+    let always = if a.trust_session {
+        "Trust untrusted context for this session".to_string()
+    } else {
+        match &a.rule {
+            Some(r) => format!("Always allow {r}"),
+            None => "Always: can't be scoped to a rule here, approves once".into(),
+        }
     };
     let mut choices = vec![
         ('y', Approval::Yes, "Yes, once".to_string()),
@@ -4184,6 +4190,7 @@ async fn approve_on(
                 .save_rule
                 .as_deref()
                 .map(|r| one_line(&crate::textsafe::escape_controls(r), 300)),
+            trust_session: req.trust_session,
             origin,
             note: String::new(),
             noting: false,
@@ -5107,6 +5114,7 @@ mod tests {
             scroll: 0,
             rule: None,
             save_rule: None,
+            trust_session: false,
             origin: None,
             note: String::new(),
             noting: false,
@@ -5169,6 +5177,7 @@ mod tests {
             scroll: 0,
             rule: None,
             save_rule: None,
+            trust_session: false,
             origin: None,
             note: String::new(),
             noting: false,
@@ -5190,6 +5199,7 @@ mod tests {
             scroll: 0,
             rule: None,
             save_rule: None,
+            trust_session: false,
             origin: None,
             note: String::new(),
             noting: false,
@@ -5229,6 +5239,7 @@ mod tests {
                     scroll: 0,
                     rule: Some("bash:git status".into()),
                     save_rule: Some("bash:git status".into()),
+                    trust_session: false,
                     origin: None,
                     note: String::new(),
                     noting: false,
@@ -5274,6 +5285,7 @@ mod tests {
             scroll: 0,
             rule: Some("bash:ls".into()),
             save_rule: Some("bash:ls".into()),
+            trust_session: false,
             origin: None,
             note: String::new(),
             noting: false,
@@ -5403,6 +5415,7 @@ mod tests {
             scroll: 0,
             rule: Some("`mcp__wiki__ask`".into()),
             save_rule: save.map(str::to_string),
+            trust_session: false,
             origin: Some("subagent · Count files".into()),
             note: String::new(),
             noting: false,
@@ -5621,6 +5634,7 @@ mod tests {
             scroll: 0,
             rule: None,
             save_rule: None,
+            trust_session: false,
             origin: None,
             note: String::new(),
             noting: false,
@@ -5652,6 +5666,7 @@ mod tests {
             scroll: 0,
             rule: None,
             save_rule: None,
+            trust_session: false,
             origin: None,
             note: String::new(),
             noting: false,
@@ -5677,6 +5692,7 @@ mod tests {
             scroll: 0,
             rule: Some("edits".into()),
             save_rule: None,
+            trust_session: false,
             origin: None,
             note: String::new(),
             noting: false,
@@ -6003,6 +6019,7 @@ mod tests {
                 scroll: 0,
                 rule: None,
                 save_rule: None,
+                trust_session: false,
                 origin: None,
                 note: String::new(),
                 noting: false,

@@ -1528,7 +1528,13 @@ impl Asker {
             "Allow",
             acp::PermissionOptionKind::AllowOnce,
         )];
-        if let Some(rule) = req.rule.as_ref().filter(|_| !req.needs_person) {
+        if req.trust_session {
+            options.push(acp::PermissionOption::new(
+                "trust_session",
+                "Trust untrusted context for this session",
+                acp::PermissionOptionKind::AllowAlways,
+            ));
+        } else if let Some(rule) = req.rule.as_ref().filter(|_| !req.needs_person) {
             options.push(acp::PermissionOption::new(
                 "allow_always",
                 format!(
@@ -1559,7 +1565,7 @@ impl Asker {
             Ok(response) => match response.outcome {
                 acp::RequestPermissionOutcome::Selected(s) => match &*s.option_id.0 {
                     "allow_once" => Approval::Yes,
-                    "allow_always" => Approval::Always,
+                    "allow_always" | "trust_session" => Approval::Always,
                     _ => Approval::No,
                 },
                 _ => Approval::No,

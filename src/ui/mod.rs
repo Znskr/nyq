@@ -424,6 +424,7 @@ mod tests {
             rule: None,
             save_rule: None,
             needs_person: true,
+            trust_session: false,
         };
         let mut ui = PlainUi::new(true);
         assert_eq!(ui.approve(&req).await, Approval::No);
