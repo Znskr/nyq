@@ -154,27 +154,81 @@ fn drain_terminal_typeahead() {
 }
 
 /// Put a permission question to the person at the terminal (stderr/stdin).
+fn parse_terminal_answer(input: &str, save: bool, trust_session: bool) -> Result<Approval, String> {
+    let answer = input.trim();
+    if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
+        return Ok(Approval::Yes);
+    }
+    if save && (answer.eq_ignore_ascii_case("s") || answer.eq_ignore_ascii_case("save")) {
+        return Ok(Approval::AlwaysSave);
+    }
+    if trust_session {
+        if answer.eq_ignore_ascii_case("trust session") {
+            return Ok(Approval::Always);
+        }
+        if answer.eq_ignore_ascii_case("a")
+            || answer.eq_ignore_ascii_case("always")
+            || answer.eq_ignore_ascii_case("t")
+            || answer.eq_ignore_ascii_case("trust")
+        {
+            return Err("session trust is broad; type `trust session` to choose it explicitly, or choose a narrower answer".into());
+        }
+    } else if answer.eq_ignore_ascii_case("a") || answer.eq_ignore_ascii_case("always") {
+        return Ok(Approval::Always);
+    }
+    Ok(Approval::No)
+}
+
+/// Put a permission question to the person at the terminal (stderr/stdin).
 async fn ask_terminal(question: String, save: bool, trust_session: bool) -> Approval {
-    let answer = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         drain_terminal_typeahead();
         let options = match (save, trust_session) {
-            (true, true) => "[y/N/s(save exact action)/t(rust session)]",
+            (true, true) => "[y/N/s(save exact action)/type `trust session`]",
             (true, false) => "[y/N/s(save)/a(lways)]",
-            (false, true) => "[y/N/t(rust session)]",
+            (false, true) => "[y/N/type `trust session`]",
             (false, false) => "[y/N/a(lways)]",
         };
-        eprint!("{question} {options} ");
-        let _ = io::stderr().flush();
-        let mut line = String::new();
-        io::stdin().read_line(&mut line).map(|_| line)
+        loop {
+            eprint!("{question} {options} ");
+            let _ = io::stderr().flush();
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line).is_err() {
+                return Approval::No;
+            }
+            match parse_terminal_answer(&line, save, trust_session) {
+                Ok(approval) => return approval,
+                Err(message) => eprintln!("{message}"),
+            }
+        }
     })
-    .await;
-    match answer.ok().and_then(Result::ok).as_deref().map(str::trim) {
-        Some("y" | "Y" | "yes") => Approval::Yes,
-        Some("a" | "A" | "always") => Approval::Always,
-        Some("t" | "T" | "trust") if trust_session => Approval::Always,
-        Some("s" | "S" | "save") if save => Approval::AlwaysSave,
-        _ => Approval::No,
+    .await
+    .unwrap_or(Approval::No)
+}
+
+#[cfg(test)]
+mod terminal_answer_tests {
+    use super::*;
+
+    #[test]
+    fn boundary_session_trust_requires_the_full_phrase() {
+        for input in ["trust session", "Trust Session", "  trust session  
+"] {
+            assert_eq!(parse_terminal_answer(input, true, true).unwrap(), Approval::Always);
+        }
+        for input in ["a", "always", "t", "trust"] {
+            let err = parse_terminal_answer(input, true, true).unwrap_err();
+            assert!(err.contains("trust session"), "{err}");
+        }
+        assert_eq!(parse_terminal_answer("y", true, true).unwrap(), Approval::Yes);
+        assert_eq!(parse_terminal_answer("s", true, true).unwrap(), Approval::AlwaysSave);
+    }
+
+    #[test]
+    fn non_boundary_always_answer_is_unchanged() {
+        assert_eq!(parse_terminal_answer("a", false, false).unwrap(), Approval::Always);
+        assert_eq!(parse_terminal_answer("always", true, false).unwrap(), Approval::Always);
+        assert_eq!(parse_terminal_answer("trust", true, false).unwrap(), Approval::No);
     }
 }
 
