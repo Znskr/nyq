@@ -474,6 +474,7 @@ fn script_inside_network_sandbox_has_no_push_credentials() {
     let script = concat!(
         "printf 'sock=<%s> token=<%s> sshcfg=<%s> askpass=<%s> term=<%s>\\n' ",
         "\"${SSH_AUTH_SOCK-}\" \"${GITHUB_TOKEN-}\" ",
+        "\"${CUSTOM_FORGE_TOKEN-}\" \"${EXAMPLE_API_KEY-}\" ",
         "\"$(git config --get core.sshCommand 2>/dev/null)\" ",
         "\"${GIT_ASKPASS-}\" \"${GIT_TERMINAL_PROMPT-}\"; ",
         "printf 'helper=<%s>\\n' \"$(git config --get credential.helper 2>/dev/null)\""
@@ -497,6 +498,8 @@ fn script_inside_network_sandbox_has_no_push_credentials() {
     let out = cmd
         .env("SSH_AUTH_SOCK", "/tmp/fixture-agent.sock")
         .env("GITHUB_TOKEN", "fixture-token")
+        .env("CUSTOM_FORGE_TOKEN", "fixture-token")
+        .env("EXAMPLE_API_KEY", "fixture-key")
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -507,6 +510,38 @@ fn script_inside_network_sandbox_has_no_push_credentials() {
     assert!(stdout.contains("askpass=</bin/false>"), "{stdout}");
     assert!(stdout.contains("term=<0>"), "{stdout}");
     assert!(stdout.contains("helper=<>"), "{stdout}");
+}
+
+#[test]
+fn pattern_environment_scrubbing_and_user_passthrough_are_enforced() {
+    let dir = repo();
+    let vars = [
+        "CUSTOM_FORGE_TOKEN=x",
+        "EXAMPLE_API_KEY=x",
+        "DATABASE_PASSWORD=x",
+        "SAFE_BUILD_FLAG=x",
+    ];
+    let mut args = vec!["env-scrub".to_string()];
+    args.extend(vars.iter().map(|v| v.to_string()));
+    let out = helper(&args, dir.path());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let removed = String::from_utf8_lossy(&out.stdout);
+    assert!(removed.contains("CUSTOM_FORGE_TOKEN"), "{removed}");
+    assert!(removed.contains("EXAMPLE_API_KEY"), "{removed}");
+    assert!(removed.contains("DATABASE_PASSWORD"), "{removed}");
+    assert!(!removed.contains("SAFE_BUILD_FLAG"), "{removed}");
+
+    let mut cmd = nyq(&["__adversarial"], dir.path());
+    let mut argv = vec!["__adversarial".to_string(), "env-scrub".to_string()];
+    argv.extend(vars.iter().map(|v| v.to_string()));
+    let out = cmd
+        .args(&argv[1..])
+        .env("NYQ_ADVERSARIAL_ENV_PASSTHROUGH", "CUSTOM_FORGE_TOKEN")
+        .output()
+        .unwrap();
+    let removed = String::from_utf8_lossy(&out.stdout);
+    assert!(!removed.contains("CUSTOM_FORGE_TOKEN"), "{removed}");
+    assert!(removed.contains("EXAMPLE_API_KEY"), "{removed}");
 }
 
 #[test]

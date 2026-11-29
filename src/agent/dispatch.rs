@@ -1321,6 +1321,40 @@ parameters: {}",
                 None => {}
             }
         }
+        // Network follows trust. Once attacker-influenced text is visible in
+        // context, a sandboxed shell command is network-isolated even when the
+        // session was started with --allow-network. The only unattended
+        // exception is a user/workspace exact bash grant (not a prefix grant,
+        // session grant, mode decision or classifier judgment). A fresh person
+        // approval below enables networking for that one approved invocation.
+        let untrusted_context = self.taint.has_untrusted_content(&self.cwd, trust);
+        let push_command = command
+            .as_deref()
+            .is_some_and(crate::gitpush::is_push_command);
+        let network_exact_grant = command.as_deref().is_some_and(|cmd| {
+            let mut rules: Vec<String> = self.permissions.allow.iter().cloned().collect();
+            rules.extend(self.permissions.local.iter().cloned());
+            crate::agent::bash_exact_exec_for_rules(rules.iter(), cmd, &self.cwd).is_some()
+        });
+        let network_isolated = name == "bash"
+            && command.is_some()
+            && !push_command
+            && untrusted_context
+            && self.sandbox.mode != crate::sandbox::Mode::Off
+            && self.sandbox.network;
+        if network_isolated {
+            if network_exact_grant {
+                ui.notice(
+                    "Network remains enabled for this command because a user/workspace exact bash grant covers it while untrusted content is in context.",
+                );
+            } else {
+                let mut isolated = (*self.sandbox).clone();
+                isolated.network = false;
+                ctx.sandbox = std::sync::Arc::new(isolated);
+            }
+        }
+        let mut person_approved_network = false;
+
         // Structural injection boundary: once any untrusted content is in
         // this context, effects that can leave the workspace need a fresh
         // human decision. This is independent of whether this particular
@@ -1559,11 +1593,21 @@ parameters: {}",
         }
         // A deferred built-in called directly: list its schema from now on.
         self.tools.note_called(name);
-        let preview = reviewed_preview.or_else(|| {
+        let mut preview = reviewed_preview.or_else(|| {
             self.tools
                 .get(name)
                 .and_then(|tool| tool.preview(&policy_args, &ctx))
         });
+        if network_isolated && !network_exact_grant {
+            let base = preview.take().unwrap_or_else(|| {
+                command.clone().unwrap_or_else(|| summary.clone())
+            });
+            preview = Some(format!(
+                "{base}
+
+network isolation: untrusted content is in context, so this command is network-disabled by default even though nyq was started with network access. Approving this action once enables network for this invocation only; a user/workspace exact bash grant enables matching commands without another approval."
+            ));
+        }
         let mut note = None;
         if let Some(forced) = forced {
             // A call that an ordinary `ask` rule forces can't be covered by a
@@ -1701,6 +1745,7 @@ parameters: {}",
                     return Prepared::Done(out);
                 }
             }
+            person_approved_network = network_isolated;
         }
         // Generic file-writing tools still get a freshness check: their
         // preview is the only representation dispatch understands. Built-in
@@ -1787,6 +1832,15 @@ parameters: {}",
             .hooks
             .observes_post_tool_use(name)
             .then(|| args.clone());
+        if person_approved_network {
+            // The approval was for exactly this argv and semantic action. Restore
+            // the session's network policy only inside this invocation's cloned
+            // ToolCtx; the next call recomputes isolation from the latch.
+            ctx.sandbox = self.sandbox.clone();
+            ui.notice(
+                "Network is enabled for this approved invocation only; later commands are network-isolated again while untrusted content remains in context.",
+            );
+        }
         Prepared::Run(Box::new(Ready {
             id: id.to_string(),
             name: name.to_string(),
@@ -2364,6 +2418,93 @@ mod tests {
         fn take_follow_up(&mut self) -> Option<Item> {
             self.queued.take()
         }
+    }
+
+    #[tokio::test]
+    async fn untrusted_context_network_isolates_sandboxed_shell_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = test_agent();
+        agent.cwd = dir.path().to_path_buf();
+        agent.permission_mode = crate::permissions::Mode::Yolo;
+        agent.sandbox = std::sync::Arc::new(crate::sandbox::Policy {
+            network: true,
+            ..Default::default()
+        });
+        agent.push(crate::types::Item::ToolResult {
+            id: "w".into(),
+            output: "untrusted page text".into(),
+            is_error: false,
+            labels: vec![crate::taint::Label::Web("example.com".into())],
+        });
+        agent.taint.ingest(
+            "w",
+            vec![crate::taint::Label::Web("example.com".into())],
+            "untrusted page text",
+        );
+        let prepared = agent
+            .prepare(
+                "b",
+                "bash",
+                &serde_json::json!({"command":"echo read-only"}).to_string(),
+                &mut QuietUi,
+                &CancellationToken::new(),
+            )
+            .await;
+        let Prepared::Run(ready) = prepared else {
+            panic!("read-only bash did not prepare for execution")
+        };
+        assert!(!ready.ctx.sandbox.network, "latched context did not isolate network");
+
+        let mut trusted = test_agent();
+        trusted.cwd = dir.path().to_path_buf();
+        trusted.permission_mode = crate::permissions::Mode::Yolo;
+        trusted.sandbox = std::sync::Arc::new(crate::sandbox::Policy {
+            network: true,
+            ..Default::default()
+        });
+        let prepared = trusted
+            .prepare(
+                "b",
+                "bash",
+                &serde_json::json!({"command":"echo read-only"}).to_string(),
+                &mut QuietUi,
+                &CancellationToken::new(),
+            )
+            .await;
+        let Prepared::Run(ready) = prepared else {
+            panic!("trusted read-only bash did not prepare for execution")
+        };
+        assert!(ready.ctx.sandbox.network, "trusted context lost network access");
+    }
+
+    #[tokio::test]
+    async fn one_time_approval_enables_network_only_for_that_invocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = test_agent();
+        agent.cwd = dir.path().to_path_buf();
+        agent.permission_mode = crate::permissions::Mode::Ask;
+        agent.sandbox = std::sync::Arc::new(crate::sandbox::Policy {
+            network: true,
+            ..Default::default()
+        });
+        agent.taint.ingest(
+            "w",
+            vec![crate::taint::Label::Web("example.com".into())],
+            "untrusted page text",
+        );
+        let prepared = agent
+            .prepare(
+                "b",
+                "bash",
+                &serde_json::json!({"command":"touch network-approved"}).to_string(),
+                &mut QuietUi,
+                &CancellationToken::new(),
+            )
+            .await;
+        let Prepared::Run(ready) = prepared else {
+            panic!("approved bash did not prepare for execution")
+        };
+        assert!(ready.ctx.sandbox.network, "person approval did not enable this invocation");
     }
 
     #[tokio::test]

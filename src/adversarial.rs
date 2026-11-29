@@ -32,6 +32,7 @@ pub(crate) async fn run(args: &[std::ffi::OsString]) -> Result<()> {
         "web-scope" => web_scope(&text[1..]),
         "mcp-config-hash" => mcp_config_hash(&text[1..]),
         "transport-identity" => transport_identity(&text[1..]),
+        "env-scrub" => env_scrub(&text[1..]),
         other => bail!("unknown adversarial test command `{other}`"),
     }
 }
@@ -208,5 +209,25 @@ fn decide(args: &[String]) -> Result<()> {
         crate::permissions::Decision::Classify => json!({"kind":"classify"}),
     };
     println!("{encoded}");
+    Ok(())
+}
+
+fn env_scrub(args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        bail!("usage: nyq __adversarial env-scrub NAME=VALUE...");
+    }
+    let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = args
+        .iter()
+        .map(|arg| {
+            let (key, value) = arg.split_once('=').unwrap_or((arg.as_str(), ""));
+            (std::ffi::OsString::from(key), std::ffi::OsString::from(value))
+        })
+        .collect();
+    let passthrough: Vec<String> = std::env::var("NYQ_ADVERSARIAL_ENV_PASSTHROUGH")
+        .ok()
+        .map(|v| v.split(',').map(str::to_string).collect())
+        .unwrap_or_default();
+    let (remove, _) = crate::sandbox::push_credential_environment_with_passthrough(vars, &passthrough);
+    println!("{}", remove.iter().map(|v| v.to_string_lossy()).collect::<Vec<_>>().join(","));
     Ok(())
 }
