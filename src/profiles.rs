@@ -228,9 +228,34 @@ pub(crate) fn ci_entry_matches(entry: &str, command: &str) -> bool {
 /// argv word, and a final standalone `*` matches any remaining tail. Shell
 /// control operators, substitutions, dynamic words, other glob characters and
 /// malformed quoting never match. Project settings cannot contribute entries.
+fn ci_entries_allowed_shape(entries: &[String], command: &str, cmd_fallback: bool) -> bool {
+    // Prefer refusal to false exactness: `cmd` does not implement the POSIX
+    // quoting semantics the matcher used, so even a lexically exact grant can
+    // execute a different argv there.
+    !cmd_fallback
+        && entries
+            .iter()
+            .any(|entry| ci_entry_matches(entry, command))
+}
+
+fn ci_command_allowed_shape(command: &str, cmd_fallback: bool) -> bool {
+    ci_entries_allowed_shape(
+        &crate::settings::current().ci_allowed_commands,
+        command,
+        cmd_fallback,
+    )
+}
+
 pub fn ci_command_allowed(command: &str, cwd: &Path, extra: &[PathBuf]) -> bool {
     let _ = (cwd, extra);
+    is_ci() && ci_command_allowed_shape(command, crate::sandbox::shell_is_cmd_fallback())
+}
+
+/// Whether a user exactly allowlisted this command but it was refused solely
+/// because the shell is the Windows `cmd` fallback.
+pub(crate) fn ci_command_refused_for_cmd_fallback(command: &str) -> bool {
     is_ci()
+        && crate::sandbox::shell_is_cmd_fallback()
         && crate::settings::current()
             .ci_allowed_commands
             .iter()
@@ -323,6 +348,18 @@ mod tests {
         assert!(resolve(t.path(), Some("nope")).is_err());
         assert!(resolve(t.path(), Some("../x")).is_err());
         assert!(resolve(t.path(), None).unwrap().is_none());
+    }
+
+    #[test]
+    fn ci_exact_grants_refuse_the_cmd_fallback() {
+        let grants = vec!["cargo test".to_string()];
+        assert!(ci_entries_allowed_shape(&grants, "cargo test", false));
+        assert!(!ci_entries_allowed_shape(&grants, "cargo test", true));
+        assert!(!ci_entries_allowed_shape(
+            &grants,
+            "cargo test -- '--test-threads=1'",
+            true
+        ));
     }
 
     #[test]

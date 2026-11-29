@@ -1163,6 +1163,22 @@ fn shell_argv(script: &str, windows: bool, bash_exe: Option<&Path>, bash: bool) 
     ]
 }
 
+/// Whether shell commands use the Windows `cmd /S /C` fallback rather than a
+/// POSIX-compatible bash. Exact argv cannot be preserved through that
+/// interpreter with nyq's POSIX lexer.
+pub(crate) fn shell_is_cmd_fallback() -> bool {
+    #[cfg(windows)]
+    {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        return windows_bash(std::env::split_paths(&path), Some(&root)).is_none();
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 fn shell(script: &str) -> Vec<String> {
     #[cfg(windows)]
     {
