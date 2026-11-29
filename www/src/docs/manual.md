@@ -1060,9 +1060,7 @@ really lands outside the workspace and its extra writable roots, does not read
 the existing target before approval: the prompt and the classifier see only the
 proposed new content plus metadata such as the existing file's size, not its old
 bytes: **y** once, **a** always (this command; for a path outside the
-workspace, that directory tree; for `web_fetch`, that site; for `web_search`, all searches), **s** always
-and save the rule to `permissions.json` (see below), **l** always and save it
-for this workspace only, **n** deny. Number keys pick a choice too, and `↑↓`
+workspace, that directory tree; for `web_fetch`, that site; for `web_search`, that search tool in this session), **s** save the exact action to `permissions.json` (see below; for MCP tools, `web_search` and subagents this means the same structured tool identity and the same arguments only), **l** save that exact action for this workspace only, **n** deny. Number keys pick a choice too, and `↑↓`
 select one for `Enter` to confirm. `PgUp`/`PgDn` scroll the preview and **v**
 (or `Ctrl+O`) shows a long one full screen. **Tab** types a
 note that goes to the model with your answer ("yes, but only for the staging
@@ -1074,6 +1072,10 @@ the mode is yolo (`--yolo` or `--permission-mode yolo`; a saved `yolo` does not 
 A `general` subagent's own tool calls go through the same rules; those that need
 approval show the normal prompt with a `subagent · <description>` line above it,
 and "always" grants land in your session. In `-p` mode without `--yolo` they are denied.
+
+`web_fetch` follows only same-origin redirects. If a redirect crosses scheme,
+host or port, the fetch fails closed and names the target URL so it can be
+approved as a separate explicit fetch.
 
 ### Permissions
 
@@ -1223,8 +1225,13 @@ these calls, with allow-once and reject only; print/headless mode denies them
 unless `--prompt-permissions` can reach a terminal. Approval is scoped to the
 one pending action: it never covers queued follow-ups, steering input, later
 turns or background tasks. The mandatory-person prompt offers narrow durable approval first when the
-action can be scoped: exact shell argv (`bash:=…`), the exact MCP tool, the
-web host, or the exact push target. Saving that rule is a person-approved
+action can be scoped: exact shell argv (`bash:=v2:<JSON argv>`), an exact MCP
+`(server, tool, arguments)` rule, an exact `web_search`/`subagent` argument
+rule, or a push rule bound to the exact argv plus the repository resolution
+context (current `HEAD` and the repo-local remote/refspec configuration;
+changes ask again). Plain-terminal boundary prompts accept session-wide trust
+only when you type the full phrase `trust session`; `a`, `always`, `t` and
+`trust` are rejected there with a corrective message. Saving that rule is a person-approved
 user-level grant and continues to apply while untrusted context is present.
 Choosing `Always` remains the separate, visibly labelled broad decision to
 trust all untrusted context for the rest of the session. In the CI profile boundary side effects fail closed unless your own
@@ -1459,16 +1466,16 @@ supported:
 ```
 
 
-Advertised MCP tool names, descriptions and schemas are still server-controlled
-capability text and are fenced/provenanced internally, but merely advertising a
-schema does not by itself latch the injection boundary. This is a deliberate
-usability tradeoff: an unused configured server should not make every routine
-`cargo test` require approval. The boundary latches when MCP content is actually
-used or read as instructions—tool/resource/prompt results, server instructions
-embedded in the system prompt, search results, or a deferred schema explicitly
-selected with `mcp_select_tool`. MCP provenance is tracked from the structured
-server/tool identity recorded at registration, not by reverse-parsing the
-sanitized exposed tool name.
+MCP tool names, descriptions and schemas are server-controlled capability text.
+By default schemas are deferred: the model first sees the search/select meta
+tools rather than every server schema, and a schema enters the session only
+after `mcp_search_tools`/`mcp_select_tool` selects it. Selection latches for
+the session and the schema is provenanced to its structured `(server, tool)`
+identity. Server instructions embedded in the system prompt, search results,
+tool/resource/prompt results and selected schemas are untrusted MCP input.
+`NYQ_MCP_DIRECT_SCHEMAS=1` is a user-level escape hatch only for servers you
+trust completely; with it, the old 40-tool / roughly-12k-token direct-advertising
+limits apply.
 
 Internal git clones refuse local paths and `file://` remotes because the file
 transport can expose repository-selected configuration. The error names the
@@ -1479,9 +1486,11 @@ user-level `~/.nyq/permissions.json` (never a project file):
 { "git_file_protocol_allow": ["/exact/path/to/local/repo"] }
 ```
 
-The entry must exactly name the local repository path being cloned. It permits
-the file transport only for that one clone invocation; it is not a general
-`file://` allowlist.
+The entry must exactly name the local repository path being cloned after
+percent-decoding and canonical symlink resolution; nyq canonicalizes both the
+clone path and each allow entry and fails closed if either cannot be resolved.
+It permits the file transport only for that one clone invocation; it is not a
+general `file://` allowlist.
 
 Per-server keys: `"enabled": false` keeps a server configured but not started;
 `"required": true` makes startup fail with a clear error when it cannot connect;
@@ -1548,10 +1557,9 @@ field in the question pane, and opens URL requests in your browser after you
 agree, then waits up to 10 minutes for the server to finish. Print mode declines;
 over ACP the request is forwarded to the editor when it supports elicitation.
 
-When connected servers bring more than 40 tools (or roughly 12k tokens of
-schemas), their tools are not all sent with every request: the model gets
-`mcp_search_tools` to find them and `mcp_select_tool` to make one callable for the
-rest of the session. Servers that offer resources add `mcp_list_resources` and
+Connected MCP tools are deferred by default rather than all sent with every
+request: the model gets `mcp_search_tools` to find them and `mcp_select_tool`
+to make one callable for the rest of the session. Servers that offer resources add `mcp_list_resources` and
 `mcp_read_resource`; servers with prompts add `mcp_list_prompts` and
 `mcp_get_prompt`. Server prompts become slash commands:
 `/mcp:<server>:<prompt> [args]` (arguments in order, or `name=value`) fetches the
