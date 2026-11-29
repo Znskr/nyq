@@ -1223,7 +1223,7 @@ or server instruction—including a slash-expanded `/mcp:server:prompt` or a
 deferred `mcp_search_tools` result, the explicitly selected schema of a
 deferred MCP tool, extension or child report, external agent output, or an
 untrusted file), it remains untrusted for as long as that content
-or a compaction derived from it remains visible. Starting a new user turn does
+or a compaction derived from it remains visible. Repository-controlled startup instruction files (`AGENTS.md`, `CLAUDE.md`, `.nyq/instructions.md`, and parent project instruction files) are part of every system prompt; unless the repository was explicitly trusted, they hold the latch from before the first hook, MCP connection, or model turn for the whole session. Starting a new user turn does
 not clear it. Only transcript removal or compaction that actually drops the
 underlying item can clear the latch, and compaction is treated conservatively
 because a summary can paraphrase the injected instruction. When untrusted
@@ -1400,10 +1400,12 @@ Unix-domain sockets unless `NYQ_SANDBOX_UNIX=1` is set, and fails the
 `io_uring` syscalls with EPERM so `IORING_OP_SOCKET` cannot bypass either
 family check.
 macOS uses `sandbox-exec`. When the untrusted-content latch first becomes
-active, nyq runs a small loopback-connect self-test inside a network-off
-Seatbelt profile. If the probe cannot be run or the connection succeeds, nyq
-warns prominently and treats the run as no-sandbox because network-follows-trust
-cannot be relied on. The profile denies process execution by default and
+active, nyq runs a loopback-connect self-test inside a network-off Seatbelt
+profile. Only an EPERM/EACCES connect error counts as proof of denial. If the
+probe connects, cannot run, times out, or otherwise has an unknown outcome, nyq
+warns prominently and marks only network enforcement unavailable: filesystem,
+credential, exec and `.git` protections remain active. In CI, commands that
+require network isolation fail closed instead of running unenforced. The profile denies process execution by default and
 allows it only under the system toolchain (`/bin`, `/usr/bin`, `/usr/local/bin`,
 `/opt/homebrew/bin`, Cargo, rustup and npm bin directories) and the workspace.
 `open`, `osascript`, `launchctl`, `lsappinfo`, `shortcuts`, `automator` and
@@ -1524,7 +1526,9 @@ Each hook gets the event as JSON on stdin (`event`, `session_id`, `cwd`, plus
 `assistant_text` or `source`) and, while the conversation is trusted, runs
 unsandboxed in the project directory; its stderr is shown to you. When the
 network-follows-trust latch is active, hooks instead run under the session's
-normal shell sandbox with network disabled. Hooks therefore cannot be used as a
+normal shell sandbox with network disabled. The latch and any restored resume
+provenance are evaluated before the first `SessionStart` hook and again before
+other hook events. Hooks therefore cannot be used as a
 covert network side channel around the bash boundary; a hook that genuinely
 needs network must be run outside the latched context or after the content is
 trusted or removed. `matcher` is a tool-name glob (`bash`, `write_*`,
@@ -1573,7 +1577,7 @@ project's `.mcp.json` are only started with `/mcp connect NAME` or once trusted
 supported. A stdio server is a long-lived child process outside every individual
 tool-call sandbox: once connected it can keep host file, process and network
 access according to its own implementation, and nyq cannot revoke kernel access
-from that already-running process when untrusted content later enters context.
+from that already-running process when untrusted content later enters context. On Linux, network-enabled shell, verifier/validator, and background commands are additionally placed in delegated cgroup-v2 revocation units before user code starts; revocation uses `cgroup.kill`, so `setsid`/`setpgid` and double-forked descendants are included, and command teardown kills detached survivors. If no delegated cgroup with `cgroup.kill` exists, latched network-enabled commands fail closed unless `NYQ_ALLOW_UNCONTAINED_NETWORK=1` explicitly accepts the documented process-group gap. On non-Linux platforms revocation remains best-effort process-group/job-object cleanup and cannot guarantee capture of descendants that escape those groupings.
 That is an explicit trust-boundary gap. MCP tool calls still require approval,
 and untrusted content from one server is treated as untrusted for the whole
 session, but nyq does not currently pause or automatically isolate sibling MCP
