@@ -312,7 +312,10 @@ impl Hooks {
             prompt_reviews: self.prompt_reviews.clone(),
             ext: self.ext.clone(),
             subagent: true,
-            network_boundary: self.network_boundary.clone(),
+            // A child gets its own latch token. Sharing this cell across
+            // concurrent parent/child agents could make one's hook execution
+            // observe the other's trust state.
+            network_boundary: Default::default(),
         }
     }
 

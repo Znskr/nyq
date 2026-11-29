@@ -1149,6 +1149,12 @@ impl Agent {
         }
 
         let session_id = ctx.session_id.clone();
+        // Connect hooks before PreToolUse runs: the hook itself must already
+        // observe this context's trust latch, not a stale or sibling state.
+        self.hooks.set_network_boundary(
+            self.taint.network_latch(),
+            (*self.sandbox).clone(),
+        );
         let mut arguments = std::borrow::Cow::Borrowed(arguments);
         match self
             .hooks
