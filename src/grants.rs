@@ -320,7 +320,7 @@ fn verify(key_dir: &Path, saved: &Saved) -> Result<()> {
     Ok(())
 }
 
-fn grant_key(key_dir: &Path) -> Result<Vec<u8>> {
+pub(crate) fn grant_key(key_dir: &Path) -> Result<Vec<u8>> {
     let path = key_dir.join("grant-key");
     match read_key(&path) {
         Ok(existing) => return Ok(existing),
@@ -389,7 +389,7 @@ fn read_key(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     const BLOCK: usize = 64;
     let mut k = if key.len() > BLOCK {
@@ -428,7 +428,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {

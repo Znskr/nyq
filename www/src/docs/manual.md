@@ -1229,7 +1229,12 @@ one pending action: it never covers queued follow-ups, steering input, later
 turns or background tasks. The mandatory-person prompt offers narrow durable approval first when the
 action can be scoped: exact shell argv (`bash:=v3:<JSON binding>`), an exact MCP
 `(server, tool, arguments)` rule, an exact `web_search`/`subagent` argument
-rule. Push is the deliberate exception described above: it is never durable,
+rule. An MCP exact rule is also bound to a keyed HMAC of the effective server
+configuration: transport, URL/command, all header and environment values
+(including secret-looking ones), scope, OAuth client/scopes, and the current
+stored OAuth credential state. Values never appear in the digest, but changing
+a tenant header, token, or sign-in invalidates the grant. Push is the
+deliberate exception described above: it is never durable,
 even at this boundary. Plain-terminal boundary prompts accept session-wide trust
 only when you type the full phrase `trust session`; `a`, `always`, `t` and
 `trust` are rejected there with a corrective message. Saving that rule is a person-approved

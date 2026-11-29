@@ -1074,8 +1074,9 @@ impl McpManager {
         docker: Option<Docker>,
     ) -> Result<Vec<Box<dyn Tool>>> {
         let timeout = cfg.options.startup_timeout;
+        let trust_digest = self.trust_digest(cfg)?;
         let listed = match tokio::time::timeout(timeout, service.list_all_tools()).await {
-            Ok(Ok(t)) => self.build_tools(&cfg.name, &Self::trust_digest(cfg), t),
+            Ok(Ok(t)) => self.build_tools(&cfg.name, &trust_digest, t),
             Ok(Err(e)) => Err(anyhow!("listing tools of MCP server '{}': {e}", cfg.name)),
             Err(_) => Err(anyhow!(
                 "MCP server '{}' did not list its tools within {}",
@@ -1089,7 +1090,7 @@ impl McpManager {
                 close(Server {
                     service,
                     names: Vec::new(),
-                    trust_digest: Self::trust_digest(cfg),
+                    trust_digest: trust_digest.clone(),
                     resources: false,
                     prompts: Vec::new(),
                     completions: false,
@@ -1121,7 +1122,7 @@ impl McpManager {
         let server = Server {
             service,
             names,
-            trust_digest: Self::trust_digest(cfg),
+            trust_digest,
             resources: caps.resources.is_some(),
             prompts,
             completions: caps.completions.is_some(),
@@ -1144,46 +1145,42 @@ impl McpManager {
     /// and endpoint without placing any configuration value in the grant.
     /// Changing transport, endpoint, command, environment content, or OAuth
     /// scope therefore invalidates durable exact grants.
-    fn trust_digest(cfg: &ServerConfig) -> String {
-        let sensitive = |key: &str| {
-            let k = key.to_ascii_lowercase();
-            ["key", "token", "secret", "password", "credential", "auth"]
-                .iter()
-                .any(|needle| k.contains(needle))
-        };
-        let redacted_map = |map: &BTreeMap<String, String>, redact_all: bool| {
-            map.iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        if redact_all || sensitive(k) { "<redacted>".into() } else { v.clone() },
-                    )
-                })
-                .collect::<BTreeMap<_, _>>()
-        };
+    fn trust_digest(&self, cfg: &ServerConfig) -> Result<String> {
+        let key = crate::grants::grant_key(&crate::config::key_dir())?;
+        Ok(self.trust_digest_with_key(cfg, &key))
+    }
+
+    /// Digest the effective server configuration and credential state with a
+    /// user-local HMAC key. Secret values participate in the keyed digest but
+    /// are never written into the digest or grant itself.
+    fn trust_digest_with_key(&self, cfg: &ServerConfig, key: &[u8]) -> String {
         let transport = match &cfg.transport {
             Transport::Stdio { command, args, env, cwd } => serde_json::json!({
                 "type": "stdio",
                 "command": command,
                 "args": args,
                 "cwd": cwd,
-                "env": redacted_map(env, false),
+                "env": env,
             }),
             Transport::Http { url, headers } => serde_json::json!({
                 "type": "http",
                 "url": url,
-                "headers": redacted_map(headers, true),
+                "headers": headers,
             }),
             Transport::Sse { url, headers } => serde_json::json!({
                 "type": "sse",
                 "url": url,
-                "headers": redacted_map(headers, true),
+                "headers": headers,
             }),
         };
         let scope = match cfg.scope {
             Scope::Profile => "profile",
             Scope::Project => "project",
         };
+        let credential = canonical_endpoint(&cfg.transport)
+            .ok()
+            .and_then(|endpoint| credential_path(&self.shared.home, &cfg.name, &endpoint).ok())
+            .and_then(|path| std::fs::read_to_string(path).ok());
         let value = serde_json::json!({
             "transport": transport,
             "scope": scope,
@@ -1191,9 +1188,11 @@ impl McpManager {
                 "client_id": cfg.options.oauth.client_id,
                 "client_secret_env": cfg.options.oauth.client_secret_env,
                 "scopes": cfg.options.oauth.scopes,
+                "credential": credential,
             }
         });
-        crate::agent::json_value_digest(&value)
+        let body = format!("nyq/mcp-trust-v1\n{}", crate::agent::canonical_json(&value));
+        crate::grants::hex(&crate::grants::hmac_sha256(key, body.as_bytes()))
     }
 
     fn build_tools(&self, server: &str, trust_digest: &str, listed: Vec<rmcp::model::Tool>) -> Result<Built> {
@@ -2468,6 +2467,77 @@ mod tests {
             (d.startup_timeout, d.operation_timeout, d.restart_limit),
             (STARTUP_TIMEOUT, OPERATION_TIMEOUT, 1)
         );
+    }
+
+    #[test]
+    fn trust_digest_commits_real_secret_values_and_credential_state() {
+        let home = tempfile::tempdir().unwrap();
+        let mgr = McpManager::new(home.path().into());
+        let key = [7u8; 32];
+        let mut headers = BTreeMap::new();
+        headers.insert("X-Workspace".to_string(), "dev".to_string());
+        headers.insert("Authorization".to_string(), "Bearer first-secret".to_string());
+        let mut cfg = ServerConfig::new(
+            "docs",
+            Transport::Http {
+                url: "https://example.com/mcp".into(),
+                headers: headers.clone(),
+            },
+            Scope::Profile,
+        );
+        let first = mgr.trust_digest_with_key(&cfg, &key);
+        headers.insert("X-Workspace".to_string(), "prod".to_string());
+        cfg.transport = Transport::Http {
+            url: "https://example.com/mcp".into(),
+            headers: headers.clone(),
+        };
+        let tenant = mgr.trust_digest_with_key(&cfg, &key);
+        assert_ne!(first, tenant);
+        headers.insert("Authorization".to_string(), "Bearer second-secret".to_string());
+        cfg.transport = Transport::Http {
+            url: "https://example.com/mcp".into(),
+            headers,
+        };
+        let secret = mgr.trust_digest_with_key(&cfg, &key);
+        assert_ne!(tenant, secret);
+        for digest in [&first, &tenant, &secret] {
+            assert!(!digest.contains("first-secret") && !digest.contains("second-secret"));
+            assert!(!digest.contains("dev") && !digest.contains("prod"));
+        }
+        assert_ne!(secret, mgr.trust_digest_with_key(&cfg, &[8u8; 32]));
+
+        let mut env = BTreeMap::new();
+        env.insert("API_TOKEN".to_string(), "one".to_string());
+        cfg.transport = Transport::Stdio {
+            command: "server".into(),
+            args: vec![],
+            env: env.clone(),
+            cwd: None,
+        };
+        let one = mgr.trust_digest_with_key(&cfg, &key);
+        env.insert("API_TOKEN".to_string(), "two".to_string());
+        cfg.transport = Transport::Stdio {
+            command: "server".into(),
+            args: vec![],
+            env,
+            cwd: None,
+        };
+        assert_ne!(one, mgr.trust_digest_with_key(&cfg, &key));
+
+        cfg.transport = Transport::Http {
+            url: "https://example.com/mcp".into(),
+            headers: BTreeMap::new(),
+        };
+        let no_cred = mgr.trust_digest_with_key(&cfg, &key);
+        let endpoint = canonical_endpoint(&cfg.transport).unwrap();
+        let path = credential_path(home.path(), "docs", &endpoint).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"access_token":"first"}"#).unwrap();
+        let cred_one = mgr.trust_digest_with_key(&cfg, &key);
+        std::fs::write(&path, r#"{"access_token":"second"}"#).unwrap();
+        let cred_two = mgr.trust_digest_with_key(&cfg, &key);
+        assert_ne!(no_cred, cred_one);
+        assert_ne!(cred_one, cred_two);
     }
 
     #[test]
