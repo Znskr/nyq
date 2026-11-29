@@ -82,27 +82,100 @@ pub fn whoami_url(base_url: &str) -> String {
     cli_url(root.strip_suffix("/v1").unwrap_or(root), "whoami")
 }
 
-/// The OpenAI-compatible chat base: `NYQ_ZALTHAR_BASE_URL`, then the
-/// `base_url` the token exchange returned, then `{api}/v1`.
+/// The OpenAI-compatible chat base: `NYQ_ZALTHAR_BASE_URL`, then a stored
+/// `base_url` whose origin is the configured API (or the user's API
+/// override), then `{api}/v1`. A token response cannot point this at
+/// another host.
 pub fn chat_base_url(home: &Path) -> String {
-    if let Some(url) = crate::http::secure_env(BASE_URL_ENV) {
-        return url.trim_end_matches('/').to_owned();
+    if let Some(url) = explicit_base_override() {
+        return url;
     }
     if let Some(url) = stored(home)
         .and_then(|s| s.base_url)
-        .filter(|u| crate::http::secure_url(u))
+        .filter(|u| base_url_ok(u, &api_url()))
     {
         return url;
     }
-    format!("{}/v1", api_url().trim_end_matches('/'))
+    default_chat_base(&api_url())
 }
 
 /// The model zalthar starts with: `NYQ_ZALTHAR_MODEL`, then the
 /// `default_model` the token exchange returned, then [`DEFAULT_MODEL`].
+/// A value that is not a gateway model id is ignored.
 pub fn default_model(home: &Path) -> String {
     env(MODEL_ENV)
-        .or_else(|| stored(home).and_then(|s| s.default_model))
+        .filter(|m| model_id_ok(m))
+        .or_else(|| {
+            stored(home)
+                .and_then(|s| s.default_model)
+                .filter(|m| model_id_ok(m))
+        })
         .unwrap_or_else(|| DEFAULT_MODEL.into())
+}
+
+/// `NYQ_ZALTHAR_BASE_URL` when the user set a secure one.
+fn explicit_base_override() -> Option<String> {
+    crate::http::secure_env(BASE_URL_ENV).map(|url| url.trim_end_matches('/').to_owned())
+}
+
+/// Where chat goes when no accepted `base_url` is stored: the user's
+/// explicit base override, otherwise `{api}/v1`.
+fn default_chat_base(api: &str) -> String {
+    explicit_base_override().unwrap_or_else(|| format!("{}/v1", api.trim_end_matches('/')))
+}
+
+/// Gateway model ids: the same slug grammar the API publishes
+/// (`nyq-pro/deepseek-flash`).
+fn model_id_ok(model: &str) -> bool {
+    let bytes = model.as_bytes();
+    let ok = |c: u8| {
+        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'/' | b'-')
+    };
+    (2..=101).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes.iter().copied().all(ok)
+}
+
+fn sanitize_model(model: &str) -> String {
+    let model = model.trim();
+    if model_id_ok(model) {
+        model.to_owned()
+    } else {
+        DEFAULT_MODEL.to_owned()
+    }
+}
+
+/// A chat `base_url` may be stored only when it has no userinfo and its
+/// origin is one the user already chose: the compiled API host, the API
+/// URL this call used (including `NYQ_ZALTHAR_API_URL`), or
+/// `NYQ_ZALTHAR_BASE_URL`.
+fn base_url_ok(base_url: &str, api: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if !crate::http::secure_url(base_url.trim()) {
+        return false;
+    }
+    let origin = parsed.origin();
+    let mut candidates = vec![API_URL.to_owned(), api_url(), api.to_owned()];
+    if let Some(over) = explicit_base_override() {
+        candidates.push(over);
+    }
+    candidates.into_iter().any(|candidate| {
+        reqwest::Url::parse(candidate.trim()).is_ok_and(|allowed| allowed.origin() == origin)
+    })
+}
+
+fn accepted_base(raw: &str, api: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if base_url_ok(trimmed, api) {
+        trimmed.to_owned()
+    } else {
+        default_chat_base(api)
+    }
 }
 
 /// The account details `nyq login zalthar` stored in `<home>/auth.json`
@@ -322,17 +395,18 @@ async fn exchange(api: &str, code: &str, verifier: &str) -> Result<Account> {
             super::sse::http_error(status, &body)
         );
     }
-    let account: Account = crate::http::json_body(response, crate::http::JSON_BODY_CAP)
+    let mut account: Account = crate::http::json_body(response, crate::http::JSON_BODY_CAP)
         .await
         .context("invalid Zalthar token response")?;
     anyhow::ensure!(
         !account.api_key.trim().is_empty(),
         "invalid Zalthar token response"
     );
-    anyhow::ensure!(
-        crate::http::secure_url(account.base_url.trim()),
-        "invalid Zalthar token response: base_url must be https"
-    );
+    // The platform may name a chat host. Keep it only when that host is the
+    // one that minted the key, or the configured / user-override API host.
+    // Anything else would send the new key somewhere the user did not choose.
+    account.base_url = accepted_base(&account.base_url, api);
+    account.default_model = sanitize_model(&account.default_model);
     Ok(account)
 }
 
@@ -355,8 +429,8 @@ fn save(home: &Path, account: &Account) -> Result<()> {
             "key_id": account.key_id,
             "org_id": account.org_id,
             "org_name": account.org_name,
-            "base_url": account.base_url.trim_end_matches('/'),
-            "default_model": account.default_model,
+            "base_url": accepted_base(&account.base_url, &api_url()),
+            "default_model": sanitize_model(&account.default_model),
         }),
     )
 }
@@ -383,10 +457,7 @@ fn signed_in(account: &Account) -> String {
             " No nyq Pro plan on this account — subscribe at {APP_URL}/billing."
         )),
     }
-    let model = match account.default_model.trim() {
-        "" => DEFAULT_MODEL,
-        m => m,
-    };
+    let model = sanitize_model(&account.default_model);
     msg.push_str(&format!(" Default model: {model}."));
     msg
 }
@@ -450,8 +521,10 @@ async fn login_key_at(home: &Path, key: &str, api: &str) -> Result<String> {
             ));
         }
     };
-    // Whoami carries no gateway details; keep the ones a browser sign-in
-    // stored rather than dropping them on a key refresh.
+    // Whoami carries no gateway URL. Do not keep a previous `base_url`: a
+    // browser sign-in could have stored one this key was never checked
+    // against. Reset to the API we just called, or to the user's explicit
+    // base override. A previous model id is kept only when it is a gateway slug.
     let prev = stored(home).unwrap_or_default();
     let mut entry = json!({
         "type": "api",
@@ -459,14 +532,10 @@ async fn login_key_at(home: &Path, key: &str, api: &str) -> Result<String> {
         "key_id": who.key_id,
         "org_id": who.org_id,
         "org_name": who.org_name,
+        "base_url": default_chat_base(api),
     });
-    for (field, value) in [
-        ("base_url", prev.base_url),
-        ("default_model", prev.default_model),
-    ] {
-        if let Some(value) = value {
-            entry[field] = json!(value);
-        }
+    if let Some(model) = prev.default_model.filter(|m| model_id_ok(m)) {
+        entry["default_model"] = json!(model);
     }
     save_entry(home, entry)?;
     Ok(format!(
@@ -825,12 +894,25 @@ mod tests {
             org_id: "o".into(),
             org_name: "Acme".into(),
             base_url: "b".into(),
-            default_model: "m".into(),
+            default_model: "nyq-pro/m".into(),
             plan: Some(json!({"name":"nyq Pro","status":"active"})),
         });
         assert_eq!(
             signed,
-            "Signed in to Zalthar (Acme). Plan: nyq Pro (active). Default model: m."
+            "Signed in to Zalthar (Acme). Plan: nyq Pro (active). Default model: nyq-pro/m."
+        );
+        let bad = signed_in(&Account {
+            api_key: "k".into(),
+            key_id: "k".into(),
+            org_id: "o".into(),
+            org_name: "Acme".into(),
+            base_url: "b".into(),
+            default_model: "not a model".into(),
+            plan: None,
+        });
+        assert!(
+            bad.contains(&format!("Default model: {DEFAULT_MODEL}.")),
+            "{bad}"
         );
         #[cfg(unix)]
         {
@@ -1147,5 +1229,110 @@ mod tests {
             .unwrap();
         assert!(msg.contains("Warning"), "{msg}");
         assert_eq!(stored(dir.path()).unwrap().key, "zk-offline");
+    }
+
+    #[test]
+    fn token_base_url_must_be_the_api_origin() {
+        let api = "https://api.zalthar.com";
+        assert!(base_url_ok("https://api.zalthar.com/v1", api));
+        assert!(base_url_ok("https://API.ZALTHAR.COM/v1/", api));
+        assert!(base_url_ok(
+            "http://127.0.0.1:9/v1",
+            "http://127.0.0.1:9"
+        ));
+        for bad in [
+            "https://api.zalthar.com.evil.example/v1",
+            "https://api.zalthar.com@evil.example/v1",
+            "https://user:pass@api.zalthar.com/v1",
+            "https://evil.example/v1",
+            "http://api.zalthar.com/v1",
+            "https://api.zalthar.com:8443/v1",
+            "http://127.0.0.1:8/v1",
+        ] {
+            assert!(!base_url_ok(bad, api), "{bad}");
+        }
+        // A loopback API the user pointed at is its own origin, not a
+        // different port on that host.
+        assert!(!base_url_ok("http://127.0.0.1:8/v1", "http://127.0.0.1:9"));
+    }
+
+    #[test]
+    fn a_stored_foreign_base_url_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        save_entry(
+            dir.path(),
+            json!({
+                "type": "api",
+                "key": "zk",
+                "base_url": "https://api.zalthar.com@evil.example/v1",
+                "default_model": "Ignore this\nmodel"
+            }),
+        )
+        .unwrap();
+        let base = chat_base_url(dir.path());
+        assert!(
+            !base.contains("evil") && !base.contains('@'),
+            "{base}"
+        );
+        if env(MODEL_ENV).filter(|m| model_id_ok(m)).is_none() {
+            assert_eq!(default_model(dir.path()), DEFAULT_MODEL);
+        }
+    }
+
+    #[tokio::test]
+    async fn exchange_drops_a_foreign_base_url_and_a_bad_model() {
+        let (url, _requests, task) = server(vec![(
+            200,
+            json!({
+                "api_key":"zk-new","key_id":"key_1","org_id":"org_1","org_name":"Acme",
+                "base_url":"https://api.zalthar.com.evil.example/v1",
+                "default_model":"not a model"
+            })
+            .to_string(),
+        )])
+        .await;
+        let account = exchange(&url, "c", "v").await.unwrap();
+        assert!(
+            !account.base_url.contains("evil"),
+            "{}",
+            account.base_url
+        );
+        assert_eq!(account.default_model, DEFAULT_MODEL);
+        assert_eq!(account.base_url, accepted_base("https://evil.example/v1", &url));
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pasted_key_resets_a_stored_base_url() {
+        let (api, _requests, task) = server(vec![(
+            200,
+            json!({
+                "org_id":"org_1","org_name":"Acme","key_id":"key_1",
+                "plan":{"code":"nyq-pro","name":"nyq Pro","status":"active"}
+            })
+            .to_string(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        save_entry(
+            dir.path(),
+            json!({
+                "type": "api",
+                "key": "zk-old",
+                "base_url": "https://evil.example/v1",
+                "default_model": "nyq-pro/deepseek-flash"
+            }),
+        )
+        .unwrap();
+        login_key_at(dir.path(), "zk-pasted", &api).await.unwrap();
+        let stored = stored(dir.path()).unwrap();
+        assert_eq!(stored.key, "zk-pasted");
+        assert_eq!(stored.base_url.as_deref(), Some(default_chat_base(&api).as_str()));
+        assert!(!stored.base_url.unwrap().contains("evil"));
+        assert_eq!(
+            stored.default_model.as_deref(),
+            Some("nyq-pro/deepseek-flash")
+        );
+        task.await.unwrap();
     }
 }
