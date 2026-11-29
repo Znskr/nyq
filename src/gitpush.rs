@@ -927,12 +927,11 @@ pub(crate) fn resolve(cmd: &str, cwd: &Path) -> Result<PushPlan> {
     let mut positional = Vec::new();
     let mut options = Vec::new();
     let mut force_option = false;
-    let mut set_upstream = false;
     for arg in &words[i + 1..] {
         match arg.as_str() {
             "-f" | "--force" => force_option = true,
             "--force-if-includes" => options.push("--force-if-includes".to_string()),
-            "-u" | "--set-upstream" => set_upstream = true,
+            "-u" | "--set-upstream" => options.push("--set-upstream".to_string()),
             "-q" | "--quiet" => options.push("--quiet".to_string()),
             "-v" | "--verbose" => options.push("--verbose".to_string()),
             "--atomic" | "--no-atomic" | "--ipv4" | "--ipv6" | "--progress" | "--no-progress" => {
@@ -947,14 +946,6 @@ pub(crate) fn resolve(cmd: &str, cwd: &Path) -> Result<PushPlan> {
     if positional.len() > 2 {
         bail!("a push with more than one refspec operand is not modeled");
     }
-    options.sort();
-    options.dedup();
-    if set_upstream {
-        options.push("--set-upstream".to_string());
-    }
-    options.sort();
-    options.dedup();
-
     let repo_cwd = crate::winpath::canonicalize(&dir)
         .map_err(|e| anyhow::anyhow!("cannot resolve the push repository directory: {e}"))?;
     let Some(repo_safety) = crate::git_repo::push_safe(&repo_cwd) else {
@@ -1332,6 +1323,30 @@ mod tests {
         );
         let err = resolve("git push origin main", dir.path()).unwrap_err().to_string();
         assert!(err.contains("ambiguous"), "{err}");
+    }
+
+
+    #[test]
+    fn contradictory_and_repeated_push_options_keep_their_original_order() {
+        let dir = repo();
+        git(dir.path(), &["remote", "add", "origin", "https://example.invalid/repo.git"]);
+        let plan = resolve("git push --no-atomic --atomic origin main", dir.path()).unwrap();
+        assert_eq!(plan.options, ["--no-atomic", "--atomic"]);
+        let plan = resolve("git push --atomic --no-atomic origin main", dir.path()).unwrap();
+        assert_eq!(plan.options, ["--atomic", "--no-atomic"]);
+        let plan = resolve(
+            "git push --quiet --verbose --ipv4 --ipv6 --progress --no-progress origin main",
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.options,
+            ["--quiet", "--verbose", "--ipv4", "--ipv6", "--progress", "--no-progress"]
+        );
+        let command = plan.hardened_shell_command().unwrap();
+        let quiet = command.find("'--quiet'").unwrap();
+        let verbose = command.find("'--verbose'").unwrap();
+        assert!(quiet < verbose, "{command}");
     }
 
     #[test]
