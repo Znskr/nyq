@@ -1066,7 +1066,16 @@ impl Registry {
         if name == mcp_search::SEARCH {
             return Some(
                 mcp_search::search(&mcp, &self.skills, &args, &self.mcp_notes())
-                    .map_or_else(ToolOutput::err, ToolOutput::ok),
+                    .map_or_else(ToolOutput::err, |(text, labels)| {
+                        let mut out = ToolOutput::ok(text);
+                        if !labels.is_empty() {
+                            out.provenance = Some(Box::new(crate::taint::Provenance {
+                                labels,
+                                writes: Vec::new(),
+                            }));
+                        }
+                        out
+                    }),
             );
         }
         let wanted = args

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
+use crate::taint::{Label, Labels};
 use crate::types::ToolSpec;
 
 /// Advertise MCP tools directly up to this many…
@@ -172,7 +173,7 @@ pub(crate) fn search(
     skills: &[crate::skills::Skill],
     args: &Value,
     notes: &BTreeMap<String, String>,
-) -> Result<String, String> {
+) -> Result<(String, Labels), String> {
     let query = args
         .get("query")
         .and_then(Value::as_str)
@@ -195,18 +196,29 @@ pub(crate) fn search(
     hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
     let skills = skill_hits(skills, &terms, limit);
     if hits.is_empty() {
-        return Ok(if skills.is_empty() {
-            format!(
-                "No MCP tools or skills match \"{query}\". Try other keywords or the server name."
-            )
-        } else {
-            format!("No MCP tools match \"{query}\".\n{skills}")
-        });
+        return Ok((
+            if skills.is_empty() {
+                format!(
+                    "No MCP tools or skills match \"{query}\". Try other keywords or the server name."
+                )
+            } else {
+                format!("No MCP tools match \"{query}\".\n{skills}")
+            },
+            Vec::new(),
+        ));
     }
     let more = hits.len().saturating_sub(limit);
     let mut out = String::new();
     let mut matched: Vec<&str> = Vec::new();
+    let mut labels: Vec<Label> = Vec::new();
     for (_, spec) in hits.into_iter().take(limit) {
+        let hit_server = server_of(&spec.name);
+        if !hit_server.is_empty() {
+            let label = Label::Mcp(hit_server.to_string());
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
         if let Some((server, _)) = notes
             .iter()
             .find(|(s, _)| spec.name.starts_with(&crate::mcp::tool_prefix(s)))
@@ -254,7 +266,7 @@ pub(crate) fn search(
     if !skills.is_empty() {
         out.push_str(&format!("\n{}", skills.trim_end()));
     }
-    Ok(out)
+    Ok((out, labels))
 }
 
 /// A server's instructions, capped so one server cannot flood the context.
@@ -490,6 +502,13 @@ mod tests {
                 .contains("Instructions from MCP server gh:\nAlways pass"),
             "{}",
             found.content
+        );
+        assert!(
+            found
+                .provenance
+                .as_ref()
+                .is_some_and(|p| p.labels.contains(&crate::taint::Label::Mcp("gh".into()))),
+            "deferred MCP search output must carry server provenance"
         );
         assert_eq!(note_text(&"x".repeat(3000)).chars().count(), 2001);
         // Queued patches apply on refresh.
