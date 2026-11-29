@@ -306,13 +306,50 @@ pub(crate) fn remove_path(path: &Path) -> std::io::Result<()> {
 }
 
 
-fn local_git_path(url: &str, cwd: &Path) -> Option<PathBuf> {
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn canonical_local_git_path(url: &str, cwd: &Path) -> Option<PathBuf> {
     let raw = url.strip_prefix("file://").unwrap_or(url);
-    let pathish = raw.starts_with('/') || raw.starts_with("./") || raw.starts_with("../") || raw == "." || raw == "..";
+    let decoded = percent_decode(raw)?;
+    let pathish = decoded.starts_with('/')
+        || decoded.starts_with("./")
+        || decoded.starts_with("../")
+        || decoded == "."
+        || decoded == "..";
     if !pathish {
         return None;
     }
-    crate::agent::lexical(cwd, raw)
+    let lexical = crate::agent::lexical(cwd, &decoded)?;
+    lexical.canonicalize().ok()
+}
+
+fn canonical_allow_path(rule: &str, home: &Path, cwd: &Path) -> Option<PathBuf> {
+    let expanded = rule
+        .strip_prefix("~/")
+        .map(|rest| home.join(rest))
+        .unwrap_or_else(|| PathBuf::from(rule));
+    crate::agent::lexical(cwd, expanded.to_string_lossy().as_ref())?
+        .canonicalize()
+        .ok()
 }
 
 fn file_transport_allowed(path: &Path) -> bool {
@@ -320,11 +357,7 @@ fn file_transport_allowed(path: &Path) -> bool {
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
     let (perms, _) = crate::permissions::Permissions::load(&home, &cwd);
     perms.git_file_protocol_allow.iter().any(|rule| {
-        let expanded = rule
-            .strip_prefix("~/")
-            .map(|rest| home.join(rest))
-            .unwrap_or_else(|| PathBuf::from(rule));
-        crate::agent::lexical(&cwd, expanded.to_string_lossy().as_ref()).is_some_and(|p| p == path)
+        canonical_allow_path(rule, &home, &cwd).is_some_and(|p| p == path)
     })
 }
 
@@ -334,7 +367,7 @@ pub(crate) async fn git_clone(url: &str, into: &Path) -> Result<()> {
         "git clone is disabled in the CI profile; set `ci_allow_network_git = true` in the user settings to allow it"
     );
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
-    let local = local_git_path(url, &cwd);
+    let local = canonical_local_git_path(url, &cwd);
     let allow_file = local.as_ref().is_some_and(|p| file_transport_allowed(p));
     if let Some(path) = local.as_ref().filter(|_| !allow_file) {
         bail!(
@@ -960,6 +993,41 @@ mod tests {
     fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn file_transport_paths_canonicalize_percent_encoding_and_symlinks() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("real/repo");
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(t.path().join("fake")).unwrap();
+        let link = t.path().join("linked-repo");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let encoded = format!(
+            "file://{}/fake/%2e%2e/real/repo",
+            slash_path(t.path())
+        );
+        assert_eq!(
+            canonical_local_git_path(&encoded, t.path()),
+            Some(real.canonicalize().unwrap())
+        );
+        #[cfg(unix)]
+        {
+            let through_link = format!("file://{}", slash_path(&link));
+            assert_eq!(
+                canonical_local_git_path(&through_link, t.path()),
+                Some(real.canonicalize().unwrap())
+            );
+            assert_eq!(
+                canonical_allow_path(&slash_path(&link), t.path(), t.path()),
+                Some(real.canonicalize().unwrap())
+            );
+        }
+        let missing = format!("file://{}/missing", slash_path(t.path()));
+        assert_eq!(canonical_local_git_path(&missing, t.path()), None);
+        assert_eq!(canonical_local_git_path("file://%zz", t.path()), None);
     }
 
     fn md(name: &str) -> String {
