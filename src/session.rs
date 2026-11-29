@@ -167,6 +167,7 @@ pub fn recover(dir: &Path, which: &str, cwd: &Path) -> Result<(String, usize, us
         .split(|b| *b == b'\n')
         .next()
         .and_then(|line| serde_json::from_slice::<Header>(line).ok());
+    let source_id = header.as_ref().map(|h| h.id.clone()).unwrap_or_default();
     let mut recovered = Session::create(
         dir,
         header.as_ref().map_or(cwd, |h| h.cwd.as_path()),
@@ -175,6 +176,11 @@ pub fn recover(dir: &Path, which: &str, cwd: &Path) -> Result<(String, usize, us
     let mut payload = recovered.pending_header.take().expect("new header");
     payload.push('\n');
     let (mut kept, mut skipped) = (0, 0);
+    // Taint signatures are bound to the source session id. The copy is a new
+    // session, so those lines will not verify after the header id changes.
+    // Carry the union and re-sign it for the new id below.
+    let mut carried = crate::taint::Ledger::default();
+    let mut last_state: Option<serde_json::Value> = None;
     for (i, line) in data.split(|b| *b == b'\n').enumerate() {
         if line.iter().all(u8::is_ascii_whitespace) || (i == 0 && header.is_some()) {
             continue;
@@ -194,12 +200,38 @@ pub fn recover(dir: &Path, which: &str, cwd: &Path) -> Result<(String, usize, us
                 skipped += 1;
                 continue;
             }
+            if value["type"] == "permissions" {
+                if let Some(state) = value.get("state").cloned() {
+                    if let Some(taint) = state.get(TAINT_FIELD) {
+                        if let Some((ledger, _)) = crate::grants::verified_taint(&source_id, taint)
+                        {
+                            carried.absorb(&ledger);
+                        }
+                    }
+                    last_state = Some(state);
+                }
+            }
             payload.push_str(&serde_json::to_string(&value)?);
         } else {
             skipped += 1;
             continue;
         }
         payload.push('\n');
+    }
+    if !carried.is_empty() {
+        let signed = crate::grants::sign_taint(&recovered.id, 1, &carried)
+            .context("signing recovered taint")?;
+        let mut state = last_state
+            .filter(|s| s.is_object())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = state.as_object_mut() {
+            obj.insert(TAINT_FIELD.into(), signed);
+            payload.push_str(&serde_json::to_string(&serde_json::json!({
+                "type": "permissions",
+                "state": state
+            }))?);
+            payload.push('\n');
+        }
     }
     if kept == 0 {
         bail!("No readable items found; source unchanged");
@@ -299,6 +331,9 @@ pub struct Session {
     compacting: Compacting,
     /// What loading had to repair; empty for a new or clean session.
     pub recovery: Recovery,
+    /// Highest taint-ledger sequence signed for this session, or seen on a
+    /// verified line. The next save uses one higher.
+    taint_seq: u64,
 }
 
 /// The `compaction_start` marker's state while it is open.
@@ -547,6 +582,7 @@ impl Session {
             calls: BTreeMap::new(),
             compacting: Compacting::No,
             recovery: Recovery::default(),
+            taint_seq: 0,
         })
     }
 
@@ -848,30 +884,28 @@ impl Session {
     }
 
     /// Record the main agent's taint ledger in the permissions line's
-    /// optional `taint` field (skipped when unchanged). Older builds ignore
-    /// the field; older sessions without it restore an empty ledger.
+    /// optional `taint` field (skipped when unchanged). The signature covers
+    /// this session's id and a sequence number that only increases. A save
+    /// never drops a file or input already on the ledger: taint is monotonic.
+    /// Older builds ignore the field; a ledger they signed (no session id)
+    /// does not verify and restores as empty.
     pub fn save_taint(&mut self, ledger: &crate::taint::Ledger) -> Result<()> {
-        let current = self.permissions.as_ref().and_then(|p| p.get(TAINT_FIELD));
-        if ledger.is_empty() && current.is_none() {
+        let mut merged = self.saved_taint();
+        merged.absorb(ledger);
+        if merged == self.saved_taint() {
             return Ok(());
         }
-        let value = crate::grants::sign_taint(ledger)
+        let seq = self.taint_seq.saturating_add(1);
+        let value = crate::grants::sign_taint(&self.id, seq, &merged)
             .with_context(|| format!("signing the taint ledger for {}", self.id))?;
-        if current == Some(&value) {
-            return Ok(());
-        }
         let mut state = match &self.permissions {
             Some(serde_json::Value::Object(map)) => map.clone(),
             _ => serde_json::Map::new(),
         };
-        if ledger.is_empty() {
-            // Explicit null, not a missing field: a line that simply omits
-            // `taint` must not wipe a ledger an earlier line recorded.
-            state.insert(TAINT_FIELD.into(), serde_json::Value::Null);
-        } else {
-            state.insert(TAINT_FIELD.into(), value);
-        }
-        self.write_permissions(serde_json::Value::Object(state))
+        state.insert(TAINT_FIELD.into(), value);
+        self.write_permissions(serde_json::Value::Object(state))?;
+        self.taint_seq = seq;
+        Ok(())
     }
 
     /// The main agent's taint ledger saved with this session, read
@@ -939,6 +973,7 @@ impl Session {
     pub fn clear_transcript(&mut self) -> Result<()> {
         self.queued.clear();
         self.permissions = None;
+        self.taint_seq = 0;
         self.workset = None;
         self.intents.clear();
         self.calls.clear();
@@ -1260,11 +1295,18 @@ fn is_meta_line(line: &[u8]) -> bool {
         })
 }
 
-/// The state of the last `permissions` line. A last line that omits `taint`
-/// keeps the most recent earlier ledger instead of clearing it.
-fn latest_permissions(data: &[u8]) -> Option<serde_json::Value> {
+/// The state of the last `permissions` line, and the highest taint sequence
+/// that verified for `session_id`.
+///
+/// Taint is the union of every ledger whose MAC was computed for this
+/// session. A later line that verifies but lists fewer files does not drop
+/// them, and a MAC for a different session is ignored. The returned taint
+/// value is that union (not the raw last line), so an unsigned or foreign
+/// ledger cannot be what resume restores.
+fn latest_permissions(data: &[u8], session_id: &str) -> (Option<serde_json::Value>, u64) {
     let mut last: Option<serde_json::Value> = None;
-    let mut carried: Option<serde_json::Value> = None;
+    let mut union = crate::taint::Ledger::default();
+    let mut max_seq = 0u64;
     for line in data.split(|b| *b == b'\n') {
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
             continue;
@@ -1272,36 +1314,39 @@ fn latest_permissions(data: &[u8]) -> Option<serde_json::Value> {
         if value.get("type").and_then(|t| t.as_str()) != Some("permissions") {
             continue;
         }
-        let state = value.get("state").cloned().unwrap_or(serde_json::Value::Null);
+        let state = value
+            .get("state")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
         if let Some(taint) = state.get(TAINT_FIELD) {
-            // Only a signed ledger may replace an earlier one. An unsigned,
-            // malformed or wrongly signed permissions line is treated as
-            // though it omitted taint, so it cannot clear or weaken the
-            // stricter ledger already established in this transcript.
-            if crate::grants::verified_taint(taint).is_some() {
-                carried = Some(taint.clone());
+            if let Some((ledger, seq)) = crate::grants::verified_taint(session_id, taint) {
+                union.absorb(&ledger);
+                max_seq = max_seq.max(seq);
             }
         }
         last = Some(state);
     }
-    let mut state = last?;
-    let last_is_signed = state
-        .get(TAINT_FIELD)
-        .and_then(crate::grants::verified_taint)
-        .is_some();
-    if !last_is_signed {
-        if let Some(obj) = state.as_object_mut() {
-            match carried {
-                Some(taint) => {
-                    obj.insert(TAINT_FIELD.to_string(), taint);
-                }
-                None => {
-                    obj.remove(TAINT_FIELD);
-                }
+    let Some(mut state) = last else {
+        return (None, 0);
+    };
+    let taint = if union.is_empty() {
+        None
+    } else {
+        serde_json::to_value(&union).ok()
+    };
+    if let Some(obj) = state.as_object_mut() {
+        match taint {
+            Some(taint) => {
+                obj.insert(TAINT_FIELD.to_string(), taint);
+            }
+            None => {
+                obj.remove(TAINT_FIELD);
             }
         }
+    } else if let Some(taint) = taint {
+        state = serde_json::json!({ TAINT_FIELD: taint });
     }
-    Some(state)
+    (Some(state), max_seq)
 }
 
 /// The state of the last `workset` line.
@@ -1618,7 +1663,7 @@ pub fn load(dir: &Path, which: &str, cwd: &Path) -> Result<(Session, Meta, Vec<I
         skipped_lines: parsed.skipped,
         ..Recovery::default()
     };
-    let permissions = latest_permissions(&data[..good]);
+    let (permissions, taint_seq) = latest_permissions(&data[..good], &meta.id);
     let workset = latest_workset(&data[..good]);
     let intents = intent_records(&data[..good]);
     if good < data.len() || !data[..good].ends_with(b"\n") {
@@ -1648,6 +1693,7 @@ pub fn load(dir: &Path, which: &str, cwd: &Path) -> Result<(Session, Meta, Vec<I
         calls: BTreeMap::new(),
         compacting: Compacting::No,
         recovery: Recovery::default(),
+        taint_seq,
     };
     let mut items = parsed.items;
     // Everything before the latest compaction is summarized by it.
@@ -3281,6 +3327,149 @@ mod tests {
             assert_eq!(s.saved_taint(), ledger, "forged state: {forged}");
             drop(s);
         }
+    }
+
+    /// Appending an earlier valid ledger must not drop a file that a later
+    /// signature already recorded. The MAC binds the session id and a
+    /// sequence, and resume unions every ledger that verifies for this file.
+    #[test]
+    fn an_appended_older_taint_ledger_does_not_drop_files() {
+        use crate::taint::{Label, Ledger, WrittenFile};
+        let file = |path: &str| WrittenFile {
+            path: path.into(),
+            labels: vec![Label::Web("evil.example".into())],
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut s = Session::create(dir, Path::new("/w"), "m").unwrap();
+        s.append(&user("hi")).unwrap();
+        let page = Ledger {
+            inputs: Vec::new(),
+            files: vec![file("/w/page.html")],
+        };
+        let both = Ledger {
+            inputs: Vec::new(),
+            files: vec![file("/w/exploit.sh"), file("/w/page.html")],
+        };
+        s.save_taint(&page).unwrap();
+        s.save_taint(&both).unwrap();
+        let id = s.id.clone();
+        let path = s.path.clone();
+        drop(s);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("\"permissions\""))
+            .collect();
+        assert_eq!(lines.len(), 2, "two signed ledgers");
+        let older: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        let newer: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(older["state"]["taint"]["sid"], id);
+        assert_eq!(newer["state"]["taint"]["sid"], id);
+        assert!(
+            newer["state"]["taint"]["seq"].as_u64().unwrap()
+                > older["state"]["taint"]["seq"].as_u64().unwrap()
+        );
+        let mut replayed = text.clone();
+        replayed.push_str(lines[0]);
+        replayed.push('\n');
+        std::fs::write(&path, &replayed).unwrap();
+
+        let (s, _, _) = load(dir, &id, Path::new("/w")).unwrap();
+        let paths: Vec<_> = s
+            .saved_taint()
+            .files
+            .iter()
+            .map(|f| f.path.display().to_string())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["/w/exploit.sh".to_string(), "/w/page.html".to_string()]
+        );
+        drop(s);
+
+        // A copied line whose sequence was rewritten no longer verifies, so
+        // it cannot replace the ledger on its own.
+        let mut tampered: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        tampered["state"]["taint"]["seq"] = serde_json::json!(99);
+        let mut only = text
+            .lines()
+            .filter(|l| !l.contains("\"permissions\""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        only.push('\n');
+        only.push_str(&tampered.to_string());
+        only.push('\n');
+        std::fs::write(&path, only).unwrap();
+        let (s, _, _) = load(dir, &id, Path::new("/w")).unwrap();
+        assert!(
+            s.saved_taint().is_empty(),
+            "a rewritten sequence still verified"
+        );
+    }
+
+    /// A ledger signed for another session does not verify in this file, even
+    /// though both sessions share the grant key.
+    #[test]
+    fn a_taint_ledger_from_another_session_is_refused() {
+        use crate::taint::{Label, Ledger, WrittenFile};
+        let file = |path: &str| WrittenFile {
+            path: path.into(),
+            labels: vec![Label::Web("evil.example".into())],
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut a = Session::create(dir, Path::new("/w"), "m").unwrap();
+        let mut b = Session::create(dir, Path::new("/w"), "m").unwrap();
+        a.append(&user("hi")).unwrap();
+        b.append(&user("hi")).unwrap();
+        let own = Ledger {
+            inputs: Vec::new(),
+            files: vec![file("/w/own.sh")],
+        };
+        let foreign = Ledger {
+            inputs: Vec::new(),
+            files: vec![file("/w/foreign.sh")],
+        };
+        a.save_taint(&own).unwrap();
+        b.save_taint(&foreign).unwrap();
+        let a_id = a.id.clone();
+        let b_id = b.id.clone();
+        let a_path = a.path.clone();
+        let b_path = b.path.clone();
+        drop(a);
+        drop(b);
+
+        let foreign_line = std::fs::read_to_string(&b_path)
+            .unwrap()
+            .lines()
+            .find(|l| l.contains("\"permissions\""))
+            .unwrap()
+            .to_string();
+        let mut text = std::fs::read_to_string(&a_path).unwrap();
+        text.push_str(&foreign_line);
+        text.push('\n');
+        std::fs::write(&a_path, text).unwrap();
+
+        let (s, _, _) = load(dir, &a_id, Path::new("/w")).unwrap();
+        let paths: Vec<_> = s
+            .saved_taint()
+            .files
+            .iter()
+            .map(|f| f.path.display().to_string())
+            .collect();
+        assert_eq!(paths, vec!["/w/own.sh".to_string()]);
+        drop(s);
+
+        let (s, _, _) = load(dir, &b_id, Path::new("/w")).unwrap();
+        let paths: Vec<_> = s
+            .saved_taint()
+            .files
+            .iter()
+            .map(|f| f.path.display().to_string())
+            .collect();
+        assert_eq!(paths, vec!["/w/foreign.sh".to_string()]);
     }
 
     #[test]

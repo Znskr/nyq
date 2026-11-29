@@ -1585,6 +1585,37 @@ impl Ledger {
         self.inputs.is_empty() && self.files.is_empty()
     }
 
+    /// Keep every tainted input and written file from `other`.
+    ///
+    /// Taint only grows: a later ledger that omits a file already recorded
+    /// here does not drop it, and labels on the same path are combined.
+    pub fn absorb(&mut self, other: &Ledger) {
+        for input in &other.inputs {
+            if !input.labels.is_empty() && !self.inputs.contains(input) {
+                self.inputs.push(input.clone());
+            }
+        }
+        for file in &other.files {
+            if file.labels.is_empty() {
+                continue;
+            }
+            if let Some(existing) = self.files.iter_mut().find(|f| f.path == file.path) {
+                for label in &file.labels {
+                    if !existing.labels.contains(label) {
+                        existing.labels.push(label.clone());
+                    }
+                }
+            } else {
+                self.files.push(file.clone());
+            }
+        }
+        for file in &mut self.files {
+            file.labels.sort();
+            file.labels.dedup();
+        }
+        self.files.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+
     /// Every label the ledger holds.
     pub fn labels(&self) -> BTreeSet<Label> {
         self.inputs

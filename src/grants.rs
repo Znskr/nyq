@@ -223,36 +223,74 @@ fn mac_body(cwd: &str, grants: &[String], rules: &[SessionRule]) -> Vec<u8> {
     .unwrap_or_default()
 }
 
-fn taint_body(ledger: &serde_json::Value) -> Vec<u8> {
-    serde_json::to_vec(&json!({ "v": 1, "taint": ledger })).unwrap_or_default()
+/// MAC preimage for a taint ledger. `sid` and `seq` bind the signature to one
+/// session and to one point in that session's history, so a ledger signed for
+/// another session — or an older sequence number rewritten as a newer one —
+/// does not verify.
+fn taint_body(session_id: &str, seq: u64, ledger: &serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "v": 2,
+        "sid": session_id,
+        "seq": seq,
+        "taint": ledger
+    }))
+    .unwrap_or_default()
 }
 
-pub(crate) fn sign_taint(ledger: &crate::taint::Ledger) -> Result<serde_json::Value> {
+pub(crate) fn sign_taint(
+    session_id: &str,
+    seq: u64,
+    ledger: &crate::taint::Ledger,
+) -> Result<serde_json::Value> {
+    if session_id.is_empty() || seq == 0 {
+        anyhow::bail!("taint signature is missing a session id or sequence");
+    }
     let mut value = serde_json::to_value(ledger)?;
     let key = grant_key(&crate::config::key_dir())?;
-    let mac = hex(&hmac_sha256(&key, &taint_body(&value)));
+    let mac = hex(&hmac_sha256(&key, &taint_body(session_id, seq, &value)));
     if let Some(map) = value.as_object_mut() {
+        map.insert("sid".into(), session_id.into());
+        map.insert("seq".into(), seq.into());
         map.insert("mac".into(), mac.into());
     }
     Ok(value)
 }
 
-/// A taint value whose embedded signature verifies with the existing grant
-/// key. The key is only read here, never created: loading a session must not
-/// make an unsigned legacy ledger look valid by creating a fresh key.
-pub(crate) fn verified_taint(value: &serde_json::Value) -> Option<crate::taint::Ledger> {
+/// A taint value whose MAC was computed for `session_id` and verifies with
+/// the existing grant key. Returns the ledger and the sequence number bound
+/// into the MAC.
+///
+/// The key is only read here, never created: loading a session must not make
+/// an unsigned legacy ledger look valid by creating a fresh key. A signature
+/// from before session binding (no `sid`) does not verify, and neither does
+/// one whose `sid` is a different session.
+pub(crate) fn verified_taint(
+    session_id: &str,
+    value: &serde_json::Value,
+) -> Option<(crate::taint::Ledger, u64)> {
     let map = value.as_object()?;
+    let sid = map.get("sid")?.as_str()?;
+    if sid != session_id {
+        return None;
+    }
+    let seq = map.get("seq")?.as_u64().filter(|n| *n > 0)?;
     let mac = map.get("mac")?.as_str()?;
     if mac.len() != 64 || !mac.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
     let mut body = value.clone();
-    body.as_object_mut()?.shift_remove("mac");
-    let ledger: crate::taint::Ledger = serde_json::from_value(body.clone()).ok()?;
+    let obj = body.as_object_mut()?;
+    obj.shift_remove("mac");
+    obj.shift_remove("sid");
+    obj.shift_remove("seq");
+    // Canonical ledger bytes, so an extra field next to the signature cannot
+    // change what the MAC covers.
+    let parsed: crate::taint::Ledger = serde_json::from_value(body).ok()?;
+    let canonical = serde_json::to_value(&parsed).ok()?;
     let key = read_key(&crate::config::key_dir().join("grant-key")).ok()?;
-    let expect = hmac_sha256(&key, &taint_body(&body));
+    let expect = hmac_sha256(&key, &taint_body(session_id, seq, &canonical));
     let got = unhex(mac)?;
-    (got.len() == 32 && ct_eq(&expect, &got)).then_some(ledger)
+    (got.len() == 32 && ct_eq(&expect, &got)).then_some((parsed, seq))
 }
 
 fn sign(key_dir: &Path, cwd: &str, grants: &[String], rules: &[SessionRule]) -> Result<String> {
