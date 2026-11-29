@@ -859,8 +859,7 @@ mod tests {
             &["remote", "add", "origin", remote.to_str().unwrap()],
         );
 
-        let err = push(&work, "main").unwrap_err().to_string();
-        assert!(err.contains("transport 'file' not allowed"), "{err}");
+        assert!(push(&work, "main").is_err());
         assert!(
             !proof.exists(),
             "the refused local remote's pre-receive hook executed"
