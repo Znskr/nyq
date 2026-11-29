@@ -149,6 +149,17 @@ fn open_private_windows(path: &Path, append: bool, read: bool, create: bool) -> 
     Ok(file)
 }
 
+
+#[cfg(any(windows, test))]
+fn private_dacl_args(user: &str) -> Vec<String> {
+    vec![
+        "/inheritance:r".into(),
+        "/grant:r".into(),
+        format!("{user}:F"),
+        "SYSTEM:F".into(),
+    ]
+}
+
 /// Apply an explicit non-inherited DACL containing only the current user and
 /// SYSTEM. `icacls` is part of Windows; using it here avoids weakening the
 /// file if a partially initialized security descriptor API call fails midway.
@@ -164,11 +175,10 @@ fn set_private_dacl(path: &Path) -> io::Result<()> {
             ))
         }
     };
+    let args = private_dacl_args(&user);
     let status = std::process::Command::new("icacls")
         .arg(path)
-        .args(["/inheritance:r", "/grant:r"])
-        .arg(format!("{user}:F"))
-        .arg("SYSTEM:F")
+        .args(&args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()?;
@@ -2223,4 +2233,17 @@ mod tests {
         assert_eq!(got, 0o4755, "setuid bit cleared");
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
     }
+#[cfg(test)]
+mod windows_private_tests {
+    #[test]
+    fn private_dacl_removes_inheritance_and_grants_only_user_and_system() {
+        let args = super::private_dacl_args(r"EXAMPLE\user");
+        assert_eq!(args[0], "/inheritance:r");
+        assert_eq!(args[1], "/grant:r");
+        assert_eq!(args[2], r"EXAMPLE\user:F");
+        assert_eq!(args[3], "SYSTEM:F");
+        assert_eq!(args.len(), 4);
+    }
+}
+
 }
