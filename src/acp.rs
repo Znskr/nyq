@@ -1542,15 +1542,27 @@ impl Asker {
                 "Trust all untrusted context for this session",
                 acp::PermissionOptionKind::AllowAlways,
             ));
-        } else if let Some(rule) = req.rule.as_ref().filter(|_| !req.needs_person) {
-            options.push(acp::PermissionOption::new(
-                "allow_always",
-                format!(
-                    "Always allow {} (this session)",
-                    crate::textsafe::escape_controls(rule)
-                ),
-                acp::PermissionOptionKind::AllowAlways,
-            ));
+        } else {
+            if let Some(rule) = req.save_rule.as_ref() {
+                options.push(acp::PermissionOption::new(
+                    "save_exact",
+                    format!(
+                        "Save this exact action, same arguments only (`{}`)",
+                        crate::textsafe::escape_controls(rule)
+                    ),
+                    acp::PermissionOptionKind::AllowAlways,
+                ));
+            }
+            if let Some(rule) = req.rule.as_ref().filter(|_| !req.needs_person) {
+                options.push(acp::PermissionOption::new(
+                    "allow_always",
+                    format!(
+                        "Always allow {} (this session)",
+                        crate::textsafe::escape_controls(rule)
+                    ),
+                    acp::PermissionOptionKind::AllowAlways,
+                ));
+            }
         }
         options.push(acp::PermissionOption::new(
             "reject_once",

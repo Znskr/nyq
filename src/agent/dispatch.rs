@@ -1138,7 +1138,7 @@ impl Agent {
         // Named subagent follow-ups are judged by the stored child's mode,
         // not by a mode the follow-up repeated or omitted. The tool still
         // receives the original arguments; this copy is only policy input.
-        let policy_args = if name == crate::tools::subagent::NAME {
+        let mut policy_args = if name == crate::tools::subagent::NAME {
             crate::tools::subagent::policy_args(
                 &args,
                 ctx.subagent_dir.as_deref(),
@@ -1151,6 +1151,12 @@ impl Agent {
         } else {
             args.clone()
         };
+        if let Some((server, tool)) = self.tools.mcp_origin(name) {
+            if let Some(obj) = policy_args.as_object_mut() {
+                obj.insert("__nyq_mcp_server".into(), server.clone().into());
+                obj.insert("__nyq_mcp_tool".into(), tool.clone().into());
+            }
+        }
         if policy_args != args {
             summary = summary_of(&policy_args);
         }
@@ -1556,14 +1562,16 @@ parameters: {}",
             } else {
                 grant_rule_in(name, &policy_args, &self.cwd, &self.sandbox.writable)
             };
-            let save_rule = rule.clone().filter(|_| {
-                crate::permissions::saveable_in(
-                    name,
-                    &policy_args,
-                    &self.cwd,
-                    &self.sandbox.writable,
-                )
-            });
+            let save_rule = crate::agent::exact_action_rule(name, &policy_args)
+                .or_else(|| rule.clone())
+                .filter(|_| {
+                    crate::permissions::saveable_in(
+                        name,
+                        &policy_args,
+                        &self.cwd,
+                        &self.sandbox.writable,
+                    )
+                });
             let req = ApprovalRequest {
                 tool: name,
                 summary: &summary,

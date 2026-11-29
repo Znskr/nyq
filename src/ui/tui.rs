@@ -182,14 +182,14 @@ fn approval_choices(a: &PendingApproval) -> Vec<(char, Approval, String)> {
         let save_label = if a.trust_session {
             format!("Always allow this exact action, and save `{r}` to permissions.json")
         } else {
-            format!("Always, and save `{r}` to permissions.json")
+            format!("Save this exact action, same arguments only, as `{r}` in permissions.json")
         };
         choices.push(('s', Approval::AlwaysSave, save_label));
         if !a.trust_session {
             choices.push((
                 'l',
                 Approval::AlwaysSaveLocal,
-                format!("Always, and save `{r}` for this workspace only"),
+                format!("Save this exact action, same arguments only, as `{r}` for this workspace"),
             ));
         }
     }

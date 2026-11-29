@@ -175,6 +175,9 @@ fn grant_text_ok(rule: &str) -> bool {
         }
         return crate::agent::bash_prefix(prefix).as_deref() == Some(prefix);
     }
+    if rule.starts_with("exact:v1:") {
+        return rule.split(':').count() >= 5;
+    }
     if let Some(mode) = rule.strip_prefix("subagent:") {
         return mode == "explore"
             || mode == "general"

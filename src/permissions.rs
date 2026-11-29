@@ -1069,6 +1069,9 @@ fn call_keys(tool: &str, args: &Value) -> Vec<String> {
 /// Whether `pattern` covers this call. `strict` selects allow semantics for
 /// `bash:` rules (see [`bash_matches`]); otherwise [`bash_mentions`].
 pub fn matches(pattern: &str, tool: &str, args: &Value, strict: bool) -> bool {
+    if pattern.starts_with("exact:v1:") {
+        return strict && crate::agent::exact_action_matches(pattern, tool, args);
+    }
     if let Some(prefix) = pattern.strip_prefix("bash:") {
         if tool != "bash" {
             return false;

@@ -1946,6 +1946,58 @@ pub(crate) fn subagent_mode(args: &Value) -> String {
     }
 }
 
+
+/// Stable JSON text for exact-action grants: object keys sort recursively and
+/// nyq-internal policy metadata never becomes part of the user's action.
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut parts: Vec<String> = map
+                .iter()
+                .filter(|(k, _)| !k.starts_with("__nyq_"))
+                .map(|(k, v)| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonical_json(v)))
+                .collect();
+            parts.sort_unstable();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(canonical_json).collect::<Vec<_>>().join(",")
+        ),
+        _ => serde_json::to_string(value).unwrap_or_default(),
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A durable grant for exactly this action, including its complete argument
+/// object. MCP rules bind the structured server/tool identity rather than the
+/// collision-dependent display name.
+pub fn exact_action_rule(tool: &str, args: &Value) -> Option<String> {
+    let identity = if crate::tools::mcp_search::is_mcp(tool) {
+        let server = args.get("__nyq_mcp_server").and_then(Value::as_str)?;
+        let name = args.get("__nyq_mcp_tool").and_then(Value::as_str)?;
+        format!("mcp:{server}:{name}")
+    } else if matches!(tool, "web_search" | "subagent") {
+        tool.to_string()
+    } else {
+        return None;
+    };
+    let hash = sha256_hex(&canonical_json(args));
+    Some(format!("exact:v1:{identity}:{hash}"))
+}
+
+/// The exact argument hash encoded by an `exact:v1:` rule.
+pub fn exact_action_matches(rule: &str, tool: &str, args: &Value) -> bool {
+    exact_action_rule(tool, args).is_some_and(|r| r == rule)
+}
+
 /// The rule "always" would grant for this call (no workspace context).
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn grant_rule(tool: &str, args: &Value) -> Option<String> {
@@ -2081,6 +2133,15 @@ pub fn rule_label(rule: &str) -> String {
             }
             _ => format!("`{p} …` (same action path; extra flags ask again)"),
         };
+    }
+    if let Some(rest) = rule.strip_prefix("exact:v1:") {
+        if let Some(identity) = rest.rsplit_once(':').map(|(id, _)| id) {
+            return format!("this exact `{identity}` call (same arguments; any change asks again)");
+        }
+        return "this exact action (same arguments; any change asks again)".into();
+    }
+    if crate::tools::mcp_search::is_mcp(rule) {
+        return format!("`{rule}` with any arguments");
     }
     if let Some(mode) = rule.strip_prefix("subagent:") {
         if let Some(name) = mode.strip_prefix("external:") {
@@ -3388,6 +3449,27 @@ mod tests {
             std::os::unix::fs::symlink("config/.envrc", cwd.join("note.txt")).unwrap();
             assert!(!file_grant_ok("note.txt", cwd));
         }
+    }
+
+    #[test]
+    fn exact_action_rules_bind_identity_and_arguments() {
+        use serde_json::json;
+        let args = json!({"query":"rust security", "n": 2});
+        let rule = exact_action_rule("web_search", &args).unwrap();
+        assert!(rule.starts_with("exact:v1:web_search:"));
+        assert!(exact_action_matches(&rule, "web_search", &args));
+        assert!(!exact_action_matches(&rule, "web_search", &json!({"query":"rust security"})));
+        assert!(!exact_action_matches(&rule, "web_fetch", &args));
+
+        let mcp = json!({"path":"x", "__nyq_mcp_server":"docs", "__nyq_mcp_tool":"read"});
+        let mrule = exact_action_rule("mcp__docs__read", &mcp).unwrap();
+        assert!(mrule.starts_with("exact:v1:mcp:docs:read:"));
+        assert!(exact_action_matches(&mrule, "mcp__docs__read", &mcp));
+        // The display alias is deliberately not part of the durable identity.
+        assert!(exact_action_matches(&mrule, "mcp__other__read", &mcp));
+        // Hidden transport metadata is not part of the user's action hash.
+        let without_meta = json!({"path":"x"});
+        assert!(exact_action_rule("mcp__docs__read", &mcp) != exact_action_rule("web_search", &without_meta));
     }
 
     #[test]
