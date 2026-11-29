@@ -40,12 +40,6 @@ fn server_of(name: &str) -> &str {
         .unwrap_or("")
 }
 
-/// Server name for control-plane provenance callers outside this module.
-pub(crate) fn server_of_pub(name: &str) -> Option<String> {
-    let server = server_of(name);
-    (!server.is_empty()).then(|| server.to_string())
-}
-
 /// The two meta-tools, describing what is hidden.
 pub(crate) fn meta_specs(mcp: &[ToolSpec]) -> [ToolSpec; 2] {
     let mut servers: Vec<&str> = mcp.iter().map(|s| server_of(&s.name)).collect();

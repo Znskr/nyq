@@ -127,12 +127,23 @@ fn apply_env_tokio(cmd: &mut tokio::process::Command) {
 }
 
 fn base_args(dir: &Path, policy: RepoPolicy) -> Result<Vec<OsString>> {
+    base_args_file(dir, policy, false)
+}
+
+fn base_args_file(dir: &Path, policy: RepoPolicy, allow_file: bool) -> Result<Vec<OsString>> {
     let inspected = if policy == RepoPolicy::Skip {
         None
     } else {
         crate::git_repo::inspect(dir)
     };
     let mut pins = static_pins();
+    if allow_file {
+        for pin in &mut pins {
+            if pin == "protocol.file.allow=never" {
+                *pin = "protocol.file.allow=always".into();
+            }
+        }
+    }
     let mut recheck = None;
     match (policy, inspected) {
         (_, Some(repo)) => {
@@ -196,8 +207,18 @@ pub(crate) fn std_command(dir: &Path, policy: RepoPolicy) -> Result<std::process
 
 /// A hardened asynchronous git command; see [`std_command`].
 pub(crate) fn tokio_command(dir: &Path, policy: RepoPolicy) -> Result<tokio::process::Command> {
+    tokio_command_file(dir, policy, false)
+}
+
+/// A hardened asynchronous git command with a one-shot file-transport
+/// exception. Callers must first authorize the exact local path themselves.
+pub(crate) fn tokio_command_file(
+    dir: &Path,
+    policy: RepoPolicy,
+    allow_file: bool,
+) -> Result<tokio::process::Command> {
     let mut cmd = tokio::process::Command::new("git");
-    cmd.args(base_args(dir, policy)?);
+    cmd.args(base_args_file(dir, policy, allow_file)?);
     apply_env_tokio(&mut cmd);
     cmd.stdin(Stdio::null());
     Ok(cmd)

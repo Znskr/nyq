@@ -451,6 +451,51 @@ pub fn bash_prefix(cmd: &str) -> Option<String> {
     Some(prefix.join(" "))
 }
 
+
+/// The exact argv of a simple shell command as a durable boundary grant.
+/// The `=` marker means exact argv equality after static shell lexing, not a
+/// prefix grant; control operators, expansions and other dynamic words have
+/// no exact rule.
+pub fn bash_exact_rule(cmd: &str) -> Option<String> {
+    if has_control(cmd) {
+        return None;
+    }
+    let tokens = crate::command_effect::lex(cmd)?;
+    let mut words = Vec::new();
+    for token in tokens {
+        match token {
+            crate::command_effect::Token::Word(w) if !w.dynamic => words.push(w.text),
+            _ => return None,
+        }
+    }
+    (!words.is_empty()).then(|| format!("bash:={}", words.join(" ")))
+}
+
+/// The exact argv words a `bash:=…` rule names.
+pub fn bash_exact_words(rule: &str) -> Option<Vec<String>> {
+    let exact = rule.strip_prefix("bash:=")?;
+    let words: Vec<String> = exact.split_whitespace().map(str::to_string).collect();
+    (!words.is_empty()).then_some(words)
+}
+
+/// Whether a command has exactly the argv a `bash:=…` rule names.
+pub fn bash_exact_matches(rule: &str, cmd: &str) -> bool {
+    let Some(want) = bash_exact_words(rule) else {
+        return false;
+    };
+    let Some(tokens) = crate::command_effect::lex(cmd) else {
+        return false;
+    };
+    let words: Option<Vec<String>> = tokens
+        .into_iter()
+        .map(|token| match token {
+            crate::command_effect::Token::Word(w) if !w.dynamic => Some(w.text),
+            _ => None,
+        })
+        .collect();
+    words.is_some_and(|words| words == want)
+}
+
 /// Whether `cmd` is covered by a granted prefix: same leading words, no
 /// control operators, and for programs whose options can write files or
 /// start programs no dangerous trailing flags (see [`tail_flags_ok`]).

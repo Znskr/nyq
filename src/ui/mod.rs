@@ -154,10 +154,16 @@ fn drain_terminal_typeahead() {
 }
 
 /// Put a permission question to the person at the terminal (stderr/stdin).
-async fn ask_terminal(question: String) -> Approval {
+async fn ask_terminal(question: String, save: bool, trust_session: bool) -> Approval {
     let answer = tokio::task::spawn_blocking(move || {
         drain_terminal_typeahead();
-        eprint!("{question} [y/N/a(lways)] ");
+        let options = match (save, trust_session) {
+            (true, true) => "[y/N/s(save exact action)/t(rust session)]",
+            (true, false) => "[y/N/s(save)/a(lways)]",
+            (false, true) => "[y/N/t(rust session)]",
+            (false, false) => "[y/N/a(lways)]",
+        };
+        eprint!("{question} {options} ");
         let _ = io::stderr().flush();
         let mut line = String::new();
         io::stdin().read_line(&mut line).map(|_| line)
@@ -166,6 +172,8 @@ async fn ask_terminal(question: String) -> Approval {
     match answer.ok().and_then(Result::ok).as_deref().map(str::trim) {
         Some("y" | "Y" | "yes") => Approval::Yes,
         Some("a" | "A" | "always") => Approval::Always,
+        Some("t" | "T" | "trust") if trust_session => Approval::Always,
+        Some("s" | "S" | "save") if save => Approval::AlwaysSave,
         _ => Approval::No,
     }
 }
@@ -230,7 +238,7 @@ impl Ui for PlainUi {
         }
         if can_prompt(self.prompt) {
             let question = format!("Allow {}  {}?", req.tool, approval_line(req.summary, 120));
-            return ask_terminal(question).await;
+            return ask_terminal(question, req.save_rule.is_some(), req.trust_session).await;
         }
         eprintln!(
             "● {}  {} — denied ({})",
@@ -268,7 +276,7 @@ impl Approver for PlainApprover {
                 req.tool,
                 approval_line(req.summary, 120)
             );
-            return ask_terminal(question).await;
+            return ask_terminal(question, req.save_rule.is_some(), req.trust_session).await;
         }
         eprintln!(
             "● {} · {}  {} — denied ({})",

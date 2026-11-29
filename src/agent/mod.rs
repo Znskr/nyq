@@ -24,7 +24,7 @@ pub use diligence::{describe_effort, effort_setting};
 pub(crate) use journal::is_pure_read;
 #[allow(unused_imports)]
 pub use permission_rules::{
-    bash_matches, bash_matches_in, bash_prefix, grant_rule, grant_rule_in, is_allowed,
+    bash_exact_matches, bash_exact_rule, bash_matches, bash_matches_in, bash_prefix, grant_rule, grant_rule_in, is_allowed,
     is_allowed_in, rule_label,
 };
 #[allow(unused_imports)]
@@ -398,7 +398,8 @@ impl Agent {
         // must already see the restored provenance here.
         {
             let projected = compact::project(&self.items, &self.compaction);
-            self.taint.sync(projected.as_ref(), &self.cwd);
+            self.taint
+            .sync_with_mcp(projected.as_ref(), &self.cwd, self.tools.mcp_origins());
             self.taint.reconcile_context(projected.as_ref());
         }
     }

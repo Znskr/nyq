@@ -2056,6 +2056,10 @@ impl Tool for McpTool {
         }
     }
 
+    fn mcp_origin(&self) -> Option<(String, String)> {
+        Some((self.server.clone(), self.tool.clone()))
+    }
+
     /// MCP annotations are self-declared by the server and are not evidence
     /// for authorization: every call asks unless the user allows it with a
     /// permission rule or an explicit session grant.

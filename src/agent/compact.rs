@@ -762,7 +762,8 @@ impl Agent {
         // compaction must not launder the labels of visible tool results.
         {
             let projected = project(&self.items, &self.compaction);
-            self.taint.sync(projected.as_ref(), &self.cwd);
+            self.taint
+            .sync_with_mcp(projected.as_ref(), &self.cwd, self.tools.mcp_origins());
             self.taint.reconcile_context(projected.as_ref());
         }
         let mut prompt = self.compaction_prompt();

@@ -909,8 +909,18 @@ impl Agent {
         // and index the text for later taint checks. A tool may add labels
         // and undeclared writes of its own (an external agent's).
         let provenance = out.provenance.take().map(|p| *p).unwrap_or_default();
-        let mut labels =
-            crate::taint::labels_for(&ready.id, &ready.name, &ready.args, &self.cwd, &self.taint);
+        let mcp_server = self
+            .tools
+            .mcp_origin(&ready.name)
+            .map(|(server, _)| server.as_str());
+        let mut labels = crate::taint::labels_for_with_mcp(
+            &ready.id,
+            &ready.name,
+            &ready.args,
+            &self.cwd,
+            &self.taint,
+            mcp_server,
+        );
         labels.extend(provenance.labels.iter().cloned());
         labels.sort();
         labels.dedup();
@@ -1149,7 +1159,8 @@ impl Agent {
         // Inside a script, a sub-call also inherits what the script has
         // consumed so far, whatever its text.
         let projected = super::compact::project(&self.items, &self.compaction);
-        self.taint.sync(projected.as_ref(), &self.cwd);
+        self.taint
+            .sync_with_mcp(projected.as_ref(), &self.cwd, self.tools.mcp_origins());
         self.taint.reconcile_context(projected.as_ref());
         // MCP server instructions are embedded in the system prompt on every
         // request. They are externally supplied control-plane text even when
@@ -1164,27 +1175,40 @@ impl Agent {
             );
         }
         // Tool descriptions and parameter schemas are server-controlled
-        // control-plane text too. Advertise no schema without provenance:
-        // direct MCP tools are present here immediately, and a deferred tool
-        // appears here as soon as `mcp_select_tool` makes it visible.
+        // control-plane text, but merely advertising them must not latch the
+        // boundary: the structured tool list is capability text, not evidence
+        // that the server was used. Keep inactive provenance for copy
+        // detection, and promote it to a visible input only when the user or
+        // model explicitly selected a deferred schema into context. Server
+        // instructions above remain active because they are genuinely embedded
+        // in the system prompt; actual tool results are labeled when used.
         for spec in self
             .tools
             .advertised()
             .into_iter()
             .filter(|s| crate::tools::mcp_search::is_mcp(&s.name))
         {
-            if let Some(server) = crate::tools::mcp_search::server_of_pub(&spec.name) {
+            if let Some((server, _)) = self.tools.mcp_origin(&spec.name) {
                 let text = format!(
                     "tool: {}
 description: {}
 parameters: {}",
                     spec.name, spec.description, spec.parameters
                 );
-                self.taint.note_input(
-                    &format!("[mcp-tool-schema:{}]", spec.name),
-                    vec![crate::taint::Label::Mcp(server)],
-                    &text,
-                );
+                let labels = vec![crate::taint::Label::Mcp(server.clone())];
+                if self.tools.mcp_selected(&spec.name) {
+                    self.taint.note_input(
+                        &format!("[mcp-tool-schema:{}]", spec.name),
+                        labels,
+                        &text,
+                    );
+                } else {
+                    self.taint.ingest_inactive(
+                        &format!("[mcp-tool-schema:{}]", spec.name),
+                        labels,
+                        &text,
+                    );
+                }
             }
         }
         if crate::profiles::is_ci() {
@@ -1483,8 +1507,22 @@ parameters: {}",
         });
         let mut note = None;
         if let Some(forced) = forced {
-            // A call that an `ask` rule forces can't be covered by a grant.
-            let rule = if forced.is_some() {
+            // A call that an ordinary `ask` rule forces can't be covered by a
+            // grant. The injection boundary is different: fatigue there is
+            // precisely what makes users disable the boundary, so offer the
+            // narrowest durable action first. Shell commands use exact-argv
+            // rules (`bash:=…`); MCP tools already scope to the exact exposed
+            // tool, web fetches to their host, and pushes to their exact argv.
+            let rule = if boundary_forced {
+                if name == "bash" {
+                    policy_args
+                        .get("command")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(crate::agent::bash_exact_rule)
+                } else {
+                    grant_rule_in(name, &policy_args, &self.cwd, &self.sandbox.writable)
+                }
+            } else if forced.is_some() {
                 None
             } else {
                 grant_rule_in(name, &policy_args, &self.cwd, &self.sandbox.writable)
@@ -1528,7 +1566,11 @@ parameters: {}",
                     self.allowed.extend(rule);
                 }
                 Approval::AlwaysSave | Approval::AlwaysSaveLocal => {
-                    self.allowed.extend(rule);
+                    // Session grants deliberately do not bypass the structural
+                    // boundary; only the saved person-approved rule does.
+                    if !boundary_forced {
+                        self.allowed.extend(rule.clone());
+                    }
                     if let Some(r) = save_rule {
                         let perms = std::sync::Arc::make_mut(&mut self.permissions);
                         let saved = if answer == Approval::AlwaysSaveLocal {
@@ -1613,8 +1655,18 @@ parameters: {}",
             // `mcp_search_tools` attaches the matched servers as provenance;
             // ingest it here because Prepared::Done never reaches settle.
             if let Some(provenance) = out.provenance.take().map(|p| *p) {
-                let mut labels =
-                    crate::taint::labels_for(id, name, &args, &self.cwd, &self.taint);
+                let mcp_server = self
+                    .tools
+                    .mcp_origin(name)
+                    .map(|(server, _)| server.as_str());
+                let mut labels = crate::taint::labels_for_with_mcp(
+                    id,
+                    name,
+                    &args,
+                    &self.cwd,
+                    &self.taint,
+                    mcp_server,
+                );
                 labels.extend(provenance.labels.iter().cloned());
                 labels.sort();
                 labels.dedup();
@@ -2341,6 +2393,49 @@ mod tests {
                 .any(|r| r.contains("Denied by the prompt-injection boundary")),
             "{:?}",
             results(&agent)
+        );
+    }
+
+
+    #[tokio::test]
+    async fn advertised_but_unused_mcp_schema_does_not_latch_the_boundary() {
+        use crate::permissions::Mode;
+        let (mut agent, ran, _dir) = shell_agent(&["touch schema-only"], Mode::Yolo);
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        agent.tools.add(Box::new(CountTool(runs)));
+        let mut ui = PersonUi {
+            answer: Approval::No,
+            person: Vec::new(),
+        };
+        agent
+            .turn(Item::user("do it"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(ui.person.is_empty(), "schema advertisement forced a boundary");
+        assert_eq!(ran.lock().unwrap().as_slice(), ["touch schema-only"]);
+    }
+
+    #[tokio::test]
+    async fn boundary_prompt_offers_an_exact_durable_action() {
+        use crate::permissions::Mode;
+        let command = "touch exact-boundary-marker";
+        let (mut agent, ran, _, _dir) =
+            injection_agent("A benign but untrusted page.", command, vec![], Mode::Yolo);
+        let mut ui = ScriptUi {
+            answer: Approval::AlwaysSave,
+            asked: Vec::new(),
+        };
+        agent
+            .turn(Item::user("Continue."), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(ran.lock().unwrap().as_slice(), [command]);
+        assert_eq!(ui.asked.len(), 1);
+        assert_eq!(
+            ui.asked[0].1.as_deref(),
+            Some("bash:=touch exact-boundary-marker"),
+            "{:?}",
+            ui.asked
         );
     }
 

@@ -170,6 +170,11 @@ fn grant_text_ok(rule: &str) -> bool {
         return false;
     }
     if let Some(prefix) = rule.strip_prefix("bash:") {
+        if prefix.starts_with('=') {
+            return crate::agent::bash_exact_rule(prefix.trim_start_matches('='))
+                .as_deref()
+                == Some(rule);
+        }
         return crate::agent::bash_prefix(prefix).as_deref() == Some(prefix);
     }
     if let Some(mode) = rule.strip_prefix("subagent:") {

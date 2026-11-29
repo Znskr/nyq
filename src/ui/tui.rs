@@ -177,22 +177,23 @@ fn approval_choices(a: &PendingApproval) -> Vec<(char, Approval, String)> {
             None => "Always: can't be scoped to a rule here, approves once".into(),
         }
     };
-    let mut choices = vec![
-        ('y', Approval::Yes, "Yes, once".to_string()),
-        ('a', Approval::Always, always),
-    ];
+    let mut choices = vec![('y', Approval::Yes, "Yes, once".to_string())];
     if let Some(r) = &a.save_rule {
-        choices.push((
-            's',
-            Approval::AlwaysSave,
-            format!("Always, and save `{r}` to permissions.json"),
-        ));
-        choices.push((
-            'l',
-            Approval::AlwaysSaveLocal,
-            format!("Always, and save `{r}` for this workspace only"),
-        ));
+        let save_label = if a.trust_session {
+            format!("Always allow this exact action, and save `{r}` to permissions.json")
+        } else {
+            format!("Always, and save `{r}` to permissions.json")
+        };
+        choices.push(('s', Approval::AlwaysSave, save_label));
+        if !a.trust_session {
+            choices.push((
+                'l',
+                Approval::AlwaysSaveLocal,
+                format!("Always, and save `{r}` for this workspace only"),
+            ));
+        }
     }
+    choices.push(('a', Approval::Always, always));
     choices.push(('n', Approval::No, "No, tell nyq what to do instead".into()));
     choices
 }

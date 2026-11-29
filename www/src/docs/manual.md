@@ -1194,8 +1194,8 @@ The part before `when` is any rule pattern or an effect (`exec`, `net`, `write`,
 There is also a structural boundary, on by default: once untrusted content has
 entered the model-visible context (a web page, MCP tool/resource/prompt answer
 or server instruction—including a slash-expanded `/mcp:server:prompt` or a
-deferred `mcp_search_tools` result, or an advertised MCP tool description or
-parameter schema—extension or child report, external agent output, or an
+deferred `mcp_search_tools` result, the explicitly selected schema of a
+deferred MCP tool, extension or child report, external agent output, or an
 untrusted file), it remains untrusted for as long as that content
 or a compaction derived from it remains visible. Starting a new user turn does
 not clear it. Only transcript removal or compaction that actually drops the
@@ -1222,9 +1222,12 @@ unattended. ACP sessions still send a real permission request in yolo mode for
 these calls, with allow-once and reject only; print/headless mode denies them
 unless `--prompt-permissions` can reach a terminal. Approval is scoped to the
 one pending action: it never covers queued follow-ups, steering input, later
-turns or background tasks. Choosing `Always` on this mandatory-person prompt is
-a separate visible decision to trust untrusted context for the rest of the
-session. In the CI profile boundary side effects fail closed unless your own
+turns or background tasks. The mandatory-person prompt offers narrow durable approval first when the
+action can be scoped: exact shell argv (`bash:=…`), the exact MCP tool, the
+web host, or the exact push target. Saving that rule is a person-approved
+user-level grant and continues to apply while untrusted context is present.
+Choosing `Always` remains the separate, visibly labelled broad decision to
+trust all untrusted context for the rest of the session. In the CI profile boundary side effects fail closed unless your own
 explicit allow rule covers the exact action or the command is in user-level
 `ci_allowed_commands`. The boundary is a user-level setting only:
 `"taint": {"context_boundary": false}` in `~/.nyq/permissions.json` disables
@@ -1454,6 +1457,31 @@ supported:
     "internal": { "url": "https://mcp.example.com/mcp", "headers": { "X-Team": "${TEAM}" }, "bearer_token_env": "INTERNAL_TOKEN" }
 } }
 ```
+
+
+Advertised MCP tool names, descriptions and schemas are still server-controlled
+capability text and are fenced/provenanced internally, but merely advertising a
+schema does not by itself latch the injection boundary. This is a deliberate
+usability tradeoff: an unused configured server should not make every routine
+`cargo test` require approval. The boundary latches when MCP content is actually
+used or read as instructions—tool/resource/prompt results, server instructions
+embedded in the system prompt, search results, or a deferred schema explicitly
+selected with `mcp_select_tool`. MCP provenance is tracked from the structured
+server/tool identity recorded at registration, not by reverse-parsing the
+sanitized exposed tool name.
+
+Internal git clones refuse local paths and `file://` remotes because the file
+transport can expose repository-selected configuration. The error names the
+blocked path and the remedy. A narrow exception is available only in the
+user-level `~/.nyq/permissions.json` (never a project file):
+
+```json
+{ "git_file_protocol_allow": ["/exact/path/to/local/repo"] }
+```
+
+The entry must exactly name the local repository path being cloned. It permits
+the file transport only for that one clone invocation; it is not a general
+`file://` allowlist.
 
 Per-server keys: `"enabled": false` keeps a server configured but not started;
 `"required": true` makes startup fail with a clear error when it cannot connect;

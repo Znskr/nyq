@@ -35,7 +35,7 @@
 //! and restored on resume, so a resumed session still flags a call that
 //! reads a file written from untrusted content in an earlier run.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -1191,11 +1191,6 @@ fn bash_write_targets(command: &str, cwd: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn mcp_server(tool: &str) -> Option<&str> {
-    let rest = tool.strip_prefix("mcp__")?;
-    rest.split_once("__").map(|(server, _)| server)
-}
-
 fn ext_name(tool: &str) -> Option<&str> {
     let rest = tool.strip_prefix(crate::extensions::TOOL_PREFIX)?;
     rest.split_once("__").map(|(ext, _)| ext)
@@ -1263,6 +1258,19 @@ pub fn is_user_message(item: &Item) -> bool {
 /// a URL), which depends on each tool's arguments, not on its effects; an
 /// unknown tool's result gets the conservative labels below.
 pub fn labels_for(call_id: &str, tool: &str, args: &Value, cwd: &Path, index: &Index) -> Labels {
+    labels_for_with_mcp(call_id, tool, args, cwd, index, None)
+}
+
+/// Provenance of one call's result, using the MCP identity recorded when the
+/// tool was registered rather than reverse-parsing its lossy display name.
+pub fn labels_for_with_mcp(
+    call_id: &str,
+    tool: &str,
+    args: &Value,
+    cwd: &Path,
+    index: &Index,
+    mcp_server: Option<&str>,
+) -> Labels {
     let mut labels = BTreeSet::new();
     let file = |path: &str, labels: &mut BTreeSet<Label>| {
         if let Some(full) = crate::agent::lexical(cwd, path) {
@@ -1329,7 +1337,7 @@ pub fn labels_for(call_id: &str, tool: &str, args: &Value, cwd: &Path, index: &I
                 if let Some(agent) = external_agent(tool, args) {
                     labels.insert(Label::External(agent.into()));
                 }
-            } else if let Some(server) = mcp_server(tool) {
+            } else if let Some(server) = mcp_server {
                 labels.insert(Label::Mcp(server.into()));
             } else if let Some(ext) = ext_name(tool) {
                 labels.insert(Label::Ext(ext.into()));
@@ -2030,6 +2038,16 @@ impl Index {
     /// resumed session, child results delivered as user messages). Results
     /// stored without labels get them from their call.
     pub fn sync(&mut self, items: &[Item], cwd: &Path) {
+        self.sync_with_mcp(items, cwd, &BTreeMap::new());
+    }
+
+    /// Catch up with the transcript using registration-time MCP identities.
+    pub fn sync_with_mcp(
+        &mut self,
+        items: &[Item],
+        cwd: &Path,
+        mcp: &BTreeMap<String, (String, String)>,
+    ) {
         let mut calls: HashMap<&str, (&str, &str)> = HashMap::new();
         for item in items {
             match item {
@@ -2047,7 +2065,8 @@ impl Index {
                         labels.clone()
                     } else if let Some((name, arguments)) = calls.get(id.as_str()) {
                         let args = serde_json::from_str(arguments).unwrap_or_default();
-                        labels_for(id, name, &args, cwd, self)
+                        let server = mcp.get(*name).map(|(server, _)| server.as_str());
+                        labels_for_with_mcp(id, name, &args, cwd, self, server)
                     } else {
                         Vec::new()
                     };

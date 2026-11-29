@@ -1529,9 +1529,19 @@ impl Asker {
             acp::PermissionOptionKind::AllowOnce,
         )];
         if req.trust_session {
+            if let Some(rule) = req.save_rule.as_ref() {
+                options.push(acp::PermissionOption::new(
+                    "save_exact",
+                    format!(
+                        "Always allow this exact action (save `{}`)",
+                        crate::textsafe::escape_controls(rule)
+                    ),
+                    acp::PermissionOptionKind::AllowAlways,
+                ));
+            }
             options.push(acp::PermissionOption::new(
                 "trust_session",
-                "Trust untrusted context for this session",
+                "Trust all untrusted context for this session",
                 acp::PermissionOptionKind::AllowAlways,
             ));
         } else if let Some(rule) = req.rule.as_ref().filter(|_| !req.needs_person) {
@@ -1566,6 +1576,7 @@ impl Asker {
                 acp::RequestPermissionOutcome::Selected(s) => match &*s.option_id.0 {
                     "allow_once" => Approval::Yes,
                     "allow_always" | "trust_session" => Approval::Always,
+                    "save_exact" => Approval::AlwaysSave,
                     _ => Approval::No,
                 },
                 _ => Approval::No,

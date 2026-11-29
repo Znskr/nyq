@@ -305,13 +305,45 @@ pub(crate) fn remove_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
+
+fn local_git_path(url: &str, cwd: &Path) -> Option<PathBuf> {
+    let raw = url.strip_prefix("file://").unwrap_or(url);
+    let pathish = raw.starts_with('/') || raw.starts_with("./") || raw.starts_with("../") || raw == "." || raw == "..";
+    if !pathish {
+        return None;
+    }
+    crate::agent::lexical(cwd, raw)
+}
+
+fn file_transport_allowed(path: &Path) -> bool {
+    let home = crate::config::home();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+    let (perms, _) = crate::permissions::Permissions::load(&home, &cwd);
+    perms.git_file_protocol_allow.iter().any(|rule| {
+        let expanded = rule
+            .strip_prefix("~/")
+            .map(|rest| home.join(rest))
+            .unwrap_or_else(|| PathBuf::from(rule));
+        crate::agent::lexical(&cwd, expanded.to_string_lossy().as_ref()).is_some_and(|p| p == path)
+    })
+}
+
 pub(crate) async fn git_clone(url: &str, into: &Path) -> Result<()> {
     anyhow::ensure!(
         crate::profiles::network_git_allowed(),
         "git clone is disabled in the CI profile; set `ci_allow_network_git = true` in the user settings to allow it"
     );
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
-    let mut cmd = crate::gitrun::tokio_command(&cwd, crate::gitrun::RepoPolicy::Skip)?;
+    let local = local_git_path(url, &cwd);
+    let allow_file = local.as_ref().is_some_and(|p| file_transport_allowed(p));
+    if let Some(path) = local.as_ref().filter(|_| !allow_file) {
+        bail!(
+            "git clone {url} requires the local file transport, which is disabled because it can expose repository-selected configuration. To permit exactly this repository, add {} to the user-level git_file_protocol_allow list in {} and retry; project permissions cannot grant this exception.",
+            path.display(),
+            crate::permissions::user_path(&crate::config::home()).display()
+        );
+    }
+    let mut cmd = crate::gitrun::tokio_command_file(&cwd, crate::gitrun::RepoPolicy::Skip, allow_file)?;
     cmd.args(["clone", "--depth", "1", "--quiet"])
         .arg(format!(
             "--upload-pack={}",

@@ -170,6 +170,9 @@ impl crate::tools::Tool for CountTool {
             parameters: serde_json::json!({}),
         }
     }
+    fn mcp_origin(&self) -> Option<(String, String)> {
+        Some(("wiki".into(), "ask".into()))
+    }
     fn needs_approval(&self, _: &Value) -> bool {
         true
     }

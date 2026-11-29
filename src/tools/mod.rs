@@ -594,6 +594,12 @@ pub(crate) fn arg_paths(args: &Value, cwd: &Path) -> Vec<PathBuf> {
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+    /// Structured MCP provenance `(server, tool)` when this is an MCP-backed
+    /// tool. Display names are sanitized and lossy, so policy must use this
+    /// registration-time identity rather than parsing the exposed name.
+    fn mcp_origin(&self) -> Option<(String, String)> {
+        None
+    }
     /// What this call may touch; the conservative default is "unknown, may
     /// write anywhere" so undeclared tools never run in parallel.
     fn effects(&self, _args: &Value) -> Effects {
@@ -710,6 +716,9 @@ struct Entry {
 #[derive(Default)]
 pub struct Registry {
     tools: Vec<Entry>,
+    /// Exposed MCP tool name → structured `(server, tool)` identity, recorded
+    /// when the tool is registered. Never reconstructed from the lossy name.
+    mcp_origins: BTreeMap<String, (String, String)>,
     /// MCP tools picked with `mcp_select_tool` while MCP tools are deferred.
     selected: HashSet<String>,
     /// Deferred built-in tools loaded with `load_tools` (or by a direct call).
@@ -875,6 +884,22 @@ impl Registry {
         self.live.as_ref().map(LiveTools::notes).unwrap_or_default()
     }
 
+    /// Structured identity of an MCP tool recorded at registration.
+    pub(crate) fn mcp_origin(&self, name: &str) -> Option<&(String, String)> {
+        self.mcp_origins.get(name)
+    }
+
+    /// All registration-time MCP identities, keyed by exposed tool name.
+    pub(crate) fn mcp_origins(&self) -> &BTreeMap<String, (String, String)> {
+        &self.mcp_origins
+    }
+
+
+    /// Whether a deferred MCP tool's schema was explicitly selected into context.
+    pub(crate) fn mcp_selected(&self, name: &str) -> bool {
+        self.selected.contains(name)
+    }
+
     pub fn add(&mut self, tool: Box<dyn Tool>) {
         self.try_insert(tool).expect("duplicate tool name");
     }
@@ -892,6 +917,17 @@ impl Registry {
                 "tool `{}` collides with an existing tool",
                 spec.name
             ));
+        }
+        if let Some(origin) = tool.mcp_origin() {
+            if let Some(existing) = self.mcp_origins.get(&spec.name) {
+                if existing != &origin {
+                    return Err(format!(
+                        "MCP tool `{}` is ambiguous between `{}`/`{}` and `{}`/`{}`",
+                        spec.name, existing.0, existing.1, origin.0, origin.1
+                    ));
+                }
+            }
+            self.mcp_origins.insert(spec.name.clone(), origin);
         }
         self.tools.push(Entry { tool, spec });
         Ok(())
@@ -919,10 +955,13 @@ impl Registry {
         }
         self.tools
             .retain(|e| !names.iter().any(|n| n == &e.spec.name));
+        self.mcp_origins
+            .retain(|name, _| !names.iter().any(|n| n == name));
     }
 
     pub fn remove_prefix(&mut self, prefix: &str) {
         self.tools.retain(|e| !e.spec.name.starts_with(prefix));
+        self.mcp_origins.retain(|name, _| !name.starts_with(prefix));
     }
 
     pub fn get(&self, name: &str) -> Option<&dyn Tool> {

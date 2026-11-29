@@ -373,6 +373,9 @@ pub struct Permissions {
     pub session_rules: Vec<crate::grants::SessionRule>,
     /// The taint mode (user and project files combined).
     pub taint: TaintPolicy,
+    /// Exact local repository paths the user explicitly allows internal
+    /// `git clone` operations to read through the file transport.
+    pub git_file_protocol_allow: Vec<String>,
 }
 
 #[derive(Default)]
@@ -381,6 +384,7 @@ struct Rules {
     ask: Vec<String>,
     deny: Vec<String>,
     taint: TaintPolicy,
+    git_file_protocol_allow: Vec<String>,
     /// Rules that were dropped (bad taint conditions), to warn about.
     dropped: Vec<String>,
 }
@@ -467,6 +471,12 @@ fn parse_with(text: &str, limits: &LoadLimits) -> Result<Rules, String> {
         ask,
         deny,
         taint: parse_taint(map.get("taint"))?,
+        git_file_protocol_allow: cap_rules(
+            "git_file_protocol_allow",
+            list("git_file_protocol_allow")?,
+            limits,
+            &mut dropped,
+        ),
         dropped,
     })
 }
@@ -540,6 +550,7 @@ impl Permissions {
                 perms.ask = r.ask;
                 perms.deny = r.deny;
                 perms.taint = r.taint;
+                perms.git_file_protocol_allow = r.git_file_protocol_allow;
             }
             Ok(None) => {}
             Err(e) => warnings.push(format!("ignoring {}: {e}", perms.path.display())),
@@ -1012,7 +1023,11 @@ pub fn matches(pattern: &str, tool: &str, args: &Value, strict: bool) -> bool {
         }
         let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
         return if strict {
-            bash_matches(prefix, cmd)
+            if prefix.starts_with('=') {
+                crate::agent::bash_exact_matches(pattern, cmd)
+            } else {
+                bash_matches(prefix, cmd)
+            }
         } else {
             bash_mentions(prefix, cmd)
         };
