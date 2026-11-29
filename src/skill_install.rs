@@ -1215,7 +1215,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("transport 'file' not allowed"), "{err}");
+        assert!(err.contains("requires the local file transport"), "{err}");
         assert!(!dest.join("deploy/SKILL.md").exists());
     }
 
