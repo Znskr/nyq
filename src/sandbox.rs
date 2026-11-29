@@ -4199,7 +4199,7 @@ mod tests {
         let xdg = t.path().join("xdg");
         let mut map2 = map.clone();
         map2.insert("XDG_CONFIG_HOME", xdg.clone().into_os_string());
-        let paths = credential_paths_with(&[effective.clone()], &|name| map2.get(name).cloned());
+        let paths = credential_paths_with(std::slice::from_ref(&effective), &|name| map2.get(name).cloned());
         for rel in ["gh", "git/credentials", "glab-cli", "tea", "hub"] {
             assert!(paths.contains(&xdg.join(rel)), "missing xdg {rel}");
         }

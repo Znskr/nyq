@@ -1332,7 +1332,7 @@ parameters: {}",
             .as_deref()
             .is_some_and(crate::gitpush::is_push_command);
         let network_exact_grant = command.as_deref().is_some_and(|cmd| {
-            let mut rules: Vec<String> = self.permissions.allow.iter().cloned().collect();
+            let mut rules: Vec<String> = self.permissions.allow.to_vec();
             rules.extend(self.permissions.local.iter().cloned());
             crate::agent::bash_exact_exec_for_rules(rules.iter(), cmd, &self.cwd).is_some()
         });

@@ -370,11 +370,8 @@ async fn run_command_full(
     };
     let mut is_error = timed_out || failed;
     let mut content = crate::sandbox::first_notes_only(bytes);
-    if !is_error
-        && status.as_ref().is_some_and(|s| s.success())
-        && upstream_write.is_some()
-    {
-        let (branch, remote, merge) = upstream_write.expect("checked above");
+    if !is_error && status.as_ref().is_some_and(|s| s.success()) {
+        if let Some((branch, remote, merge)) = upstream_write {
         let mut upstream_error = None;
         for (key, value) in [
             (format!("branch.{branch}.remote"), remote),
@@ -403,6 +400,7 @@ async fn run_command_full(
                 is_error = true;
                 push_line(&mut content, &format!("push succeeded, but writing the upstream failed closed: {e}"));
             }
+        }
         }
     }
     if timed_out {
