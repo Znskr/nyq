@@ -590,6 +590,7 @@ struct TypedRun {
     /// The child's workspace (its worktree when isolated).
     root: std::path::PathBuf,
     sandbox: Arc<crate::sandbox::Policy>,
+    network_latch: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TypedRun {
@@ -599,6 +600,7 @@ impl TypedRun {
             typed,
             root: root.to_path_buf(),
             sandbox: ctx.sandbox.clone(),
+            network_latch: ctx.network_latch.clone(),
         })
     }
 
@@ -626,7 +628,13 @@ impl TypedRun {
             None
         };
         self.typed
-            .check(text, &self.root, &self.sandbox, cancel)
+            .check(
+                text,
+                &self.root,
+                &self.sandbox,
+                cancel,
+                self.network_latch.clone(),
+            )
             .await
     }
 }
@@ -750,10 +758,20 @@ async fn drive_child(
     // merges them only after verifying they were persisted, and never treats
     // them as active session grants.
     let mut saved = Vec::new();
-    for rule in agent.permissions.allow.iter().filter(|r| !ctx.permissions.allow.contains(*r)) {
+    for rule in agent
+        .permissions
+        .allow
+        .iter()
+        .filter(|r| !ctx.permissions.allow.contains(*r))
+    {
         saved.push(format!("saved:{rule}"));
     }
-    for rule in agent.permissions.local.iter().filter(|r| !ctx.permissions.local.contains(*r)) {
+    for rule in agent
+        .permissions
+        .local
+        .iter()
+        .filter(|r| !ctx.permissions.local.contains(*r))
+    {
         saved.push(format!("saved-local:{rule}"));
     }
     ctx.granted
@@ -1873,7 +1891,12 @@ mod tests {
         assert!(Subagent.needs_approval(&policy));
         let out = Subagent.run(followup, &ctx).await;
         assert!(!out.is_error, "{}", out.content);
-        let jobs = crate::orchestration::store(&store).unwrap().lock().unwrap().jobs.len();
+        let jobs = crate::orchestration::store(&store)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .jobs
+            .len();
         assert_eq!(jobs, 2);
     }
 
@@ -2186,7 +2209,10 @@ mod tests {
         assert_eq!(asked[0].1, "touch ran.txt");
         let shown_rule = asked[0].2.as_deref().unwrap_or_default();
         assert!(shown_rule.starts_with("bash:=v4:"), "{shown_rule}");
-        assert!(shown_rule.contains(&dir.path().to_string_lossy().as_ref().replace('\\', "\\\\")), "{shown_rule}");
+        assert!(
+            shown_rule.contains(&dir.path().to_string_lossy().as_ref().replace('\\', "\\\\")),
+            "{shown_rule}"
+        );
         assert!(granted.is_empty());
 
         let (dir, out, approver, fake, _) = run_touch(Approval::No, Default::default()).await;
@@ -3398,7 +3424,9 @@ mod tests {
         let out = results(&agent);
         assert!(out[1].contains("denied"), "{out:?}");
         assert!(seen.prompts.lock().unwrap().is_empty());
-        assert!(out.iter().any(|r| r.contains("The user denied this tool call")));
+        assert!(out
+            .iter()
+            .any(|r| r.contains("The user denied this tool call")));
         assert!(!repo.path().join("README.md").exists());
         let read: Vec<String> = crate::taint::labels_for(
             "r",

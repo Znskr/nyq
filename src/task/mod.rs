@@ -40,7 +40,7 @@
 //! - `Verdict::Escalate(why)` → straight to the top of the ladder;
 //! - `Verdict::Pass` → the task is done; store a memo if `Task.memo` is set.
 //!
-//! The wiring builds one [`Exec`] (with `ShellRunner::new(sandbox_policy)`, the
+//! The wiring builds one [`Exec`] (with `ShellRunner::new(sandbox_policy, network_latch)`, the
 //! run's cancel token, and timeouts from settings) and one [`ValidateCx`] per
 //! submit, filling `touched` from the files the task wrote.
 //!

@@ -34,6 +34,7 @@ pub(crate) async fn run(args: &[std::ffi::OsString]) -> Result<()> {
         "transport-identity" => transport_identity(&text[1..]),
         "env-scrub" => env_scrub(&text[1..]),
         "bash-exact-rule" => bash_exact_rule(&text[1..]),
+        "typed-check" => typed_check(&text[1..]).await,
         other => bail!("unknown adversarial test command `{other}`"),
     }
 }
@@ -42,10 +43,8 @@ fn gitrun(args: &[String]) -> Result<()> {
     if args.len() < 3 || args[1] != "--" {
         bail!("usage: nyq __adversarial gitrun CWD -- GIT-ARGS...");
     }
-    let mut cmd = crate::gitrun::std_command(
-        Path::new(&args[0]),
-        crate::gitrun::RepoPolicy::Required,
-    )?;
+    let mut cmd =
+        crate::gitrun::std_command(Path::new(&args[0]), crate::gitrun::RepoPolicy::Required)?;
     cmd.args(&args[2..]);
     let out = cmd.output()?;
     print!("{}", String::from_utf8_lossy(&out.stdout));
@@ -153,11 +152,42 @@ async fn sandbox_run(args: &[String]) -> Result<()> {
     }
 }
 
+async fn typed_check(args: &[String]) -> Result<()> {
+    if args.len() != 3 {
+        bail!("usage: nyq __adversarial typed-check CWD TEXT VALIDATOR-COMMAND");
+    }
+    let typed = crate::tools::typed::Typed::from_args(&json!({
+        "validators": [format!("cmd:{}", args[2])]
+    }))
+    .map_err(|e| anyhow::anyhow!(e))?
+    .ok_or_else(|| anyhow::anyhow!("validator did not construct a typed task"))?;
+    let policy = crate::sandbox::Policy {
+        network: true,
+        ..Default::default()
+    };
+    let latch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let checked = typed
+        .check(&args[1], Path::new(&args[0]), &policy, &cancel, latch)
+        .await;
+    println!(
+        "{}",
+        json!({
+            "failed": checked.failure.is_some(),
+            "checks": checked.checks,
+        })
+    );
+    Ok(())
+}
+
 fn web_scope(args: &[String]) -> Result<()> {
     if args.len() != 2 {
         bail!("usage: nyq __adversarial web-scope RULE URL");
     }
-    println!("{}", crate::agent::permission_rules::web_scope_matches(&args[0], &args[1]));
+    println!(
+        "{}",
+        crate::agent::permission_rules::web_scope_matches(&args[0], &args[1])
+    );
     Ok(())
 }
 
@@ -182,7 +212,8 @@ fn transport_identity(args: &[String]) -> Result<()> {
     if args.len() != 1 {
         bail!("usage: nyq __adversarial transport-identity REPO");
     }
-    let Some(identity) = crate::skill_install::transport_object_identity(Path::new(&args[0])) else {
+    let Some(identity) = crate::skill_install::transport_object_identity(Path::new(&args[0]))
+    else {
         bail!("no transport identity")
     };
     println!("{identity}");
@@ -221,15 +252,26 @@ fn env_scrub(args: &[String]) -> Result<()> {
         .iter()
         .map(|arg| {
             let (key, value) = arg.split_once('=').unwrap_or((arg.as_str(), ""));
-            (std::ffi::OsString::from(key), std::ffi::OsString::from(value))
+            (
+                std::ffi::OsString::from(key),
+                std::ffi::OsString::from(value),
+            )
         })
         .collect();
     let passthrough: Vec<String> = std::env::var("NYQ_ADVERSARIAL_ENV_PASSTHROUGH")
         .ok()
         .map(|v| v.split(',').map(str::to_string).collect())
         .unwrap_or_default();
-    let (remove, _) = crate::sandbox::push_credential_environment_with_passthrough(vars, &passthrough);
-    println!("{}", remove.iter().map(|v| v.to_string_lossy()).collect::<Vec<_>>().join(","));
+    let (remove, _) =
+        crate::sandbox::push_credential_environment_with_passthrough(vars, &passthrough);
+    println!(
+        "{}",
+        remove
+            .iter()
+            .map(|v| v.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
     Ok(())
 }
 

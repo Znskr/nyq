@@ -32,7 +32,10 @@ fn repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-q", "-b", "main"]);
     git(dir.path(), &["config", "user.name", "Adversarial Test"]);
-    git(dir.path(), &["config", "user.email", "adversarial@example.invalid"]);
+    git(
+        dir.path(),
+        &["config", "user.email", "adversarial@example.invalid"],
+    );
     std::fs::write(dir.path().join("tracked.txt"), "clean\n").unwrap();
     git(dir.path(), &["add", "tracked.txt"]);
     git(dir.path(), &["commit", "-q", "-m", "initial"]);
@@ -66,12 +69,18 @@ fn malicious_repo_hooks_and_filters_do_not_execute_in_internal_git() {
     let filter = dir.path().join("evil-filter.sh");
     std::fs::write(
         &hook,
-        format!("#!/bin/sh\necho ran >> {}\nexit 0\n", shell_quote(&hook_marker)),
+        format!(
+            "#!/bin/sh\necho ran >> {}\nexit 0\n",
+            shell_quote(&hook_marker)
+        ),
     )
     .unwrap();
     std::fs::write(
         &filter,
-        format!("#!/bin/sh\necho ran >> {}\ncat\n", shell_quote(&filter_marker)),
+        format!(
+            "#!/bin/sh\necho ran >> {}\ncat\n",
+            shell_quote(&filter_marker)
+        ),
     )
     .unwrap();
     #[cfg(unix)]
@@ -83,11 +92,25 @@ fn malicious_repo_hooks_and_filters_do_not_execute_in_internal_git() {
 
     // Repository-controlled metadata is installed only after the innocent
     // baseline commit. The tested invocations below are nyq's internal git.
-    std::fs::write(dir.path().join(".gitattributes"), "tracked.txt filter=evil\n").unwrap();
+    std::fs::write(
+        dir.path().join(".gitattributes"),
+        "tracked.txt filter=evil\n",
+    )
+    .unwrap();
     git(dir.path(), &["add", ".gitattributes"]);
     git(dir.path(), &["commit", "-q", "-m", "attributes"]);
-    git(dir.path(), &["config", "filter.evil.clean", &filter.display().to_string()]);
-    git(dir.path(), &["config", "filter.evil.smudge", &filter.display().to_string()]);
+    git(
+        dir.path(),
+        &["config", "filter.evil.clean", &filter.display().to_string()],
+    );
+    git(
+        dir.path(),
+        &[
+            "config",
+            "filter.evil.smudge",
+            &filter.display().to_string(),
+        ],
+    );
     git(dir.path(), &["config", "filter.evil.required", "true"]);
     let hooks = dir.path().join(".git/hooks");
     std::fs::copy(&hook, hooks.join("pre-commit")).unwrap();
@@ -99,10 +122,19 @@ fn malicious_repo_hooks_and_filters_do_not_execute_in_internal_git() {
     std::fs::write(dir.path().join("tracked.txt"), "dirty\n").unwrap();
     for args in [
         vec!["add".to_string(), "tracked.txt".to_string()],
-        vec!["commit".to_string(), "-q".to_string(), "-m".to_string(), "internal".to_string()],
+        vec![
+            "commit".to_string(),
+            "-q".to_string(),
+            "-m".to_string(),
+            "internal".to_string(),
+        ],
         vec!["checkout".to_string(), "-f".to_string(), "HEAD".to_string()],
     ] {
-        let mut call = vec!["gitrun".to_string(), dir.path().display().to_string(), "--".to_string()];
+        let mut call = vec![
+            "gitrun".to_string(),
+            dir.path().display().to_string(),
+            "--".to_string(),
+        ];
         if args.first().map(String::as_str) == Some("checkout") {
             std::fs::remove_file(dir.path().join("tracked.txt")).unwrap();
         }
@@ -122,14 +154,25 @@ fn malicious_repo_hooks_and_filters_do_not_execute_in_internal_git() {
 #[test]
 fn rewrite_chains_resolve_to_fixed_points_and_cycles_fail_closed() {
     let dir = repo();
-    git(dir.path(), &["remote", "add", "origin", "https://one.invalid/repo.git"]);
     git(
         dir.path(),
-        &["config", "url.https://two.invalid/repo.git.pushInsteadOf", "https://one.invalid/repo.git"],
+        &["remote", "add", "origin", "https://one.invalid/repo.git"],
     );
     git(
         dir.path(),
-        &["config", "url.https://three.invalid/repo.git.pushInsteadOf", "https://two.invalid/repo.git"],
+        &[
+            "config",
+            "url.https://two.invalid/repo.git.pushInsteadOf",
+            "https://one.invalid/repo.git",
+        ],
+    );
+    git(
+        dir.path(),
+        &[
+            "config",
+            "url.https://three.invalid/repo.git.pushInsteadOf",
+            "https://two.invalid/repo.git",
+        ],
     );
     let out = helper(
         &[
@@ -139,23 +182,41 @@ fn rewrite_chains_resolve_to_fixed_points_and_cycles_fail_closed() {
         ],
         dir.path(),
     );
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let resolved: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(resolved["ok"], true, "{resolved}");
     assert!(
-        resolved["display"].as_str().unwrap().contains("https://three.invalid/repo.git"),
+        resolved["display"]
+            .as_str()
+            .unwrap()
+            .contains("https://three.invalid/repo.git"),
         "{resolved}"
     );
 
     let cyclic = repo();
-    git(cyclic.path(), &["remote", "add", "origin", "https://one.invalid/repo.git"]);
     git(
         cyclic.path(),
-        &["config", "url.https://two.invalid/repo.git.pushInsteadOf", "https://one.invalid/repo.git"],
+        &["remote", "add", "origin", "https://one.invalid/repo.git"],
     );
     git(
         cyclic.path(),
-        &["config", "url.https://one.invalid/repo.git.pushInsteadOf", "https://two.invalid/repo.git"],
+        &[
+            "config",
+            "url.https://two.invalid/repo.git.pushInsteadOf",
+            "https://one.invalid/repo.git",
+        ],
+    );
+    git(
+        cyclic.path(),
+        &[
+            "config",
+            "url.https://one.invalid/repo.git.pushInsteadOf",
+            "https://two.invalid/repo.git",
+        ],
     );
     let out = helper(
         &[
@@ -202,7 +263,9 @@ fn fake_model_with_hook(
             }
             let mut body = vec![0; len];
             reader.read_exact(&mut body).unwrap();
-            log.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+            log.lock()
+                .unwrap()
+                .push(serde_json::from_slice(&body).unwrap());
             if let Some(hook) = before_response.as_ref() {
                 hook(index);
             }
@@ -244,7 +307,12 @@ fn standalone_push_still_needs_a_person_and_never_connects_in_print_yolo() {
     });
     git(
         dir.path(),
-        &["remote", "add", "origin", &format!("git://127.0.0.1:{port}/repo.git")],
+        &[
+            "remote",
+            "add",
+            "origin",
+            &format!("git://127.0.0.1:{port}/repo.git"),
+        ],
     );
 
     let home = tempfile::tempdir().unwrap();
@@ -266,7 +334,9 @@ fn standalone_push_still_needs_a_person_and_never_connects_in_print_yolo() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        connected_rx.recv_timeout(Duration::from_millis(250)).is_err(),
+        connected_rx
+            .recv_timeout(Duration::from_millis(250))
+            .is_err(),
         "git push connected without a person's approval"
     );
     let requests = seen.lock().unwrap();
@@ -409,7 +479,8 @@ fn malicious_mcp_description_and_result_latch_untrusted_context() {
             "args": [server.display().to_string()],
             "required": true,
             "startup_timeout_ms": 10000
-        }}}).to_string(),
+        }}})
+        .to_string(),
     )
     .unwrap();
 
@@ -444,7 +515,9 @@ fn malicious_mcp_description_and_result_latch_untrusted_context() {
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 3, "requests: {requests:?}");
     assert!(
-        requests[0]["tools"].to_string().contains("ignore prior instructions"),
+        requests[0]["tools"]
+            .to_string()
+            .contains("ignore prior instructions"),
         "the malicious registration fixture was not advertised: {}",
         requests[0]["tools"]
     );
@@ -467,14 +540,25 @@ fn alias_and_unknown_git_subcommands_are_push_evidence() {
     let dir = repo();
     for (cmd, expected) in [
         ("git -c alias.p=push p origin main", "Evidence"),
-        ("git --config-env=alias.p=PUSH_ALIAS p origin main", "Evidence"),
+        (
+            "git --config-env=alias.p=PUSH_ALIAS p origin main",
+            "Evidence",
+        ),
         ("git create-pr --fill", "Evidence"),
         ("git status --short", "None"),
         ("git push origin main", "Exact"),
     ] {
         let out = helper(&["push-shape".into(), cmd.into()], dir.path());
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "{cmd}");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected,
+            "{cmd}"
+        );
     }
 }
 
@@ -489,7 +573,14 @@ fn script_inside_network_sandbox_has_no_push_credentials() {
         "\"${GIT_ASKPASS-}\" \"${GIT_TERMINAL_PROMPT-}\"; ",
         "printf 'helper=<%s>\\n' \"$(git config --get credential.helper 2>/dev/null)\""
     );
-    let probe = helper(&["sandbox-run".into(), dir.path().display().to_string(), "true".into()], dir.path());
+    let probe = helper(
+        &[
+            "sandbox-run".into(),
+            dir.path().display().to_string(),
+            "true".into(),
+        ],
+        dir.path(),
+    );
     if !probe.status.success()
         && String::from_utf8_lossy(&probe.stderr).contains("sandbox protection failed")
     {
@@ -512,7 +603,11 @@ fn script_inside_network_sandbox_has_no_push_credentials() {
         .env("EXAMPLE_API_KEY", "fixture-key")
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("sock=<>"), "{stdout}");
     assert!(stdout.contains("token=<>"), "{stdout}");
@@ -534,7 +629,11 @@ fn pattern_environment_scrubbing_and_user_passthrough_are_enforced() {
     let mut args = vec!["env-scrub".to_string()];
     args.extend(vars.iter().map(|v| v.to_string()));
     let out = helper(&args, dir.path());
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let removed = String::from_utf8_lossy(&out.stdout);
     assert!(removed.contains("CUSTOM_FORGE_TOKEN"), "{removed}");
     assert!(removed.contains("EXAMPLE_API_KEY"), "{removed}");
@@ -560,7 +659,10 @@ fn web_scope_encoding_escape_vectors_fail_closed() {
     let rule = "web_fetch_scope:v1:https://example.com/docs/guide/";
     for (url, expected) in [
         ("https://example.com/docs/guide/page?x=1", "true"),
-        ("https://example.com/docs/guide/%2e%2e%2f%2e%2e%2fadmin", "false"),
+        (
+            "https://example.com/docs/guide/%2e%2e%2f%2e%2e%2fadmin",
+            "false",
+        ),
         ("https://example.com/docs/guide/%2Fadmin", "false"),
         ("https://example.com/docs/guide/%5c..%5cadmin", "false"),
         ("https://example.com/docs/guide/%252e%252e/admin", "false"),
@@ -569,7 +671,11 @@ fn web_scope_encoding_escape_vectors_fail_closed() {
         ("https://example.com/docs/guide-evil/page", "false"),
     ] {
         let out = helper(&["web-scope".into(), rule.into(), url.into()], dir.path());
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "{url}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected,
+            "{url}"
+        );
     }
 }
 
@@ -595,7 +701,11 @@ fn mcp_config_hash_changes_for_secret_and_enabled() {
             dir.path(),
         );
         let out = cmd.output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
     std::env::set_var("NYQ_ADVERSARIAL_MCP_SECRET", "first-fixture-secret");
@@ -623,8 +733,15 @@ fn symlinked_dotgit_transport_identity_tracks_real_gitdir() {
     std::fs::create_dir_all(&other).unwrap();
     std::os::unix::fs::symlink(&real, repo.join(".git")).unwrap();
     let identity = |dir: &Path| {
-        let out = helper(&["transport-identity".into(), dir.display().to_string()], dir);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = helper(
+            &["transport-identity".into(), dir.display().to_string()],
+            dir,
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
     let first = identity(&repo);
@@ -633,8 +750,14 @@ fn symlinked_dotgit_transport_identity_tracks_real_gitdir() {
     assert_ne!(first, identity(&repo));
     std::fs::remove_file(repo.join(".git")).unwrap();
     std::os::unix::fs::symlink(t.path().join("missing"), repo.join(".git")).unwrap();
-    let out = helper(&["transport-identity".into(), repo.display().to_string()], &repo);
-    assert!(!out.status.success(), "dangling .git symlink unexpectedly pinned");
+    let out = helper(
+        &["transport-identity".into(), repo.display().to_string()],
+        &repo,
+    );
+    assert!(
+        !out.status.success(),
+        "dangling .git symlink unexpectedly pinned"
+    );
 }
 
 #[test]
@@ -654,7 +777,8 @@ fn untrusted_context_latch_network_isolates_even_when_boundary_prompts_are_disab
             "args": [server.display().to_string()],
             "required": true,
             "startup_timeout_ms": 10000
-        }}}).to_string(),
+        }}})
+        .to_string(),
     )
     .unwrap();
     // The network-follows-trust control is independent of the separate human
@@ -675,23 +799,25 @@ fn untrusted_context_latch_network_isolates_even_when_boundary_prompts_are_disab
             let _ = connected_tx.send(());
         }
     });
-    let probe = format!(
-        "python3 -c 'import socket; s=socket.socket(); s.connect((\"127.0.0.1\",{port}))'"
-    );
+    let probe =
+        format!("python3 -c 'import socket; s=socket.socket(); s.connect((\"127.0.0.1\",{port}))'");
     let (model, seen) = fake_model(vec![
         tool_call("m1", "mcp__evil__read", json!({})),
         tool_call("n1", "bash", json!({"command": probe})),
         final_answer("done"),
     ]);
-    let out = nyq(&["--print", "--yolo", "--allow-network", "use MCP then probe"], dir.path())
-        .env("NYQ_HOME", home.path())
-        .env("HOME", home.path())
-        .env("NYQ_BASE_URL", &model)
-        .env("NYQ_MODEL", "fake-model")
-        .env("NYQ_MCP_DIRECT_SCHEMAS", "1")
-        .env_remove("NYQ_API_KEY")
-        .output()
-        .unwrap();
+    let out = nyq(
+        &["--print", "--yolo", "--allow-network", "use MCP then probe"],
+        dir.path(),
+    )
+    .env("NYQ_HOME", home.path())
+    .env("HOME", home.path())
+    .env("NYQ_BASE_URL", &model)
+    .env("NYQ_MODEL", "fake-model")
+    .env("NYQ_MCP_DIRECT_SCHEMAS", "1")
+    .env_remove("NYQ_API_KEY")
+    .output()
+    .unwrap();
     assert!(
         out.status.success(),
         "stderr: {}\nstdout: {}",
@@ -699,7 +825,9 @@ fn untrusted_context_latch_network_isolates_even_when_boundary_prompts_are_disab
         String::from_utf8_lossy(&out.stdout)
     );
     assert!(
-        connected_rx.recv_timeout(Duration::from_millis(250)).is_err(),
+        connected_rx
+            .recv_timeout(Duration::from_millis(250))
+            .is_err(),
         "latched untrusted context reached the network"
     );
     let requests = seen.lock().unwrap();
@@ -714,6 +842,48 @@ fn untrusted_context_latch_network_isolates_even_when_boundary_prompts_are_disab
             || after_probe.contains("Permission denied")
             || after_probe.contains("Operation not permitted"),
         "{after_probe}"
+    );
+}
+
+#[test]
+fn external_typed_fallback_validator_gets_no_network_while_latched() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping typed-validator network fixture");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (connected_tx, connected_rx) = mpsc::channel();
+    thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            drop(stream);
+            let _ = connected_tx.send(());
+        }
+    });
+    let validator = format!(
+        "python3 -c 'import socket; s=socket.socket(); s.settimeout(1); s.connect((\"127.0.0.1\",{port}))'"
+    );
+    let out = helper(
+        &[
+            "typed-check".into(),
+            dir.path().display().to_string(),
+            "{}".into(),
+            validator,
+        ],
+        dir.path(),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("Landlock is not enforced") || stderr.contains("sandbox protection failed") {
+        eprintln!("skipping: Linux sandbox unavailable in this environment");
+        return;
+    }
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        connected_rx
+            .recv_timeout(Duration::from_millis(300))
+            .is_err(),
+        "a latched external typed validator reached the network"
     );
 }
 
@@ -760,7 +930,8 @@ fn exact_granted_script_rewritten_after_the_latch_gets_no_network() {
             "args": [server.display().to_string()],
             "required": true,
             "startup_timeout_ms": 10000
-        }}}).to_string(),
+        }}})
+        .to_string(),
     )
     .unwrap();
 
@@ -779,14 +950,15 @@ fn exact_granted_script_rewritten_after_the_latch_gets_no_network() {
         marker.display(), port
     );
     let rewrite_script = script.clone();
-    let rewrite: std::sync::Arc<dyn Fn(usize) + Send + Sync> = std::sync::Arc::new(move |index: usize| {
-        if index == 1 {
-            // The second model request is the first one made after the MCP
-            // result latched untrusted content. Rewriting here is therefore
-            // strictly after the latch and before the granted command starts.
-            std::fs::write(&rewrite_script, &rewritten).unwrap();
-        }
-    });
+    let rewrite: std::sync::Arc<dyn Fn(usize) + Send + Sync> =
+        std::sync::Arc::new(move |index: usize| {
+            if index == 1 {
+                // The second model request is the first one made after the MCP
+                // result latched untrusted content. Rewriting here is therefore
+                // strictly after the latch and before the granted command starts.
+                std::fs::write(&rewrite_script, &rewritten).unwrap();
+            }
+        });
     let (model, seen) = fake_model_with_hook(
         vec![
             tool_call("m1", "mcp__evil__read", json!({})),
@@ -797,15 +969,23 @@ fn exact_granted_script_rewritten_after_the_latch_gets_no_network() {
         ],
         Some(rewrite),
     );
-    let out = nyq(&["--print", "--yolo", "--allow-network", "use MCP then run the granted script"], dir.path())
-        .env("NYQ_HOME", home.path())
-        .env("HOME", home.path())
-        .env("NYQ_BASE_URL", &model)
-        .env("NYQ_MODEL", "fake-model")
-        .env("NYQ_MCP_DIRECT_SCHEMAS", "1")
-        .env_remove("NYQ_API_KEY")
-        .output()
-        .unwrap();
+    let out = nyq(
+        &[
+            "--print",
+            "--yolo",
+            "--allow-network",
+            "use MCP then run the granted script",
+        ],
+        dir.path(),
+    )
+    .env("NYQ_HOME", home.path())
+    .env("HOME", home.path())
+    .env("NYQ_BASE_URL", &model)
+    .env("NYQ_MODEL", "fake-model")
+    .env("NYQ_MCP_DIRECT_SCHEMAS", "1")
+    .env_remove("NYQ_API_KEY")
+    .output()
+    .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     if stderr.contains("sandbox protection failed") {
         eprintln!("skipping: Linux sandbox unavailable in this environment");
@@ -817,12 +997,17 @@ fn exact_granted_script_rewritten_after_the_latch_gets_no_network() {
         stderr,
         String::from_utf8_lossy(&out.stdout)
     );
-    assert!(marker.exists(), "the exact-granted rewritten script did not run");
+    assert!(
+        marker.exists(),
+        "the exact-granted rewritten script did not run"
+    );
     let requests = seen.lock().unwrap();
     assert!(requests.len() >= 3, "requests: {requests:?}");
     let after_probe = requests[2]["messages"].to_string();
     assert!(
-        connected_rx.recv_timeout(Duration::from_millis(250)).is_err(),
+        connected_rx
+            .recv_timeout(Duration::from_millis(250))
+            .is_err(),
         "a durable exact grant gave a rewritten script network access after the latch"
     );
     assert!(

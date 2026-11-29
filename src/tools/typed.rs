@@ -240,6 +240,7 @@ impl Typed {
         root: &Path,
         policy: &crate::sandbox::Policy,
         cancel: &CancellationToken,
+        network_latch: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Checked {
         let mut checks = Vec::new();
         let value = match extract_json(text) {
@@ -256,8 +257,8 @@ impl Typed {
             }
             Err(_) => Value::String(text.trim().to_string()),
         };
-        let exec =
-            Exec::new(Arc::new(ShellRunner::new(policy.clone()))).with_cancel(cancel.clone());
+        let exec = Exec::new(Arc::new(ShellRunner::new(policy.clone(), network_latch)))
+            .with_cancel(cancel.clone());
         let cx = ValidateCx::detect(root, exec);
         let mut validators: Vec<(String, Box<dyn Validator>)> = Vec::new();
         if let Some(schema) = &self.schema {
