@@ -50,6 +50,18 @@ impl ObjectFormat {
     }
 }
 
+/// One repo-local URL rewrite rule. `replacement` is the `[url "…"]`
+/// subsection and `prefix` is the insteadOf/pushInsteadOf value that git
+/// matches as a literal URL prefix. Entries retain config-file order, although
+/// push resolution refuses ambiguous equal-length matches rather than relying
+/// on that order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UrlRewrite {
+    pub replacement: String,
+    pub prefix: String,
+    pub push_only: bool,
+}
+
 /// Repo-local configuration relevant to unattended git execution.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RepoSafety {
@@ -100,6 +112,10 @@ pub(crate) struct RepoSafety {
     /// Repo-local entries are clean enough for a per-action push once URL
     /// rewrite keys are allowed as target-resolution inputs.
     pub push_entries_safe: bool,
+    /// Repo-local URL rewrite entries in the order git config reports them.
+    /// They are inputs to push-target resolution and are covered by
+    /// `config_digest` like every other parsed config byte.
+    pub url_rewrites: Vec<UrlRewrite>,
     /// Hash of the exact repo-local config inputs this scan parsed.
     pub config_digest: String,
 }
@@ -887,7 +903,9 @@ fn url_rewrite_entry_safe(entry: &Entry) -> bool {
     let value = entry.value.as_deref().unwrap_or("");
     !subsection.is_empty()
         && !value.is_empty()
-        && !subsection.chars().any(char::is_control)
+        && !subsection
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
         && !value.chars().any(|c| c.is_control() || c.is_whitespace())
         && !value.starts_with('-')
 }
@@ -1611,6 +1629,19 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         Some(None) => false,
         None => !gitmodules_read_error,
     };
+    let url_rewrites = entries
+        .iter()
+        .filter_map(|entry| {
+            if entry.section != "url" || !matches!(entry.key.as_str(), "insteadof" | "pushinsteadof") {
+                return None;
+            }
+            Some(UrlRewrite {
+                replacement: entry.subsection.clone().unwrap_or_default(),
+                prefix: entry.value.clone().unwrap_or_default(),
+                push_only: entry.key == "pushinsteadof",
+            })
+        })
+        .collect();
     let risky = !entries_allowlisted(&entries) || !gitmodules_clean;
     let push_entries_safe = entries
         .iter()
@@ -1620,6 +1651,7 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         aliases,
         risky,
         push_entries_safe,
+        url_rewrites,
         remote_names,
         extraheader_subsections,
         filter_keys,

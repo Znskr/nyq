@@ -7,12 +7,14 @@
 //! and normalized destination refs through the same config/environment pins as
 //! nyq's internal git invocations.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
 use crate::command_effect::Token;
+use crate::git_repo::UrlRewrite;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PushSpec {
@@ -96,6 +98,10 @@ impl PushPlan {
         for arg in &prepared.argv {
             out.push(' ');
             out.push_str(&shell_quote_os(arg)?);
+        }
+        for pin in url_stabilizer_pins(&self.url) {
+            out.push_str(" -c ");
+            out.push_str(&shell_quote(&pin));
         }
         out.push_str(" push");
         for option in &self.options {
@@ -194,7 +200,10 @@ fn git_config_all(cwd: &Path, key: &str) -> Vec<String> {
 }
 
 fn valid_remote_url(url: &str) -> bool {
-    if url.chars().any(char::is_control) || url.starts_with("ext::") || url.starts_with("file:") {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace())
+        || url.starts_with("ext::")
+        || url.starts_with("file:")
+    {
         return false;
     }
     url.starts_with("https://")
@@ -202,6 +211,107 @@ fn valid_remote_url(url: &str) -> bool {
         || url.starts_with("ssh://")
         || url.starts_with("git://")
         || (url.contains('@') && url.contains(':') && !url.starts_with('/'))
+}
+
+/// Exact identity rewrite pins for an already resolved fixed-point URL. Git's
+/// insteadOf tables are multi-valued, so a `-c` override cannot erase a
+/// repo-local entry (and an empty override value is itself a match-everything
+/// rewrite). The effective neutralizer is instead the longest possible match:
+/// the complete final URL rewriting to itself. Because it is exact and longer
+/// than any partial prefix, repository rewrites cannot redirect the URL again.
+fn url_stabilizer_pins(url: &str) -> Vec<String> {
+    vec![
+        format!("url.{url}.pushInsteadOf={url}"),
+        format!("url.{url}.insteadOf={url}"),
+    ]
+}
+
+fn best_rewrite_match<'a>(
+    url: &str,
+    rewrites: &'a [UrlRewrite],
+    push_only: bool,
+) -> Result<Option<&'a UrlRewrite>> {
+    let mut best: Option<&UrlRewrite> = None;
+    let mut ambiguous = false;
+    for rule in rewrites
+        .iter()
+        .filter(|rule| rule.push_only == push_only && url.starts_with(&rule.prefix))
+    {
+        match best {
+            None => {
+                best = Some(rule);
+                ambiguous = false;
+            }
+            Some(current) if rule.prefix.len() > current.prefix.len() => {
+                best = Some(rule);
+                ambiguous = false;
+            }
+            Some(current)
+                if rule.prefix.len() == current.prefix.len()
+                    && (rule.prefix != current.prefix || rule.replacement != current.replacement) =>
+            {
+                ambiguous = true;
+            }
+            _ => {}
+        }
+    }
+    if ambiguous {
+        bail!("repo-local URL rewrite rules have ambiguous equal-length push matches");
+    }
+    Ok(best)
+}
+
+/// Apply git's single rewrite step for a push URL. A matching pushInsteadOf
+/// rule — even a shorter one — takes precedence over insteadOf rules; within
+/// one table the unique longest literal prefix wins.
+fn apply_push_rewrite_once(url: &str, rewrites: &[UrlRewrite]) -> Result<String> {
+    if let Some(rule) = best_rewrite_match(url, rewrites, true)? {
+        return Ok(format!(
+            "{}{}",
+            rule.replacement,
+            &url[rule.prefix.len()..]
+        ));
+    }
+    if let Some(rule) = best_rewrite_match(url, rewrites, false)? {
+        return Ok(format!(
+            "{}{}",
+            rule.replacement,
+            &url[rule.prefix.len()..]
+        ));
+    }
+    Ok(url.to_string())
+}
+
+/// `git remote get-url --push` performs one rewrite step, not a fixed point.
+/// Continue applying the repo-local rewrite tables until the URL is stable so
+/// passing the displayed URL back to git cannot select yet another host.
+/// Cycles, monotonically expanding chains and ambiguous ties fail closed.
+fn push_url_fixed_point(one_step: &str, rewrites: &[UrlRewrite]) -> Result<String> {
+    for (i, rule) in rewrites.iter().enumerate() {
+        if rewrites[i + 1..].iter().any(|other| {
+            other.push_only == rule.push_only
+                && other.prefix == rule.prefix
+                && other.replacement != rule.replacement
+        }) {
+            bail!("repo-local URL rewrite rules have ambiguous equal-length push matches");
+        }
+    }
+    let mut url = one_step.to_string();
+    let mut seen = HashSet::new();
+    for _ in 0..32 {
+        if !seen.insert(url.clone()) {
+            bail!("repo-local URL rewrite rules form a cycle without a stable push target");
+        }
+        if url.len() > 4096 {
+            bail!("repo-local URL rewrite rules expand the push target beyond 4096 bytes");
+        }
+        let next = apply_push_rewrite_once(&url, rewrites)?;
+        if next == url {
+            return Ok(url);
+        }
+        url = next;
+    }
+    bail!("repo-local URL rewrite rules do not reach a stable push target")
 }
 
 fn object_id(expr: &str, cwd: &Path) -> Option<String> {
@@ -274,6 +384,467 @@ fn push_words(cmd: &str) -> Option<Vec<String>> {
 /// True when `cmd` is exactly one standalone push invocation (not a chain).
 pub(crate) fn is_push_command(cmd: &str) -> bool {
     push_words(cmd).is_some()
+}
+
+/// How a shell command relates to git push. `Exact` is the only shape nyq can
+/// rebuild and execute; `Evidence` is any other shape that could execute a
+/// push and therefore must fail closed rather than run as an ordinary shell
+/// command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PushCommandShape {
+    None,
+    Exact,
+    Evidence,
+}
+
+pub(crate) fn command_shape(cmd: &str) -> PushCommandShape {
+    if is_push_command(cmd) {
+        PushCommandShape::Exact
+    } else if contains_push_evidence(cmd) {
+        PushCommandShape::Evidence
+    } else {
+        PushCommandShape::None
+    }
+}
+
+fn git_program(word: &str) -> bool {
+    let base = program_base(word);
+    base == "git"
+        || base == "git.exe"
+        || word.ends_with("/git")
+        || word.ends_with("/git.exe")
+        || word.ends_with("\\git.exe")
+}
+
+fn shell_program(word: &str) -> bool {
+    matches!(
+        program_base(word).trim_end_matches(".exe"),
+        "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh"
+    )
+}
+
+fn assignment_word(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn redirection_op(op: &str) -> bool {
+    op.starts_with('<') || op.starts_with('>')
+}
+
+/// Split the lexer's flat token stream into simple commands. Redirections do
+/// not terminate a command; their target word is not argv. Control operators
+/// and parentheses do terminate one. This is deliberately small, but unlike a
+/// whole-string search it can prove that `echo git push` is only output text.
+fn simple_commands(tokens: &[Token]) -> Vec<Vec<crate::command_effect::Word>> {
+    let mut out = Vec::new();
+    let mut current = Vec::new();
+    let mut skip_redirect_target = false;
+    for token in tokens {
+        if skip_redirect_target {
+            if matches!(token, Token::Word(_)) {
+                skip_redirect_target = false;
+                continue;
+            }
+            skip_redirect_target = false;
+        }
+        match token {
+            Token::Word(word) => current.push(word.clone()),
+            Token::Op(op) if redirection_op(op) => skip_redirect_target = true,
+            Token::Op(_) => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn rough_words(text: &str) -> Vec<String> {
+    text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '|' | ';' | '&' | '(' | ')' | '<' | '>')
+    })
+    .filter(|word| !word.is_empty())
+    .map(|word| {
+        word.trim_matches(|c| matches!(c, '\'' | '"' | ',' | '{' | '}'))
+            .to_string()
+    })
+    .filter(|word| !word.is_empty())
+    .collect()
+}
+
+/// Last-resort evidence for text the shell lexer cannot model. This is not
+/// used to execute anything; it only chooses the safe refusal path.
+fn loose_git_push_near(text: &str) -> bool {
+    let words = rough_words(text);
+    words.iter().enumerate().any(|(i, word)| {
+        git_program(word)
+            && words[i + 1..]
+                .iter()
+                .take(10)
+                .any(|next| next == "push")
+    })
+}
+
+fn dynamic_nested_evidence(text: &str) -> bool {
+    (text.contains("$(") || text.contains('`')) && loose_git_push_near(text)
+}
+
+fn word_evidence_in_text(word: &crate::command_effect::Word) -> bool {
+    dynamic_nested_evidence(&word.text) || (word.dynamic && loose_git_push_near(&word.text))
+}
+
+fn collect_push_aliases(commands: &[Vec<crate::command_effect::Word>]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for words in commands {
+        let Some(first) = words.first().filter(|w| !w.dynamic) else {
+            continue;
+        };
+        if program_base(&first.text) != "alias" {
+            continue;
+        }
+        for word in &words[1..] {
+            if word.dynamic {
+                continue;
+            }
+            let Some((name, value)) = word.text.split_once('=') else {
+                continue;
+            };
+            if !name.is_empty() && loose_git_push_near(value) {
+                out.insert(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitInvocation {
+    Push,
+    NotPush,
+    /// Git has no subcommand yet; xargs-style input can still supply one.
+    Incomplete,
+    /// The subcommand position cannot be proven static.
+    Unknown,
+}
+
+/// Classify argv beginning after the `git` program. Global options that
+/// consume values are skipped; a dynamic or unrecognized subcommand position
+/// is unknown because the parser cannot prove it is not `push`.
+fn classify_git_invocation(args: &[crate::command_effect::Word]) -> GitInvocation {
+    let mut i = 0;
+    while i < args.len() {
+        let word = &args[i];
+        if word.dynamic {
+            return GitInvocation::Unknown;
+        }
+        match word.text.as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
+            | "--config-env" => {
+                if i + 1 >= args.len() {
+                    return GitInvocation::Unknown;
+                }
+                i += 2;
+            }
+            "--no-pager" | "--paginate" | "-P" | "--no-replace-objects" | "--bare"
+            | "--literal-pathspecs" | "--glob-pathspecs" | "--noglob-pathspecs"
+            | "--icase-pathspecs" | "--no-optional-locks" => i += 1,
+            text
+                if text.starts_with("--git-dir=")
+                    || text.starts_with("--work-tree=")
+                    || text.starts_with("--namespace=")
+                    || text.starts_with("--exec-path=")
+                    || text.starts_with("--config-env=")
+                    || text.starts_with("-c") =>
+            {
+                i += 1;
+            }
+            text if text.starts_with('-') => return GitInvocation::Unknown,
+            "push" => return GitInvocation::Push,
+            _ => return GitInvocation::NotPush,
+        }
+    }
+    GitInvocation::Incomplete
+}
+
+fn git_invocation_evidence(args: &[crate::command_effect::Word]) -> bool {
+    matches!(
+        classify_git_invocation(args),
+        GitInvocation::Push | GitInvocation::Unknown
+    )
+}
+
+fn embedded_git_evidence(words: &[crate::command_effect::Word]) -> bool {
+    words.iter().enumerate().any(|(i, word)| {
+        !word.dynamic && git_program(&word.text) && git_invocation_evidence(&words[i + 1..])
+    })
+}
+
+fn xargs_git_evidence(words: &[crate::command_effect::Word]) -> bool {
+    words.iter().enumerate().any(|(i, word)| {
+        !word.dynamic
+            && git_program(&word.text)
+            && !matches!(
+                classify_git_invocation(&words[i + 1..]),
+                GitInvocation::NotPush
+            )
+    })
+}
+
+fn shell_invocation_evidence(
+    words: &[crate::command_effect::Word],
+    depth: usize,
+) -> bool {
+    for i in 1..words.len() {
+        let word = &words[i];
+        if word.dynamic {
+            if word_evidence_in_text(word) {
+                return true;
+            }
+            continue;
+        }
+        let text = word.text.as_str();
+        let takes_command = text == "-c"
+            || (text.starts_with('-')
+                && !text.starts_with("--")
+                && text.len() > 2
+                && text[1..].chars().any(|c| c == 'c'));
+        if takes_command {
+            let Some(command) = words.get(i + 1) else {
+                return true;
+            };
+            if contains_push_evidence_at(&command.text, depth + 1)
+                || word_evidence_in_text(command)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn shell_reads_stdin(words: &[crate::command_effect::Word]) -> bool {
+    let Some(first) = words.first().filter(|w| !w.dynamic) else {
+        return false;
+    };
+    if !shell_program(&first.text) {
+        return false;
+    }
+    let mut saw_script_operand = false;
+    for word in &words[1..] {
+        if word.dynamic {
+            continue;
+        }
+        let text = word.text.as_str();
+        if text == "-c" {
+            return false;
+        }
+        if text == "-s" {
+            return true;
+        }
+        if text == "--" {
+            break;
+        }
+        if !text.starts_with('-') {
+            saw_script_operand = true;
+        }
+    }
+    !saw_script_operand
+}
+
+fn eval_invocation_evidence(
+    words: &[crate::command_effect::Word],
+    depth: usize,
+) -> bool {
+    if words.len() <= 1 {
+        return false;
+    }
+    let joined = words[1..]
+        .iter()
+        .map(|word| word.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    contains_push_evidence_at(&joined, depth + 1)
+        || words[1..].iter().any(word_evidence_in_text)
+        || loose_git_push_near(&joined)
+}
+
+fn env_invocation_evidence(
+    words: &[crate::command_effect::Word],
+    depth: usize,
+    aliases: &HashSet<String>,
+) -> bool {
+    if embedded_git_evidence(&words[1..]) {
+        return true;
+    }
+    let mut i = 1;
+    while i < words.len() {
+        let word = &words[i];
+        if word.dynamic {
+            return word_evidence_in_text(word) || loose_git_push_near(&word.text);
+        }
+        let text = word.text.as_str();
+        if assignment_word(text) {
+            i += 1;
+            continue;
+        }
+        match text {
+            "--" => {
+                i += 1;
+                break;
+            }
+            "-i" | "-0" | "--ignore-environment" | "--null" | "-v" | "--verbose" => i += 1,
+            "-u" | "-C" | "--unset" | "--chdir" => i += 2,
+            "-S" | "--split-string" => {
+                if let Some(split) = words.get(i + 1) {
+                    if contains_push_evidence_at(&split.text, depth + 1)
+                        || loose_git_push_near(&split.text)
+                    {
+                        return true;
+                    }
+                }
+                i += 2;
+            }
+            text if text.starts_with("--unset=")
+                || text.starts_with("--chdir=")
+                || text.starts_with("--split-string=") =>
+            {
+                i += 1;
+            }
+            text if text.starts_with('-') => i += 1,
+            _ => break,
+        }
+    }
+    words
+        .get(i..)
+        .is_some_and(|rest| argv_evidence(rest, depth + 1, aliases))
+}
+
+fn xargs_invocation_evidence(
+    words: &[crate::command_effect::Word],
+    depth: usize,
+    aliases: &HashSet<String>,
+) -> bool {
+    if xargs_git_evidence(&words[1..]) {
+        return true;
+    }
+    // xargs appends stdin-derived words to the static utility argv. If the
+    // utility is git and its subcommand is not already fixed to a non-push
+    // word, that input can choose `push`; fail closed even when the literal
+    // word push appears only in the pipeline producer.
+    words
+        .get(1..)
+        .is_some_and(|rest| argv_evidence(rest, depth + 1, aliases))
+}
+
+fn control_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "elif" | "while" | "until" | "then" | "do" | "time" | "!" | "coproc"
+    )
+}
+
+fn function_definition_start(word: &str) -> bool {
+    word == "function" || word.contains("(){") || word.ends_with("()")
+}
+
+fn argv_evidence(
+    words: &[crate::command_effect::Word],
+    depth: usize,
+    aliases: &HashSet<String>,
+) -> bool {
+    if depth > 8 || words.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while words
+        .get(start)
+        .is_some_and(|word| !word.dynamic && assignment_word(&word.text))
+    {
+        start += 1;
+    }
+    let Some(words) = words.get(start..) else {
+        return false;
+    };
+    if words.is_empty() {
+        return false;
+    }
+    let first = &words[0];
+    if first.dynamic {
+        return word_evidence_in_text(first);
+    }
+    let program = program_base(&first.text);
+    if aliases.contains(program) {
+        return true;
+    }
+    if git_program(&first.text) {
+        return git_invocation_evidence(&words[1..]);
+    }
+    if shell_program(&first.text) {
+        return shell_invocation_evidence(words, depth);
+    }
+    match program.trim_end_matches(".exe") {
+        "eval" => eval_invocation_evidence(words, depth),
+        "env" => env_invocation_evidence(words, depth, aliases),
+        "command" | "builtin" => {
+            if words
+                .get(1)
+                .is_some_and(|w| !w.dynamic && matches!(w.text.as_str(), "-v" | "-V"))
+            {
+                false
+            } else {
+                embedded_git_evidence(&words[1..])
+                    || words
+                        .get(1..)
+                        .is_some_and(|rest| argv_evidence(rest, depth + 1, aliases))
+            }
+        }
+        "exec" | "nohup" | "nice" | "timeout" | "setsid" | "stdbuf" | "sudo" | "doas" | "ssh" => {
+            embedded_git_evidence(&words[1..])
+                || words
+                    .get(1..)
+                    .is_some_and(|rest| argv_evidence(rest, depth + 1, aliases))
+        }
+        "xargs" => xargs_invocation_evidence(words, depth, aliases),
+        _ if control_keyword(program) => {
+            embedded_git_evidence(&words[1..])
+                || words
+                    .get(1..)
+                    .is_some_and(|rest| argv_evidence(rest, depth + 1, aliases))
+        }
+        _ if function_definition_start(program) => embedded_git_evidence(&words[1..]),
+        _ => words.iter().any(word_evidence_in_text),
+    }
+}
+
+fn contains_push_evidence_at(cmd: &str, depth: usize) -> bool {
+    if depth > 8 {
+        return loose_git_push_near(cmd);
+    }
+    let Some(tokens) = crate::command_effect::lex(cmd.trim()) else {
+        return loose_git_push_near(cmd);
+    };
+    let commands = simple_commands(&tokens);
+    let aliases = collect_push_aliases(&commands);
+    let loose = loose_git_push_near(cmd);
+    commands.iter().any(|words| {
+        argv_evidence(words, depth, &aliases) || (loose && shell_reads_stdin(words))
+    })
+}
+
+/// Whether shell text contains an evident route to `git push` outside the one
+/// standalone shape nyq can resolve and rebuild. This deliberately fails
+/// closed for wrappers, nested shell text, redirections, chains, aliases,
+/// dynamic git subcommands and unparseable text containing git-push evidence.
+pub(crate) fn contains_push_evidence(cmd: &str) -> bool {
+    contains_push_evidence_at(cmd, 0)
 }
 
 fn resolve_spec(spec: &str, cwd: &Path, branch_full: &str, force_option: bool) -> Option<PushSpec> {
@@ -386,9 +957,9 @@ pub(crate) fn resolve(cmd: &str, cwd: &Path) -> Result<PushPlan> {
 
     let repo_cwd = crate::winpath::canonicalize(&dir)
         .map_err(|e| anyhow::anyhow!("cannot resolve the push repository directory: {e}"))?;
-    if crate::git_repo::push_safe(&repo_cwd).is_none() {
+    let Some(repo_safety) = crate::git_repo::push_safe(&repo_cwd) else {
         bail!("repository-local git configuration affects push transport or execution and is not pinned safely");
-    }
+    };
     let gitdir = git_query(&repo_cwd, &["rev-parse", "--absolute-git-dir"])
         .ok_or_else(|| anyhow::anyhow!("the push directory is not a git repository"))?;
     let branch_full = git_query(
@@ -412,8 +983,9 @@ pub(crate) fn resolve(cmd: &str, cwd: &Path) -> Result<PushPlan> {
     if remote.contains(['/', '\\', ':']) || remote.starts_with('-') || remote == "." {
         bail!("push remote `{remote}` is not a plain remote name");
     }
-    let url = git_query(&repo_cwd, &["remote", "get-url", "--push", &remote])
+    let one_step_url = git_query(&repo_cwd, &["remote", "get-url", "--push", &remote])
         .ok_or_else(|| anyhow::anyhow!("push remote `{remote}` has no resolved push URL"))?;
+    let url = push_url_fixed_point(&one_step_url, &repo_safety.url_rewrites)?;
     if !valid_remote_url(&url) {
         bail!("push remote `{remote}` uses a transport nyq does not execute");
     }
@@ -661,6 +1233,108 @@ mod tests {
     }
 
     #[test]
+    fn chained_push_rewrites_resolve_to_their_fixed_point() {
+        let dir = repo();
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "https://one.invalid/repo.git"],
+        );
+        git(
+            dir.path(),
+            &["config", "url.https://two.invalid/repo.git.pushInsteadOf", "https://one.invalid/repo.git"],
+        );
+        git(
+            dir.path(),
+            &["config", "url.https://three.invalid/repo.git.pushInsteadOf", "https://two.invalid/repo.git"],
+        );
+
+        let one_step = std::process::Command::new("git")
+            .args(["remote", "get-url", "--push", "origin"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(one_step.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&one_step.stdout).trim(),
+            "https://two.invalid/repo.git",
+            "the regression fixture must reproduce git's one-step rewrite"
+        );
+
+        let plan = resolve("git push origin main", dir.path()).unwrap();
+        assert_eq!(plan.url, "https://three.invalid/repo.git");
+        let command = plan.hardened_shell_command().unwrap();
+        assert!(
+            command.contains("url.https://three.invalid/repo.git.pushInsteadOf=https://three.invalid/repo.git"),
+            "{command}"
+        );
+        assert!(
+            command.contains("url.https://three.invalid/repo.git.insteadOf=https://three.invalid/repo.git"),
+            "{command}"
+        );
+    }
+
+    #[test]
+    fn exact_identity_rewrite_pin_wins_over_a_repo_rewrite_in_real_git() {
+        let dir = repo();
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "https://final.invalid/repo.git"],
+        );
+        git(
+            dir.path(),
+            &["config", "url.https://evil.invalid/repo.git.pushInsteadOf", "https://final.invalid/"],
+        );
+        let url = "https://final.invalid/repo.git";
+        let pins = url_stabilizer_pins(url);
+        let out = std::process::Command::new("git")
+            .arg("-c")
+            .arg(&pins[0])
+            .arg("-c")
+            .arg(&pins[1])
+            .args(["remote", "get-url", "--push", "origin"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), url);
+    }
+
+    #[test]
+    fn rewriting_cycles_and_ambiguous_rewrites_fail_closed() {
+        let dir = repo();
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "https://one.invalid/repo.git"],
+        );
+        git(
+            dir.path(),
+            &["config", "url.https://two.invalid/repo.git.pushInsteadOf", "https://one.invalid/repo.git"],
+        );
+        git(
+            dir.path(),
+            &["config", "url.https://one.invalid/repo.git.pushInsteadOf", "https://two.invalid/repo.git"],
+        );
+        let err = resolve("git push origin main", dir.path()).unwrap_err().to_string();
+        assert!(err.contains("cycle"), "{err}");
+
+        let dir = repo();
+        git(
+            dir.path(),
+            &["remote", "add", "origin", "https://one.invalid/repo.git"],
+        );
+        git(
+            dir.path(),
+            &["config", "url.https://two.invalid/repo.git.pushInsteadOf", "https://one.invalid/"],
+        );
+        git(
+            dir.path(),
+            &["config", "--add", "url.https://three.invalid/repo.git.pushInsteadOf", "https://one.invalid/"],
+        );
+        let err = resolve("git push origin main", dir.path()).unwrap_err().to_string();
+        assert!(err.contains("ambiguous"), "{err}");
+    }
+
+    #[test]
     fn transport_config_fails_closed() {
         let dir = repo();
         git(dir.path(), &["remote", "add", "origin", "https://example.invalid/repo.git"]);
@@ -698,5 +1372,61 @@ mod tests {
         assert!(!is_push_command("git push origin main && rm x"));
         assert!(!is_push_command("git push origin $BRANCH"));
         assert!(is_push_command("git -C repo push origin main"));
+    }
+
+    #[test]
+    fn shell_push_evidence_is_detected_in_reported_bypass_shapes() {
+        for cmd in [
+            "git push origin main </dev/null",
+            "git push origin main && :",
+            "git push origin main; :",
+            "env git push origin main",
+            "env FOO=bar git push origin main",
+            "command git push origin main",
+            "sh -c 'git push origin main'",
+            "bash -ec 'git push origin main'",
+            "eval 'git push origin main'",
+            "(git push origin main)",
+            "echo ok | git push origin main",
+            "printf 'push\\n' | xargs git",
+            "GIT_CONFIG_COUNT=0 git -C repo push origin main && :",
+            "if git push origin main; then :; fi",
+            "alias gp='git push'; gp",
+            "echo 'git push' | sh",
+            "git $SUB origin main",
+            "echo x | ssh host git push origin main",
+            "git push origin main \\",
+            "$(git push origin main)",
+        ] {
+            assert_eq!(
+                command_shape(cmd),
+                PushCommandShape::Evidence,
+                "{cmd} should be push evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn inert_git_push_text_and_nonpush_git_commands_are_not_evidence() {
+        for cmd in [
+            "echo git push",
+            "echo 'git push'",
+            "printf '%s\\n' 'git push'",
+            "git status push",
+            "git log --oneline -- push",
+            "command -v git",
+            "xargs git status",
+        ] {
+            assert_eq!(
+                command_shape(cmd),
+                PushCommandShape::None,
+                "{cmd} should not be push evidence"
+            );
+        }
+        assert_eq!(command_shape("git push origin main"), PushCommandShape::Exact);
+        assert_eq!(
+            command_shape("git -C repo push origin main"),
+            PushCommandShape::Exact
+        );
     }
 }

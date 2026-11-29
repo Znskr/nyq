@@ -104,24 +104,29 @@ impl Tool for Bash {
         if command.is_empty() {
             return None;
         }
-        if crate::gitpush::is_push_command(command) {
-            return match crate::gitpush::resolve(command, &ctx.cwd) {
-                Ok(plan) => {
-                    let display = plan.display();
-                    *ctx.approval_plan.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(Box::new(crate::gitpush::PushApproval::Resolved(plan)));
-                    Some(format!("{command}\n\n{display}"))
+        match crate::gitpush::command_shape(command) {
+            crate::gitpush::PushCommandShape::Evidence => Some(format!(
+                "{command}\n\nThis shell text could execute git push outside nyq's exactly resolved per-action push path, so nyq refuses to run it. Run one standalone `git push …` command instead."
+            )),
+            crate::gitpush::PushCommandShape::Exact => {
+                match crate::gitpush::resolve(command, &ctx.cwd) {
+                    Ok(plan) => {
+                        let display = plan.display();
+                        *ctx.approval_plan.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(Box::new(crate::gitpush::PushApproval::Resolved(plan)));
+                        Some(format!("{command}\n\n{display}"))
+                    }
+                    Err(e) => {
+                        *ctx.approval_plan.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(Box::new(crate::gitpush::PushApproval::Unresolved));
+                        Some(format!(
+                            "{command}\n\nThis push cannot be approved because its target cannot be resolved exactly: {e:#}"
+                        ))
+                    }
                 }
-                Err(e) => {
-                    *ctx.approval_plan.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(Box::new(crate::gitpush::PushApproval::Unresolved));
-                    Some(format!(
-                        "{command}\n\nThis push cannot be approved because its target cannot be resolved exactly: {e:#}"
-                    ))
-                }
-            };
+            }
+            crate::gitpush::PushCommandShape::None => Some(command.to_string()),
         }
-        Some(command.to_string())
     }
 
     fn handles_cancel(&self) -> bool {
@@ -140,45 +145,53 @@ impl Tool for Bash {
             return ToolOutput::err(error);
         }
         let mut rebuilt_push = None;
-        if crate::gitpush::is_push_command(command) {
-            if args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+        match crate::gitpush::command_shape(command) {
+            crate::gitpush::PushCommandShape::Evidence => {
                 return ToolOutput::err(
-                    "bash: git push runs only as the approved foreground action, not in the background process table",
+                    "bash: this shell text could execute git push outside nyq's exactly resolved per-action push path, so it was not run. Run one standalone `git push …` command instead.",
                 );
             }
-            let current = match crate::gitpush::resolve(command, &ctx.cwd) {
-                Ok(plan) => plan,
-                Err(e) => {
-                    return ToolOutput::err(format!(
-                        "bash: this push was not run because its target cannot be resolved exactly: {e:#}"
-                    ));
-                }
-            };
-            let shown = ctx
-                .approval_plan
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .and_then(|plan| plan.downcast::<crate::gitpush::PushApproval>().ok())
-                .map(|plan| *plan);
-            match shown {
-                Some(crate::gitpush::PushApproval::Resolved(shown)) if shown == current => {}
-                Some(crate::gitpush::PushApproval::Resolved(_)) => {
+            crate::gitpush::PushCommandShape::Exact => {
+                if args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
                     return ToolOutput::err(
-                        "bash: the push target changed after approval, so nothing was pushed. Inspect the repository and make the push again.",
+                        "bash: git push runs only as the approved foreground action, not in the background process table",
                     );
                 }
-                Some(crate::gitpush::PushApproval::Unresolved) => {
-                    return ToolOutput::err(
-                        "bash: the approved push target was not resolvable, so nothing was pushed. Inspect the repository and make the push again.",
-                    );
+                let current = match crate::gitpush::resolve(command, &ctx.cwd) {
+                    Ok(plan) => plan,
+                    Err(e) => {
+                        return ToolOutput::err(format!(
+                            "bash: this push was not run because its target cannot be resolved exactly: {e:#}"
+                        ));
+                    }
+                };
+                let shown = ctx
+                    .approval_plan
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .and_then(|plan| plan.downcast::<crate::gitpush::PushApproval>().ok())
+                    .map(|plan| *plan);
+                match shown {
+                    Some(crate::gitpush::PushApproval::Resolved(shown)) if shown == current => {}
+                    Some(crate::gitpush::PushApproval::Resolved(_)) => {
+                        return ToolOutput::err(
+                            "bash: the push target changed after approval, so nothing was pushed. Inspect the repository and make the push again.",
+                        );
+                    }
+                    Some(crate::gitpush::PushApproval::Unresolved) => {
+                        return ToolOutput::err(
+                            "bash: the approved push target was not resolvable, so nothing was pushed. Inspect the repository and make the push again.",
+                        );
+                    }
+                    None => {}
                 }
-                None => {}
+                match current.hardened_shell_command() {
+                    Ok(command) => rebuilt_push = Some(command),
+                    Err(e) => return ToolOutput::err(format!("bash: {e:#}")),
+                }
             }
-            match current.hardened_shell_command() {
-                Ok(command) => rebuilt_push = Some(command),
-                Err(e) => return ToolOutput::err(format!("bash: {e:#}")),
-            }
+            crate::gitpush::PushCommandShape::None => {}
         }
         let command = rebuilt_push.as_deref().unwrap_or(command);
         if args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
@@ -991,6 +1004,25 @@ mod tests {
         let out = Bash.run(args, &ctx).await;
         assert!(out.is_error);
         assert!(out.content.contains("changed after approval"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn compound_push_shell_text_is_refused_before_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = make_ctx(dir.path(), &CancellationToken::new());
+        let out = Bash
+            .run(
+                json!({"command": "git push origin main && touch executed"}),
+                &ctx,
+            )
+            .await;
+        assert!(out.is_error);
+        assert!(
+            out.content.contains("outside nyq's exactly resolved per-action push path"),
+            "{}",
+            out.content
+        );
+        assert!(!dir.path().join("executed").exists());
     }
 
     #[tokio::test]

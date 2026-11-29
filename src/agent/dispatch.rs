@@ -1297,6 +1297,19 @@ parameters: {}",
             self.permission_mode,
             mcp_exact.as_ref(),
         );
+        // Shell text that could execute push in a shape nyq cannot rebuild is
+        // never an ordinary bash action. Yolo, classifier judgment, session
+        // grants and durable rules cannot wave it through; only the exact
+        // standalone shape reaches the per-action approval path below.
+        if name == "bash"
+            && command
+                .as_deref()
+                .is_some_and(|cmd| crate::gitpush::command_shape(cmd) == crate::gitpush::PushCommandShape::Evidence)
+        {
+            decision = Decision::Deny(
+                "git push outside a standalone exactly resolvable command is refused".into(),
+            );
+        }
         // Taint rules apply in every mode; a plain deny still wins.
         if !matches!(decision, Decision::Deny(_)) {
             match self
@@ -1569,7 +1582,7 @@ parameters: {}",
                             policy_args
                                 .get("command")
                                 .and_then(serde_json::Value::as_str)
-                                .is_some_and(|cmd| !crate::gitpush::is_push_command(cmd))
+                                .is_some_and(|cmd| crate::gitpush::command_shape(cmd) == crate::gitpush::PushCommandShape::None)
                         })
                 } else {
                     grant_rule_in(name, &policy_args, &self.cwd, &self.sandbox.writable)
@@ -1585,7 +1598,7 @@ parameters: {}",
             let exact_shell = (name == "bash")
                 .then(|| policy_args.get("command").and_then(Value::as_str))
                 .flatten()
-                .filter(|cmd| !crate::gitpush::is_push_command(cmd))
+                .filter(|cmd| crate::gitpush::command_shape(cmd) == crate::gitpush::PushCommandShape::None)
                 .and_then(|cmd| crate::agent::bash_exact_rule_in(cmd, &self.cwd));
             let save_rule = crate::agent::exact_action_rule(name, &policy_args, mcp_exact.as_ref())
                 .or(exact_shell)
@@ -3667,6 +3680,46 @@ mod tests {
             "{}",
             agent.system
         );
+    }
+
+    #[tokio::test]
+    async fn compound_push_shell_text_is_denied_even_in_yolo_and_never_runs() {
+        let (mut agent, ran, _dir) = shell_agent(
+            &[
+                "git push origin main && :",
+                "env git push origin main",
+                "sh -c 'git push origin main'",
+            ],
+            crate::permissions::Mode::Yolo,
+        );
+        agent
+            .turn(Item::user("go"), &mut QuietUi, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(ran.lock().unwrap().is_empty());
+        let out = results(&agent);
+        assert_eq!(out.len(), 3, "{out:?}");
+        for result in out {
+            assert!(
+                result.contains("git push outside a standalone exactly resolvable command"),
+                "{result}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_push_still_requires_one_person_approval_in_yolo() {
+        let (mut agent, _ran, _dir) =
+            shell_agent(&["git push origin main"], crate::permissions::Mode::Yolo);
+        let mut ui = PersonUi {
+            answer: Approval::Yes,
+            person: Vec::new(),
+        };
+        agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(ui.person, vec![true]);
     }
 
     #[tokio::test]

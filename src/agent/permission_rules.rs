@@ -2248,7 +2248,7 @@ pub fn grant_rule(tool: &str, args: &Value) -> Option<String> {
 pub fn grant_rule_in(tool: &str, args: &Value, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
     if tool == "bash" {
         let cmd = args.get("command").and_then(Value::as_str)?;
-        if crate::gitpush::is_push_command(cmd) {
+        if crate::gitpush::command_shape(cmd) != crate::gitpush::PushCommandShape::None {
             return None;
         }
         return bash_prefix(cmd).map(|p| format!("bash:{p}"));
