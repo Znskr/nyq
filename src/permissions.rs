@@ -376,6 +376,9 @@ pub struct Permissions {
     /// Exact local repository paths the user explicitly allows internal
     /// `git clone` operations to read through the file transport.
     pub git_file_protocol_allow: Vec<String>,
+    /// Exact user-level redirect origin pairs (`source -> target`) web_fetch
+    /// may follow in addition to same-origin redirects and same-host upgrades.
+    pub web_redirect_allow: Vec<String>,
 }
 
 #[derive(Default)]
@@ -385,6 +388,7 @@ struct Rules {
     deny: Vec<String>,
     taint: TaintPolicy,
     git_file_protocol_allow: Vec<String>,
+    web_redirect_allow: Vec<String>,
     /// Rules that were dropped (bad taint conditions), to warn about.
     dropped: Vec<String>,
 }
@@ -476,6 +480,12 @@ fn parse_with(text: &str, limits: &LoadLimits) -> Result<Rules, String> {
         git_file_protocol_allow: cap_rules(
             "git_file_protocol_allow",
             list("git_file_protocol_allow")?,
+            limits,
+            &mut dropped,
+        ),
+        web_redirect_allow: cap_rules(
+            "web_redirect_allow",
+            list("web_redirect_allow")?,
             limits,
             &mut dropped,
         ),
@@ -610,6 +620,7 @@ impl Permissions {
                 perms.deny = r.deny;
                 perms.taint = r.taint;
                 perms.git_file_protocol_allow = r.git_file_protocol_allow;
+            perms.web_redirect_allow = r.web_redirect_allow;
             }
             Ok(None) => {}
             Err(e) => warnings.push(format!("ignoring {}: {e}", perms.path.display())),

@@ -189,7 +189,52 @@ fn is_text(content_type: &str) -> bool {
         || content_type.ends_with("+xml")
 }
 
-async fn fetch(raw: &str, allow_loopback: bool) -> Result<Fetched> {
+fn origin_text(url: &Url) -> Option<String> {
+    let origin = url.origin();
+    origin.is_tuple().then(|| origin.ascii_serialization())
+}
+
+fn same_host_http_upgrade(from: &Url, to: &Url) -> bool {
+    if from.scheme() != "http" || to.scheme() != "https" {
+        return false;
+    }
+    if from.host_str().map(str::to_ascii_lowercase) != to.host_str().map(str::to_ascii_lowercase) {
+        return false;
+    }
+    match (from.port(), to.port()) {
+        (Some(a), Some(b)) => a == b,
+        // Absent ports mean the scheme defaults (80 and 443), the ordinary upgrade.
+        (None, None) => true,
+        (Some(80), None) | (None, Some(443)) => true,
+        _ => false,
+    }
+}
+
+fn explicit_redirect_pair(from: &Url, to: &Url, pairs: &[String]) -> bool {
+    let (Some(source), Some(target)) = (origin_text(from), origin_text(to)) else {
+        return false;
+    };
+    pairs.iter().any(|pair| {
+        let Some((from_rule, to_rule)) = pair.split_once("->") else {
+            return false;
+        };
+        let parse = |text: &str| {
+            let url = Url::parse(text.trim()).ok()?;
+            if url.username().is_empty() && url.password().is_none() && matches!(url.scheme(), "http" | "https") {
+                origin_text(&url)
+            } else {
+                None
+            }
+        };
+        parse(from_rule) == Some(source.clone()) && parse(to_rule) == Some(target.clone())
+    })
+}
+
+fn redirect_origin_allowed(from: &Url, to: &Url, pairs: &[String]) -> bool {
+    to.origin() == from.origin() || same_host_http_upgrade(from, to) || explicit_redirect_pair(from, to, pairs)
+}
+
+async fn fetch(raw: &str, allow_loopback: bool, redirect_pairs: &[String]) -> Result<Fetched> {
     let mut url = Url::parse(raw.trim()).map_err(|e| anyhow!("invalid URL: {e}"))?;
     url.set_fragment(None);
     check_url(&url, allow_loopback)?;
@@ -202,7 +247,7 @@ async fn fetch(raw: &str, allow_loopback: bool) -> Result<Fetched> {
         // public-address checks below would never see it. Connect directly.
         .no_proxy()
         .build()?;
-    let original_origin = url.origin();
+    let original_origin_url = url.clone();
     let mut redirects = 0;
     let resp = loop {
         let resp = client
@@ -230,7 +275,7 @@ async fn fetch(raw: &str, allow_loopback: bool) -> Result<Fetched> {
             .join(location)
             .map_err(|e| anyhow!("bad redirect target {location:?}: {e}"))?;
         url.set_fragment(None);
-        if url.origin() != original_origin {
+        if !redirect_origin_allowed(&original_origin_url, &url, redirect_pairs) {
             bail!("redirect crossed origin to {url}; fetch that URL explicitly so it can be approved separately");
         }
         check_url(&url, allow_loopback).with_context(|| format!("redirected to {url}"))?;
@@ -477,7 +522,7 @@ impl WebFetch {
             return ToolOutput::ok(format_page(&page, args["prompt"].as_str(), max_chars, true));
         }
         let result = tokio::select! {
-            r = fetch(url, allow_loopback) => r,
+            r = fetch(url, allow_loopback, &ctx.permissions.web_redirect_allow) => r,
             _ = ctx.cancel.cancelled() => return ToolOutput::err("web_fetch: cancelled"),
         };
         match result {
@@ -826,6 +871,25 @@ mod tests {
         assert_ne!(a.origin(), Url::parse("https://other.example.com/a").unwrap().origin());
         assert_ne!(a.origin(), Url::parse("http://example.com/a").unwrap().origin());
         assert_ne!(a.origin(), Url::parse("https://example.com:444/a").unwrap().origin());
+        assert!(same_host_http_upgrade(
+            &Url::parse("http://example.com/a").unwrap(),
+            &Url::parse("https://example.com/b").unwrap()
+        ));
+        assert!(!same_host_http_upgrade(
+            &Url::parse("http://example.com:8080/a").unwrap(),
+            &Url::parse("https://example.com/b").unwrap()
+        ));
+        let pairs = vec!["https://example.com -> https://www.example.com".to_string()];
+        assert!(explicit_redirect_pair(
+            &Url::parse("https://example.com/a").unwrap(),
+            &Url::parse("https://www.example.com/b").unwrap(),
+            &pairs
+        ));
+        assert!(!explicit_redirect_pair(
+            &Url::parse("https://www.example.com/a").unwrap(),
+            &Url::parse("https://example.com/b").unwrap(),
+            &pairs
+        ));
     }
 
     use super::*;
