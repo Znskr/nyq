@@ -11,7 +11,7 @@
 //! scan did not enumerate.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 
 use anyhow::{bail, Result};
@@ -127,143 +127,15 @@ fn apply_env_tokio(cmd: &mut tokio::process::Command) {
     }
 }
 
-
-fn symlink_dir(original: &Path, link: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(original, link)
-    }
-    #[cfg(windows)]
-    {
-        std::os::windows::fs::symlink_dir(original, link)
-    }
-}
-
-fn symlink_file(original: &Path, link: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(original, link)
-    }
-    #[cfg(windows)]
-    {
-        std::os::windows::fs::symlink_file(original, link)
-    }
-}
-
-/// Temporary gitdir mirrors are kept alive for the process. A mirror is a
-/// handful of symlinks plus two small config copies; dropping one while a
-/// caller-owned `Command` still exists would race execution, so the process
-/// owns them deliberately.
-fn keep_mirror(dir: tempfile::TempDir) -> PathBuf {
-    static MIRRORS: std::sync::LazyLock<std::sync::Mutex<Vec<tempfile::TempDir>>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
-    let path = dir.path().to_path_buf();
-    MIRRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(dir);
-    path
-}
-
-/// Build a private gitdir whose security-critical config files are frozen
-/// copies. All other metadata is linked back to the repository so object
-/// reads and ref updates retain normal git behavior. There is no `commondir`
-/// file in the mirror: git therefore cannot escape back to the mutable common
-/// config for linked worktrees either.
-fn frozen_repo(cwd: &Path) -> Result<Option<(crate::git_repo::RepoSafety, PathBuf)>> {
-    let Some(layout_probe) = crate::git_repo::inspect(cwd) else {
-        return Ok(None);
-    };
-    let tmp = tempfile::tempdir()?;
-    let mirror = tmp.path().to_path_buf();
-    let frozen_config = mirror.join("config");
-    std::fs::copy(layout_probe.commondir.join("config"), &frozen_config)?;
-    let config = std::fs::read_to_string(&frozen_config)?;
-    let worktree_config = match std::fs::copy(
-        layout_probe.gitdir.join("config.worktree"),
-        mirror.join("config.worktree"),
-    ) {
-        Ok(_) => Some(std::fs::read_to_string(mirror.join("config.worktree"))?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    let Some(repo) = crate::git_repo::inspect_frozen_parts(
-        cwd,
-        &config,
-        worktree_config.as_deref(),
-    ) else {
-        bail!("frozen repository config could not be inspected safely");
-    };
-
-    for name in [
-        "objects",
-        "refs",
-        "logs",
-        "info",
-        "hooks",
-        "modules",
-        "worktrees",
-        "rr-cache",
-    ] {
-        let source = repo.commondir.join(name);
-        if source.exists() {
-            symlink_dir(&source, &mirror.join(name))?;
-        }
-    }
-    for name in ["packed-refs", "shallow", "grafts"] {
-        let source = repo.commondir.join(name);
-        if source.is_file() {
-            symlink_file(&source, &mirror.join(name))?;
-        }
-    }
-    // Git deliberately rejects a symlinked HEAD when validating a gitdir.
-    // Hard-link it when the filesystem allows that so branch changes remain
-    // visible in both places; otherwise fall back to a frozen copy. HEAD is
-    // not executable configuration, so this does not reopen the config race.
-    let head = repo.gitdir.join("HEAD");
-    if head.is_file() {
-        let mirror_head = mirror.join("HEAD");
-        if std::fs::hard_link(&head, &mirror_head).is_err() {
-            std::fs::copy(&head, &mirror_head)?;
-        }
-    }
-    for name in [
-        "index",
-        "MERGE_HEAD",
-        "MERGE_MSG",
-        "COMMIT_EDITMSG",
-        "FETCH_HEAD",
-        "ORIG_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REBASE_HEAD",
-        "AUTO_MERGE",
-        "BISECT_LOG",
-    ] {
-        let source = repo.gitdir.join(name);
-        if source.exists() {
-            symlink_file(&source, &mirror.join(name))?;
-        }
-    }
-    Ok(Some((repo, keep_mirror(tmp))))
-}
-
-struct Prepared {
-    argv: Vec<OsString>,
-    gitdir: Option<PathBuf>,
-    worktree: Option<PathBuf>,
-}
-
-fn base_prepared(dir: &Path, policy: RepoPolicy) -> Result<Prepared> {
-    let frozen = if policy == RepoPolicy::Skip {
+fn base_args(dir: &Path, policy: RepoPolicy) -> Result<Vec<OsString>> {
+    let inspected = if policy == RepoPolicy::Skip {
         None
     } else {
-        frozen_repo(dir)?
+        crate::git_repo::inspect(dir)
     };
     let mut pins = static_pins();
-    let mut gitdir = None;
-    let mut worktree = None;
-    match (policy, frozen) {
-        (_, Some((repo, mirror))) => {
+    match (policy, inspected) {
+        (_, Some(repo)) => {
             let Some(dynamic) = repo.execution_pins() else {
                 bail!(
                     "repository config in {} uses includes or driver names that cannot be pinned safely",
@@ -271,8 +143,20 @@ fn base_prepared(dir: &Path, policy: RepoPolicy) -> Result<Prepared> {
                 )
             };
             pins.extend(dynamic.clone());
-            gitdir = Some(mirror);
-            worktree = repo.worktree.clone();
+            // Close the scan/use window as far as userspace can: immediately
+            // before constructing the child command, reread the exact config
+            // inputs and require the same digest and pin set. A writer that
+            // changes config after this point still cannot inject a driver:
+            // every discovered driver key is explicitly blanked in argv, and
+            // unknown or include-using shapes fail closed on the next call.
+            let again = crate::git_repo::inspect(dir).ok_or_else(|| {
+                anyhow::anyhow!("repository config changed or became unreadable before git execution")
+            })?;
+            if again.config_digest != repo.config_digest || again.execution_pins() != Some(dynamic) {
+                bail!(
+                    "repository config changed while preparing git execution; refusing the scan-then-use race"
+                );
+            }
         }
         (RepoPolicy::Required, None) => {
             bail!(
@@ -293,34 +177,7 @@ fn base_prepared(dir: &Path, policy: RepoPolicy) -> Result<Prepared> {
     }
     argv.push(OsString::from("-C"));
     argv.push(dir.as_os_str().to_os_string());
-    Ok(Prepared {
-        argv,
-        gitdir,
-        worktree,
-    })
-}
-
-#[cfg(test)]
-fn base_args(dir: &Path, policy: RepoPolicy) -> Result<Vec<OsString>> {
-    Ok(base_prepared(dir, policy)?.argv)
-}
-
-fn apply_private_gitdir_std(cmd: &mut std::process::Command, prepared: &Prepared) {
-    if let Some(gitdir) = &prepared.gitdir {
-        cmd.env("GIT_DIR", gitdir);
-    }
-    if let Some(worktree) = &prepared.worktree {
-        cmd.env("GIT_WORK_TREE", worktree);
-    }
-}
-
-fn apply_private_gitdir_tokio(cmd: &mut tokio::process::Command, prepared: &Prepared) {
-    if let Some(gitdir) = &prepared.gitdir {
-        cmd.env("GIT_DIR", gitdir);
-    }
-    if let Some(worktree) = &prepared.worktree {
-        cmd.env("GIT_WORK_TREE", worktree);
-    }
+    Ok(argv)
 }
 
 /// A hardened synchronous git command. No stdin, stdout or stderr is attached
@@ -328,10 +185,8 @@ fn apply_private_gitdir_tokio(cmd: &mut tokio::process::Command, prepared: &Prep
 /// remain responsible for rendering captured bytes safely.
 pub(crate) fn std_command(dir: &Path, policy: RepoPolicy) -> Result<std::process::Command> {
     let mut cmd = std::process::Command::new("git");
-    let prepared = base_prepared(dir, policy)?;
-    cmd.args(&prepared.argv);
+    cmd.args(base_args(dir, policy)?);
     apply_env_std(&mut cmd);
-    apply_private_gitdir_std(&mut cmd, &prepared);
     cmd.stdin(Stdio::null());
     Ok(cmd)
 }
@@ -339,10 +194,8 @@ pub(crate) fn std_command(dir: &Path, policy: RepoPolicy) -> Result<std::process
 /// A hardened asynchronous git command; see [`std_command`].
 pub(crate) fn tokio_command(dir: &Path, policy: RepoPolicy) -> Result<tokio::process::Command> {
     let mut cmd = tokio::process::Command::new("git");
-    let prepared = base_prepared(dir, policy)?;
-    cmd.args(&prepared.argv);
+    cmd.args(base_args(dir, policy)?);
     apply_env_tokio(&mut cmd);
-    apply_private_gitdir_tokio(&mut cmd, &prepared);
     cmd.stdin(Stdio::null());
     Ok(cmd)
 }
@@ -505,43 +358,6 @@ mod tests {
         // fail-closed behavior of the immediate reread.
         std::fs::write(dir.path().join(".git/config"), "[filter").unwrap();
         assert!(base_args(dir.path(), RepoPolicy::Required).is_err());
-    }
-
-
-    #[test]
-    fn config_is_frozen_in_the_private_gitdir_before_execution() {
-        let dir = tempfile::tempdir().unwrap();
-        let init = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
-        assert!(init.status.success());
-        std::fs::write(
-            dir.path().join(".git/config"),
-            "[test]\n\tmarker = frozen\n[remote \"origin\"]\n\turl = https://example.invalid/x.git\n",
-        )
-        .unwrap();
-
-        let mut cmd = std_command(dir.path(), RepoPolicy::Required).unwrap();
-        // Mutating the live repo config after preparation must not change what
-        // this already-constrained child reads: its local config is the private
-        // frozen copy, not `.git/config`.
-        std::fs::write(
-            dir.path().join(".git/config"),
-            "[test]\n\tmarker = mutated\n[remote \"origin\"]\n\turl = https://example.invalid/x.git\n",
-        )
-        .unwrap();
-        let out = cmd
-            .args(["config", "--local", "--get", "test.marker"])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "frozen");
     }
 
 }
