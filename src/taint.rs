@@ -3783,4 +3783,16 @@ paraphrased child report";
         index.trust_untrusted_for_session();
         assert!(!index.has_untrusted_content(cwd, Trust::default()));
     }
+    #[test]
+    fn boundary_warnings_fire_once_per_latch_period() {
+        let index = Index::default();
+        assert!(!index.take_unenforced_warning(false));
+        assert!(index.take_unenforced_warning(true));
+        assert!(!index.take_unenforced_warning(true));
+        assert!(!index.take_unenforced_warning(false));
+        assert!(index.take_unenforced_warning(true));
+        assert!(index.take_mcp_stdio_warning(true));
+        assert!(!index.take_mcp_stdio_warning(true));
+    }
+
 }

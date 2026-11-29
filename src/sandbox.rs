@@ -1391,6 +1391,35 @@ fn confinement_active(policy: &Policy) -> bool {
     policy.mode != Mode::Off && policy.push_credential_isolation
 }
 
+
+/// Runtime probe that Seatbelt really denies a network connect when network
+/// is off. Returns Ok(true) when the connect is blocked. Only macOS needs the
+/// probe: Linux network denial is exercised by the integration suite.
+#[cfg(target_os = "macos")]
+pub async fn seatbelt_network_selftest(policy: &Policy, cwd: &Path) -> Result<bool, String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("could not open the self-test listener: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("could not read the self-test listener address: {e}"))?
+        .port();
+    let mut probe_policy = policy.clone();
+    probe_policy.network = false;
+    if probe_policy.mode == Mode::Off {
+        return Ok(false);
+    }
+    let probe = format!("/bin/bash -c 'echo x >/dev/tcp/127.0.0.1/{port}'");
+    let mut command = shell_command(&probe_policy, cwd, &probe).map_err(|e| e.to_string())?;
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => return Err(format!("could not run the Seatbelt self-test: {e}")),
+        Err(_) => return Err("Seatbelt network self-test timed out".into()),
+    };
+    drop(listener);
+    Ok(!output.status.success())
+}
+
 /// A shell command running `script` in `cwd`, confined according to the policy.
 pub fn shell_command(
     policy: &Policy,
@@ -1864,6 +1893,28 @@ pub fn unavailable_action(
     } else {
         SandboxUnavailable::WarnAndDisable
     }
+}
+
+
+/// Whether this backend can enforce network denial for a sandboxed command.
+/// This is deliberately cheaper than [`status`]: it checks only the network
+/// mechanism, not mount-based `.git` protection.
+pub fn network_control_available(policy: &Policy) -> bool {
+    if policy.mode == Mode::Off {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return linux::abi().is_some_and(|abi| abi >= 4)
+            && linux::seccomp::supported()
+            && linux::seccomp::available();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return Path::new("/usr/bin/sandbox-exec").exists();
+    }
+    #[allow(unreachable_code)]
+    false
 }
 
 /// Error if the policy can't be enforced on this system.

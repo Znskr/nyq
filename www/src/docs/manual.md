@@ -1399,7 +1399,11 @@ calls of any type — UDP included. Whether or not network is on, it fails
 Unix-domain sockets unless `NYQ_SANDBOX_UNIX=1` is set, and fails the
 `io_uring` syscalls with EPERM so `IORING_OP_SOCKET` cannot bypass either
 family check.
-macOS uses `sandbox-exec`. The profile denies process execution by default and
+macOS uses `sandbox-exec`. When the untrusted-content latch first becomes
+active, nyq runs a small loopback-connect self-test inside a network-off
+Seatbelt profile. If the probe cannot be run or the connection succeeds, nyq
+warns prominently and treats the run as no-sandbox because network-follows-trust
+cannot be relied on. The profile denies process execution by default and
 allows it only under the system toolchain (`/bin`, `/usr/bin`, `/usr/local/bin`,
 `/opt/homebrew/bin`, Cargo, rustup and npm bin directories) and the workspace.
 `open`, `osascript`, `launchctl`, `lsappinfo`, `shortcuts`, `automator` and
@@ -1439,7 +1443,10 @@ length and mtime) when they are read and again before writing; if the bytes
 changed after the preview, the write is refused and a fresh call must be
 approved. Where no sandbox is available (e.g. Windows) nyq warns and runs
 commands unconfined, except `--profile ci`, which refuses to start until you
-pass `--no-sandbox`. `!cmd` commands you type yourself are not sandboxed.
+pass `--no-sandbox`. When untrusted content enters context on such a platform
+or with `--sandbox off`, nyq additionally emits a prominent runtime warning
+that network-follows-trust is not enforced. `!cmd` commands you type yourself
+are not sandboxed.
 `write_file` and `edit_file` follow the same writable roots (read-only refuses
 them). Windows workspace writes pin every traversed directory with an open
 handle, refuse reparse points, and verify the handle's final path beneath the
@@ -1514,8 +1521,13 @@ Hooks are shell commands nyq runs at conversation events, configured in
 
 Each hook gets the event as JSON on stdin (`event`, `session_id`, `cwd`, plus
 `tool`/`args` for tool events, `output`/`is_error` for PostToolUse, `prompt`,
-`assistant_text` or `source`) and runs unsandboxed in the project directory;
-its stderr is shown to you. `matcher` is a tool-name glob (`bash`, `write_*`,
+`assistant_text` or `source`) and, while the conversation is trusted, runs
+unsandboxed in the project directory; its stderr is shown to you. When the
+network-follows-trust latch is active, hooks instead run under the session's
+normal shell sandbox with network disabled. Hooks therefore cannot be used as a
+covert network side channel around the bash boundary; a hook that genuinely
+needs network must be run outside the latched context or after the content is
+trusted or removed. `matcher` is a tool-name glob (`bash`, `write_*`,
 `mcp__*`) for the tool events; `timeout_secs` defaults to 60.
 
 - `PreToolUse` runs before permissions; a non-zero exit or
@@ -1558,7 +1570,16 @@ background (the prompt is usable meanwhile; their tools appear as they come up,
 and `/status` shows connecting / ready / needs sign-in / failed). Servers in a
 project's `.mcp.json` are only started with `/mcp connect NAME` or once trusted
 (below). Stdio, streamable HTTP and legacy HTTP+SSE (`"type": "sse"`) servers are
-supported:
+supported. A stdio server is a long-lived child process outside every individual
+tool-call sandbox: once connected it can keep host file, process and network
+access according to its own implementation, and nyq cannot revoke kernel access
+from that already-running process when untrusted content later enters context.
+That is an explicit trust-boundary gap. MCP tool calls still require approval,
+and untrusted content from one server is treated as untrusted for the whole
+session, but nyq does not currently pause or automatically isolate sibling MCP
+servers. When untrusted content is visible while a stdio server is connected,
+nyq emits a prominent runtime warning naming that boundary gap; disconnect or
+restart servers before relying on network-follows-trust in that session.
 
 ```json
 { "mcpServers": {

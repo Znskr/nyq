@@ -1348,8 +1348,7 @@ parameters: {}",
                     stdio_servers.join(", ")
                 ));
             }
-            let network_enforced = self.sandbox.mode != crate::sandbox::Mode::Off
-                && crate::sandbox::check(&self.sandbox).is_ok();
+            let network_enforced = crate::sandbox::network_control_available(&self.sandbox);
             if !network_enforced && self.taint.take_unenforced_warning(true) {
                 ui.notice(
                     "SECURITY: untrusted content is in context, but this platform/configuration cannot enforce network-follows-trust. Shell commands may retain network access; use a supported sandbox backend or stop the session.",
