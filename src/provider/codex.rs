@@ -600,16 +600,25 @@ mod tests {
             items: &items,
             tools: &tools,
         });
+        let input = body["input"].as_array().unwrap();
         assert_eq!(
-            body["input"],
+            json!(input[..5]),
             json!([
                 {"role":"user","content":[{"type":"input_text","text":"question"}]},
                 {"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]},
                 {"type":"reasoning","summary":[{"type":"summary_text","text":"thought"}],"encrypted_content":"opaque"},
                 {"type":"reasoning","summary":[],"encrypted_content":"empty"},
-                {"type":"function_call","call_id":"c","name":"one","arguments":"{}"},
-                {"type":"function_call_output","call_id":"c","output":"done"}
+                {"type":"function_call","call_id":"c","name":"one","arguments":"{}"}
             ])
+        );
+        assert_eq!(input[5]["type"], "function_call_output");
+        assert_eq!(input[5]["call_id"], "c");
+        let output = input[5]["output"].as_str().unwrap();
+        assert!(
+            output.starts_with("[nyq-untrusted ")
+                && output.contains("\ndone\n")
+                && output.contains("[nyq-end-untrusted "),
+            "{output}"
         );
         assert_eq!(body["instructions"], "sys");
         assert_eq!(body["reasoning"], json!({"effort":"low","summary":"auto"}));

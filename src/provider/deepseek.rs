@@ -841,13 +841,17 @@ mod tests {
                 {"type":"tool_use","id":"t1","name":"read","input":{}}
             ])
         );
-        assert_eq!(
-            messages[2]["content"],
-            json!([
-                {"type":"tool_result","tool_use_id":"t1","content":"(no output)","is_error":false},
-                {"type":"text","text":"again"}
-            ])
+        assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+        assert_eq!(messages[2]["content"][0]["tool_use_id"], "t1");
+        assert_eq!(messages[2]["content"][0]["is_error"], false);
+        let output = messages[2]["content"][0]["content"].as_str().unwrap();
+        assert!(
+            output.starts_with("[nyq-untrusted ")
+                && output.contains("\n(no output)\n")
+                && output.contains("[nyq-end-untrusted "),
+            "{output}"
         );
+        assert_eq!(messages[2]["content"][1], json!({"type":"text","text":"again"}));
     }
 
     #[test]
