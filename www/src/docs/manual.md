@@ -539,7 +539,10 @@ anything after `--`. To broaden an entry deliberately, write `*` yourself. A
 `cargo test -- --test-threads=*`); a final standalone `*` matches any
 remaining argv tail (for example `cargo test -- *`). There is no implicit
 prefix matching. Shell control operators, substitutions, dynamic words, other
-glob characters and malformed quoting never match. A repository
+glob characters and malformed quoting never match. On Windows these exact
+grants are refused when nyq can only use the `cmd` fallback rather than bash:
+`cmd` does not preserve the POSIX argv the entry matched, and nyq fails closed
+instead of executing a differently quoted command. A repository
 `.nyq/settings.toml` cannot add entries. Without such a rule the model
 receives a clear boundary denial as a tool error. Repository-local git
 configuration is treated as credential-bearing in this profile: `.git/config`,
@@ -1191,19 +1194,25 @@ The part before `when` is any rule pattern or an effect (`exec`, `net`, `write`,
 There is also a structural boundary, on by default: once untrusted content has
 entered the model-visible context (a web page, MCP tool/resource/prompt answer
 or server instruction—including a slash-expanded `/mcp:server:prompt` or a
-deferred `mcp_search_tools` result—extension or child report, external agent
-output, or an untrusted file), it remains untrusted for as long as that content
+deferred `mcp_search_tools` result, or an advertised MCP tool description or
+parameter schema—extension or child report, external agent output, or an
+untrusted file), it remains untrusted for as long as that content
 or a compaction derived from it remains visible. Starting a new user turn does
 not clear it. Only transcript removal or compaction that actually drops the
 underlying item can clear the latch, and compaction is treated conservatively
-because a summary can paraphrase the injected instruction.
+because a summary can paraphrase the injected instruction. When untrusted
+context is compacted, nyq stores the exact summary text with its untrusted
+provenance in the signed taint ledger, so resuming the session cannot launder
+it into trusted context.
 
 The boundary covers network access, shell commands not classified as
 read-only, subagent delegation, writes outside the workspace, and writes to
 execution sinks such as repository git metadata (`.git/`), CI configuration,
 editor tasks/settings, `.envrc`, `.gitattributes`/`.gitmodules`, package/build
-entry points, test/build auto-entry points, container/dev-environment entry
-points, `.nyq/`, and prompt-instruction files such as `AGENTS.md`. It is
+entry points, test/build auto-entry points (including Python, Rust,
+JavaScript, Gradle, CMake, Meson, Bazel, Maven and Composer project files),
+container/dev-environment entry points, `.nyq/`, and prompt-instruction files
+such as `AGENTS.md`. It is
 deliberately independent of textual copy detection, so a paraphrase cannot
 bypass it. Subagents and background children inherit the parent's latch even
 when their task does not copy untrusted text verbatim.

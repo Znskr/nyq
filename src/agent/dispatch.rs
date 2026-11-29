@@ -1163,6 +1163,30 @@ impl Agent {
                 &crate::tools::mcp_search::note_text(&note),
             );
         }
+        // Tool descriptions and parameter schemas are server-controlled
+        // control-plane text too. Advertise no schema without provenance:
+        // direct MCP tools are present here immediately, and a deferred tool
+        // appears here as soon as `mcp_select_tool` makes it visible.
+        for spec in self
+            .tools
+            .specs()
+            .into_iter()
+            .filter(|s| crate::tools::mcp_search::is_mcp(&s.name))
+        {
+            if let Some(server) = crate::tools::mcp_search::server_of_pub(&spec.name) {
+                let text = format!(
+                    "tool: {}
+description: {}
+parameters: {}",
+                    spec.name, spec.description, spec.parameters
+                );
+                self.taint.note_input(
+                    &format!("[mcp-tool-schema:{}]", spec.name),
+                    vec![crate::taint::Label::Mcp(server)],
+                    &text,
+                );
+            }
+        }
         if crate::profiles::is_ci() {
             // CI policy invariant: the checkout is untrusted for the whole
             // session. This is deliberately re-armed after context
@@ -1281,14 +1305,14 @@ impl Agent {
             if !user_allowed && !ci_allowed {
                 boundary_forced = true;
                 if crate::profiles::is_ci() {
-                    return done(
-                        ui,
-                        name,
-                        &summary,
-                        ToolOutput::err(
-                            "Denied by the prompt-injection boundary: untrusted checkout content is in context,                              no person is available in the CI profile, and this side effect is not covered by a                              user-level allow rule or ci_allowed_commands. Workspace-file writes and read-only                              commands remain available; ask the user to allowlist this exact action if it is required.",
-                        ),
-                    );
+                    let message = if command.as_deref().is_some_and(|c| {
+                        crate::profiles::ci_command_refused_for_cmd_fallback(c)
+                    }) {
+                        "Denied by the prompt-injection boundary: this exact ci_allowed_commands entry cannot be run through the Windows cmd fallback without changing argv quoting. Install bash for Windows or run the exact argv without a shell; nyq refuses the grant rather than executing a different command."
+                    } else {
+                        "Denied by the prompt-injection boundary: untrusted checkout content is in context,                              no person is available in the CI profile, and this side effect is not covered by a                              user-level allow rule or ci_allowed_commands. Workspace-file writes and read-only                              commands remain available; ask the user to allowlist this exact action if it is required."
+                    };
+                    return done(ui, name, &summary, ToolOutput::err(message));
                 }
                 let sources = self.taint.untrusted_sources(&self.cwd, trust).join(", ");
                 ui.notice(&format!(
@@ -1580,10 +1604,22 @@ impl Agent {
                 .hooks
                 .observes_post_tool_use(name)
                 .then(|| args.clone());
-            let out = self
+            let mut out = self
                 .tools
                 .handle_meta(name, arguments)
                 .unwrap_or_else(|| ToolOutput::err(format!("`{name}` is not available.")));
+            // Meta calls have no filesystem/undo/hook bookkeeping, but their
+            // output is still model-visible evidence. In particular
+            // `mcp_search_tools` attaches the matched servers as provenance;
+            // ingest it here because Prepared::Done never reaches settle.
+            if let Some(provenance) = out.provenance.take().map(|p| *p) {
+                let mut labels =
+                    crate::taint::labels_for(id, name, &args, &self.cwd, &self.taint);
+                labels.extend(provenance.labels.iter().cloned());
+                labels.sort();
+                labels.dedup();
+                self.taint.ingest(id, labels, &out.content);
+            }
             ui.tool_start(name, &summary);
             ui.tool_end(name, &out);
             if let Some(args) = hook_args {
