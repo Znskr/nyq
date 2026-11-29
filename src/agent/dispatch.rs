@@ -1169,7 +1169,7 @@ impl Agent {
         // appears here as soon as `mcp_select_tool` makes it visible.
         for spec in self
             .tools
-            .specs()
+            .advertised()
             .into_iter()
             .filter(|s| crate::tools::mcp_search::is_mcp(&s.name))
         {
