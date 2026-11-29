@@ -495,12 +495,15 @@ fn check_binary(path: &Path) -> Result<()> {
 }
 
 /// Whether unsigned macOS releases stop installation. Release binaries are
-/// not signed/notarized yet, so verification is a warning by default; setting
-/// NYQ_REQUIRE_SIGNED_UPGRADES=1 makes verification mandatory.
+/// not signed/notarized yet, so verification is a warning by default. The
+/// user-only `upgrade_require_signature` setting (or the equivalent process
+/// environment override) makes verification mandatory. Project settings are
+/// not trusted with this security policy.
 fn strict_signature_required() -> bool {
-    std::env::var("NYQ_REQUIRE_SIGNED_UPGRADES").is_ok_and(|v| {
+    let env = std::env::var("NYQ_REQUIRE_SIGNED_UPGRADES").is_ok_and(|v| {
         matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-    })
+    });
+    env || crate::settings::current().upgrade_require_signature
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -578,7 +581,7 @@ fn verify_macos_signature(path: &Path, strict: bool) -> Result<()> {
         }
         SignatureOutcome::Unsigned => {
             eprintln!(
-                "warning: the downloaded macOS binary is not signed/notarized; installing anyway (set NYQ_REQUIRE_SIGNED_UPGRADES=1 to refuse)"
+                "warning: the downloaded macOS binary is not signed/notarized; installing anyway (set upgrade_require_signature = true in ~/.nyq/settings.toml to refuse)"
             );
             Ok(())
         }

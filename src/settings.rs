@@ -304,6 +304,9 @@ pub struct Settings {
     pub prompt_history: bool,
     /// Download and install new releases in the background (interactive sessions).
     pub auto_upgrade: bool,
+    /// Refuse a macOS update whose signature/notarization cannot be verified.
+    /// Only the user's own settings file may set security policy keys.
+    pub upgrade_require_signature: bool,
     /// Model round-trips per turn before nyq stops (default: unlimited; 0 is
     /// unlimited too; `NYQ_MAX_AGENT_STEPS` overrides it). With a cap, nyq
     /// warns at 80% and grants a short grace to finish.
@@ -397,6 +400,7 @@ impl Default for Settings {
             statusline: StatusLine::default(),
             prompt_history: true,
             auto_upgrade: true,
+            upgrade_require_signature: false,
             max_agent_steps: None,
             max_agent_cost_usd: None,
             agent_effort: None,
