@@ -2530,7 +2530,7 @@ mod tests {
     #[test]
     fn presentation_helpers() {
         assert_eq!(title("bash", "cargo  test\n--all"), "`cargo test --all`");
-        assert_eq!(title("mcp__fs__read", "x"), "fs: read x");
+        assert_eq!(title("mcp__fs__read", "x"), "mcp__fs__read x");
         assert_eq!(
             approval_preview_text("echo hi\n\u{1b}]rm -rf x"),
             format!(
