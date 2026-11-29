@@ -500,10 +500,30 @@ fn check_binary(path: &Path) -> Result<()> {
 /// environment override) makes verification mandatory. Project settings are
 /// not trusted with this security policy.
 fn strict_signature_required() -> bool {
-    let env = std::env::var("NYQ_REQUIRE_SIGNED_UPGRADES").is_ok_and(|v| {
-        matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-    });
+    let env = std::env::var("NYQ_REQUIRE_SIGNED_UPGRADES")
+        .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
     env || crate::settings::current().upgrade_require_signature
+}
+
+/// Apple Developer Team ID pinned by strict macOS upgrades. Set this to the
+/// 10-character team ID before signed releases ship. Empty fails closed in
+/// strict mode: there is no publisher identity to require.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const NYQ_DEVELOPER_TEAM_ID: &str = "";
+
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Clone, Debug)]
+struct ToolOutput {
+    ok: bool,
+    text: String,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+struct MacosSignatureEvidence {
+    codesign_verify: Option<ToolOutput>,
+    codesign_display: Option<ToolOutput>,
+    spctl: Option<ToolOutput>,
+    quarantine_ok: bool,
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -515,11 +535,43 @@ enum SignatureOutcome {
 }
 
 #[cfg(any(test, target_os = "macos"))]
-fn signature_outcome(codesign: Option<bool>, spctl: Option<bool>) -> SignatureOutcome {
-    if codesign == Some(true) || spctl == Some(true) {
+fn is_adhoc_signature(display: &str) -> bool {
+    let lower = display.to_ascii_lowercase();
+    lower.contains("signature=adhoc") || lower.contains("flags=0x2(adhoc)")
+}
+
+/// Developer ID Application authority for `team_id`, and not an ad-hoc signature.
+#[cfg(any(test, target_os = "macos"))]
+fn developer_id_matches(display: &str, team_id: &str) -> bool {
+    if team_id.is_empty() || is_adhoc_signature(display) {
+        return false;
+    }
+    let developer = display.lines().any(|line| {
+        line.trim()
+            .starts_with("Authority=Developer ID Application:")
+    });
+    let team = display.lines().any(|line| {
+        let line = line.trim();
+        line.strip_prefix("TeamIdentifier=")
+            .is_some_and(|id| id.trim() == team_id)
+            || (line.starts_with("Authority=") && line.contains(&format!("({team_id})")))
+    });
+    developer && team
+}
+
+/// Strict acceptance needs Gatekeeper and a Developer ID for `team_id`.
+/// Either check failing, or an ad-hoc signature, is unsigned. Missing tools
+/// are unavailable.
+#[cfg(any(test, target_os = "macos"))]
+fn evaluate_macos_signature(ev: &MacosSignatureEvidence, team_id: &str) -> SignatureOutcome {
+    let (Some(verify), Some(display), Some(spctl)) =
+        (&ev.codesign_verify, &ev.codesign_display, &ev.spctl)
+    else {
+        return SignatureOutcome::Unavailable;
+    };
+    let spctl_ok = spctl.ok && !spctl.text.to_ascii_lowercase().contains("rejected");
+    if verify.ok && spctl_ok && developer_id_matches(&display.text, team_id) {
         SignatureOutcome::Signed
-    } else if codesign.is_none() && spctl.is_none() {
-        SignatureOutcome::Unavailable
     } else {
         SignatureOutcome::Unsigned
     }
@@ -538,40 +590,30 @@ fn quarantine_value(now: u64) -> String {
     format!("0083;{now:x};nyq;")
 }
 
-#[cfg(target_os = "macos")]
-fn verify_macos_signature(path: &Path, strict: bool) -> Result<()> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let quarantine = quarantine_value(now);
-    let _ = Command::new("xattr")
-        .args(["-w", "com.apple.quarantine"])
-        .arg(&quarantine)
-        .arg(path)
-        .status();
-    let run = |program: &str, args: &[&str]| -> Option<bool> {
-        Command::new(program)
-            .args(args)
-            .arg(path)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .ok()
-            .map(|s| s.success())
-    };
-    let outcome = signature_outcome(
-        run("codesign", &["--verify", "--deep", "--strict"]),
-        run("spctl", &["--assess", "--type", "execute"]),
-    );
-    match outcome {
-        SignatureOutcome::Signed => Ok(()),
+#[cfg(any(test, target_os = "macos"))]
+fn enforce_macos_signature(ev: &MacosSignatureEvidence, strict: bool, team_id: &str) -> Result<()> {
+    if strict && !ev.quarantine_ok {
+        anyhow::bail!("could not set the quarantine attribute on the downloaded macOS binary");
+    }
+    if strict && team_id.is_empty() {
+        anyhow::bail!(
+            "strict macOS upgrades need NYQ_DEVELOPER_TEAM_ID set to the nyq Developer ID team"
+        );
+    }
+    match evaluate_macos_signature(ev, team_id) {
+        SignatureOutcome::Signed => {
+            if !ev.quarantine_ok {
+                eprintln!(
+                    "warning: could not set the quarantine attribute on the downloaded macOS binary; installing anyway"
+                );
+            }
+            Ok(())
+        }
         SignatureOutcome::Unavailable if strict => anyhow::bail!(
-            "neither codesign nor spctl is available to verify the downloaded macOS binary"
+            "/usr/bin/codesign or /usr/bin/spctl is unavailable; refusing the downloaded macOS binary"
         ),
         SignatureOutcome::Unsigned if strict => anyhow::bail!(
-            "the downloaded macOS binary failed code-signature/notarization verification"
+            "the downloaded macOS binary failed Gatekeeper or Developer ID verification"
         ),
         SignatureOutcome::Unavailable => {
             eprintln!(
@@ -586,6 +628,40 @@ fn verify_macos_signature(path: &Path, strict: bool) -> Result<()> {
             Ok(())
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn capture_tool(program: &str, args: &[&str], path: &Path) -> Option<ToolOutput> {
+    let out = Command::new(program).args(args).arg(path).output().ok()?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Some(ToolOutput {
+        ok: out.status.success(),
+        text,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_signature(path: &Path, strict: bool) -> Result<()> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let quarantine = quarantine_value(now);
+    let quarantine_ok = Command::new("/usr/bin/xattr")
+        .args(["-w", "com.apple.quarantine", &quarantine])
+        .arg(path)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    let ev = MacosSignatureEvidence {
+        codesign_verify: capture_tool("/usr/bin/codesign", &["--verify", "--strict"], path),
+        codesign_display: capture_tool("/usr/bin/codesign", &["-dv", "--verbose=4"], path),
+        spctl: capture_tool("/usr/bin/spctl", &["--assess", "--type", "execute"], path),
+        quarantine_ok,
+    };
+    enforce_macos_signature(&ev, strict, NYQ_DEVELOPER_TEAM_ID)
 }
 
 /// Find the `nyq` executable in an extracted archive (top level or one directory down).
@@ -770,13 +846,124 @@ mod tests {
         }
     }
 
+    fn tool(ok: bool, text: &str) -> Option<ToolOutput> {
+        Some(ToolOutput {
+            ok,
+            text: text.to_string(),
+        })
+    }
+
+    fn developer_display(team: &str) -> String {
+        format!(
+            "Authority=Developer ID Application: Nyq ({team})\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTeamIdentifier={team}\n"
+        )
+    }
+
+    fn evidence(
+        verify: Option<ToolOutput>,
+        display: Option<ToolOutput>,
+        spctl: Option<ToolOutput>,
+        quarantine_ok: bool,
+    ) -> MacosSignatureEvidence {
+        MacosSignatureEvidence {
+            codesign_verify: verify,
+            codesign_display: display,
+            spctl,
+            quarantine_ok,
+        }
+    }
+
     #[test]
-    fn macos_signature_decision_is_signed_if_codesign_or_gatekeeper_accepts() {
-        assert_eq!(signature_outcome(Some(true), Some(false)), SignatureOutcome::Signed);
-        assert_eq!(signature_outcome(Some(false), Some(true)), SignatureOutcome::Signed);
-        assert_eq!(signature_outcome(Some(false), Some(false)), SignatureOutcome::Unsigned);
-        assert_eq!(signature_outcome(None, None), SignatureOutcome::Unavailable);
-        assert_eq!(signature_outcome(None, Some(false)), SignatureOutcome::Unsigned);
+    fn strict_macos_upgrade_requires_gatekeeper_and_developer_id() {
+        let team = "ABCDE12345";
+        let good = evidence(
+            tool(true, ""),
+            tool(true, &developer_display(team)),
+            tool(true, "accepted\nsource=Notarized Developer ID"),
+            true,
+        );
+        assert_eq!(
+            evaluate_macos_signature(&good, team),
+            SignatureOutcome::Signed
+        );
+        assert!(enforce_macos_signature(&good, true, team).is_ok());
+
+        let codesign_only = evidence(
+            tool(true, ""),
+            tool(true, &developer_display(team)),
+            tool(false, "rejected"),
+            true,
+        );
+        assert_eq!(
+            evaluate_macos_signature(&codesign_only, team),
+            SignatureOutcome::Unsigned
+        );
+        assert!(enforce_macos_signature(&codesign_only, true, team).is_err());
+
+        let spctl_only = evidence(
+            tool(false, "code object is not signed at all"),
+            tool(true, "Signature=adhoc"),
+            tool(true, "accepted"),
+            true,
+        );
+        assert_eq!(
+            evaluate_macos_signature(&spctl_only, team),
+            SignatureOutcome::Unsigned
+        );
+
+        let adhoc = evidence(
+            tool(true, ""),
+            tool(
+                true,
+                "Signature=adhoc\nTeamIdentifier=not set\nflags=0x2(adhoc)\n",
+            ),
+            tool(true, "accepted"),
+            true,
+        );
+        assert!(is_adhoc_signature(
+            &adhoc.codesign_display.as_ref().unwrap().text
+        ));
+        assert_eq!(
+            evaluate_macos_signature(&adhoc, team),
+            SignatureOutcome::Unsigned
+        );
+        let err = enforce_macos_signature(&adhoc, true, team)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Developer ID") || err.contains("Gatekeeper"),
+            "{err}"
+        );
+
+        let other_team = evidence(
+            tool(true, ""),
+            tool(true, &developer_display("ZZZZZZZZZZ")),
+            tool(true, "accepted"),
+            true,
+        );
+        assert_eq!(
+            evaluate_macos_signature(&other_team, team),
+            SignatureOutcome::Unsigned
+        );
+
+        let missing = evidence(None, None, None, true);
+        assert_eq!(
+            evaluate_macos_signature(&missing, team),
+            SignatureOutcome::Unavailable
+        );
+        assert!(enforce_macos_signature(&missing, true, team).is_err());
+        assert!(enforce_macos_signature(&missing, false, team).is_ok());
+        assert!(enforce_macos_signature(&adhoc, false, team).is_ok());
+
+        let no_quarantine = evidence(
+            tool(true, ""),
+            tool(true, &developer_display(team)),
+            tool(true, "accepted"),
+            false,
+        );
+        assert!(enforce_macos_signature(&no_quarantine, true, team).is_err());
+        assert!(enforce_macos_signature(&no_quarantine, false, team).is_ok());
+        assert!(enforce_macos_signature(&good, true, "").is_err());
     }
 
     #[test]

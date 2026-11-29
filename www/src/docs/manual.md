@@ -1663,12 +1663,16 @@ the updater's remaining pre-install check is strictly non-executing format and
 architecture validation. If that supply-chain risk is unacceptable, disable
 auto-upgrade and upgrade manually after reviewing the release.
 
-On macOS the updater stages the replacement with a quarantine attribute and tries
-`codesign --verify` and `spctl --assess` before installing it. Because releases
-are unsigned today, a failed or unavailable check is a prominent warning rather
-than a refusal by default. Set `NYQ_REQUIRE_SIGNED_UPGRADES=1` to refuse an
-unverifiable or unsigned macOS update. This does not by itself establish
-publisher trust while the project does not sign releases.
+On macOS the updater stages the replacement with a quarantine attribute and runs
+`/usr/bin/codesign --verify --strict` plus `codesign -dv` and
+`/usr/bin/spctl --assess --type execute`. Because releases are unsigned today,
+a failed or unavailable check is a prominent warning rather than a refusal by
+default. Set `upgrade_require_signature = true` in your own settings, or
+`NYQ_REQUIRE_SIGNED_UPGRADES=1`, to require all of the following: the quarantine
+attribute was set, Gatekeeper accepts the binary, and the signature is a
+Developer ID Application whose team ID matches `NYQ_DEVELOPER_TEAM_ID` in the
+source (ad-hoc signatures are rejected). Until that constant is the real team
+ID, strict mode fails closed.
 
 To turn auto-upgrade off, set `auto_upgrade = false` in `~/.nyq/settings.toml`
 (or **Auto-upgrade** under `/settings` → Advanced), or set `NYQ_AUTO_UPGRADE=0`
