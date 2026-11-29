@@ -1356,6 +1356,10 @@ fn seatbelt_profile_with_credentials(
         "com.apple.CoreServices.coreservicesd",
         "com.apple.coreservices.quarantine-resolver",
         "com.apple.coreservices.code-evaluation",
+        // Apple Events are the automation confused-deputy path used by
+        // osascript, shortcuts and automator. The operation itself is denied
+        // above; deny its broker service as a coherent second layer.
+        "com.apple.coreservices.appleevents",
         // Keychain services stay denied even when the network is on. trustd
         // is how SecureTransport checks certificates, so it is denied only
         // while the network is off. The keychain boundary is the coherent set
@@ -1473,10 +1477,14 @@ fn seatbelt_profile_with_credentials(
         }
         s.push_str(")\n");
     }
-    // After every allow, so a copy named `open` under the workspace or a
-    // toolchain directory is still refused. Scratch directories are not in
-    // the exec allow list; these denies keep a copy there refused even if a
-    // writable root is also a temp directory.
+    // The remaining process-exec denies are deliberately only defense in
+    // depth. Basenames are not a confinement boundary: a helper copied under
+    // another name may still execute. What makes that copy useless is the set
+    // of operation and Mach-service denies above (`lsopen`, LaunchServices,
+    // Apple Events, launchd job submission, Keychain IPC and the pasteboard).
+    // Scratch directories are not in the exec allow list; these denies keep a
+    // same-named copy there refused even if a writable root is also a temp
+    // directory.
     for scratch in [
         "/tmp",
         "/private/tmp",
@@ -1495,9 +1503,10 @@ fn seatbelt_profile_with_credentials(
 
 /// Directories a sandboxed command may exec from. System toolchain locations
 /// and the workspace are included. Temp directories are not: a copy of
-/// `launchctl` or `open` dropped in `/tmp` must not run. The workspace is
-/// included so project and cargo binaries run, and a later basename deny
-/// still blocks the confused-deputy tools wherever they were copied.
+/// `launchctl` or `open` dropped in `/tmp` must not run under its own name.
+/// The workspace is included so project and cargo binaries run. Renamed copies
+/// there can still execute, so the operation/Mach-service denies — never the
+/// basename regex — are the security boundary for their sensitive capabilities.
 fn exec_allow_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs = [
         "/bin",
@@ -2711,6 +2720,7 @@ mod tests {
             "com.apple.CoreServices.coreservicesd",
             "com.apple.coreservices.quarantine-resolver",
             "com.apple.coreservices.code-evaluation",
+            "com.apple.coreservices.appleevents",
             "com.apple.SecurityServer",
             "com.apple.securityd",
             "com.apple.secd",
