@@ -328,8 +328,7 @@ fn percent_decode(input: &str) -> Option<String> {
 }
 
 
-fn object_identity(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
+fn metadata_identity(meta: &std::fs::Metadata) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -348,12 +347,25 @@ fn object_identity(path: &Path) -> Option<String> {
     None
 }
 
+fn object_identity(path: &Path) -> Option<String> {
+    metadata_identity(&std::fs::metadata(path).ok()?)
+}
+
+/// Identity of the `.git` filesystem object itself, without following a
+/// symlink. Retargeting a symlink normally replaces that object; the resolved
+/// gitdir identity below is still the primary semantic pin.
+fn link_object_identity(path: &Path) -> Option<String> {
+    metadata_identity(&std::fs::symlink_metadata(path).ok()?)
+}
+
 /// The git metadata directory a worktree actually reads. `.git` may be a
 /// directory or a `gitdir:` pointer file; bare repositories are their own
 /// gitdir. The optional `commondir` indirection is resolved as well.
-fn transport_gitdir(path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+fn transport_gitdir(path: &Path) -> Option<(PathBuf, Option<PathBuf>, Option<String>)> {
     let dotgit = path.join(".git");
-    let gitdir = match std::fs::symlink_metadata(&dotgit) {
+    let meta = std::fs::symlink_metadata(&dotgit);
+    let dotgit_identity = meta.as_ref().ok().and_then(|_| link_object_identity(&dotgit));
+    let gitdir = match meta {
         Ok(meta) if meta.is_dir() => dotgit.canonicalize().ok()?,
         Ok(meta) if meta.is_file() => {
             let text = std::fs::read_to_string(&dotgit).ok()?;
@@ -362,7 +374,15 @@ fn transport_gitdir(path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
             let full = if raw.is_absolute() { raw } else { path.join(raw) };
             full.canonicalize().ok()?
         }
-        _ => path.canonicalize().ok()?,
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = dotgit.canonicalize().ok()?;
+            if !std::fs::metadata(&target).ok()?.is_dir() {
+                return None;
+            }
+            target
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.canonicalize().ok()?,
+        _ => return None,
     };
     let common = std::fs::read_to_string(gitdir.join("commondir"))
         .ok()
@@ -371,20 +391,21 @@ fn transport_gitdir(path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
             let full = if raw.is_absolute() { raw } else { gitdir.join(raw) };
             full.canonicalize().ok()
         });
-    Some((gitdir, common))
+    Some((gitdir, common, dotgit_identity))
 }
 
 /// Device/inode identity of a file-transport repository, its parent, the
-/// per-worktree gitdir git actually reads and any common gitdir. The parent is
+/// `.git` filesystem object when present, the per-worktree gitdir git actually
+/// reads (including a resolved `.git` symlink) and any common gitdir. The parent is
 /// pinned too because replacing the parent can replace every child while
 /// preserving the child's canonical path spelling.
 fn transport_object_identity(path: &Path) -> Option<String> {
-    let (gitdir, common) = transport_gitdir(path)?;
-    let mut parts = vec![
-        object_identity(path)?,
-        object_identity(path.parent()?)?,
-        object_identity(&gitdir)?,
-    ];
+    let (gitdir, common, dotgit_identity) = transport_gitdir(path)?;
+    let mut parts = vec![object_identity(path)?, object_identity(path.parent()?)?];
+    if let Some(dotgit) = dotgit_identity {
+        parts.push(dotgit);
+    }
+    parts.push(object_identity(&gitdir)?);
     if let Some(common) = common {
         parts.push(object_identity(&common)?);
     }
@@ -1136,6 +1157,65 @@ mod tests {
 ", real.display())).unwrap();
         fs::write(real.join("commondir"), format!("{}
 ", common.display())).unwrap();
+        let first = transport_object_identity(&repo).unwrap();
+        let replacement = t.path().join("replacement-common");
+        fs::create_dir_all(&replacement).unwrap();
+        fs::rename(&common, t.path().join("common-aside")).unwrap();
+        fs::rename(&replacement, &common).unwrap();
+        assert_ne!(first, transport_object_identity(&repo).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transport_gitdir_resolves_symlinked_dotgit_and_pins_retargeting() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        let real = t.path().join("real-gitdir");
+        let other = t.path().join("other-gitdir");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&real, repo.join(".git")).unwrap();
+
+        let (gitdir, common, link_identity) = transport_gitdir(&repo).unwrap();
+        assert_eq!(gitdir, real.canonicalize().unwrap());
+        assert_eq!(common, None);
+        assert!(link_identity.is_some());
+        let first = transport_object_identity(&repo).unwrap();
+
+        fs::remove_file(repo.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&other, repo.join(".git")).unwrap();
+        let second = transport_object_identity(&repo).unwrap();
+        assert_ne!(first, second);
+        let (gitdir, _, _) = transport_gitdir(&repo).unwrap();
+        assert_eq!(gitdir, other.canonicalize().unwrap());
+
+        fs::remove_file(repo.join(".git")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("missing"), repo.join(".git")).unwrap();
+        assert!(transport_gitdir(&repo).is_none());
+
+        let file_target = t.path().join("file-target");
+        fs::write(&file_target, "not a gitdir").unwrap();
+        fs::remove_file(repo.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&file_target, repo.join(".git")).unwrap();
+        assert!(transport_gitdir(&repo).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_dotgit_commondir_is_resolved_and_pinned() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        let real = t.path().join("real-gitdir");
+        let common = t.path().join("common-gitdir");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&common).unwrap();
+        fs::write(real.join("commondir"), format!("{}\n", common.display())).unwrap();
+        std::os::unix::fs::symlink(&real, repo.join(".git")).unwrap();
+
+        let (_, resolved_common, _) = transport_gitdir(&repo).unwrap();
+        assert_eq!(resolved_common, Some(common.canonicalize().unwrap()));
         let first = transport_object_identity(&repo).unwrap();
         let replacement = t.path().join("replacement-common");
         fs::create_dir_all(&replacement).unwrap();
