@@ -604,6 +604,7 @@ async fn open(
         undo: Default::default(),
         taint: Default::default(),
         workset: Default::default(),
+        nested_instructions: Default::default(),
         task: Default::default(),
     };
     agent.context_window =

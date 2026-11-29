@@ -99,6 +99,10 @@ pub struct Agent {
     pub undo: crate::undo::UndoLog,
     /// Provenance of earlier tool results, for taint checks (see `crate::taint`).
     pub(crate) taint: crate::taint::Index,
+    /// Nested instruction files already inserted in this conversation, keyed
+    /// structurally by canonical path and content hash rather than by text in
+    /// attacker-controlled tool output.
+    pub(crate) nested_instructions: HashSet<String>,
     /// The session working set (`open`/`focus`/`close`, plus the intent log).
     /// Contents are rendered from disk into the trailing note; membership is
     /// saved with the session (`Session::save_workset`).
