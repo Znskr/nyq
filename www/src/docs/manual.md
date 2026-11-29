@@ -532,10 +532,16 @@ commands—its conservative command prefix is listed in your own settings:
 ci_allowed_commands = ["cargo test", "cargo build", "npm run build"]
 ```
 
-Entries use the same matching rules as `bash:` permission grants: shell
-control operators never match, and dangerous trailing flags do not inherit the
-grant. A repository `.nyq/settings.toml` cannot add entries. Without such a
-rule the model receives a clear boundary denial as a tool error. Repository-local git
+Entries match the exact argv after shell quote removal. `cargo test` allows
+only `cargo test`: it does not allow unlisted flags, extra operands, or
+anything after `--`. To broaden an entry deliberately, write `*` yourself. A
+`*` inside a word matches text within that one argv word (for example
+`cargo test -- --test-threads=*`); a final standalone `*` matches any
+remaining argv tail (for example `cargo test -- *`). There is no implicit
+prefix matching. Shell control operators, substitutions, dynamic words, other
+glob characters and malformed quoting never match. A repository
+`.nyq/settings.toml` cannot add entries. Without such a rule the model
+receives a clear boundary denial as a tool error. Repository-local git
 configuration is treated as credential-bearing in this profile: `.git/config`,
 `config.worktree`, and credential/helper-shaped files in `.git` are unreadable
 to file tools and masked or denied inside the sandbox, while nyq's hardened

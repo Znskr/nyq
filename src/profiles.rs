@@ -137,18 +137,104 @@ pub fn network_git_allowed() -> bool {
     !is_ci() || crate::settings::current().ci_allow_network_git
 }
 
+fn static_argv(cmd: &str, explicit_pattern: bool) -> Option<Vec<String>> {
+    let tokens = crate::command_effect::lex(cmd)?;
+    let mut out = Vec::new();
+    for token in tokens {
+        let crate::command_effect::Token::Word(word) = token else {
+            return None;
+        };
+        if explicit_pattern {
+            // `*` is the only supported wildcard syntax. Other expansion
+            // characters are never treated as pattern syntax or literal-safe
+            // input because the lexer cannot distinguish why it marked the
+            // word dynamic.
+            if word
+                .text
+                .chars()
+                .any(|c| matches!(c, '$' | '`' | '?' | '[' | ']' | '{' | '}' | '~'))
+            {
+                return None;
+            }
+        } else if word.dynamic {
+            return None;
+        }
+        out.push(word.text);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn word_pattern_matches(pattern: &str, word: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == word;
+    }
+    let mut rest = word;
+    let mut first = true;
+    let parts: Vec<&str> = pattern.split('*').collect();
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            first = false;
+            continue;
+        }
+        if first && i == 0 {
+            let Some(next) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = next;
+        } else if let Some(at) = rest.find(part) {
+            rest = &rest[at + part.len()..];
+        } else {
+            return false;
+        }
+        first = false;
+    }
+    pattern.ends_with('*') || rest.is_empty()
+}
+
+/// Whether an explicit argv pattern matches a fully lexed argv. Ordinary
+/// pattern entries match word-for-word; `*` may match inside one word, and a
+/// final standalone `*` is the only way to accept a variable-length tail.
+fn argv_pattern_matches(pattern: &[String], argv: &[String]) -> bool {
+    if pattern.last().is_some_and(|p| p == "*") {
+        let fixed = &pattern[..pattern.len() - 1];
+        return argv.len() >= fixed.len()
+            && fixed
+                .iter()
+                .zip(argv.iter())
+                .all(|(p, w)| word_pattern_matches(p, w));
+    }
+    argv.len() == pattern.len()
+        && pattern
+            .iter()
+            .zip(argv.iter())
+            .all(|(p, w)| word_pattern_matches(p, w))
+}
+
+pub(crate) fn ci_entry_matches(entry: &str, command: &str) -> bool {
+    let Some(pattern) = static_argv(entry, true) else {
+        return false;
+    };
+    let Some(argv) = static_argv(command, false) else {
+        return false;
+    };
+    argv_pattern_matches(&pattern, &argv)
+}
+
 /// Whether a shell command is on the user-configured CI allowlist.
 ///
-/// Entries are plain command prefixes (`cargo test`, `npm run build`) and use
-/// the same conservative matching as `bash:` permission grants: shell control
-/// operators never match, and modelled programs cannot hide writes or nested
-/// execution in trailing flags. Project settings cannot contribute entries.
+/// Entries match the exact argv after shell quote removal. Nothing after `--`
+/// and no unlisted flag is accepted implicitly. The only broadening syntax is
+/// an explicit `*` written by the user: inside a word it matches text in that
+/// argv word, and a final standalone `*` matches any remaining tail. Shell
+/// control operators, substitutions, dynamic words, other glob characters and
+/// malformed quoting never match. Project settings cannot contribute entries.
 pub fn ci_command_allowed(command: &str, cwd: &Path, extra: &[PathBuf]) -> bool {
+    let _ = (cwd, extra);
     is_ci()
         && crate::settings::current()
             .ci_allowed_commands
             .iter()
-            .any(|prefix| crate::agent::bash_matches_in(prefix, command, cwd, extra))
+            .any(|entry| ci_entry_matches(entry, command))
 }
 
 /// `headless = true` in a profile makes the session run in print mode.
@@ -237,5 +323,30 @@ mod tests {
         assert!(resolve(t.path(), Some("nope")).is_err());
         assert!(resolve(t.path(), Some("../x")).is_err());
         assert!(resolve(t.path(), None).unwrap().is_none());
+    }
+
+    #[test]
+    fn ci_entries_match_exact_argv_or_explicit_wildcards() {
+        assert!(ci_entry_matches("cargo test", "cargo test"));
+        assert!(ci_entry_matches("cargo test", "cargo 'test'"));
+        assert!(!ci_entry_matches("cargo test", "cargo test --workspace"));
+        assert!(!ci_entry_matches("cargo test", "cargo test -- --test-threads=1"));
+        assert!(!ci_entry_matches("cargo test", "cargo test; echo no"));
+        assert!(!ci_entry_matches("cargo test", "cargo test $(echo no)"));
+        assert!(ci_entry_matches(
+            "cargo test -- --test-threads=*",
+            "cargo test -- --test-threads=1"
+        ));
+        assert!(!ci_entry_matches(
+            "cargo test -- --test-threads=*",
+            "cargo test -- --test-threads=1 --nocapture"
+        ));
+        assert!(ci_entry_matches(
+            "cargo test -- *",
+            "cargo test -- --test-threads=1 --nocapture"
+        ));
+        assert!(ci_entry_matches("cargo test -- *", "cargo test --"));
+        assert!(ci_entry_matches("npm run build", "npm run build"));
+        assert!(!ci_entry_matches("npm run build", "npm run build --if-present"));
     }
 }
