@@ -102,7 +102,7 @@ impl Default for TaintPolicy {
 impl TaintPolicy {
     pub fn trust(self) -> crate::taint::Trust {
         crate::taint::Trust {
-            workspace_files_untrusted: self.workspace_files_untrusted,
+            workspace_files_untrusted: self.workspace_files_untrusted || crate::profiles::is_ci(),
         }
     }
 

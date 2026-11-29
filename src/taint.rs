@@ -1365,7 +1365,12 @@ impl Trust {
                 let root = crate::agent::lexical(cwd, ".").unwrap_or_else(|| cwd.to_path_buf());
                 !Path::new(path).starts_with(&root)
             }
-            Label::User | Label::Exec | Label::Skill => false,
+            // A shell command's output is only trusted when the checkout is.
+            // Once workspace files are hostile input, commands such as git
+            // log/diff/show and test runners are derived channels for the
+            // same attacker-controlled bytes.
+            Label::Exec => self.workspace_files_untrusted,
+            Label::User | Label::Skill => false,
         }
     }
 }
@@ -3423,5 +3428,15 @@ mod tests {
             .inputs
             .iter()
             .any(|i| i.labels.contains(&Label::Mcp("evil".into()))));
+    }
+
+    #[test]
+    fn untrusted_checkout_policy_makes_shell_output_untrusted() {
+        let cwd = Path::new("/work");
+        let trust = Trust {
+            workspace_files_untrusted: true,
+        };
+        assert!(trust.untrusted(&Label::Exec, cwd));
+        assert!(!Trust::default().untrusted(&Label::Exec, cwd));
     }
 }

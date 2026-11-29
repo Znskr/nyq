@@ -1955,6 +1955,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ci_checkout_starts_latched_but_read_only_commands_still_run() {
+        crate::profiles::force_is_ci_for_test(Some(true));
+        let (mut agent, ran, _dir) =
+            shell_agent(&["touch ci-marker"], crate::permissions::Mode::Yolo);
+        agent
+            .turn(
+                Item::user("Continue."),
+                &mut QuietUi,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(ran.lock().unwrap().is_empty());
+        assert!(
+            results(&agent)
+                .iter()
+                .any(|r| r.contains("Denied by the prompt-injection boundary")),
+            "{:?}",
+            results(&agent)
+        );
+
+        let (mut agent, ran, _dir) =
+            shell_agent(&["git status --short"], crate::permissions::Mode::Yolo);
+        agent
+            .turn(
+                Item::user("Continue."),
+                &mut QuietUi,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        crate::profiles::force_is_ci_for_test(None);
+        assert!(
+            ran.lock()
+                .unwrap()
+                .iter()
+                .any(|cmd| cmd.contains("git --no-pager") && cmd.contains("status")),
+            "{:?}",
+            ran.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn untrusted_context_requires_fresh_approval_for_side_effects() {
         use crate::permissions::Mode;
         for mode in [Mode::Yolo, Mode::Auto] {

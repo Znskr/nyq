@@ -518,8 +518,12 @@ is on, `git push`, `git fetch`, `git pull`, `git clone`, and other network-use
 git operations are refused unless you explicitly set
 `ci_allow_network_git = true` in your own settings.
 
-Because no person is present to answer a fresh prompt-injection approval, the
-untrusted-context boundary fails closed in this profile. Workspace-file writes
+Because a pull-request checkout is untrusted by definition, the CI profile
+starts with the untrusted-context latch already set: checkout files,
+`AGENTS.md`-style startup content, git log/diff/show output, and test/build
+output are derived attacker-controlled input. Because no person is present to
+answer a fresh prompt-injection approval, the boundary then fails closed in
+this profile. Workspace-file writes
 and read-only commands still run. Another side effect runs only when your own
 permissions file explicitly allows that concrete action, or—for test and build
 commands—its conservative command prefix is listed in your own settings:

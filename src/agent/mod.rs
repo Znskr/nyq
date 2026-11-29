@@ -201,6 +201,17 @@ impl Agent {
         cancel: CancellationToken,
     ) -> Result<TurnEnd> {
         self.bind_conversation();
+        if crate::profiles::is_ci() {
+            // A CI checkout is attacker-controlled by contract. Latch before
+            // the first tool or instruction file is read; an empty ingest
+            // still records the label in the provenance index.
+            let checkout = self.cwd.to_string_lossy().into_owned();
+            self.taint.ingest(
+                "[untrusted-checkout]",
+                vec![crate::taint::Label::File(checkout)],
+                "",
+            );
+        }
         let Some(input) = self.extension_prompt(input, ui).await else {
             return Ok(TurnEnd::Done);
         };
