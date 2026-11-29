@@ -966,6 +966,54 @@ mod tests {
         format!("---\nname: {name}\ndescription: {name} helper\n---\n\nUse {name}.\n")
     }
 
+    struct EnvVarRestore {
+        key: &'static str,
+        old: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarRestore {
+        fn set(key: &'static str, value: &Path) -> Self {
+            let old = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvVarRestore {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn git_repo_with_skill(repo: &Path, skill: &str) {
+        write(&repo.join(skill).join("SKILL.md"), &md(skill));
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+    }
+
     #[test]
     fn parses_sources_and_commands() {
         assert_eq!(
@@ -1177,7 +1225,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn installs_from_a_git_repository() {
+    #[allow(clippy::await_holding_lock)] // Serializes NYQ_HOME with other env-mutating tests.
+    async fn local_file_transport_fails_closed_unless_user_allowlisted() {
         let has_git = std::process::Command::new("git")
             .arg("--version")
             .output()
@@ -1185,38 +1234,47 @@ mod tests {
         if !has_git {
             return;
         }
+        let _lock = crate::provider::sse::tests::ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("nyq-home");
+        let _home = EnvVarRestore::set("NYQ_HOME", &home);
         let repo = t.path().join("my-skills");
-        write(&repo.join("deploy/SKILL.md"), &md("deploy"));
-        let git = |args: &[&str]| {
-            let ok = std::process::Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@t",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .unwrap()
-                .status
-                .success();
-            assert!(ok, "git {args:?}");
-        };
-        git(&["init", "-q"]);
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "init"]);
+        git_repo_with_skill(&repo, "deploy");
         let url = format!("file://{}", slash_path(&repo));
         let dest = t.path().join("home/skills");
+
         let err = install(&url, None, &dest, t.path())
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("requires the local file transport"), "{err}");
+        assert!(err.contains("git_file_protocol_allow"), "{err}");
+        assert!(err.contains(&slash_path(&repo)), "{err}");
+        assert!(err.contains("project permissions cannot grant"), "{err}");
         assert!(!dest.join("deploy/SKILL.md").exists());
+
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            home.join("permissions.json"),
+            serde_json::json!({"git_file_protocol_allow": [slash_path(&repo)]}).to_string(),
+        )
+        .unwrap();
+        let installed = install(&url, None, &dest, t.path()).await.unwrap();
+        assert_eq!(installed, ["deploy"]);
+        assert!(dest.join("deploy/SKILL.md").exists());
+
+        let other = t.path().join("other-skills");
+        git_repo_with_skill(&other, "other");
+        let other_url = format!("file://{}", slash_path(&other));
+        let err = install(&other_url, None, &dest, t.path())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("requires the local file transport"), "{err}");
+        assert!(err.contains(&slash_path(&other)), "{err}");
+        assert!(!dest.join("other/SKILL.md").exists());
     }
 
     #[tokio::test]
