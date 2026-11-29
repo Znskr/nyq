@@ -862,7 +862,7 @@ const GIT_UNSET_ENV: &[&str] = &[
     "GIT_REDIRECT_STDERR",
 ];
 
-fn git_unset_keys() -> Vec<String> {
+pub(crate) fn git_unset_keys() -> Vec<String> {
     let mut keys: Vec<String> = GIT_UNSET_ENV.iter().map(|s| (*s).to_string()).collect();
     let listed: BTreeSet<&str> = GIT_UNSET_ENV.iter().copied().collect();
     let mut dynamic = BTreeSet::new();
