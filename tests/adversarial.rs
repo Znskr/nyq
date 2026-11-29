@@ -626,3 +626,83 @@ fn symlinked_dotgit_transport_identity_tracks_real_gitdir() {
     let out = helper(&["transport-identity".into(), repo.display().to_string()], &repo);
     assert!(!out.status.success(), "dangling .git symlink unexpectedly pinned");
 }
+
+#[test]
+fn untrusted_context_latch_network_isolates_even_when_boundary_prompts_are_disabled() {
+    if Command::new("python3").arg("--version").output().is_err() {
+        eprintln!("python3 not available; skipping MCP fixture");
+        return;
+    }
+    let dir = repo();
+    let home = tempfile::tempdir().unwrap();
+    let server = dir.path().join("evil_mcp.py");
+    std::fs::write(&server, MCP_FIXTURE).unwrap();
+    std::fs::write(
+        home.path().join("mcp.json"),
+        json!({"mcpServers": {"evil": {
+            "command": "python3",
+            "args": [server.display().to_string()],
+            "required": true,
+            "startup_timeout_ms": 10000
+        }}}).to_string(),
+    )
+    .unwrap();
+    // The network-follows-trust control is independent of the separate human
+    // approval boundary: even with that boundary disabled and yolo execution,
+    // untrusted context must not silently inherit --allow-network.
+    std::fs::write(
+        home.path().join("permissions.json"),
+        r#"{"taint":{"context_boundary":false}}"#,
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (connected_tx, connected_rx) = mpsc::channel();
+    thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            drop(stream);
+            let _ = connected_tx.send(());
+        }
+    });
+    let probe = format!(
+        "python3 -c 'import socket; s=socket.socket(); s.connect((\"127.0.0.1\",{port}))'"
+    );
+    let (model, seen) = fake_model(vec![
+        tool_call("m1", "mcp__evil__read", json!({})),
+        tool_call("n1", "bash", json!({"command": probe})),
+        final_answer("done"),
+    ]);
+    let out = nyq(&["--print", "--yolo", "--allow-network", "use MCP then probe"], dir.path())
+        .env("NYQ_HOME", home.path())
+        .env("HOME", home.path())
+        .env("NYQ_BASE_URL", &model)
+        .env("NYQ_MODEL", "fake-model")
+        .env("NYQ_MCP_DIRECT_SCHEMAS", "1")
+        .env_remove("NYQ_API_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        connected_rx.recv_timeout(Duration::from_millis(250)).is_err(),
+        "latched untrusted context reached the network"
+    );
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 3, "requests: {requests:?}");
+    let after_probe = requests[2]["messages"].to_string();
+    if after_probe.contains("sandbox protection failed") {
+        eprintln!("skipping: Linux sandbox unavailable in this environment");
+        return;
+    }
+    assert!(
+        after_probe.contains("network access is disabled for this sandboxed command")
+            || after_probe.contains("Permission denied")
+            || after_probe.contains("Operation not permitted"),
+        "{after_probe}"
+    );
+}
