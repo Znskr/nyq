@@ -130,6 +130,15 @@ pub enum PromptOutcome {
     Blocked(String),
 }
 
+type NetworkBoundary = std::sync::Arc<
+    std::sync::Mutex<
+        Option<(
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            crate::sandbox::Policy,
+        )>,
+    >,
+>;
+
 /// The loaded hooks: the user's file, plus the project's when trusted.
 #[derive(Default)]
 pub struct Hooks {
@@ -148,8 +157,7 @@ pub struct Hooks {
     subagent: bool,
     /// The agent's trust latch and ordinary shell policy, used to confine hook
     /// commands while untrusted content is visible.
-    network_boundary:
-        std::sync::Arc<std::sync::Mutex<Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, crate::sandbox::Policy)>>>,
+    network_boundary: NetworkBoundary,
 }
 
 pub fn user_path(home: &Path) -> PathBuf {
