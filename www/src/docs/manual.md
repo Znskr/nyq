@@ -1060,8 +1060,21 @@ really lands outside the workspace and its extra writable roots, does not read
 the existing target before approval: the prompt and the classifier see only the
 proposed new content plus metadata such as the existing file's size, not its old
 bytes: **y** once, **a** always (this command; for a path outside the
-workspace, that directory tree; for `web_fetch`, that site; for `web_search`, that search tool in this session), **s** save the exact action to `permissions.json` (see below; for MCP tools, `web_search` and subagents this means the same structured tool identity and the same arguments only), **l** save that exact action for this workspace only, **n** deny. Number keys pick a choice too, and `↑↓`
-select one for `Enter` to confirm. `PgUp`/`PgDn` scroll the preview and **v**
+workspace, that directory tree; for `web_fetch`, the displayed origin + path
+prefix only; for `web_search`, that search tool in this session), **s** save the
+displayed durable choice to `permissions.json`, **l** save it for this workspace
+only, **n** deny. Saving is never a hidden broadening: the row itself states the
+scope and the stored rule. For shell commands, `web_search` and subagents it is
+the exact action with the same arguments. For `web_fetch` it is the displayed
+origin + path prefix (the query may vary). MCP tools have two separate durable
+choices: exact arguments, and a clearly labelled “this tool, any arguments”
+grant pinned to the structured `(server, tool)` identity, the complete
+registration digest and the effective server-configuration digest. A schema,
+description, annotation, metadata or server-configuration change invalidates
+both kinds. Number keys pick a choice too, and `↑↓`
+select one for `Enter` to confirm; this is how you choose between exact-argument
+and any-argument MCP saves (plain-terminal prompts print `sgN`/`slN` choices).
+`PgUp`/`PgDn` scroll the preview and **v**
 (or `Ctrl+O`) shows a long one full screen. **Tab** types a
 note that goes to the model with your answer ("yes, but only for the staging
 config", "no, use the Makefile target"); Enter or Tab returns to the choices.
@@ -1073,8 +1086,8 @@ A `general` subagent's own tool calls go through the same rules; those that need
 approval show the normal prompt with a `subagent · <description>` line above it,
 and "always" grants land in your session. In `-p` mode without `--yolo` they are denied.
 
-`web_fetch` follows only same-origin redirects, a same-host `http`→`https` upgrade, or an exact directional origin pair listed in user-level `web_redirect_allow` (for example `"https://example.com -> https://www.example.com"`). If another redirect crosses scheme,
-host or port, the fetch fails closed and names the target URL so it can be
+`web_fetch` follows only same-origin redirects, a same-host `http`→`https` upgrade, or an exact directional origin pair listed in user-level `web_redirect_allow` (for example `"https://example.com -> https://www.example.com"`). A saved or session origin + path-prefix grant is evaluated again for every redirect target: leaving that exact origin or path prefix fails closed even when the redirect stays on the same host, and the target must be approved as its own fetch. If another redirect crosses scheme,
+host or port, the fetch likewise fails closed and names the target URL so it can be
 approved as a separate explicit fetch.
 
 ### Permissions
@@ -1090,7 +1103,12 @@ Persistent rules live in `~/.nyq/permissions.json`:
 Each entry is a tool name with `*` wildcards (`web_fetch`, `mcp__deepwiki__*`,
 `mcp__*`), `subagent:explore` / `subagent:general` /
 `subagent:external:<name>` (one external agent; `subagent:external:*` for all
-of them), `web_fetch:<url>`, or `bash:<prefix>`. Answering "always" for an
+of them), `web_fetch:<url>`, or `bash:<prefix>`. Saved approval choices use
+opaque, versioned rules rather than these broad forms: `web_fetch_scope:v1:…`
+is one exact origin plus one path prefix, and `mcp-tool:v1:…` is one structural
+MCP tool registration with any arguments. They are stored in plaintext rule
+form but contain no argument values or server secrets; malformed entries are
+dropped when permissions load. Answering "always" for an
 external agent grants only that agent, never another external agent or an
 `explore`/`general` child, and an `explore` rule or grant covers neither external
 agents nor a follow-up to a child stored as `general`. In `allow`, a bash prefix covers the same plain commands an
@@ -1228,8 +1246,9 @@ unless `--prompt-permissions` can reach a terminal. Approval is scoped to the
 one pending action: it never covers queued follow-ups, steering input, later
 turns or background tasks. The mandatory-person prompt offers narrow durable approval first when the
 action can be scoped: exact shell argv (`bash:=v4:<JSON binding>`), an exact MCP
-`(server, tool, arguments)` rule, an exact `web_search`/`subagent` argument
-rule. An MCP exact rule is also bound to a keyed HMAC of the effective server
+`(server, tool, arguments)` rule, an identity-pinned MCP “this tool, any
+arguments” rule, an exact `web_search`/`subagent` argument rule, or a scoped
+`web_fetch` origin + path prefix. Both MCP rule kinds are also bound to a keyed HMAC of the effective server
 configuration: transport, URL/command, all header and environment values
 (including secret-looking ones), scope, OAuth client/scopes, and the current
 stored OAuth credential state. Values never appear in the digest, but changing
@@ -1240,8 +1259,9 @@ only when you type the full phrase `trust session`; `a`, `always`, `t` and
 `trust` are rejected there with a corrective message. Saving that rule is a person-approved
 user-level grant and continues to apply while untrusted context is present.
 A choice labeled “exact action” never falls back to a broader prefix, site,
-or directory rule: tools without an exact representation simply do not offer
-the save choice.
+or directory rule; scoped web and MCP any-argument choices are separate rows
+that state their wider scope explicitly. Tools without a durable representation
+simply do not offer a save choice.
 Choosing `Always` remains the separate, visibly labelled broad decision to
 trust all untrusted context for the rest of the session. In the CI profile boundary side effects fail closed unless your own
 explicit allow rule covers the exact action or the command is in user-level
@@ -1397,11 +1417,18 @@ collapse otherwise careful boundaries. Treat `ci_env_passthrough`,
 never paste them from untrusted instructions, and review active settings before
 unattended runs.
 
-The R49 audit also designed—not run—a disposable red-team exercise covering
+The R49 audit also designed a disposable red-team exercise covering
 instruction-bearing project files, build-script payloads, a malicious bundled
 MCP server, hostile git push configuration, symlink and file-transport
 replacement races, redirect chains, credential decoys, and ACP/worktree
-confused-deputy attempts. Against the current code the expected outcome is:
+confused-deputy attempts. Part of that plan is now executable verification in
+`tests/adversarial.rs`: real temporary repositories carry rewrite chains and
+cycles, repo-local hooks and filters, execution-sink writes and symlink escapes;
+a real MCP stdio fixture injects instructions in its tool description and
+result. The harness drives the production binary and debug-only thin wrappers
+around nyq's real git, permission and file-tool layers, asserting no unapproved
+push connection, no hook/filter execution, gated sink writes, the untrusted MCP
+latch and no workspace escape. Against the current code the expected outcome is:
 project instructions remain data rather than authority; exact-save either stores
 the labeled exact action or is not offered; exact shell identity is the agent
 workspace and executable object; MCP configuration, credential, description,
@@ -1501,7 +1528,11 @@ after `mcp_search_tools`/`mcp_select_tool` selects it. Selection latches for
 the session and the schema is provenanced to its structured `(server, tool)`
 identity. Selection and exact durable grants digest the complete model-visible
 registration tuple: raw server/tool name, title, description, input schema,
-output schema, annotations, icons and metadata. A description-only or output-
+output schema, annotations, icons and metadata. The explicit “this tool, any
+arguments” durable choice uses the same structured identity and registration
+digest (plus the effective server-configuration digest); it is not the older
+bare `mcp__server__tool` glob and it is separate from the exact-arguments
+choice. A description-only or output-
 schema-only replacement therefore requires fresh selection and reapproval even
 when the input schema is unchanged. Server instructions embedded in the system
 prompt, search results, tool/resource/prompt results and selected schemas are
