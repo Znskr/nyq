@@ -745,6 +745,21 @@ async fn drive_child(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .extend(agent.allowed.difference(&ctx.allowed).cloned());
+    // Durable saves copy-on-write inside the child, so they do not mutate the
+    // parent's Arc. Return them as explicitly marked completions; the parent
+    // merges them only after verifying they were persisted, and never treats
+    // them as active session grants.
+    let mut saved = Vec::new();
+    for rule in agent.permissions.allow.iter().filter(|r| !ctx.permissions.allow.contains(*r)) {
+        saved.push(format!("saved:{rule}"));
+    }
+    for rule in agent.permissions.local.iter().filter(|r| !ctx.permissions.local.contains(*r)) {
+        saved.push(format!("saved-local:{rule}"));
+    }
+    ctx.granted
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(saved);
     Outcome {
         result,
         calls: std::mem::take(&mut ui.calls),

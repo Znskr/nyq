@@ -950,14 +950,43 @@ impl Agent {
             crate::tools::memory::refresh_section(&mut self.system, &crate::config::home());
         }
         // "Always" answers given for a subagent's calls belong to this session.
-        self.allowed.extend(
-            ready
-                .ctx
-                .granted
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain(..),
-        );
+        // Durable saves made inside the child are marked separately: merge them
+        // into saved rule state after verifying persistence, never into the
+        // active boundary-decision grants.
+        let grants: Vec<String> = ready
+            .ctx
+            .granted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for grant in grants {
+            if let Some(rule) = grant.strip_prefix("saved-local:") {
+                let key = self.permissions.workspace.clone();
+                let persisted = crate::grants::read_local(&self.permissions.path, &key)
+                    .iter()
+                    .any(|r| r == rule);
+                if persisted {
+                    let perms = std::sync::Arc::make_mut(&mut self.permissions);
+                    if !perms.local.iter().any(|r| r == rule) {
+                        perms.local.push(rule.to_string());
+                    }
+                }
+            } else if let Some(rule) = grant.strip_prefix("saved:") {
+                let (loaded, _) = crate::permissions::Permissions::load(
+                    &crate::config::home(),
+                    &self.cwd,
+                );
+                if loaded.allow.iter().any(|r| r == rule) {
+                    let perms = std::sync::Arc::make_mut(&mut self.permissions);
+                    if !perms.allow.iter().any(|r| r == rule) {
+                        perms.allow.push(rule.to_string());
+                    }
+                }
+            } else {
+                self.allowed.insert(grant);
+            }
+        }
         self.hooks.tool_result(&ready.name, &ready.args, out).await;
         if let Some(args) = &ready.hook_args {
             self.hooks
