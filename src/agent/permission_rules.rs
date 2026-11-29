@@ -2134,6 +2134,15 @@ const EXECUTION_SINK_GLOBS: &[&str] = &[
     "gemfile", "**/gemfile", "rakefile", "**/rakefile",
     ".mise.toml", "**/.mise.toml", ".tool-versions", "**/.tool-versions",
     "flake.nix", "**/flake.nix", "shell.nix", "**/shell.nix", "default.nix", "**/default.nix",
+    // Gradle, CMake, Meson, Bazel, Maven and Composer entry points: routine
+    // builds resolve repository-selected executable logic from these files.
+    "build.gradle*", "**/build.gradle*", "settings.gradle*", "**/settings.gradle*",
+    "gradle.properties", "**/gradle.properties", "gradle/wrapper/*", "**/gradle/wrapper/*",
+    "cmakelists.txt", "**/cmakelists.txt", "*.cmake", "**/*.cmake",
+    "meson.build", "**/meson.build", "meson_options.txt", "**/meson_options.txt",
+    "build", "**/build", "build.*", "**/build.*", "workspace", "**/workspace", "workspace.*", "**/workspace.*", "module.bazel", "**/module.bazel",
+    ".bazelrc", "**/.bazelrc", "pom.xml", "**/pom.xml", ".mvn/**", "**/.mvn/**",
+    "composer.json", "**/composer.json", "mise.toml", "**/mise.toml",
 ];
 
 fn execution_sink_globs() -> &'static globset::GlobSet {
@@ -3666,6 +3675,11 @@ mod tests {
             "Taskfile.yml", "sub/Taskfile.yml",
             "go.mod", "go.sum", "Gemfile", "Rakefile", ".mise.toml", ".tool-versions",
             "flake.nix", "shell.nix", "default.nix",
+            "build.gradle", "build.gradle.kts", "sub/settings.gradle", "gradle.properties",
+            "gradle/wrapper/gradle-wrapper.properties", "CMakeLists.txt", "cmake/Flags.cmake",
+            "meson.build", "sub/meson_options.txt", "BUILD", "BUILD.bazel", "WORKSPACE",
+            "WORKSPACE.bazel", "MODULE.bazel", ".bazelrc", "pom.xml", ".mvn/maven.config",
+            "composer.json", "mise.toml",
         ] {
             assert!(
                 elevated_write_sink(Path::new(sink)),
@@ -3681,6 +3695,10 @@ mod tests {
             "docker-compose.yml.bak",
             "go.mod.txt",
             "src/default.nix.txt",
+            "src/ordinary.gradle.txt",
+            "src/cmakeish.txt",
+            "src/builder.rs",
+            "src/pom.xml.bak",
         ] {
             assert!(
                 !elevated_write_sink(Path::new(plain)),
