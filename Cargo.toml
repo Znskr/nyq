@@ -50,7 +50,7 @@ nu-ansi-term = "0.50"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
 rquickjs = { version = "0.14", default-features = false, features = ["std"], optional = true }
-rmcp = { version = "3.5", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
+rmcp = { version = "3.12", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "auth"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sse-stream = "0.2.4"

@@ -6,6 +6,12 @@
 //! The manager is shared: servers connect in the background, and tool-list
 //! changes reach the agent's [`Registry`](crate::tools::Registry) as queued
 //! patches applied before the next model request.
+//!
+//! OAuth discovery goes through [`AuthorizationManager::new`]. That client
+//! resolves metadata hosts and refuses loopback, private, and link-local
+//! addresses unless the MCP URL itself names that class of address.
+//! [`AuthorizationManager::new_with_oauth_http_client`] does not apply the
+//! resolved-address policy, so nyq does not use it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -3709,6 +3715,51 @@ for line in sys.stdin:
             ),
             crate::permissions::Decision::Run,
             "an explicit user allow rule is the trusted auto-approval path"
+        );
+    }
+
+    /// A metadata host that resolves to loopback is not a connection the
+    /// OAuth client may make when the MCP URL only looks public. `nip.io`
+    /// answers `127.0.0.1` for this name; the listener would see a byte if
+    /// discovery dialed it.
+    #[tokio::test]
+    async fn oauth_discovery_does_not_dial_a_loopback_metadata_host() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&hit);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 64];
+                let _ = sock.read(&mut buf).await;
+            }
+        });
+        let url = format!("http://127.0.0.1.nip.io:{port}/mcp");
+        crate::http::init();
+        let manager = AuthorizationManager::new(&url)
+            .await
+            .expect("building the OAuth client");
+        let err = tokio::time::timeout(Duration::from_secs(5), manager.resolve_metadata())
+            .await
+            .expect("discovery hung")
+            .expect_err("discovery accepted a loopback metadata host");
+        let mut text = err.to_string();
+        let mut source = std::error::Error::source(&err);
+        while let Some(next) = source {
+            text.push_str(" | ");
+            text.push_str(&next.to_string());
+            source = next.source();
+        }
+        assert!(
+            text.contains("is allowed for OAuth requests"),
+            "discovery failed for another reason: {text}"
+        );
+        assert!(
+            !hit.load(std::sync::atomic::Ordering::SeqCst),
+            "OAuth discovery connected to a hostname that resolves to loopback"
         );
     }
 }
