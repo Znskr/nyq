@@ -1,0 +1,196 @@
+//! Windows path spelling rules shared by permission checks and file IO.
+//!
+//! The pure string functions are platform-independent so their tests run in
+//! Linux CI. Filesystem-backed shortening resolution is compiled only on
+//! Windows.
+
+use std::path::Path;
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowsPathError {
+    DosDeviceName,
+    AlternateDataStream,
+    TrailingDotOrSpace,
+    DeviceNamespace,
+    VolumeRelative,
+    InvalidDrive,
+    ControlCharacter,
+}
+
+#[cfg(any(windows, test))]
+impl std::fmt::Display for WindowsPathError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::DosDeviceName => "DOS device names are not allowed",
+            Self::AlternateDataStream => "alternate data streams are not allowed",
+            Self::TrailingDotOrSpace => "path components may not end in a dot or space",
+            Self::DeviceNamespace => "the Windows device namespace is not allowed",
+            Self::VolumeRelative => "volume-relative paths are not allowed",
+            Self::InvalidDrive => "invalid Windows drive specification",
+            Self::ControlCharacter => "control characters are not allowed in paths",
+        })
+    }
+}
+
+#[cfg(any(windows, test))]
+impl std::error::Error for WindowsPathError {}
+
+#[cfg(any(windows, test))]
+fn device_stem(stem: &str) -> bool {
+    let stem = stem.to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit()
+}
+
+/// Validate one Windows component. DOS devices are reserved even when an
+/// extension follows them (`NUL.txt` still names the device); a colon in a
+/// component names an alternate data stream.
+#[cfg(any(windows, test))]
+pub(crate) fn validate_component(component: &str) -> Result<(), WindowsPathError> {
+    if component.is_empty() || component == "." || component == ".." {
+        return Ok(());
+    }
+    if component.chars().any(|c| c < ' ' || c == '\x7f') {
+        return Err(WindowsPathError::ControlCharacter);
+    }
+    if component.ends_with(['.', ' ']) {
+        return Err(WindowsPathError::TrailingDotOrSpace);
+    }
+    if component.contains(':') {
+        return Err(WindowsPathError::AlternateDataStream);
+    }
+    let stem = component.split('.').next().unwrap_or(component);
+    if device_stem(stem) {
+        return Err(WindowsPathError::DosDeviceName);
+    }
+    Ok(())
+}
+
+/// Lexically normalize a Windows path spelling without resolving `.` or `..`.
+///
+/// `\\?\` is removed because it is the Win32 long-path spelling of the same
+// object. `\\?\UNC\server\share` is normalized to the equivalent UNC path.
+/// `\\.\` is rejected: it enters the device namespace rather than naming a
+/// normal file. Drive letters are uppercased and separators are normalized.
+#[cfg(any(windows, test))]
+#[allow(clippy::manual_strip)]
+pub(crate) fn normalize_spelling(input: &str) -> Result<String, WindowsPathError> {
+    let mut s = input.replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
+        s = format!("\\\\{rest}");
+    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        s = rest.to_string();
+    } else if s.starts_with("\\\\.\\") {
+        return Err(WindowsPathError::DeviceNamespace);
+    }
+    if s.len() >= 2 && s.as_bytes()[1] == b':' {
+        let drive = s.as_bytes()[0] as char;
+        if !drive.is_ascii_alphabetic() {
+            return Err(WindowsPathError::InvalidDrive);
+        }
+        if s.len() == 2 || !s.as_bytes()[2..].starts_with(b"\\") {
+            return Err(WindowsPathError::VolumeRelative);
+        }
+        s = format!("{}{}", drive.to_ascii_uppercase(), &s[1..]);
+        for component in s[2..].split('\\').filter(|c| !c.is_empty()) {
+            validate_component(component)?;
+        }
+    } else if s.starts_with("\\\\") {
+        for component in s[2..].split('\\').filter(|c| !c.is_empty()) {
+            validate_component(component)?;
+        }
+    } else {
+        for component in s.split('\\').filter(|c| !c.is_empty() && *c != "." && *c != "..") {
+            validate_component(component)?;
+        }
+    }
+    Ok(s)
+}
+
+/// Comparison key used by every Windows permission/root-containment check.
+#[cfg(any(windows, test))]
+pub(crate) fn comparison_key(input: &str) -> Result<String, WindowsPathError> {
+    Ok(normalize_spelling(input)?.to_lowercase())
+}
+
+/// Validate a host `Path` on Windows; a no-op elsewhere.
+#[cfg(windows)]
+pub(crate) fn validate_path(path: &Path) -> std::io::Result<()> {
+    validate_path_text(&path.to_string_lossy()).map_err(std::io::Error::other)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn validate_path(_: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn validate_path_text(input: &str) -> Result<(), WindowsPathError> {
+    normalize_spelling(input).map(|_| ())
+}
+
+/// Resolve an existing Windows path through `GetLongPathNameW`, which expands
+/// 8.3 aliases. Missing leaves keep the lexical spelling; containment checks
+/// additionally compare final paths obtained from opened handles.
+#[cfg(windows)]
+pub(crate) fn long_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut len = 512u32;
+    loop {
+        let mut buf = vec![0u16; len as usize];
+        let n = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), len) };
+        if n == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if n < len {
+            buf.truncate(n as usize);
+            return Ok(std::path::PathBuf::from(String::from_utf16_lossy(&buf)));
+        }
+        len = n + 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_spellings_normalize_and_reject_aliases() {
+        assert_eq!(normalize_spelling(r"\\?\c:\work\dir").unwrap(), r"C:\work\dir");
+        assert_eq!(normalize_spelling(r"\\?\UNC\server\share\x").unwrap(), r"\\server\share\x");
+        assert_eq!(comparison_key(r"C:/WORK/File.txt").unwrap(), r"c:\work\file.txt");
+        assert_eq!(normalize_spelling(r"C:\work\").unwrap(), r"C:\work");
+    }
+
+    #[test]
+    fn windows_alias_forms_are_rejected() {
+        for bad in [
+            r"C:\NUL",
+            r"C:\con.txt",
+            r"C:\COM1",
+            r"C:\LPT9.dat",
+            r"C:\file:stream",
+            r"C:\dir \file",
+            r"C:\dir.\file",
+            r"\\.\C:\work",
+            r"C:relative",
+        ] {
+            assert!(normalize_spelling(bad).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn unc_and_normal_relative_components_are_validated() {
+        assert!(normalize_spelling(r"\\server\share\dir").is_ok());
+        assert!(normalize_spelling(r"dir\..\file").is_ok());
+        assert!(normalize_spelling(r"dir\nul.txt").is_err());
+    }
+}

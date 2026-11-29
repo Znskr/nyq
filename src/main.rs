@@ -61,6 +61,7 @@ mod trace;
 mod types;
 mod ui;
 mod undo;
+mod winpath;
 mod upgrade;
 mod usage;
 mod workspace;

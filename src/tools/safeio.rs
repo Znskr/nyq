@@ -28,6 +28,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// non-regular files are rejected before any read, so `/dev/zero` cannot grow
 /// without bound.
 pub fn read_capped(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    crate::winpath::validate_path(path)?;
     let file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -78,7 +79,12 @@ fn split_rel(rel: &Path) -> io::Result<(Vec<OsString>, OsString)> {
     let mut names = Vec::new();
     for c in rel.components() {
         match c {
-            Component::Normal(s) => names.push(s.to_os_string()),
+            Component::Normal(s) => {
+                #[cfg(windows)]
+                crate::winpath::validate_path_text(&s.to_string_lossy())
+                    .map_err(io::Error::other)?;
+                names.push(s.to_os_string());
+            }
             Component::CurDir => {}
             _ => {
                 return Err(io::Error::new(
@@ -97,6 +103,85 @@ fn split_rel(rel: &Path) -> io::Result<(Vec<OsString>, OsString)> {
     Ok((names, file_name))
 }
 
+/// Open a private Windows file without following a reparse point. The handle's
+/// final path is compared with the long canonical spelling of the requested
+/// object, closing 8.3 and symlink spelling aliases.
+#[cfg(windows)]
+fn open_private_windows(path: &Path, append: bool, read: bool, create: bool) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    crate::winpath::validate_path(path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(create);
+    if append {
+        opts.append(true);
+    }
+    if read {
+        opts.read(true);
+    }
+    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = opts.open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private file is a reparse point",
+        ));
+    }
+    let actual = final_path_by_handle(&file)?;
+    let expected = fs::canonicalize(path)
+        .ok()
+        .and_then(|p| crate::winpath::long_path(&p).ok().or(Some(p)))
+        .unwrap_or_else(|| path.to_path_buf());
+    if windows_path_key(&actual) != windows_path_key(&expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private file final path does not match its requested path",
+        ));
+    }
+    Ok(file)
+}
+
+/// Apply an explicit non-inherited DACL containing only the current user and
+/// SYSTEM. `icacls` is part of Windows; using it here avoids weakening the
+/// file if a partially initialized security descriptor API call fails midway.
+#[cfg(windows)]
+fn set_private_dacl(path: &Path) -> io::Result<()> {
+    let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+        (Ok(domain), Ok(name)) if !domain.is_empty() && !name.is_empty() => format!("{domain}\\{name}"),
+        (Err(_), Ok(name)) if !name.is_empty() => name,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot determine the current Windows user for a private DACL",
+            ))
+        }
+    };
+    let status = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(format!("{user}:F"))
+        .arg("SYSTEM:F")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "could not apply the private-file DACL",
+        ))
+    }
+}
+
 /// Atomically replace a private file (0600) in a private directory (0700 on
 /// Unix). The temporary sibling has a random unique name and is opened with
 /// `create_new`, so a pre-created or swapped temp file cannot be reused.
@@ -110,7 +195,31 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         }
         write_private_at(&dir, &name, bytes)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!(".nyq-private-{}.tmp", uuid::Uuid::new_v4()));
+        let result = (|| {
+            {
+                let mut file = open_private_windows(&tmp, false, false, true)?;
+                file.write_all(bytes)?;
+                file.sync_all()?;
+            }
+            set_private_dacl(&tmp)?;
+            rename_over(&tmp, path)?;
+            set_private_dacl(path)?;
+            sync_dir(parent)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let parent = path
             .parent()
@@ -409,7 +518,20 @@ pub fn open_append_private(path: &Path, read: bool) -> io::Result<File> {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         Ok(file)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)?;
+            set_private_dacl(parent)?;
+        }
+        let file = open_private_windows(path, true, read, true)?;
+        set_private_dacl(path)?;
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         if let Some(parent) = path
             .parent()
@@ -466,6 +588,7 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
 /// edits). Creation through a dangling symlink is refused. The previous
 /// contents stay intact until the new bytes are durable.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    crate::winpath::validate_path(path)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -563,6 +686,7 @@ pub fn create_beneath(root: &Path, rel: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Create `path` without following a final symlink, for an unsandboxed write
 /// whose spelling is allowed to be anywhere. Missing parents are created.
 pub fn create_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    crate::winpath::validate_path(path)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -666,6 +790,8 @@ pub fn remove_beneath(root: &Path, rel: &Path) -> io::Result<()> {
 
 /// Replace `to` with `from`, including when `to` already exists.
 pub fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+    crate::winpath::validate_path(from)?;
+    crate::winpath::validate_path(to)?;
     #[cfg(unix)]
     {
         fs::rename(from, to)
@@ -717,16 +843,14 @@ pub fn read_beneath(root: &Path, rel: &Path, max: u64) -> io::Result<Vec<u8>> {
 
 #[cfg(any(windows, test))]
 fn windows_path_key(path: &Path) -> String {
-    let mut s = path.to_string_lossy().replace('/', "\\");
-    if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
-        s = format!("\\\\{rest}");
-    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
-        s = rest.to_string();
-    }
-    while s.len() > 3 && s.ends_with('\\') {
-        s.pop();
-    }
-    s.to_lowercase()
+    let text = path.to_string_lossy();
+    crate::winpath::comparison_key(&text).unwrap_or_else(|_| {
+        let mut s = text.replace('/', "\\").to_lowercase();
+        while s.len() > 3 && s.ends_with('\\') {
+            s.pop();
+        }
+        s
+    })
 }
 
 #[cfg(any(windows, test))]
@@ -827,6 +951,7 @@ fn walk_beneath_pinned(
     create: bool,
 ) -> io::Result<(PathBuf, OsString, Vec<File>)> {
     let mut cur = fs::canonicalize(root)?;
+    cur = crate::winpath::long_path(&cur).unwrap_or(cur);
     let root_key = windows_path_key(&cur);
     let mut pins = vec![open_windows_dir(&cur, &root_key)?];
     let (dirs, file_name) = split_rel(rel)?;

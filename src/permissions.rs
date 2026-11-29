@@ -1036,6 +1036,12 @@ pub(crate) fn path_rule_matches(
         }
     }
     let hit = |pattern: &str, full: &Path, root: &Path| {
+        #[cfg(windows)]
+        if crate::winpath::validate_path_text(pattern).is_err()
+            || crate::winpath::validate_path(full).is_err()
+        {
+            return false;
+        }
         let relative = !Path::new(pattern).is_absolute() && !pattern.starts_with('/');
         if relative {
             full.strip_prefix(root)
@@ -1075,6 +1081,8 @@ fn canonical_existing(path: &Path) -> PathBuf {
     let mut missing = Vec::new();
     loop {
         if let Ok(real) = std::fs::canonicalize(&existing) {
+            #[cfg(windows)]
+            let real = crate::winpath::long_path(&real).unwrap_or(real);
             let mut out = real;
             for part in missing.iter().rev() {
                 out.push(part);

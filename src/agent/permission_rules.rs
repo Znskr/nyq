@@ -2131,7 +2131,13 @@ pub(crate) fn resolved(base: &Path, path: &str) -> Option<PathBuf> {
     Some(
         match full
             .ancestors()
-            .find_map(|a| std::fs::canonicalize(a).ok().map(|real| (a, real)))
+            .find_map(|a| {
+                std::fs::canonicalize(a).ok().map(|real| {
+                    #[cfg(windows)]
+                    let real = crate::winpath::long_path(&real).unwrap_or(real);
+                    (a, real)
+                })
+            })
         {
             Some((existing, real)) => {
                 real.join(full.strip_prefix(existing).unwrap_or(Path::new("")))
@@ -2155,6 +2161,7 @@ pub(crate) fn lexical(base: &Path, path: &str) -> Option<PathBuf> {
             c => full.push(c),
         }
     }
+    crate::winpath::validate_path(&full).ok()?;
     Some(full)
 }
 
