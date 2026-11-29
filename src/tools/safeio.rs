@@ -138,6 +138,66 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+/// Create a private file once, with `create_new` semantics and mode 0600.
+///
+/// Returns `false` when the final path already exists; the existing file is
+/// never truncated or replaced. Unix parent components are pinned and symlinks
+/// are refused just like [`write_private_atomic`].
+pub fn create_private_new(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        let (dir, name) = private_dir_and_name(path, true)?;
+        create_private_at(&dir, &name, bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        create_missing_private_dir(parent)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut file = match opts.open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        sync_dir(parent)?;
+        Ok(true)
+    }
+}
+
+#[cfg(unix)]
+fn create_private_at(dir: &File, name: &std::ffi::OsStr, bytes: &[u8]) -> io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let c = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags, 0o600) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists || err.raw_os_error() == Some(libc::EEXIST) {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    // SAFETY: `openat` succeeded and returned a fresh descriptor we own.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = result {
+        let _ = unlink_at(dir, &c);
+        return Err(e);
+    }
+    let _ = dir.sync_all();
+    Ok(true)
+}
+
 #[cfg(unix)]
 fn open_anchor(absolute: bool) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;

@@ -69,6 +69,25 @@ pub fn home() -> PathBuf {
         .join(".nyq")
 }
 
+/// The operating system's per-user configuration directory for secrets that
+/// must not live in the session-file trust domain.
+///
+/// This deliberately does not follow `NYQ_HOME`: sessions live under it, so a
+/// process or project allowed to write session files must not also control the
+/// key that authenticates them. An attacker who can write anywhere else in the
+/// user's home or user configuration directory can still pre-seed or replace
+/// paths here; that broader home-directory write access remains a residual
+/// risk and is outside the session-file threat model.
+pub(crate) fn key_dir() -> PathBuf {
+    if let Some(config) = dirs::config_dir() {
+        return config.join("nyq");
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config")
+        .join("nyq")
+}
+
 /// True when `cwd`'s `.nyq` is the profile directory itself (nyq started in
 /// the home directory): its project files are the user's own, so they are
 /// not read a second time as a project's.

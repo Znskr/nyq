@@ -61,10 +61,10 @@ struct Saved {
 
 /// Save the session's grants and rules when they changed.
 pub fn persist(agent: &mut Agent) {
-    persist_in(agent, &crate::config::home());
+    persist_in(agent, &crate::config::key_dir());
 }
 
-fn persist_in(agent: &mut Agent, home: &Path) {
+fn persist_in(agent: &mut Agent, key_dir: &Path) {
     let mut grants: Vec<String> = agent.allowed.iter().cloned().collect();
     grants.sort();
     let rules = agent.permissions.session_rules.clone();
@@ -81,7 +81,7 @@ fn persist_in(agent: &mut Agent, home: &Path) {
         return;
     }
     let cwd = workspace_key(&agent.cwd);
-    let mac = match sign(home, &cwd, &grants, &rules) {
+    let mac = match sign(key_dir, &cwd, &grants, &rules) {
         Ok(mac) => mac,
         Err(e) => {
             ui::error(&format!("could not sign session grants: {e:#}"));
@@ -105,10 +105,10 @@ fn persist_in(agent: &mut Agent, home: &Path) {
 /// Unsigned lines, bad signatures, another workspace, and allow rules that
 /// would not be offered live are refused.
 pub fn restore(agent: &mut Agent) {
-    restore_in(agent, &crate::config::home());
+    restore_in(agent, &crate::config::key_dir());
 }
 
-fn restore_in(agent: &mut Agent, home: &Path) {
+fn restore_in(agent: &mut Agent, key_dir: &Path) {
     let saved: Saved = agent
         .session
         .as_ref()
@@ -118,7 +118,7 @@ fn restore_in(agent: &mut Agent, home: &Path) {
     if saved.grants.is_empty() && saved.rules.is_empty() {
         return;
     }
-    if let Err(reason) = verify(home, &saved) {
+    if let Err(reason) = verify(key_dir, &saved) {
         ui::error(&format!(
             "  Session grants were not restored ({reason})."
         ));
@@ -223,16 +223,16 @@ fn mac_body(cwd: &str, grants: &[String], rules: &[SessionRule]) -> Vec<u8> {
     .unwrap_or_default()
 }
 
-fn sign(home: &Path, cwd: &str, grants: &[String], rules: &[SessionRule]) -> Result<String> {
-    let key = grant_key(home)?;
+fn sign(key_dir: &Path, cwd: &str, grants: &[String], rules: &[SessionRule]) -> Result<String> {
+    let key = grant_key(key_dir)?;
     Ok(hex(&hmac_sha256(&key, &mac_body(cwd, grants, rules))))
 }
 
-fn verify(home: &Path, saved: &Saved) -> Result<()> {
+fn verify(key_dir: &Path, saved: &Saved) -> Result<()> {
     if saved.mac.len() != 64 || !saved.mac.chars().all(|c| c.is_ascii_hexdigit()) {
         anyhow::bail!("the signature is missing");
     }
-    let key = grant_key(home)?;
+    let key = grant_key(key_dir)?;
     let expect = hmac_sha256(&key, &mac_body(&saved.cwd, &saved.grants, &saved.rules));
     let got = match unhex(&saved.mac) {
         Some(bytes) if bytes.len() == 32 => bytes,
@@ -244,29 +244,72 @@ fn verify(home: &Path, saved: &Saved) -> Result<()> {
     Ok(())
 }
 
-fn grant_key(home: &Path) -> Result<Vec<u8>> {
-    let path = home.join("grant-key");
-    if let Ok(existing) = read_key(&path) {
-        if existing.len() == 32 {
-            return Ok(existing);
+fn grant_key(key_dir: &Path) -> Result<Vec<u8>> {
+    let path = key_dir.join("grant-key");
+    match read_key(&path) {
+        Ok(existing) => return Ok(existing),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("refusing unsafe grant key {}", path.display()))
         }
-        anyhow::bail!("{} is not a grant key", path.display());
     }
     let mut key = [0u8; 32];
     key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    crate::tools::safeio::write_private_atomic(&path, &key)
-        .with_context(|| format!("creating {}", path.display()))?;
-    // Another process may have won the race. Use whatever is on disk.
-    read_key(&path).with_context(|| format!("reading {}", path.display()))
+    match crate::tools::safeio::create_private_new(&path, &key)
+        .with_context(|| format!("creating {}", path.display()))?
+    {
+        true => Ok(key.to_vec()),
+        // Another process won the first-create race. Read and validate the
+        // winner rather than overwriting it.
+        false => read_key(&path).with_context(|| format!("reading {}", path.display())),
+    }
 }
 
 fn read_key(path: &Path) -> std::io::Result<Vec<u8>> {
+    if std::fs::symlink_metadata(path)?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "grant key is a symlink",
+        ));
+    }
     let mut file = crate::tools::safeio::open_read_private(path, false)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "grant key is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != unsafe { libc::getuid() } {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "grant key is owned by another user",
+            ));
+        }
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "grant key permissions are not 0600",
+            ));
+        }
+    }
     let mut buf = Vec::new();
     // A grant key is exactly 32 bytes. Reading one extra byte is enough to
     // reject an oversized file without materializing it.
     std::io::Read::take(&mut file, 33).read_to_end(&mut buf)?;
+    if buf.len() != 32 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "grant key is not exactly 32 bytes",
+        ));
+    }
     Ok(buf)
 }
 
@@ -861,13 +904,64 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    fn write_key(path: &Path, bytes: &[u8], mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
     #[test]
+    #[cfg(unix)]
     fn grant_key_reads_are_capped_before_the_length_check() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("grant-key");
-        std::fs::write(&path, vec![7u8; 1024]).unwrap();
-        assert_eq!(read_key(&path).unwrap().len(), 33);
+        write_key(&path, &[7u8; 1024], 0o600);
+        let err = read_key(&path).unwrap_err();
+        assert!(err.to_string().contains("exactly 32 bytes"), "{err}");
         let err = grant_key(home.path()).unwrap_err();
-        assert!(err.to_string().contains("is not a grant key"), "{err:#}");
+        assert!(
+            err.to_string().contains("refusing unsafe grant key"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn grant_key_is_created_privately_and_a_winner_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("grant-key");
+        let first = grant_key(home.path()).unwrap();
+        assert_eq!(first.len(), 32);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let winner = [9u8; 32];
+        write_key(&path, &winner, 0o600);
+        assert_eq!(grant_key(home.path()).unwrap(), winner);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn preexisting_keys_with_bad_permissions_or_symlinks_are_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("grant-key");
+        write_key(&path, &[3u8; 32], 0o644);
+        let err = grant_key(home.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("refusing unsafe grant key"),
+            "{err:#}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        let target = home.path().join("target");
+        write_key(&target, &[4u8; 32], 0o600);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let err = grant_key(home.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("refusing unsafe grant key"),
+            "{err:#}"
+        );
     }
 }
