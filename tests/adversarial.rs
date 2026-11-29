@@ -519,6 +519,8 @@ fn web_scope_encoding_escape_vectors_fail_closed() {
         ("https://example.com/docs/guide/%2Fadmin", "false"),
         ("https://example.com/docs/guide/%5c..%5cadmin", "false"),
         ("https://example.com/docs/guide/%252e%252e/admin", "false"),
+        ("https://example.com/docs/guide/..;x/admin", "false"),
+        ("https://example.com/docs/guide/..%3bx/admin", "false"),
         ("https://example.com/docs/guide-evil/page", "false"),
     ] {
         let out = helper(&["web-scope".into(), rule.into(), url.into()], dir.path());

@@ -2551,8 +2551,8 @@ fn decode_web_path_segment(segment: &str) -> Option<String> {
         // Backslash is rejected even unencoded because several routing stacks
         // treat it as a separator. Controls can never be routing semantics nyq
         // can safely compare.
-        if (encoded && matches!(byte, b'/' | b'\\' | b'.'))
-            || byte == b'\\'
+        if (encoded && matches!(byte, b'/' | b'\\' | b'.' | b';'))
+            || matches!(byte, b'\\' | b';')
             || byte < 0x20
             || byte == 0x7f
         {
@@ -4470,6 +4470,11 @@ mod tests {
             "https://example.com/docs/guide/%2E%2E/admin",
             "https://example.com/docs/guide/a%2eb",
             "https://example.com/docs/guide/%252e%252e/admin",
+            "https://example.com/docs/guide/..;x/admin",
+            "https://example.com/docs/guide/..;/admin",
+            "https://example.com/docs/guide/.;/admin",
+            "https://example.com/docs/guide/..%3bx/admin",
+            "https://example.com/docs/guide/..%3B/admin",
             "https://example.com/docs/guide/%ff",
             "https://example.com/docs/guide/a%",
             "https://example.com/docs/guide//admin",
