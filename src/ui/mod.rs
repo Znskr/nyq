@@ -23,6 +23,7 @@ pub mod transcript;
 pub mod tui;
 
 use std::io::{self, IsTerminal, Write};
+use std::time::Duration;
 
 use nu_ansi_term::Style;
 use serde_json::Value;
@@ -134,9 +135,28 @@ impl PlainUi {
     }
 }
 
+/// Drop terminal input that was already queued before an approval question is
+/// drawn. Raw mode is enabled only for the drain so canonical type-ahead that
+/// is already readable can be discarded instead of answering the prompt.
+fn drain_terminal_typeahead() {
+    if !io::stdin().is_terminal() {
+        return;
+    }
+    let raw = crossterm::terminal::enable_raw_mode().is_ok();
+    while crossterm::event::poll(Duration::ZERO).unwrap_or(false) {
+        if crossterm::event::read().is_err() {
+            break;
+        }
+    }
+    if raw {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
 /// Put a permission question to the person at the terminal (stderr/stdin).
 async fn ask_terminal(question: String) -> Approval {
     let answer = tokio::task::spawn_blocking(move || {
+        drain_terminal_typeahead();
         eprint!("{question} [y/N/a(lways)] ");
         let _ = io::stderr().flush();
         let mut line = String::new();
@@ -387,6 +407,12 @@ mod tests {
         // Tests run without the TUI (and usually without a terminal).
         assert!(!menus_available());
         assert!(!menu_or_hint("  use /skills list"));
+    }
+
+    #[test]
+    fn print_approvals_refuse_the_non_terminal_test_stdin() {
+        assert!(!can_prompt(true));
+        drain_terminal_typeahead();
     }
 
     #[test]
