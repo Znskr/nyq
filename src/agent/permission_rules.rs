@@ -728,6 +728,7 @@ fn workspace_config_fingerprint_with(
     const TREE_INPUTS: &[&str] = &[
         ".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml",
         ".npmrc", "package.json", "pyproject.toml", "pytest.ini", "conftest.py",
+        ".yarnrc.yml", ".yarnrc", ".pnpmfile.cjs", "bunfig.toml",
         ".tool-versions", ".nvmrc", ".node-version", ".python-version", "mise.toml", ".mise.toml",
     ];
     let mut h = Sha256::new();
@@ -741,6 +742,23 @@ fn workspace_config_fingerprint_with(
     // then reads `$CARGO_HOME/config*`; CARGO_HOME itself also changes the
     // rustup/cargo installation closure.
     hash_env_value(&mut h, "CARGO_HOME", getenv);
+    // Executable-selecting launcher environment is part of the durable grant.
+    // CARGO_* is a family rather than a fixed list (target runners/linkers and
+    // build overrides are per-target), so hash that family in sorted order.
+    let mut cargo_env: Vec<(String, std::ffi::OsString)> = std::env::vars_os()
+        .filter_map(|(name, value)| name.into_string().ok().map(|n| (n, value)))
+        .filter(|(name, _)| name.starts_with("CARGO_"))
+        .collect();
+    cargo_env.sort();
+    for (name, value) in cargo_env {
+        hash_labelled_bytes(&mut h, &format!("env-pattern:{name}"), value.as_encoded_bytes());
+    }
+    for name in [
+        "RUSTUP_TOOLCHAIN", "RUSTFLAGS", "NODE_OPTIONS", "PYTHONPATH",
+        "CARGO_BUILD_RUSTC", "CARGO_ENCODED_RUSTFLAGS",
+    ] {
+        hash_env_value(&mut h, name, getenv);
+    }
     let cargo_home = non_empty_env(getenv, &["CARGO_HOME"])
         .or_else(|| home.map(|home| home.join(".cargo")));
     if let Some(cargo_home) = cargo_home {
@@ -4239,6 +4257,19 @@ mod tests {
         assert_ne!(npm_user, npm_global);
         std::fs::write(&global, "fund=true\n").unwrap();
         assert_ne!(npm_global, fp(&cwd, &home, &env));
+
+        std::fs::write(root.join(".yarnrc.yml"), "yarnPath: .yarn/releases/yarn.js\n").unwrap();
+        let yarn = fp(&cwd, &home, &env);
+        assert_ne!(npm_global, yarn);
+        std::fs::write(root.join(".yarnrc.yml"), "yarnPath: .yarn/releases/other.js\n").unwrap();
+        assert_ne!(yarn, fp(&cwd, &home, &env));
+        std::fs::write(root.join(".pnpmfile.cjs"), "module.exports = {}\n").unwrap();
+        assert_ne!(yarn, fp(&cwd, &home, &env));
+        env.insert("RUSTUP_TOOLCHAIN", OsString::from("stable"));
+        let toolchain = fp(&cwd, &home, &env);
+        assert_ne!(yarn, toolchain);
+        env.insert("NODE_OPTIONS", OsString::from("--require ./hook.js"));
+        assert_ne!(toolchain, fp(&cwd, &home, &env));
     }
 
     #[test]
