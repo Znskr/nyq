@@ -2474,16 +2474,32 @@ mod linux {
             let section = section.to_ascii_lowercase();
             let name = name.to_ascii_lowercase();
             match section.as_str() {
-                "core" if subsection.is_none() => {
-                    if matches!(
-                        name.as_str(),
-                        "sshcommand" | "askpass" | "fsmonitor" | "hookspath" | "gitproxy"
-                    ) {
-                        None
-                    } else {
-                        Some(ConfigValueKind::Plain)
-                    }
-                }
+                "core" if subsection.is_none() => match name.as_str() {
+                    "bare"
+                    | "repositoryformatversion"
+                    | "filemode"
+                    | "ignorecase"
+                    | "precomposeunicode"
+                    | "logallrefupdates"
+                    | "symlinks"
+                    | "autocrlf"
+                    | "eol"
+                    | "safecrlf"
+                    | "whitespace"
+                    | "abbrev"
+                    | "compression"
+                    | "loosecompression"
+                    | "deltabasecachelimit"
+                    | "bigfilethreshold"
+                    | "quotepath"
+                    | "sparsecheckout"
+                    | "sparsecheckoutcone"
+                    | "untrackedcache"
+                    | "splitindex"
+                    | "commitgraph"
+                    | "multipackindex" => Some(ConfigValueKind::Plain),
+                    _ => None,
+                },
                 "extensions" if subsection.is_none() => Some(ConfigValueKind::Plain),
                 "user" if subsection.is_none() && matches!(name.as_str(), "name" | "email") => {
                     Some(ConfigValueKind::Plain)
@@ -2502,7 +2518,9 @@ mod linux {
                 "submodule" if subsection.is_some() && name == "url" => {
                     Some(ConfigValueKind::Url)
                 }
-                "init" if subsection.is_none() => Some(ConfigValueKind::Plain),
+                "init" if subsection.is_none() && name == "defaultbranch" => {
+                    Some(ConfigValueKind::Plain)
+                }
                 "diff" | "merge" if driver_config_key_allowed(&section, &name) => {
                     Some(ConfigValueKind::Plain)
                 }
@@ -3001,6 +3019,13 @@ mod linux {
                 "core.askpass\n/ask\0",
                 "core.gitproxy\n/proxy\0",
                 "core.custom\nghp_0123456789abcdefghij\0",
+                "core.pager\nless\0",
+                "core.editor\n/workspace/editor\0",
+                "core.browser\n/workspace/browser\0",
+                "core.worktree\n/outside\0",
+                "core.excludesfile\n/outside/ignore\0",
+                "core.attributesfile\n/outside/attrs\0",
+                "init.templatedir\n/workspace/templates\0",
                 "user.name\nCI User\0",
                 "user.email\nci@example.test\0",
                 "user.signingkey\nghp_0123456789abcdefghij\0",
@@ -3069,6 +3094,13 @@ mod linux {
                 "fsmonitor",
                 "askpass",
                 "gitproxy",
+                "pager",
+                "editor",
+                "browser",
+                "worktree",
+                "excludesfile",
+                "attributesfile",
+                "templatedir",
                 "signingkey",
                 "extraheader",
                 "credential",
