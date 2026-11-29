@@ -1,3 +1,5 @@
+#[cfg(debug_assertions)]
+mod adversarial;
 mod account;
 mod acp;
 mod agent;
@@ -264,6 +266,10 @@ fn env_permission_mode() -> Option<String> {
 async fn run() -> Result<()> {
     // Kept for relaunching after an auto-upgrade (Ctrl+G).
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(debug_assertions)]
+    if adversarial::is_invocation(&raw_args) {
+        return adversarial::run(&raw_args).await;
+    }
     let mut cli = Cli::parse();
     let ask = match &cli.command {
         Some(Command::Ask { opts, .. }) => opts.clone(),
