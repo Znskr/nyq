@@ -2184,7 +2184,9 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].0, "subagent: Touch a file");
         assert_eq!(asked[0].1, "touch ran.txt");
-        assert_eq!(asked[0].2.as_deref(), Some("bash:touch ran.txt"));
+        let shown_rule = asked[0].2.as_deref().unwrap_or_default();
+        assert!(shown_rule.starts_with("bash:=v3:"), "{shown_rule}");
+        assert!(shown_rule.contains(&dir.path().to_string_lossy().as_ref().replace('\\', "\\\\")), "{shown_rule}");
         assert!(granted.is_empty());
 
         let (dir, out, approver, fake, _) = run_touch(Approval::No, Default::default()).await;
