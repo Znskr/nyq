@@ -753,6 +753,53 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Connected MCP servers. Cloning shares the same servers.
+/// Keyed digest of one project entry's effective configuration after
+/// environment expansion. This is the same commitment exact MCP grants use,
+/// including OAuth/credential state, and never stores the raw configuration.
+pub(crate) fn effective_project_entry_digest(
+    home: &Path,
+    base: &Path,
+    name: &str,
+    entry: &Value,
+) -> Result<String> {
+    let env = Env { trusted: true, name };
+    let (transport, options) = parse_server(entry, base, &env)?;
+    let cfg = ServerConfig { name: name.to_string(), transport, scope: Scope::Project, options };
+    let key = crate::grants::grant_key(&crate::config::key_dir())?;
+    Ok(effective_config_digest(home, &cfg, &key))
+}
+
+fn effective_config_digest(home: &Path, cfg: &ServerConfig, key: &[u8]) -> String {
+    let transport = match &cfg.transport {
+        Transport::Stdio { command, args, env, cwd } => serde_json::json!({
+            "type": "stdio", "command": command, "args": args, "cwd": cwd, "env": env,
+        }),
+        Transport::Http { url, headers } => serde_json::json!({
+            "type": "http", "url": url, "headers": headers,
+        }),
+        Transport::Sse { url, headers } => serde_json::json!({
+            "type": "sse", "url": url, "headers": headers,
+        }),
+    };
+    let scope = match cfg.scope { Scope::Profile => "profile", Scope::Project => "project" };
+    let credential = canonical_endpoint(&cfg.transport)
+        .ok()
+        .and_then(|endpoint| credential_path(home, &cfg.name, &endpoint).ok())
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    let value = serde_json::json!({
+        "transport": transport,
+        "scope": scope,
+        "oauth": {
+            "client_id": cfg.options.oauth.client_id,
+            "client_secret_env": cfg.options.oauth.client_secret_env,
+            "scopes": cfg.options.oauth.scopes,
+            "credential": credential,
+        }
+    });
+    let body = format!("nyq/mcp-trust-v1\n{}", crate::agent::canonical_json(&value));
+    crate::grants::hex(&crate::grants::hmac_sha256(key, body.as_bytes()))
+}
+
 #[derive(Clone)]
 pub struct McpManager {
     shared: Arc<Shared>,
@@ -1154,45 +1201,7 @@ impl McpManager {
     /// user-local HMAC key. Secret values participate in the keyed digest but
     /// are never written into the digest or grant itself.
     fn trust_digest_with_key(&self, cfg: &ServerConfig, key: &[u8]) -> String {
-        let transport = match &cfg.transport {
-            Transport::Stdio { command, args, env, cwd } => serde_json::json!({
-                "type": "stdio",
-                "command": command,
-                "args": args,
-                "cwd": cwd,
-                "env": env,
-            }),
-            Transport::Http { url, headers } => serde_json::json!({
-                "type": "http",
-                "url": url,
-                "headers": headers,
-            }),
-            Transport::Sse { url, headers } => serde_json::json!({
-                "type": "sse",
-                "url": url,
-                "headers": headers,
-            }),
-        };
-        let scope = match cfg.scope {
-            Scope::Profile => "profile",
-            Scope::Project => "project",
-        };
-        let credential = canonical_endpoint(&cfg.transport)
-            .ok()
-            .and_then(|endpoint| credential_path(&self.shared.home, &cfg.name, &endpoint).ok())
-            .and_then(|path| std::fs::read_to_string(path).ok());
-        let value = serde_json::json!({
-            "transport": transport,
-            "scope": scope,
-            "oauth": {
-                "client_id": cfg.options.oauth.client_id,
-                "client_secret_env": cfg.options.oauth.client_secret_env,
-                "scopes": cfg.options.oauth.scopes,
-                "credential": credential,
-            }
-        });
-        let body = format!("nyq/mcp-trust-v1\n{}", crate::agent::canonical_json(&value));
-        crate::grants::hex(&crate::grants::hmac_sha256(key, body.as_bytes()))
+        effective_config_digest(&self.shared.home, cfg, key)
     }
 
     fn build_tools(&self, server: &str, trust_digest: &str, listed: Vec<rmcp::model::Tool>) -> Result<Built> {

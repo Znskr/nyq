@@ -254,15 +254,14 @@ fn project_entries(cwd: &Path) -> Result<(String, Map<String, Value>)> {
     Ok((key, servers))
 }
 
-fn entry_hash(entry: &Value) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(serde_json::to_vec(entry).unwrap_or_default());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+fn entry_hash(home: &Path, cwd: &Path, name: &str, entry: &Value) -> String {
+    mcp::effective_project_entry_digest(home, cwd, name, entry)
+        .unwrap_or_else(|_| "unparseable-project-mcp-entry".to_string())
 }
 
 /// Hash the exact server configuration a trust decision covers.
-pub(crate) fn config_hash(entry: &Value) -> String {
-    entry_hash(entry)
+pub(crate) fn config_hash(home: &Path, cwd: &Path, name: &str, entry: &Value) -> String {
+    entry_hash(home, cwd, name, entry)
 }
 
 type TrustStore = BTreeMap<String, BTreeMap<String, String>>;
@@ -323,7 +322,7 @@ pub fn trusted_project(home: &Path, cwd: &Path) -> HashSet<String> {
     };
     entries
         .iter()
-        .filter(|(n, e)| trusted.get(*n).is_some_and(|h| *h == entry_hash(e)))
+        .filter(|(n, e)| trusted.get(*n).is_some_and(|h| *h == entry_hash(home, cwd, n, e)))
         .map(|(n, _)| n.clone())
         .collect()
 }
@@ -368,7 +367,7 @@ pub fn trust(home: &Path, cwd: &Path, action: TrustAction) -> Result<Vec<String>
                 return Ok(lines);
             }
             TrustAction::Approve { name } => {
-                project.insert(name.clone(), entry_hash(find(name)?));
+                project.insert(name.clone(), entry_hash(home, cwd, name, find(name)?));
                 format!("Trusted project MCP server `{name}`; it connects when nyq starts here.")
             }
             TrustAction::Reject { name } => {
@@ -400,7 +399,7 @@ pub fn trust(home: &Path, cwd: &Path, action: TrustAction) -> Result<Vec<String>
                 anyhow::ensure!(!entries.is_empty(), "no project MCP servers to trust");
                 project = entries
                     .iter()
-                    .map(|(n, e)| (n.clone(), entry_hash(e)))
+                    .map(|(n, e)| (n.clone(), entry_hash(home, cwd, n, e)))
                     .collect();
                 format!(
                     "Trusted {} project MCP server(s): {}.",
@@ -770,13 +769,13 @@ mod tests {
             "env": {"A": "1"},
             "cwd": "/work"
         });
-        let hash = config_hash(&entry);
+        let hash = config_hash(h, Path::new("/work"), "srv", &entry);
         assert!(!trusted_entry(h, "acp:/work", "srv", &hash));
         trust_entry(h, "acp:/work", "srv", &hash).unwrap();
         assert!(trusted_entry(h, "acp:/work", "srv", &hash));
         assert!(!trusted_entry(h, "acp:/other", "srv", &hash));
         assert!(!trusted_entry(h, "acp:/work", "other", &hash));
-        let changed = config_hash(&json!({
+        let changed = config_hash(h, Path::new("/work"), "srv", &json!({
             "type": "stdio",
             "command": "/bin/server",
             "args": ["--flag", "--changed"],
@@ -801,6 +800,26 @@ mod tests {
         )
         .unwrap();
         assert!(!trusted_entry(h, &scope, "srv", &hash));
+    }
+
+
+    #[test]
+    fn project_trust_tracks_expanded_environment_not_only_raw_json() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let (h, p) = (home.path(), project.path());
+        let var = "NYQ_R50_TEST_MCP_ENV";
+        unsafe { std::env::set_var(var, "one") };
+        std::fs::write(
+            p.join(".mcp.json"),
+            r#"{"mcpServers":{"a":{"command":"a","env":{"TOKEN":"${NYQ_R50_TEST_MCP_ENV}"}}}}"#,
+        )
+        .unwrap();
+        trust(h, p, TrustAction::Approve { name: "a".into() }).unwrap();
+        assert_eq!(trusted_project(h, p), HashSet::from(["a".to_string()]));
+        unsafe { std::env::set_var(var, "two") };
+        assert!(trusted_project(h, p).is_empty());
+        unsafe { std::env::remove_var(var) };
     }
 
     #[test]

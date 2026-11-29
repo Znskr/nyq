@@ -870,7 +870,7 @@ async fn editor_server_allowed(
     let Some(entry) = editor_server_entry(cfg) else {
         return false;
     };
-    let hash = crate::mcp_cli::config_hash(&entry);
+    let hash = crate::mcp_cli::config_hash(home, cwd, &cfg.name, &entry);
     let scope = crate::mcp_cli::acp_trust_scope(cwd);
     if crate::mcp_cli::trusted_entry(home, &scope, &cfg.name, &hash) {
         return true;
