@@ -11,14 +11,27 @@ use similar::Algorithm;
 use super::{Effects, Registry, Tool, ToolCtx, ToolOutput};
 use crate::types::ToolSpec;
 
-/// Resolve a possibly relative path against `cwd`.
-fn resolve(cwd: &Path, p: &str) -> PathBuf {
+/// Resolve a possibly relative path against `cwd` without validating it. This
+/// spelling helper is for display only; filesystem access uses [`resolve`].
+fn resolve_unchecked(cwd: &Path, p: &str) -> PathBuf {
     let path = Path::new(p);
     if path.is_absolute() {
         path.to_path_buf()
     } else {
         cwd.join(path)
     }
+}
+
+/// Resolve and validate a user-supplied filesystem path. On Windows this
+/// rejects DOS devices, alternate data streams, volume-relative spellings,
+/// trailing dot/space aliases and the device namespace before any permission,
+/// read, preview or write decision is made.
+fn resolve(cwd: &Path, p: &str) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    crate::winpath::validate_path_text(p).map_err(|e| format!("invalid path {p:?}: {e}"))?;
+    let path = resolve_unchecked(cwd, p);
+    crate::winpath::validate_path(&path).map_err(|e| format!("invalid path {p:?}: {e}"))?;
+    Ok(path)
 }
 
 /// Path as shown to the user: relative to the process cwd when inside it.
@@ -39,7 +52,7 @@ fn display_path(path: &Path) -> String {
 fn summary_path(args: &Value) -> String {
     let cwd = std::env::current_dir().unwrap_or_default();
     let p = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    display_path(&resolve(&cwd, p))
+    display_path(&resolve_unchecked(&cwd, p))
 }
 
 fn unified_diff(path: &Path, old: &str, new: &str) -> String {
@@ -201,7 +214,7 @@ impl FileLedger {
     /// Canonical spelling of `path` when it exists, else lexical: a read
     /// through one spelling covers edits through a symlink alias.
     fn key(path: &Path) -> PathBuf {
-        std::fs::canonicalize(path).unwrap_or_else(|_| super::lexical(path))
+        crate::winpath::canonicalize(path).unwrap_or_else(|_| super::lexical(path))
     }
 
     /// Record `path`'s current content hash (a successful read or write).
@@ -267,6 +280,9 @@ impl FileLedger {
 /// Open a regular file. Directories and devices are rejected before any byte
 /// is copied (so `/dev/zero` cannot grow without bound).
 fn open_regular(path: &Path) -> Result<fs::File, ToolOutput> {
+    if let Err(e) = crate::winpath::validate_path(path) {
+        return Err(ToolOutput::err(format!("read_file: invalid path: {e}")));
+    }
     // Windows refuses to open a directory at all, so name the problem first.
     if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
         return Err(ToolOutput::err(format!(
@@ -517,8 +533,9 @@ impl Tool for ReadFile {
         let Some(p) = args.get("path").and_then(Value::as_str) else {
             return false;
         };
-        let path = resolve(cwd, p);
-        super::likely_secret_path(&path)
+        resolve(cwd, p)
+            .ok()
+            .is_some_and(|path| super::likely_secret_path(&path))
     }
 
     fn effects(&self, _args: &Value) -> Effects {
@@ -529,7 +546,10 @@ impl Tool for ReadFile {
         let Some(p) = args.get("path").and_then(Value::as_str) else {
             return ToolOutput::err("read_file: missing required argument `path`.");
         };
-        let path = resolve(&ctx.cwd, p);
+        let path = match resolve(&ctx.cwd, p) {
+            Ok(path) => path,
+            Err(e) => return ToolOutput::err(format!("read_file: {e}")),
+        };
         if let Some(msg) = super::SecretRoots::load().reject(p, &path) {
             return ToolOutput::err(format!("read_file: {msg}"));
         }
@@ -664,7 +684,10 @@ impl Tool for ListDir {
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
         let user = args.get("path").and_then(Value::as_str).unwrap_or(".");
-        let path = resolve(&ctx.cwd, user);
+        let path = match resolve(&ctx.cwd, user) {
+            Ok(path) => path,
+            Err(e) => return ToolOutput::err(format!("list_dir: {e}")),
+        };
         if let Some(msg) = super::SecretRoots::load().reject(user, &path) {
             return ToolOutput::err(format!("list_dir: {msg}"));
         }
@@ -733,7 +756,7 @@ fn write_target_path(path: &Path) -> PathBuf {
                 };
                 current = super::lexical(&next);
             }
-            Ok(_) => return fs::canonicalize(&current).unwrap_or(current),
+            Ok(_) => return crate::winpath::canonicalize(&current).unwrap_or(current),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
             Err(_) => break,
         }
@@ -741,7 +764,7 @@ fn write_target_path(path: &Path) -> PathBuf {
     let mut missing = Vec::new();
     let mut at = current.as_path();
     loop {
-        if let Ok(real) = fs::canonicalize(at) {
+        if let Ok(real) = crate::winpath::canonicalize(at) {
             let mut out = real;
             for part in missing.iter().rev() {
                 out.push(part);
@@ -773,7 +796,7 @@ fn write_symlink_note(path: &Path) -> Option<String> {
 }
 
 fn under_resolved(root: &Path, path: &Path) -> bool {
-    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root = crate::winpath::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     path.starts_with(root)
 }
 
@@ -885,7 +908,7 @@ impl Tool for WriteFile {
     fn preview(&self, args: &Value, ctx: &ToolCtx) -> Option<String> {
         let p = args.get("path")?.as_str()?;
         let content = args.get("content")?.as_str()?;
-        Some(write_approval_preview(ctx, &resolve(&ctx.cwd, p), content))
+        Some(write_approval_preview(ctx, &resolve(&ctx.cwd, p).ok()?, content))
     }
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -895,7 +918,10 @@ impl Tool for WriteFile {
         let Some(content) = args.get("content").and_then(Value::as_str) else {
             return ToolOutput::err("write_file: missing required argument `content`.");
         };
-        let path = resolve(&ctx.cwd, p);
+        let path = match resolve(&ctx.cwd, p) {
+            Ok(path) => path,
+            Err(e) => return ToolOutput::err(format!("write_file: {e}")),
+        };
         if let Some(msg) = sandbox_denied(ctx, p, &path, "write_file") {
             return ToolOutput::err(msg);
         }
@@ -959,7 +985,7 @@ impl Tool for EditFile {
 
     fn preview(&self, args: &Value, ctx: &ToolCtx) -> Option<String> {
         let p = args.get("path")?.as_str()?;
-        let path = resolve(&ctx.cwd, p);
+        let path = resolve(&ctx.cwd, p).ok()?;
         let (old, new) = apply_edit(ctx, p, &path, args).ok()?;
         let diff = unified_diff(&path, &old, &new);
         remember_text_plan(ctx, &path, &old, &new, &diff);
@@ -976,7 +1002,10 @@ impl Tool for EditFile {
         if args.get("new_string").and_then(Value::as_str).is_none() {
             return ToolOutput::err("edit_file: missing required argument `new_string`.");
         }
-        let path = resolve(&ctx.cwd, p);
+        let path = match resolve(&ctx.cwd, p) {
+            Ok(path) => path,
+            Err(e) => return ToolOutput::err(format!("edit_file: {e}")),
+        };
         if let Some(msg) = sandbox_denied(ctx, p, &path, "edit_file") {
             return ToolOutput::err(msg);
         }
@@ -1343,7 +1372,7 @@ impl Tool for MultiEdit {
 
     fn preview(&self, args: &Value, ctx: &ToolCtx) -> Option<String> {
         let p = args.get("path")?.as_str()?;
-        let path = resolve(&ctx.cwd, p);
+        let path = resolve(&ctx.cwd, p).ok()?;
         let (old, new) = apply_multi(ctx, p, &path, args).ok()?;
         let diff = unified_diff(&path, &old, &new);
         remember_text_plan(ctx, &path, &old, &new, &diff);
@@ -1354,7 +1383,10 @@ impl Tool for MultiEdit {
         let Some(p) = args.get("path").and_then(Value::as_str) else {
             return ToolOutput::err("multi_edit: missing required argument `path`.");
         };
-        let path = resolve(&ctx.cwd, p);
+        let path = match resolve(&ctx.cwd, p) {
+            Ok(path) => path,
+            Err(e) => return ToolOutput::err(format!("multi_edit: {e}")),
+        };
         if let Some(msg) = sandbox_denied(ctx, p, &path, "multi_edit") {
             return ToolOutput::err(msg);
         }
@@ -1499,7 +1531,7 @@ impl Tool for EditRange {
 
     fn preview(&self, args: &Value, ctx: &ToolCtx) -> Option<String> {
         let p = args.get("path")?.as_str()?;
-        let path = resolve(&ctx.cwd, p);
+        let path = resolve(&ctx.cwd, p).ok()?;
         let (old, new) = apply_range_args(ctx, p, &path, args).ok()?;
         let diff = unified_diff(&path, &old, &new);
         remember_text_plan(ctx, &path, &old, &new, &diff);
@@ -1510,7 +1542,10 @@ impl Tool for EditRange {
         let Some(p) = args.get("path").and_then(Value::as_str) else {
             return ToolOutput::err("edit_range: missing required argument `path`.");
         };
-        let path = resolve(&ctx.cwd, p);
+        let path = match resolve(&ctx.cwd, p) {
+            Ok(path) => path,
+            Err(e) => return ToolOutput::err(format!("edit_range: {e}")),
+        };
         if let Some(msg) = sandbox_denied(ctx, p, &path, "edit_range") {
             return ToolOutput::err(msg);
         }
@@ -1645,12 +1680,12 @@ fn change_verb(change: &super::patch::Change) -> &'static str {
 /// absolute path, a symlink to it): the canonical path, or for a file that
 /// does not exist yet its canonical parent plus its name.
 fn patch_key(path: &Path) -> PathBuf {
-    if let Ok(p) = fs::canonicalize(path) {
+    if let Ok(p) = crate::winpath::canonicalize(path) {
         return p;
     }
     let lexical: PathBuf = path.components().collect();
     match (lexical.parent(), lexical.file_name()) {
-        (Some(parent), Some(name)) => fs::canonicalize(parent)
+        (Some(parent), Some(name)) => crate::winpath::canonicalize(parent)
             .map(|p| p.join(name))
             .unwrap_or(lexical),
         _ => lexical,
@@ -1674,7 +1709,8 @@ fn plan_patch(ctx: &ToolCtx, args: &Value) -> Result<Vec<PlannedFile>, ToolOutpu
     let mut planned: Vec<PlannedFile> = Vec::with_capacity(files.len());
     let mut touched: HashMap<PathBuf, Touched> = HashMap::new();
     for file in &files {
-        let path = resolve(&ctx.cwd, &file.path);
+        let path = resolve(&ctx.cwd, &file.path)
+            .map_err(|e| ToolOutput::err(format!("apply_patch: {e}")))?;
         if let Some(msg) = sandbox_denied(ctx, &file.path, &path, "apply_patch") {
             return Err(ToolOutput::err(msg));
         }

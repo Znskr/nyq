@@ -480,12 +480,12 @@ fn downloading_command(words: &[&str], at: usize, base: &str) -> bool {
 }
 
 fn canonicalish(path: &Path) -> PathBuf {
-    if let Ok(real) = std::fs::canonicalize(path) {
+    if let Ok(real) = crate::winpath::canonicalize(path) {
         return real;
     }
     if let Some((existing, real)) = path
         .ancestors()
-        .find_map(|a| std::fs::canonicalize(a).ok().map(|r| (a, r)))
+        .find_map(|a| crate::winpath::canonicalize(a).ok().map(|r| (a, r)))
     {
         return real.join(path.strip_prefix(existing).unwrap_or(Path::new("")));
     }

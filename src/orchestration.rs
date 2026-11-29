@@ -294,7 +294,7 @@ fn canonical_existing(path: &Path) -> PathBuf {
     let mut existing = path.to_path_buf();
     let mut missing = Vec::new();
     loop {
-        if let Ok(real) = std::fs::canonicalize(&existing) {
+        if let Ok(real) = crate::winpath::canonicalize(&existing) {
             let mut out = real;
             for part in missing.iter().rev() {
                 out.push(part);

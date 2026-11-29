@@ -2132,7 +2132,7 @@ pub(crate) fn resolved(base: &Path, path: &str) -> Option<PathBuf> {
         match full
             .ancestors()
             .find_map(|a| {
-                std::fs::canonicalize(a).ok().map(|real| {
+                crate::winpath::canonicalize(a).ok().map(|real| {
                     #[cfg(windows)]
                     let real = crate::winpath::long_path(&real).unwrap_or(real);
                     (a, real)
@@ -2167,12 +2167,12 @@ pub(crate) fn lexical(base: &Path, path: &str) -> Option<PathBuf> {
 
 /// Whether `full` stays inside `root`, including through symlinks on the existing prefix.
 fn covers(root: &Path, full: &Path) -> bool {
-    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon = crate::winpath::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     // Resolve the existing prefix (symlinks, and spellings such as macOS's
     // /var vs /private/var), keep the not-yet-existing tail, then compare.
     match full
         .ancestors()
-        .find_map(|a| std::fs::canonicalize(a).ok().map(|real| (a, real)))
+        .find_map(|a| crate::winpath::canonicalize(a).ok().map(|real| (a, real)))
     {
         Some((existing, real)) => real
             .join(full.strip_prefix(existing).unwrap_or(Path::new("")))
@@ -3514,7 +3514,7 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let cwd = work.path();
-        let real = std::fs::canonicalize(data.path()).unwrap();
+        let real = crate::winpath::canonicalize(data.path()).unwrap();
         let root = real.to_str().unwrap().replace('\\', "/");
         std::fs::create_dir_all(real.join("sub")).unwrap();
         let file = format!("{root}/notes.txt");

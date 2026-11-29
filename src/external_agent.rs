@@ -851,7 +851,7 @@ fn scan_filesystem(root: &Path) -> (BTreeMap<PathBuf, Option<[u8; 32]>>, bool) {
 /// spelled differently (a symlinked workspace), the same file under `dir`:
 /// a later read names it either way.
 pub(crate) fn spellings(dir: &Path, path: &Path) -> Vec<PathBuf> {
-    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let canonical = crate::winpath::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let mut out = Vec::new();
     if let Ok(inside) = path.strip_prefix(&canonical) {
         let spelled = dir.join(inside);
@@ -1591,7 +1591,7 @@ pub(crate) mod tests {
         git(root, &["add", "c.txt"]);
         git(root, &["commit", "-q", "-m", "agent"]);
 
-        let top = std::fs::canonicalize(root).unwrap();
+        let top = crate::winpath::canonicalize(root).unwrap();
         let mut changed: Vec<String> = before
             .changed(root)
             .await

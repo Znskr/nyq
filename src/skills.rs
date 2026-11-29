@@ -194,9 +194,9 @@ fn discover_in(roots: &[Root]) -> (Vec<Skill>, Vec<String>) {
                 name.clone()
             };
             // The same SKILL.md reached twice (a symlinked directory) is one skill.
-            let real = std::fs::canonicalize(&path).ok();
+            let real = crate::winpath::canonicalize(&path).ok();
             if skills.iter().any(|s| {
-                s.id == id || (real.is_some() && std::fs::canonicalize(&s.path).ok() == real)
+                s.id == id || (real.is_some() && crate::winpath::canonicalize(&s.path).ok() == real)
             }) {
                 continue;
             }
@@ -618,9 +618,9 @@ fn read_resource(skill: &Skill, rel: &str) -> Result<String, String> {
         }
     }
     // The skill directory itself must still be where discovery found it.
-    let dir = std::fs::canonicalize(&skill.dir).map_err(|e| format!("skill {}: {e}", skill.id))?;
+    let dir = crate::winpath::canonicalize(&skill.dir).map_err(|e| format!("skill {}: {e}", skill.id))?;
     let root =
-        std::fs::canonicalize(&skill.root).map_err(|e| format!("skill {}: {e}", skill.id))?;
+        crate::winpath::canonicalize(&skill.root).map_err(|e| format!("skill {}: {e}", skill.id))?;
     if !dir.starts_with(&root) {
         return Err(format!(
             "skill {}: its directory left its skill root",

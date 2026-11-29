@@ -1028,7 +1028,7 @@ pub(crate) fn path_rule_matches(
         return false;
     };
     let lexical_root = crate::agent::lexical(cwd, ".").unwrap_or_else(|| cwd.to_path_buf());
-    let real_root = std::fs::canonicalize(cwd).unwrap_or_else(|_| lexical_root.clone());
+    let real_root = crate::winpath::canonicalize(cwd).unwrap_or_else(|_| lexical_root.clone());
     let mut patterns = vec![pattern.clone()];
     if let Some(canonical) = canonical_pattern(&pattern, cwd, &real_root) {
         if canonical != pattern {
@@ -1080,7 +1080,7 @@ fn canonical_existing(path: &Path) -> PathBuf {
     let mut existing = path.to_path_buf();
     let mut missing = Vec::new();
     loop {
-        if let Ok(real) = std::fs::canonicalize(&existing) {
+        if let Ok(real) = crate::winpath::canonicalize(&existing) {
             #[cfg(windows)]
             let real = crate::winpath::long_path(&real).unwrap_or(real);
             let mut out = real;

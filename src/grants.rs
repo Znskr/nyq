@@ -461,7 +461,7 @@ fn hex_val(b: u8) -> Option<u8> {
 
 /// The key a workspace's local rules are saved under.
 pub fn workspace_key(cwd: &Path) -> String {
-    std::fs::canonicalize(cwd)
+    crate::winpath::canonicalize(cwd)
         .unwrap_or_else(|_| cwd.to_path_buf())
         .to_string_lossy()
         .into_owned()

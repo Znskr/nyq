@@ -430,7 +430,7 @@ pub fn check_dir(primary: &Path, input: &Path) -> Result<PathBuf, DirError> {
     } else {
         primary.join(expanded)
     };
-    let canon = match fs::canonicalize(&absolute) {
+    let canon = match crate::winpath::canonicalize(&absolute) {
         Ok(path) => path,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(DirError::NotFound(absolute))
@@ -440,7 +440,7 @@ pub fn check_dir(primary: &Path, input: &Path) -> Result<PathBuf, DirError> {
     if !canon.is_dir() {
         return Err(DirError::NotDirectory(canon));
     }
-    let primary_canon = fs::canonicalize(primary)
+    let primary_canon = crate::winpath::canonicalize(primary)
         .unwrap_or_else(|_| std::path::absolute(primary).unwrap_or_else(|_| primary.to_path_buf()));
     if canon == primary_canon {
         return Err(DirError::Primary);
@@ -476,7 +476,7 @@ fn expand_tilde(input: &Path) -> PathBuf {
 }
 
 fn workspace_key(primary: &Path) -> String {
-    fs::canonicalize(primary)
+    crate::winpath::canonicalize(primary)
         .unwrap_or_else(|_| std::path::absolute(primary).unwrap_or_else(|_| primary.to_path_buf()))
         .to_string_lossy()
         .into_owned()
@@ -552,7 +552,7 @@ mod tests {
         ));
         assert_eq!(
             check_dir(primary.path(), extra.path()).unwrap(),
-            fs::canonicalize(extra.path()).unwrap()
+            crate::winpath::canonicalize(extra.path()).unwrap()
         );
 
         #[cfg(unix)]
@@ -663,11 +663,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shown.active.len(), 1);
-        assert_eq!(shown.active[0], fs::canonicalize(launch.path()).unwrap());
+        assert_eq!(shown.active[0], crate::winpath::canonicalize(launch.path()).unwrap());
         assert!(!shown
             .active
             .iter()
-            .any(|path| path == &fs::canonicalize(extra.path()).unwrap()));
+            .any(|path| path == &crate::winpath::canonicalize(extra.path()).unwrap()));
     }
 
     #[test]
@@ -702,7 +702,7 @@ mod tests {
         fs::create_dir(&primary).unwrap();
         fs::create_dir(&extra).unwrap();
         fs::write(extra.join("note.txt"), "hello").unwrap();
-        let extra = fs::canonicalize(&extra).unwrap();
+        let extra = crate::winpath::canonicalize(&extra).unwrap();
         assert!(!crate::agent::inside_any(
             &primary,
             std::slice::from_ref(&extra),

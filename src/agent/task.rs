@@ -913,15 +913,15 @@ impl Agent {
         // reports a symlinked checkout by its real path, as a merge does).
         if path.is_absolute() {
             let real = |p: &Path| -> Option<PathBuf> {
-                std::fs::canonicalize(p).ok().or_else(|| {
+                crate::winpath::canonicalize(p).ok().or_else(|| {
                     Some(
-                        std::fs::canonicalize(p.parent()?)
+                        crate::winpath::canonicalize(p.parent()?)
                             .ok()?
                             .join(p.file_name()?),
                     )
                 })
             };
-            if let (Some(full), Ok(base)) = (real(path), std::fs::canonicalize(&self.cwd)) {
+            if let (Some(full), Ok(base)) = (real(path), crate::winpath::canonicalize(&self.cwd)) {
                 if let Ok(rel) = full.strip_prefix(&base) {
                     if !rel.as_os_str().is_empty() {
                         return Some(rel.to_path_buf());

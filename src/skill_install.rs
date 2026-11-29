@@ -358,7 +358,7 @@ pub async fn install(
         }
     };
     if local.is_dir() {
-        let local = std::fs::canonicalize(&local).unwrap_or(local);
+        let local = crate::winpath::canonicalize(&local).unwrap_or(local);
         let fallback = local
             .file_name()
             .unwrap_or_default()
@@ -380,10 +380,10 @@ fn managed(skill: &Skill, home: &Path, cwd: &Path) -> bool {
     let parent = skill
         .dir
         .parent()
-        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        .map(|p| crate::winpath::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
     [false, true].iter().any(|project| {
         let d = managed_dir(home, cwd, *project);
-        let d = std::fs::canonicalize(&d).unwrap_or(d);
+        let d = crate::winpath::canonicalize(&d).unwrap_or(d);
         parent.as_deref() == Some(d.as_path())
     })
 }
@@ -612,7 +612,7 @@ pub fn copy(skill: &Skill, dest: &Path, force: bool) -> Result<PathBuf> {
         .to_string_lossy()
         .into_owned();
     let target = dest.join(&dir_name);
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon = |p: &Path| crate::winpath::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if canon(&skill.dir) == canon(&target) {
         bail!("{} is already in {}.", skill.id, slash_path(dest));
     }

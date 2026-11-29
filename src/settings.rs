@@ -774,7 +774,7 @@ fn merge(into: &mut Map<String, Value>, over: &Map<String, Value>) {
 
 /// The user's overrides for `cwd` from `workspaces` (keys may start with `~/`).
 fn workspace_overrides(user: &Map<String, Value>, cwd: &Path) -> Map<String, Value> {
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon = |p: &Path| crate::winpath::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let cwd = canon(cwd);
     user.get("workspaces")
         .and_then(Value::as_object)

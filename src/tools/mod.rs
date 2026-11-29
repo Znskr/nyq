@@ -123,7 +123,7 @@ pub(crate) fn likely_secret_file(path: &Path) -> bool {
 /// alias, under its canonical target's spelling.
 pub(crate) fn likely_secret_path(path: &Path) -> bool {
     likely_secret_file(path)
-        || std::fs::canonicalize(path)
+        || crate::winpath::canonicalize(path)
             .as_deref()
             .is_ok_and(likely_secret_file)
 }
@@ -146,7 +146,7 @@ fn add_secret(roots: &mut Vec<PathBuf>, path: PathBuf) {
     if lexical.as_os_str().is_empty() || lexical == Path::new("/") {
         return;
     }
-    let real = std::fs::canonicalize(&lexical).unwrap_or_else(|_| lexical.clone());
+    let real = crate::winpath::canonicalize(&lexical).unwrap_or_else(|_| lexical.clone());
     for candidate in [lexical, real] {
         if !roots.iter().any(|r| r == &candidate) {
             roots.push(candidate);
@@ -186,13 +186,13 @@ fn lexical(path: &Path) -> PathBuf {
 /// Existing prefix, canonicalized, with any missing suffix put back.
 fn resolved_path(path: &Path) -> PathBuf {
     let lexical = lexical(path);
-    if let Ok(real) = std::fs::canonicalize(&lexical) {
+    if let Ok(real) = crate::winpath::canonicalize(&lexical) {
         return real;
     }
     let mut rest = Vec::new();
     let mut cur = lexical.as_path();
     while !cur.as_os_str().is_empty() {
-        if let Ok(real) = std::fs::canonicalize(cur) {
+        if let Ok(real) = crate::winpath::canonicalize(cur) {
             let mut out = real;
             for name in rest.iter().rev() {
                 out.push(name);
@@ -225,8 +225,8 @@ pub(crate) fn read_rooted_text(root: &Path, path: &Path) -> Result<String, Strin
     if !meta.is_file() {
         return Err("not a regular file".into());
     }
-    let root_real = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
-    let real = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let root_real = crate::winpath::canonicalize(root).map_err(|e| e.to_string())?;
+    let real = crate::winpath::canonicalize(path).map_err(|e| e.to_string())?;
     if !real.starts_with(&root_real) {
         return Err("outside the project root".into());
     }
@@ -268,7 +268,7 @@ fn in_installed_skills(path: &str) -> bool {
     };
     // Fully resolved, so a link inside a skill that points elsewhere still asks.
     let skills = crate::config::home().join("skills");
-    std::fs::canonicalize(&skills).is_ok_and(|skills| resolved_path(&full).starts_with(skills))
+    crate::winpath::canonicalize(&skills).is_ok_and(|skills| resolved_path(&full).starts_with(skills))
 }
 
 /// A path as shown to the model and user: always with `/` separators.

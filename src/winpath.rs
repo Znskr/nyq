@@ -42,7 +42,11 @@ fn device_stem(stem: &str) -> bool {
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.starts_with("COM") || stem.starts_with("LPT"))
             && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit()
+            && matches!(stem.as_bytes()[3], b'1'..=b'9')
+        || matches!(
+            stem.as_str(),
+            "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³"
+        )
 }
 
 /// Validate one Windows component. DOS devices are reserved even when an
@@ -85,8 +89,18 @@ pub(crate) fn normalize_spelling(input: &str) -> Result<String, WindowsPathError
     if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
         s = format!("\\\\{rest}");
     } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        // Only ordinary absolute drive paths have a Win32-file equivalent.
+        // GLOBALROOT, volume GUIDs and every other object-manager spelling stay
+        // in the device namespace even when the long-path prefix is removed.
+        let drive_path = rest.len() > 2
+            && (rest.as_bytes()[0] as char).is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+            && rest.as_bytes()[2] == b'\\';
+        if !drive_path {
+            return Err(WindowsPathError::DeviceNamespace);
+        }
         s = rest.to_string();
-    } else if s.starts_with("\\\\.\\") {
+    } else if s.starts_with("\\\\.\\") || s.starts_with("\\??\\") {
         return Err(WindowsPathError::DeviceNamespace);
     }
     if s.len() >= 2 && s.as_bytes()[1] == b':' {
@@ -101,8 +115,12 @@ pub(crate) fn normalize_spelling(input: &str) -> Result<String, WindowsPathError
         for component in s[2..].split('\\').filter(|c| !c.is_empty()) {
             validate_component(component)?;
         }
-    } else if s.starts_with("\\\\") {
-        for component in s[2..].split('\\').filter(|c| !c.is_empty()) {
+    } else if let Some(rest) = s.strip_prefix("\\\\") {
+        let components: Vec<&str> = rest.split('\\').filter(|c| !c.is_empty()).collect();
+        if components.len() < 2 {
+            return Err(WindowsPathError::InvalidDrive);
+        }
+        for component in components {
             validate_component(component)?;
         }
     } else {
@@ -133,6 +151,22 @@ pub(crate) fn validate_path(_: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 pub(crate) fn validate_path_text(input: &str) -> Result<(), WindowsPathError> {
     normalize_spelling(input).map(|_| ())
+}
+
+/// Canonicalize an existing path, expanding Windows 8.3 aliases when the
+/// operating system can supply the long spelling. This is the canonicalization
+/// primitive security-sensitive callers share; on other platforms it is plain
+/// `std::fs::canonicalize`.
+pub(crate) fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<std::path::PathBuf> {
+    let real = std::fs::canonicalize(path.as_ref())?;
+    #[cfg(windows)]
+    {
+        long_path(&real).or(Ok(real))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(real)
+    }
 }
 
 /// Resolve an existing Windows path through `GetLongPathNameW`, which expands
@@ -181,6 +215,12 @@ mod tests {
             r"C:\dir \file",
             r"C:\dir.\file",
             r"\\.\C:\work",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\secret",
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\secret",
+            r"\??\C:\work",
+            r"C:\COM¹",
+            r"C:\lpt².txt",
+            r"\\server",
             r"C:relative",
         ] {
             assert!(normalize_spelling(bad).is_err(), "{bad} was accepted");

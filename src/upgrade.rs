@@ -315,7 +315,7 @@ pub(crate) fn current_exe() -> Result<PathBuf> {
         Some(stripped) => PathBuf::from(stripped),
         None => exe,
     };
-    Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
+    Ok(crate::winpath::canonicalize(&exe).unwrap_or(exe))
 }
 
 /// Where Windows parks the running executable while the new one takes its place.

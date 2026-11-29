@@ -242,7 +242,7 @@ fn trust_path(home: &Path) -> PathBuf {
 /// The project's `.mcp.json` (its trust-store key) and its server entries.
 fn project_entries(cwd: &Path) -> Result<(String, Map<String, Value>)> {
     let path = cwd.join(".mcp.json");
-    let key = std::fs::canonicalize(&path)
+    let key = crate::winpath::canonicalize(&path)
         .unwrap_or_else(|_| path.clone())
         .to_string_lossy()
         .into_owned();
@@ -281,7 +281,7 @@ fn read_trust(home: &Path) -> Result<TrustStore> {
 /// Trust-store scope for stdio servers an editor supplies over ACP in this
 /// workspace. The prefix cannot collide with a `.mcp.json` path key.
 pub(crate) fn acp_trust_scope(cwd: &Path) -> String {
-    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let cwd = crate::winpath::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     format!("acp:{}", cwd.to_string_lossy())
 }
 

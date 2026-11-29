@@ -927,7 +927,7 @@ fn hardened_env(mut argv: Vec<String>) -> Vec<String> {
 }
 
 fn canonical_cwd(cwd: &Path) -> PathBuf {
-    std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+    crate::winpath::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
 }
 
 fn git_base_argv(worktree: &Path, gitdir: &Path) -> Vec<String> {
@@ -2082,7 +2082,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("sub/deeper")).unwrap();
         let sub = dir.path().join("sub/deeper");
         let run = read_only("git status --short", &sub, &[]).unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = crate::winpath::canonicalize(dir.path()).unwrap();
         assert!(
             run.contains(&format!("--work-tree={}", root.display())),
             "{run}"

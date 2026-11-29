@@ -154,7 +154,7 @@ fn verify_private_windows(file: &File, path: &Path) -> io::Result<()> {
         ));
     }
     let actual = final_path_by_handle(file)?;
-    let expected = fs::canonicalize(path)
+    let expected = crate::winpath::canonicalize(path)
         .ok()
         .and_then(|p| crate::winpath::long_path(&p).ok().or(Some(p)))
         .unwrap_or_else(|| path.to_path_buf());
@@ -769,7 +769,7 @@ fn follow_final_depth(path: &Path, depth: usize) -> io::Result<PathBuf> {
                 return Ok(path.to_path_buf());
             };
             match path.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => Ok(fs::canonicalize(parent)
+                Some(parent) if !parent.as_os_str().is_empty() => Ok(crate::winpath::canonicalize(parent)
                     .unwrap_or_else(|_| parent.to_path_buf())
                     .join(name)),
                 _ => Ok(path.to_path_buf()),
@@ -1074,7 +1074,7 @@ fn walk_beneath_pinned(
     rel: &Path,
     create: bool,
 ) -> io::Result<(PathBuf, OsString, Vec<File>)> {
-    let mut cur = fs::canonicalize(root)?;
+    let mut cur = crate::winpath::canonicalize(root)?;
     cur = crate::winpath::long_path(&cur).unwrap_or(cur);
     let root_key = windows_path_key(&cur);
     let mut pins = vec![open_windows_dir(&cur, &root_key)?];
@@ -1108,7 +1108,7 @@ fn walk_beneath_pinned(
 
 #[cfg(not(unix))]
 fn walk_beneath(root: &Path, rel: &Path, create: bool) -> io::Result<(PathBuf, OsString)> {
-    let mut cur = fs::canonicalize(root)?;
+    let mut cur = crate::winpath::canonicalize(root)?;
     let (dirs, file_name) = split_rel(rel)?;
     for name in dirs {
         let next = cur.join(&name);
@@ -1419,7 +1419,7 @@ fn unlink_at(dir: &File, name: &std::ffi::CStr) -> io::Result<()> {
 #[cfg(unix)]
 fn open_directory(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let canon = fs::canonicalize(path)?;
+    let canon = crate::winpath::canonicalize(path)?;
     let mut opts = OpenOptions::new();
     opts.read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
@@ -1624,12 +1624,12 @@ fn open_raw(dir: &File, path: &std::ffi::CStr, flags: i32) -> io::Result<File> {
 /// canonical path is still under `root`, and retry against that real path.
 #[cfg(target_os = "linux")]
 fn resolved_rel(root: &Path, rel: &Path) -> io::Result<PathBuf> {
-    let root_real = fs::canonicalize(root)?;
+    let root_real = crate::winpath::canonicalize(root)?;
     let full = root.join(rel);
     let mut rest = Vec::new();
     let mut cur = full.as_path();
     loop {
-        match fs::canonicalize(cur) {
+        match crate::winpath::canonicalize(cur) {
             Ok(real) => {
                 if !real.starts_with(&root_real) {
                     return Err(io::Error::new(
@@ -1952,11 +1952,11 @@ fn normalize_rel(path: &Path) -> io::Result<PathBuf> {
 /// only when the existing prefix is inside `root`.
 #[cfg(target_os = "linux")]
 fn absolute_under(root: &Path, target: &Path) -> io::Result<PathBuf> {
-    let root_real = fs::canonicalize(root)?;
+    let root_real = crate::winpath::canonicalize(root)?;
     let mut cur = target.to_path_buf();
     let mut suffix = Vec::new();
     loop {
-        match fs::canonicalize(&cur) {
+        match crate::winpath::canonicalize(&cur) {
             Ok(real) => {
                 if !real.starts_with(&root_real) {
                     return Err(io::Error::new(

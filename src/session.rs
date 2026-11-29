@@ -1498,8 +1498,8 @@ pub fn same_cwd(saved: &Path, current: &Path) -> bool {
     if saved == current {
         return true;
     }
-    let left = fs::canonicalize(saved).unwrap_or_else(|_| saved.to_path_buf());
-    let right = fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
+    let left = crate::winpath::canonicalize(saved).unwrap_or_else(|_| saved.to_path_buf());
+    let right = crate::winpath::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
     if left == right {
         return true;
     }

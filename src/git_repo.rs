@@ -194,7 +194,7 @@ fn joined(base: &Path, path: &str) -> PathBuf {
 }
 
 fn canonical_or_normalized(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| normalize(path))
+    crate::winpath::canonicalize(path).unwrap_or_else(|_| normalize(path))
 }
 
 /// Whether a filename is `.git` or a bare-repository-looking `*.git` name,
@@ -220,7 +220,7 @@ fn parse_gitdir_file(file: &Path, base: &Path) -> Option<PathBuf> {
 }
 
 fn finish_layout(gitdir: &Path, bare: bool, worktree: Option<&Path>) -> Option<Layout> {
-    let gitdir = std::fs::canonicalize(gitdir).ok()?;
+    let gitdir = crate::winpath::canonicalize(gitdir).ok()?;
     let commondir = match std::fs::read_to_string(gitdir.join("commondir")) {
         Ok(text) => {
             let target = text.trim();
@@ -228,7 +228,7 @@ fn finish_layout(gitdir: &Path, bare: bool, worktree: Option<&Path>) -> Option<L
                 return None;
             }
             let common = joined(&gitdir, target);
-            std::fs::canonicalize(common).ok()?
+            crate::winpath::canonicalize(common).ok()?
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir.clone(),
         Err(_) => return None,
@@ -1482,7 +1482,7 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
 
 fn add_path_and_target(path: &Path, out: &mut BTreeSet<PathBuf>) {
     out.insert(normalize(path));
-    if let Ok(real) = std::fs::canonicalize(path) {
+    if let Ok(real) = crate::winpath::canonicalize(path) {
         out.insert(real);
     }
 }
@@ -1522,7 +1522,7 @@ fn add_metadata_at_worktree(worktree: &Path, out: &mut BTreeSet<PathBuf>) {
 fn resolve_existing_prefix(full: &Path) -> PathBuf {
     match full
         .ancestors()
-        .find_map(|a| std::fs::canonicalize(a).ok().map(|real| (a, real)))
+        .find_map(|a| crate::winpath::canonicalize(a).ok().map(|real| (a, real)))
     {
         Some((existing, real)) => real.join(
             full.strip_prefix(existing)
@@ -1569,7 +1569,7 @@ fn metadata_dirs_near(cwd: &Path, candidate: &Path) -> BTreeSet<PathBuf> {
     // directory something other than `.git` (`gitdir: gitmeta`).
     let roots = [
         normalize(cwd),
-        std::fs::canonicalize(cwd).unwrap_or_else(|_| normalize(cwd)),
+        crate::winpath::canonicalize(cwd).unwrap_or_else(|_| normalize(cwd)),
     ];
     for root in roots {
         if !candidate.starts_with(&root) {
@@ -1618,7 +1618,7 @@ pub(crate) fn is_repo_metadata_path(cwd: &Path, path: &str) -> bool {
     }
     let roots = [
         normalize(cwd),
-        std::fs::canonicalize(cwd).unwrap_or_else(|_| normalize(cwd)),
+        crate::winpath::canonicalize(cwd).unwrap_or_else(|_| normalize(cwd)),
     ];
     for candidate in [lexical, resolved] {
         for root in &roots {

@@ -543,7 +543,7 @@ impl Agent {
                 // Suppression is structural state, never a substring search in
                 // tool output: a repository can echo the static marker itself.
                 // Re-show the file if either its canonical path or content changes.
-                let identity = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+                let identity = crate::winpath::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
                 let hash = crate::hooks::content_hash(raw.as_bytes());
                 if !self
                     .nested_instructions

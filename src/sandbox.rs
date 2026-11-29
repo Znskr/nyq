@@ -126,18 +126,18 @@ fn temp_roots() -> Vec<PathBuf> {
 /// Canonical `path` if it is a real directory under a system temp root and is
 /// not `/` or an ancestor of `home`. Otherwise None.
 fn accepted_tmpdir(path: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let canon = std::fs::canonicalize(path).ok()?;
+    let canon = crate::winpath::canonicalize(path).ok()?;
     if !canon.is_dir() || canon == Path::new("/") {
         return None;
     }
     if let Some(home) = home {
-        let home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        let home = crate::winpath::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
         if home.starts_with(&canon) {
             return None;
         }
     }
     let under = temp_roots().into_iter().any(|root| {
-        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        let root = crate::winpath::canonicalize(&root).unwrap_or(root);
         canon.starts_with(&root)
     });
     under.then_some(canon)
@@ -260,7 +260,7 @@ fn canonical_variants(path: &Path) -> Vec<PathBuf> {
             out.push(p);
         }
     };
-    if let Ok(real) = std::fs::canonicalize(&lexical) {
+    if let Ok(real) = crate::winpath::canonicalize(&lexical) {
         push(real);
         return out;
     }
@@ -274,7 +274,7 @@ fn canonical_variants(path: &Path) -> Vec<PathBuf> {
             }
             _ => break,
         }
-        if let Ok(real) = std::fs::canonicalize(cur) {
+        if let Ok(real) = crate::winpath::canonicalize(cur) {
             let mut resolved = real;
             for part in missing.iter().rev().flatten() {
                 resolved.push(part);
@@ -391,7 +391,7 @@ fn credential_paths() -> Vec<PathBuf> {
 fn resolve_gitfile(file: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(file).ok()?;
     let rel = text.trim().strip_prefix("gitdir:")?.trim();
-    std::fs::canonicalize(file.parent()?.join(rel)).ok()
+    crate::winpath::canonicalize(file.parent()?.join(rel)).ok()
 }
 
 /// The directory shared by a repo's worktrees (holds `hooks` and `config`):
@@ -399,7 +399,7 @@ fn resolve_gitfile(file: &Path) -> Option<PathBuf> {
 fn common_gitdir(gitdir: &Path) -> PathBuf {
     std::fs::read_to_string(gitdir.join("commondir"))
         .ok()
-        .and_then(|s| std::fs::canonicalize(gitdir.join(s.trim())).ok())
+        .and_then(|s| crate::winpath::canonicalize(gitdir.join(s.trim())).ok())
         .unwrap_or_else(|| gitdir.to_path_buf())
 }
 
@@ -581,7 +581,7 @@ fn verify_link(w: &WatchedLink) -> Option<String> {
     // original inode was moved aside by the command and cannot be found.
     let ident = std::fs::metadata(&w.path).ok().map(|m| (m.dev(), m.ino()));
     if ident != w.ident {
-        let moved = std::fs::canonicalize(&w.path)
+        let moved = crate::winpath::canonicalize(&w.path)
             .ok()
             .map(|real| match quarantine(&real) {
                 Ok(q) => format!(
@@ -840,7 +840,7 @@ fn push_pin(
     while let Some(p) = d {
         let inside = under(&p);
         if inside || p == *dir {
-            if let Ok(c) = std::fs::canonicalize(&p) {
+            if let Ok(c) = crate::winpath::canonicalize(&p) {
                 if seen.insert(c.clone()) {
                     out.pin.push(c);
                 }
@@ -882,7 +882,7 @@ fn git_targets(cwd: &Path, writable: &[PathBuf]) -> GitTargets {
                 // post-command check and the resolved gitdir still gets
                 // pinned and read-only below.
                 push_pin(out, pin_seen, dir, &under);
-                if let Ok(gd) = std::fs::canonicalize(&git) {
+                if let Ok(gd) = crate::winpath::canonicalize(&git) {
                     if let Some(l) = watch_link(&git) {
                         out.notes.push(format!(
                             "{} is a symlink; it stays replaceable inside the sandbox, but a \
@@ -967,7 +967,7 @@ fn git_targets(cwd: &Path, writable: &[PathBuf]) -> GitTargets {
             for p in [common.join("config"), common.join("info")] {
                 out.links.extend(watch_link(&p));
             }
-            if let Ok(real) = std::fs::canonicalize(&hooks) {
+            if let Ok(real) = crate::winpath::canonicalize(&hooks) {
                 if real != hooks && under(&real) {
                     out.readonly.push(real.clone());
                     push_pin(&mut out, &mut pin_seen, &real, &under);
@@ -1003,7 +1003,7 @@ fn git_targets(cwd: &Path, writable: &[PathBuf]) -> GitTargets {
                 if let Ok(entries) = std::fs::read_dir(&holder) {
                     for e in entries.flatten() {
                         if e.file_type().is_ok_and(|t| t.is_dir()) {
-                            if let Ok(sub) = std::fs::canonicalize(e.path()) {
+                            if let Ok(sub) = crate::winpath::canonicalize(e.path()) {
                                 work.push((sub, None));
                             }
                         }
@@ -1039,10 +1039,10 @@ fn windows_bash(
     // Empty or relative PATH entries resolve against the workspace; never run a planted bash.exe.
     paths
         .filter(|dir| dir.is_absolute())
-        .filter_map(|dir| std::fs::canonicalize(dir.join("bash.exe")).ok())
+        .filter_map(|dir| crate::winpath::canonicalize(dir.join("bash.exe")).ok())
         .find(|p| {
             let under_system = system_root.is_some_and(|root| {
-                let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+                let root = crate::winpath::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
                 p.to_string_lossy().to_lowercase().starts_with(&format!(
                     "{}{}",
                     root.to_string_lossy().to_lowercase(),
@@ -1119,8 +1119,8 @@ fn shell_process(argv: &[String]) -> tokio::process::Command {
 #[cfg(any(target_os = "linux", test))]
 fn trusted_helper(current: &Path, override_path: Option<&Path>) -> anyhow::Result<PathBuf> {
     if let Some(over) = override_path {
-        let current_real = std::fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
-        let over_real = std::fs::canonicalize(over).unwrap_or_else(|_| over.to_path_buf());
+        let current_real = crate::winpath::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
+        let over_real = crate::winpath::canonicalize(over).unwrap_or_else(|_| over.to_path_buf());
         if current_real != over_real {
             anyhow::bail!(
                 "NYQ_SANDBOX_HELPER ({}) is not this nyq binary",
@@ -2412,7 +2412,7 @@ mod tests {
         std::fs::write(git.join("config"), "").unwrap();
         std::fs::create_dir_all(git.join("info")).unwrap();
         let roots = &[root.path().to_path_buf()];
-        let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
+        let canon = |p: &Path| crate::winpath::canonicalize(p).unwrap();
         let t = git_targets(root.path(), roots);
         assert!(
             t.required.contains(&(git.join("hooks"), Ensure::Dir)),
@@ -2459,7 +2459,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let git = root.path().join(".git");
         std::fs::create_dir_all(git.join("hooks")).unwrap();
-        let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
+        let canon = |p: &Path| crate::winpath::canonicalize(p).unwrap();
         // Submodule gitdir under .git/modules, a hooksPath target inside the
         // workspace, and extensions.worktreeConfig = true.
         let module = git.join("modules/sub");

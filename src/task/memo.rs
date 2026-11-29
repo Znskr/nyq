@@ -375,7 +375,7 @@ impl MemoStore {
     /// directory (`crate::config::home()`). Nothing under the workspace
     /// itself is ever read.
     pub fn for_workspace(home: &Path, root: &Path) -> Self {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let root = crate::winpath::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let id = hex(&Sha256::digest(root.to_string_lossy().as_bytes()));
         Self {
             dir: home.join("cache").join(&id[..32]),

@@ -302,7 +302,7 @@ pub(crate) fn read_trusts(home: &Path) -> Result<BTreeMap<String, String>, Strin
 
 /// The trust-store key for a project hooks file: its canonical path.
 pub(crate) fn trust_key(path: &Path) -> String {
-    std::fs::canonicalize(path)
+    crate::winpath::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .display()
         .to_string()

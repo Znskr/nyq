@@ -286,7 +286,7 @@ pub fn dir_hash(dir: &Path) -> Option<String> {
 }
 
 fn trust_key(dir: &Path) -> String {
-    std::fs::canonicalize(dir)
+    crate::winpath::canonicalize(dir)
         .unwrap_or_else(|_| dir.to_path_buf())
         .display()
         .to_string()

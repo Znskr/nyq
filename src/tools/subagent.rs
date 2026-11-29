@@ -3264,7 +3264,7 @@ mod tests {
         let cwd = seen.cwd.lock().unwrap().clone().unwrap();
         assert!(
             cwd.starts_with(repo.path().join(".nyq/worktrees"))
-                || cwd.starts_with(std::fs::canonicalize(repo.path()).unwrap()),
+                || cwd.starts_with(crate::winpath::canonicalize(repo.path()).unwrap()),
             "{}",
             cwd.display()
         );
@@ -3324,12 +3324,12 @@ mod tests {
         let provenance = merged.provenance.as_deref().unwrap();
         let labels: Vec<String> = provenance.labels.iter().map(ToString::to_string).collect();
         assert_eq!(labels, ["web:blog.example", "external:fake"]);
-        let a = std::fs::canonicalize(repo.path().join("a.txt")).unwrap();
+        let a = crate::winpath::canonicalize(repo.path().join("a.txt")).unwrap();
         assert!(
             provenance
                 .writes
                 .iter()
-                .any(|w| std::fs::canonicalize(w).ok().as_ref() == Some(&a)),
+                .any(|w| crate::winpath::canonicalize(w).ok().as_ref() == Some(&a)),
             "{:?}",
             provenance.writes
         );
