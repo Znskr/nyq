@@ -21,16 +21,22 @@ use super::{Registry, Tool, ToolCtx, ToolOutput};
 use crate::types::ToolSpec;
 
 /// Output kept per process; older bytes are dropped (and reported as such).
-/// Storage is a fixed-capacity ring: writes append at the write position and
-/// eviction moves the read position without copying the surviving bytes.
+/// Storage is a lazily allocated, grow-on-demand ring: a process that prints
+/// one byte does not retain the whole per-process cap.
 const BUF_CAP: usize = 1024 * 1024;
 /// Running processes accepted by default. `NYQ_BACKGROUND_MAX_PROCS` overrides
 /// this for operators who need a smaller or larger fixed process budget.
 const DEFAULT_MAX_LIVE: usize = 16;
+/// Total table entries, including finished processes awaiting retrieval.
+/// `NYQ_BACKGROUND_MAX_ENTRIES` overrides this fixed memory bound.
+const DEFAULT_MAX_ENTRIES: usize = 256;
 /// Retained output across the whole table. The default matches the worst case
 /// of the per-process and process-count caps; operators can lower it with
 /// `NYQ_BACKGROUND_MAX_OUTPUT_BYTES`.
 const DEFAULT_OUTPUT_CAP: usize = BUF_CAP * DEFAULT_MAX_LIVE;
+/// Only a bounded copy of the command is retained for display. Execution uses
+/// the caller's original string; this cap keeps padding out of long-lived memory.
+const COMMAND_KEEP: usize = 4096;
 /// A finished process whose output has all been read is dropped after this.
 const DONE_KEEP: Duration = Duration::from_secs(60);
 /// A finished process nobody reads is still reaped, just more slowly, so the
@@ -51,13 +57,15 @@ enum State {
     Failed(String),
 }
 
-/// Fixed-capacity ring for one process's retained output. Once output
-/// allocates the backing storage, appends never copy or grow surviving bytes,
-/// and evicting old output is just a head-pointer move.
+/// Bounded ring for one process's retained output. The backing allocation is
+/// lazy and grows only when output arrives; when enough prefix bytes are
+/// evicted it is compacted again so retained memory stays proportional to the
+/// surviving output rather than to the fixed per-process cap.
 struct OutputRing {
-    /// Backing storage allocated lazily on the first output byte and released
-    /// when eviction empties the ring. Its length is `capacity` while live.
+    /// Backing storage. Its length is the currently allocated ring capacity,
+    /// which is zero until output arrives and never exceeds `capacity`.
     storage: Vec<u8>,
+    /// Maximum logical capacity (`BUF_CAP` in production).
     capacity: usize,
     head: usize,
     len: usize,
@@ -81,36 +89,83 @@ impl OutputRing {
         self.len == 0
     }
 
-    fn capacity(&self) -> usize {
-        self.capacity
+    /// Bytes of heap storage retained for this output. This is the memory
+    /// charged to the table-wide budget, not merely the logical byte count.
+    fn allocated_bytes(&self) -> usize {
+        self.storage.capacity()
+    }
+
+    /// Copy the logical bytes into the start of a fresh allocation. Growth is
+    /// geometric enough to avoid copying on every byte, but capped by need and
+    /// by the configured maximum.
+    fn ensure_allocated(&mut self, needed: usize) {
+        let current = self.storage.len();
+        if needed <= current {
+            return;
+        }
+        let grown = current.saturating_mul(2).max(64);
+        let new_capacity = needed.max(grown).min(self.capacity);
+        let mut storage = vec![0; new_capacity];
+        for (i, slot) in storage.iter_mut().enumerate().take(self.len) {
+            *slot = self.storage[(self.head + i) % current];
+        }
+        self.storage = storage;
+        self.head = 0;
+    }
+
+    /// Release excess storage once the live bytes are sparse in the current
+    /// allocation. Empty rings release all storage immediately.
+    fn release_sparse_storage(&mut self) {
+        let current = self.storage.len();
+        if self.len == 0 {
+            self.head = 0;
+            self.storage = Vec::new();
+            return;
+        }
+        if current <= 1024 || self.len.saturating_mul(4) > current {
+            return;
+        }
+        let new_capacity = self.len.next_power_of_two().max(64).min(self.capacity);
+        if new_capacity >= current {
+            return;
+        }
+        let mut storage = vec![0; new_capacity];
+        for (i, slot) in storage.iter_mut().enumerate().take(self.len) {
+            *slot = self.storage[(self.head + i) % current];
+        }
+        self.storage = storage;
+        self.head = 0;
     }
 
     /// Append bytes, returning how many stream bytes were evicted or skipped
     /// from the front. A chunk larger than the ring keeps only its tail.
     fn push(&mut self, chunk: &[u8]) -> usize {
-        let capacity = self.capacity();
+        let capacity = self.capacity;
+        if chunk.is_empty() {
+            return 0;
+        }
         if capacity == 0 {
             return chunk.len();
         }
-        if self.storage.is_empty() && !chunk.is_empty() {
-            self.storage = vec![0; capacity];
-        }
         if chunk.len() >= capacity {
             let dropped = self.len + (chunk.len() - capacity);
-            self.storage.copy_from_slice(&chunk[chunk.len() - capacity..]);
+            self.ensure_allocated(capacity);
+            self.storage[..capacity].copy_from_slice(&chunk[chunk.len() - capacity..]);
             self.head = 0;
             self.len = capacity;
             return dropped;
         }
-        let overflow = (self.len + chunk.len()).saturating_sub(capacity);
+        let final_len = self.len + chunk.len();
+        self.ensure_allocated(final_len.min(capacity));
+        let overflow = final_len.saturating_sub(capacity);
         if overflow > 0 {
-            self.head = (self.head + overflow) % capacity;
+            self.head = (self.head + overflow) % self.storage.len();
             self.len -= overflow;
         }
-        let mut at = (self.head + self.len) % capacity;
+        let mut at = (self.head + self.len) % self.storage.len();
         for byte in chunk {
             self.storage[at] = *byte;
-            at = (at + 1) % capacity;
+            at = (at + 1) % self.storage.len();
         }
         self.len += chunk.len();
         overflow
@@ -119,13 +174,10 @@ impl OutputRing {
     fn drop_front(&mut self, n: usize) -> usize {
         let n = n.min(self.len);
         if n > 0 {
-            self.head = (self.head + n) % self.capacity();
+            self.head = (self.head + n) % self.storage.len();
             self.len -= n;
         }
-        if self.len == 0 {
-            self.head = 0;
-            self.storage = Vec::new();
-        }
+        self.release_sparse_storage();
         n
     }
 
@@ -133,9 +185,12 @@ impl OutputRing {
     /// the point of a ring is that the logical prefix can straddle the end of
     /// its backing storage, so there is not always one contiguous slice.
     fn bytes(&self) -> Vec<u8> {
+        if self.len == 0 {
+            return Vec::new();
+        }
         let mut out = Vec::with_capacity(self.len);
         for i in 0..self.len {
-            out.push(self.storage[(self.head + i) % self.capacity()]);
+            out.push(self.storage[(self.head + i) % self.storage.len()]);
         }
         out
     }
@@ -238,6 +293,7 @@ impl Proc {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Limits {
     max_live: usize,
+    max_entries: usize,
     max_output_bytes: usize,
 }
 
@@ -245,6 +301,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_live: DEFAULT_MAX_LIVE,
+            max_entries: DEFAULT_MAX_ENTRIES,
             max_output_bytes: DEFAULT_OUTPUT_CAP,
         }
     }
@@ -263,6 +320,10 @@ fn limits() -> Limits {
         max_live: positive_or(
             std::env::var("NYQ_BACKGROUND_MAX_PROCS").ok(),
             defaults.max_live,
+        ),
+        max_entries: positive_or(
+            std::env::var("NYQ_BACKGROUND_MAX_ENTRIES").ok(),
+            defaults.max_entries,
         ),
         max_output_bytes: positive_or(
             std::env::var("NYQ_BACKGROUND_MAX_OUTPUT_BYTES").ok(),
@@ -285,8 +346,10 @@ impl Table {
             .count()
     }
 
+    /// Heap bytes retained for process output. Rings grow on demand, so this
+    /// is deliberately their allocated storage rather than their logical fill.
     fn output_bytes(&self) -> usize {
-        self.procs.iter().map(|p| p.buf.len()).sum()
+        self.procs.iter().map(|p| p.buf.allocated_bytes()).sum()
     }
 
     fn admission_error(&self, limits: Limits) -> Option<String> {
@@ -295,6 +358,13 @@ impl Table {
             return Some(format!(
                 "background process limit reached ({live}/{} running). Stop one with kill_shell or wait for it to exit before starting another",
                 limits.max_live
+            ));
+        }
+        if self.procs.len() >= limits.max_entries {
+            return Some(format!(
+                "background process table limit reached ({}/{} entries). Read or forget finished processes, or use /reset before starting another",
+                self.procs.len(),
+                limits.max_entries
             ));
         }
         let output = self.output_bytes();
@@ -362,32 +432,58 @@ fn compact_finished(table: &mut Table) {
     table.procs.retain(|p| !reap_finished(p, now));
 }
 
+/// Make room for one new entry without ever exceeding the total-entry bound.
+/// Finished entries are the only eviction candidates; running processes are
+/// governed by the separate live-process limit.
+fn evict_finished_for_entry_budget(table: &mut Table, limits: Limits) {
+    while table.procs.len() >= limits.max_entries {
+        let Some(index) = table.procs.iter().position(|p| p.state != State::Running) else {
+            break;
+        };
+        table.procs.remove(index);
+    }
+}
+
+fn drop_whole_buffer(p: &mut Proc) {
+    let len = p.buf.len();
+    p.drop_front(len);
+}
+
 /// Enforce the table-wide retained-output budget. Already-read bytes are
 /// evicted first because dropping them cannot violate the unread-output
-/// contract. If more space is needed, the largest buffers lose their oldest
-/// unread bytes and the normal base/read accounting reports that loss.
+/// contract. If more space is needed, finished processes lose their buffers
+/// before running output is touched; memory-pressure eviction drops a whole
+/// sparse buffer so the allocation is actually released rather than merely
+/// reducing its logical fill. Base/read accounting reports the resulting gap.
 fn trim_output_budget(table: &mut Table, limits: Limits) {
     for p in &mut table.procs {
         p.discard_read_prefix();
     }
-    let mut over = table.output_bytes().saturating_sub(limits.max_output_bytes);
-    while over > 0 {
+    while table.output_bytes() > limits.max_output_bytes {
+        let Some(index) = table
+            .procs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.state != State::Running && !p.buf.is_empty())
+            .max_by_key(|(_, p)| p.buf.allocated_bytes())
+            .map(|(i, _)| i)
+        else {
+            break;
+        };
+        drop_whole_buffer(&mut table.procs[index]);
+    }
+    while table.output_bytes() > limits.max_output_bytes {
         let Some(index) = table
             .procs
             .iter()
             .enumerate()
             .filter(|(_, p)| !p.buf.is_empty())
-            .max_by_key(|(_, p)| p.buf.len())
+            .max_by_key(|(_, p)| p.buf.allocated_bytes())
             .map(|(i, _)| i)
         else {
             break;
         };
-        let len = table.procs[index].buf.len();
-        let dropped = table.procs[index].drop_front(over.min(len));
-        if dropped == 0 {
-            break;
-        }
-        over = over.saturating_sub(dropped);
+        drop_whole_buffer(&mut table.procs[index]);
     }
 }
 
@@ -407,6 +503,20 @@ fn duration(d: Duration) -> String {
         60..=3599 => format!("{}m{:02}s", s / 60, s % 60),
         _ => format!("{}h{:02}m", s / 3600, (s % 3600) / 60),
     }
+}
+
+/// Keep only a bounded display copy of the command in the long-lived process
+/// table. The original command string is passed to the OS before this copy is
+/// made; truncation affects `/background` display only.
+fn retained_command(command: &str) -> String {
+    if command.len() <= COMMAND_KEEP {
+        return command.to_string();
+    }
+    let mut end = COMMAND_KEEP;
+    while !command.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &command[..end])
 }
 
 /// Start `command` in the background (sandboxed like `bash`). Returns its id.
@@ -432,6 +542,7 @@ pub(crate) fn start(
     compact_finished(&mut t);
     let limits = limits();
     trim_output_budget(&mut t, limits);
+    evict_finished_for_entry_budget(&mut t, limits);
     if let Some(error) = t.admission_error(limits) {
         return Err(error);
     }
@@ -447,7 +558,7 @@ pub(crate) fn start(
         .map(|s| Arc::new(tokio::sync::Mutex::new(s)));
     t.procs.push(Proc {
         id,
-        command: command.to_string(),
+        command: retained_command(command),
         cwd: cwd.to_path_buf(),
         url: None,
         stdin,
@@ -1250,6 +1361,34 @@ mod tests {
             .any(|l| l.contains(&format!("#{id}")) && l.contains("exit 3")));
     }
 
+    #[tokio::test]
+    async fn many_tiny_finished_processes_do_not_exhaust_output_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..24 {
+            let id = start("printf x", dir.path(), &policy(), false).unwrap();
+            wait_until(id, |p| p.state != State::Running).await;
+            ids.push(id);
+        }
+        let t = table();
+        let entries: Vec<_> = t
+            .procs
+            .iter()
+            .filter(|p| ids.contains(&p.id))
+            .collect();
+        assert_eq!(entries.len(), 24);
+        assert!(
+            entries.iter().all(|p| p.buf.allocated_bytes() < 1024),
+            "tiny output must not allocate the whole per-process cap"
+        );
+        let retained: usize = entries.iter().map(|p| p.buf.allocated_bytes()).sum();
+        assert!(
+            retained < BUF_CAP,
+            "24 one-byte processes retained {retained} bytes"
+        );
+        assert!(retained <= DEFAULT_OUTPUT_CAP);
+    }
+
     #[test]
     fn server_urls_and_escapes() {
         assert_eq!(
@@ -1548,6 +1687,7 @@ mod retain {
     fn admission_refuses_live_count_and_output_budgets_clearly() {
         let limits = Limits {
             max_live: 2,
+            max_entries: 10,
             max_output_bytes: 100,
         };
         let mut table = Table::default();
@@ -1570,6 +1710,7 @@ mod retain {
         table.procs[0] = proc("output", None, "more than three bytes", 0);
         let tight = Limits {
             max_live: 10,
+            max_entries: 10,
             max_output_bytes: 3,
         };
         let error = table.admission_error(tight).unwrap();
@@ -1595,22 +1736,120 @@ mod retain {
             &mut table,
             Limits {
                 max_live: 10,
-                max_output_bytes: 6,
+                max_entries: 10,
+                max_output_bytes: 64,
             },
         );
         assert_eq!(table.procs[0].buf.len(), 0);
+        assert_eq!(table.procs[0].buf.allocated_bytes(), 0);
         assert_eq!(table.procs[1].bytes(), b"123456");
 
         trim_output_budget(
             &mut table,
             Limits {
                 max_live: 10,
-                max_output_bytes: 3,
+                max_entries: 10,
+                max_output_bytes: 1,
             },
         );
-        assert_eq!(table.output_bytes(), 3);
-        assert_eq!(table.procs[1].bytes(), b"456");
-        assert_eq!(table.procs[1].base, 3);
+        assert_eq!(table.output_bytes(), 0);
+        assert_eq!(table.procs[1].buf.len(), 0);
+        assert_eq!(table.procs[1].base, 6);
+    }
+
+    #[test]
+    fn output_budget_evicts_dead_buffers_before_running_output() {
+        let mut dead = proc("dead", Some(Instant::now()), "abcdef", 0);
+        dead.state = State::Exited(None);
+        let mut running = proc("running", None, "123456", 0);
+        running.id = 2;
+        running.state = State::Running;
+        let mut table = Table {
+            procs: vec![dead, running],
+            next: 2,
+        };
+        trim_output_budget(
+            &mut table,
+            Limits {
+                max_live: 10,
+                max_entries: 10,
+                max_output_bytes: 64,
+            },
+        );
+        assert_eq!(table.procs[0].buf.len(), 0);
+        assert_eq!(table.procs[0].buf.allocated_bytes(), 0);
+        assert_eq!(table.procs[1].bytes(), b"123456");
+        assert!(table.output_bytes() <= 64);
+    }
+
+    #[test]
+    fn many_tiny_output_processes_stay_under_the_memory_budget() {
+        let mut table = Table::default();
+        for id in 0..64 {
+            let mut p = proc("printf x", Some(Instant::now()), "x", 0);
+            p.id = id;
+            table.procs.push(p);
+        }
+        assert!(
+            table
+                .procs
+                .iter()
+                .all(|p| p.buf.allocated_bytes() < 1024),
+            "tiny output must not allocate the whole per-process cap"
+        );
+        assert!(
+            table.output_bytes() < BUF_CAP,
+            "64 tiny outputs retained {} bytes",
+            table.output_bytes()
+        );
+        trim_output_budget(&mut table, Limits::default());
+        assert!(table.output_bytes() <= DEFAULT_OUTPUT_CAP);
+        assert!(
+            table.procs.iter().all(|p| p.bytes() == b"x"),
+            "tiny unread output survives while the table is within budget"
+        );
+    }
+
+    #[test]
+    fn output_ring_allocation_is_lazy_and_released() {
+        let mut ring = OutputRing::new(BUF_CAP);
+        assert_eq!(ring.allocated_bytes(), 0);
+        assert_eq!(ring.push(b"x"), 0);
+        assert!(ring.allocated_bytes() > 0);
+        assert!(ring.allocated_bytes() < 1024);
+        assert_eq!(ring.drop_front(1), 1);
+        assert_eq!(ring.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn total_entry_bound_evicts_finished_entries_before_admission() {
+        let limits = Limits {
+            max_live: 10,
+            max_entries: 2,
+            max_output_bytes: 1024,
+        };
+        let mut finished = proc("finished", Some(Instant::now()), "", 0);
+        finished.state = State::Exited(None);
+        let mut running = proc("running", None, "", 0);
+        running.id = 2;
+        running.state = State::Running;
+        let mut table = Table {
+            procs: vec![finished, running],
+            next: 2,
+        };
+        evict_finished_for_entry_budget(&mut table, limits);
+        assert_eq!(table.procs.len(), 1);
+        assert_eq!(table.procs[0].command, "running");
+    }
+
+    #[test]
+    fn retained_commands_are_bounded_at_utf8_boundaries() {
+        assert_eq!(retained_command("short"), "short");
+        let mut long = "x".repeat(COMMAND_KEEP + 100);
+        long.insert(COMMAND_KEEP - 1, 'é');
+        let retained = retained_command(&long);
+        assert!(retained.len() <= COMMAND_KEEP + "…".len());
+        assert!(retained.ends_with('…'));
     }
 
     #[test]
