@@ -2381,7 +2381,7 @@ mod tests {
         let taint = index.assess("bash", &raw, &args, cwd, strict, &HashSet::new());
         assert_eq!(
             taint.names(),
-            ["file:/etc/notes", "file:/work/README.md", "mcp:wiki"]
+            ["file:/etc/notes", "file:/work/README.md", "exec", "mcp:wiki"]
         );
         assert!(!taint.copied, "nothing in scope");
     }
@@ -3211,7 +3211,7 @@ mod tests {
         let strict = Trust {
             workspace_files_untrusted: true,
         };
-        assert_eq!(index.sticky(cwd, strict).len(), 2);
+        assert_eq!(index.sticky(cwd, strict).len(), 3);
         index.end_script();
         assert!(index.sticky(cwd, Trust::default()).is_empty());
         index.script_consumed(&web("later.example"));

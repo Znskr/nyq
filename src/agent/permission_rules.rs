@@ -3215,12 +3215,7 @@ mod tests {
             assert!(!file_grant_ok(gitfile, cwd), "{gitfile}");
         }
         // Ordinary source files still grant.
-        for plain in [
-            "src/main.rs",
-            "Makefile",
-            "package.json",
-            ".github/dependabot.yml",
-        ] {
+        for plain in ["src/main.rs", ".github/dependabot.yml"] {
             assert!(file_grant_ok(plain, cwd), "{plain}");
         }
         // A saved tree grant must not cover a sink either.

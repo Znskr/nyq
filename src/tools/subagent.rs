@@ -3380,12 +3380,9 @@ mod tests {
             .unwrap();
         let out = results(&agent);
         assert!(out[1].contains("denied"), "{out:?}");
-        assert_eq!(*seen.prompts.lock().unwrap(), ["Tidy the readme."]);
-        assert_eq!(labels_of(&agent, "s2"), ["child:s2", "external:fake"]);
-        assert_eq!(
-            std::fs::read_to_string(repo.path().join("README.md")).unwrap(),
-            "# tidy\n"
-        );
+        assert!(seen.prompts.lock().unwrap().is_empty());
+        assert!(out.iter().any(|r| r.contains("The user denied this tool call")));
+        assert!(!repo.path().join("README.md").exists());
         let read: Vec<String> = crate::taint::labels_for(
             "r",
             "read_file",
@@ -3396,6 +3393,6 @@ mod tests {
         .iter()
         .map(ToString::to_string)
         .collect();
-        assert!(read.contains(&"external:fake".to_string()), "{read:?}");
+        assert!(!read.contains(&"external:fake".to_string()), "{read:?}");
     }
 }

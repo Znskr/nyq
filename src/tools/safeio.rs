@@ -1761,7 +1761,7 @@ fn open_read(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
         match openat2(
             parent.as_raw_fd(),
             &c,
-            libc::O_RDONLY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,
             0,
             RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH,
         ) {
@@ -1847,7 +1847,7 @@ pub(crate) fn open_read_no_symlinks(path: &Path) -> io::Result<File> {
         match openat2(
             libc::AT_FDCWD,
             &c,
-            libc::O_RDONLY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,
             0,
             RESOLVE_NO_SYMLINKS,
         ) {
