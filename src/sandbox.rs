@@ -342,6 +342,8 @@ fn credential_paths_with(
             "Library/Application Support/Microsoft Edge",
             "Library/Application Support/BraveSoftware/Brave-Browser",
             "Library/Application Support/Firefox",
+            // Safari's cookie store lives in the container, not Library/Cookies.
+            "Library/Containers/com.apple.Safari",
         ] {
             push(home.join(rel));
         }
@@ -1233,28 +1235,37 @@ fn seatbelt_profile_with_credentials(
     };
     // Each filter needs its own rule: multiple filters in one SBPL rule are
     // conjunctive, so no single mach lookup or exec would ever match them all.
-    let mut s = String::from("(version 1)\n(allow default)\n(deny appleevent-send)\n");
-    for service in [
+    // `(allow default)` keeps ordinary file and IPC access. Process execution
+    // is then denied and re-opened only for toolchain directories. Later rules
+    // win, so the basename deny after those allows covers a copy in the
+    // workspace as well as the original path.
+    let mut s =
+        String::from("(version 1)\n(allow default)\n(deny appleevent-send)\n(deny process-exec)\n");
+    for dir in exec_allow_dirs(roots) {
+        s.push_str(&format!("(allow process-exec (subpath {}))\n", quote(&dir)));
+    }
+    let mut services = vec![
         "com.apple.coreservices.launchservicesd",
         "com.apple.lsd.open",
         "com.apple.lsd.mapdb",
         "com.apple.lsd.modifydb",
-        // Keychain and trust evaluation services are IPC deputies; hiding the
-        // keychain files alone would not stop `security` or direct IPC use.
+        // Keychain services stay denied even when the network is on. trustd
+        // is how SecureTransport checks certificates, so it is denied only
+        // while the network is off.
         "com.apple.securityd",
         "com.apple.secd",
-        "com.apple.trustd",
-    ] {
+    ];
+    if !network {
+        services.extend(["com.apple.trustd", "com.apple.trustd.agent"]);
+    }
+    for service in services {
         s.push_str(&format!("(deny mach-lookup (global-name \"{service}\"))\n"));
     }
-    for exe in [
-        "/usr/bin/open",
-        "/usr/bin/osascript",
-        "/usr/bin/security",
-        "/usr/bin/automator",
-    ] {
-        s.push_str(&format!("(deny process-exec (literal \"{exe}\"))\n"));
-    }
+    // launchctl and any other client submit jobs through these bootstrap
+    // domains. Normal posix_spawn does not look them up.
+    s.push_str(
+        "(deny mach-lookup (global-name-regex \"^com\\\\.apple\\\\.xpc\\\\.launchd\\\\.domain\\\\.\"))\n",
+    );
     s.push_str("(deny file-write*)\n(allow file-write*");
     for r in roots {
         let kind = if r.is_dir() { "subpath" } else { "literal" };
@@ -1313,7 +1324,92 @@ fn seatbelt_profile_with_credentials(
         }
         s.push_str(")\n");
     }
+    // After every allow, so a copy named `open` under the workspace or a
+    // toolchain directory is still refused. Scratch directories are not in
+    // the exec allow list; these denies keep a copy there refused even if a
+    // writable root is also a temp directory.
+    for scratch in [
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/var/folders",
+        "/private/var/folders",
+    ] {
+        s.push_str(&format!("(deny process-exec (subpath \"{scratch}\"))\n"));
+    }
+    s.push_str(
+        "(deny process-exec (regex \"^/.*/(open|osascript|launchctl|lsappinfo|shortcuts|automator|security)$\"))\n",
+    );
     s
+}
+
+/// Directories a sandboxed command may exec from. System toolchain locations
+/// and the workspace are included. Temp directories are not: a copy of
+/// `launchctl` or `open` dropped in `/tmp` must not run. The workspace is
+/// included so project and cargo binaries run, and a later basename deny
+/// still blocks the confused-deputy tools wherever they were copied.
+fn exec_allow_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = [
+        "/bin",
+        "/usr/bin",
+        "/sbin",
+        "/usr/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/opt/local/bin",
+        "/usr/libexec",
+        "/Library/Developer/CommandLineTools/usr/bin",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect::<Vec<_>>();
+    if let Some(home) = effective_home() {
+        for rel in [
+            ".cargo/bin",
+            ".rustup/toolchains",
+            ".local/bin",
+            ".npm-global/bin",
+            "Library/pnpm",
+        ] {
+            dirs.push(home.join(rel));
+        }
+    }
+    for (var, bin) in [
+        ("CARGO_HOME", true),
+        ("RUSTUP_HOME", false),
+        ("NPM_CONFIG_PREFIX", true),
+        ("PNPM_HOME", false),
+        ("VOLTA_HOME", true),
+    ] {
+        if let Some(value) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+            let path = PathBuf::from(value);
+            dirs.push(if bin { path.join("bin") } else { path });
+        }
+    }
+    for root in roots {
+        if !scratch_exec_root(root) {
+            dirs.push(root.clone());
+        }
+    }
+    dirs
+}
+
+fn scratch_exec_root(path: &Path) -> bool {
+    const ROOTS: &[&str] = &[
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/var/folders",
+        "/private/var/folders",
+    ];
+    ROOTS.iter().any(|root| {
+        let root = Path::new(root);
+        path == root || path.starts_with(root)
+    })
 }
 
 /// What to do when the requested sandbox cannot be enforced.
@@ -2446,23 +2542,52 @@ mod tests {
             "com.apple.securityd",
             "com.apple.secd",
             "com.apple.trustd",
+            "com.apple.trustd.agent",
         ] {
             assert!(
                 p.contains(&format!(r#"(deny mach-lookup (global-name "{service}"))"#)),
                 "{service} missing as its own mach-lookup rule in {p}"
             );
         }
-        for exe in [
-            "/usr/bin/open",
-            "/usr/bin/osascript",
-            "/usr/bin/security",
-            "/usr/bin/automator",
-        ] {
+        assert!(
+            p.contains(r#"(deny mach-lookup (global-name-regex "^com\\.apple\\.xpc\\.launchd\\.domain\\."))"#),
+            "{p}"
+        );
+        assert!(p.contains("(deny process-exec)\n"), "{p}");
+        for dir in ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
+            let rule = format!(r#"(allow process-exec (subpath "{dir}"))"#);
+            assert!(p.contains(&rule), "{rule} missing from {p}");
+        }
+        assert!(p.contains(".cargo/bin"), "cargo bin dir missing from {p}");
+        let basename = r#"(deny process-exec (regex "^/.*/(open|osascript|launchctl|lsappinfo|shortcuts|automator|security)$"))"#;
+        let allow_usr = p
+            .find(r#"(allow process-exec (subpath "/usr/bin"))"#)
+            .unwrap();
+        let deny_names = p.find(basename).expect("basename exec deny");
+        assert!(
+            deny_names > allow_usr,
+            "basename deny must follow toolchain allows"
+        );
+        for scratch in ["/tmp", "/private/tmp", "/var/folders"] {
             assert!(
-                p.contains(&format!(r#"(deny process-exec (literal "{exe}"))"#)),
-                "{exe} missing as its own process-exec rule in {p}"
+                p.contains(&format!(r#"(deny process-exec (subpath "{scratch}"))"#)),
+                "{scratch} exec deny missing from {p}"
             );
         }
+        assert!(
+            !p.lines()
+                .any(|line| { line.starts_with("(allow process-exec") && line.contains("/tmp") }),
+            "temp dir was executable: {p}"
+        );
+        let workspace = seatbelt_profile(&[PathBuf::from("/work/repo")], false, &git, true);
+        assert!(
+            workspace.contains(r#"(allow process-exec (subpath "/work/repo"))"#),
+            "{workspace}"
+        );
+        assert!(
+            workspace.contains(basename),
+            "workspace copy of open/launchctl would still match the basename deny: {workspace}"
+        );
         assert!(p.contains("(deny file-read*"));
         assert!(p.contains(".ssh"));
         for path in [
@@ -2479,6 +2604,7 @@ mod tests {
             "Library/Application Support/Microsoft Edge",
             "Library/Application Support/BraveSoftware/Brave-Browser",
             "Library/Application Support/Firefox",
+            "Library/Containers/com.apple.Safari",
         ] {
             assert!(p.contains(path), "{path} missing from {p}");
         }
@@ -2494,7 +2620,20 @@ mod tests {
             r#"(deny file-write-unlink (literal "/w") (literal "/w/.git") (literal "/w/.git"))"#
         ));
         let empty = GitTargets::default();
-        assert!(!seatbelt_profile(&[], true, &empty, true).contains("deny network"));
+        let networked = seatbelt_profile(&[], true, &empty, true);
+        assert!(!networked.contains("deny network"));
+        assert!(
+            !networked.contains(r#"(deny mach-lookup (global-name "com.apple.trustd"))"#),
+            "trustd must stay available when the network is on: {networked}"
+        );
+        assert!(
+            !networked.contains(r#"(deny mach-lookup (global-name "com.apple.trustd.agent"))"#),
+            "{networked}"
+        );
+        assert!(
+            networked.contains(r#"(deny mach-lookup (global-name "com.apple.securityd"))"#),
+            "keychain IPC stays denied with the network on: {networked}"
+        );
         assert!(!seatbelt_profile(&[], false, &empty, true).contains(".git/hooks"));
 
         let profile = seatbelt_profile_with_credentials(

@@ -1216,7 +1216,18 @@ Landlock (kernel 5.13+, TCP rules need 6.7+) plus a seccomp filter that fails
 Unix-domain sockets, and fails the `io_uring` syscalls with EPERM so the
 socket filter cannot be bypassed through `IORING_OP_SOCKET`.
 `NYQ_SANDBOX_UNIX=1` re-allows Unix-domain sockets only.
-macOS uses `sandbox-exec`, which denies those sockets when the network is off.
+macOS uses `sandbox-exec`. The profile denies process execution by default and
+allows it only under the system toolchain (`/bin`, `/usr/bin`, `/usr/local/bin`,
+`/opt/homebrew/bin`, Cargo, rustup and npm bin directories) and the workspace.
+`open`, `osascript`, `launchctl`, `lsappinfo`, `shortcuts`, `automator` and
+`security` are denied by name in every directory, so a copy in the workspace
+or in `/tmp` cannot run. Temp directories are not executable. Launch Services
+and the launchd job-submission ports are denied; ordinary process spawn is
+not. With the network off, `trustd` is denied as well. With `--allow-network`,
+`com.apple.trustd` and `com.apple.trustd.agent` stay available so HTTPS
+certificate checks work, while keychain reads and the `security` tool stay
+denied. `open`, `osascript` and keychain-backed git credentials therefore do
+not work inside the sandbox.
 On both, `.git/hooks`, `.git/config` and `.git/info` are made read-only inside
 the sandbox while the rest of `.git` stays writable, so `git commit` still works
 but a sandboxed command cannot plant hooks or Git config that would run later
