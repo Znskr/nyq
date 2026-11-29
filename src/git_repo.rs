@@ -90,8 +90,6 @@ pub(crate) struct RepoSafety {
     pub object_format: ObjectFormat,
     pub object_format_configured: bool,
     pub ignorecase: bool,
-    /// Hash of the exact repo-local config inputs this scan parsed.
-    pub config_digest: String,
 }
 
 impl RepoSafety {
@@ -1416,7 +1414,6 @@ pub(crate) fn content_safe(cwd: &Path, sub: &str) -> Option<RepoSafety> {
 pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
     let layout = discover_layout(cwd)?;
     let config = std::fs::read_to_string(layout.commondir.join("config")).ok()?;
-    let mut config_inputs = config.clone();
     let parsed = parse_config(&config)?;
     let mut entries = parsed.entries;
 
@@ -1424,16 +1421,38 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         .iter()
         .rfind(|e| e.section == "extensions" && e.key == "worktreeconfig")
         .is_some_and(|e| config_bool(e.value.as_deref()));
+    let mut worktree_text = None;
     if worktree_config {
         match std::fs::read_to_string(layout.gitdir.join("config.worktree")) {
             Ok(text) => {
-                config_inputs.push('\0');
-                config_inputs.push_str(&text);
                 let parsed = parse_config(&text)?;
                 entries.extend(parsed.entries);
+                worktree_text = Some(text);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return None,
+        }
+    }
+    inspect_frozen_parts(cwd, &config, worktree_text.as_deref())
+}
+
+/// Inspect exact frozen config text instead of rereading mutable repository
+/// files. Used when execution will read a private copy of those same bytes.
+pub(crate) fn inspect_frozen_parts(
+    cwd: &Path,
+    config: &str,
+    worktree_config: Option<&str>,
+) -> Option<RepoSafety> {
+    let layout = discover_layout(cwd)?;
+    let parsed = parse_config(config)?;
+    let mut entries = parsed.entries;
+    let uses_worktree = entries
+        .iter()
+        .rfind(|e| e.section == "extensions" && e.key == "worktreeconfig")
+        .is_some_and(|e| config_bool(e.value.as_deref()));
+    if uses_worktree {
+        if let Some(text) = worktree_config {
+            entries.extend(parse_config(text)?.entries);
         }
     }
 
@@ -1512,7 +1531,6 @@ pub(crate) fn inspect(cwd: &Path) -> Option<RepoSafety> {
         object_format,
         object_format_configured,
         ignorecase,
-        config_digest: format!("{:x}", sha2::Sha256::digest(config_inputs.as_bytes())),
     })
 }
 
