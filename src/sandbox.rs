@@ -1342,7 +1342,7 @@ fn seatbelt_profile_with_credentials(
     // win, so the basename deny after those allows covers a copy in the
     // workspace as well as the original path.
     let mut s = String::from(
-        "(version 1)\n(allow default)\n(deny appleevent-send)\n(deny lsopen)\n(deny process-exec)\n",
+        "(version 1)\n(allow default)\n(deny appleevent-send)\n(deny lsopen)\n(deny authorization-right-obtain)\n(deny process-exec)\n",
     );
     for dir in exec_allow_dirs(roots) {
         s.push_str(&format!("(allow process-exec (subpath {}))\n", quote(&dir)));
@@ -1372,6 +1372,13 @@ fn seatbelt_profile_with_credentials(
         "com.apple.security.agent",
         "com.apple.security.agent.login",
         "com.apple.security.authhost",
+        // authd and LocalAuthentication/CoreAuthentication mediate rights,
+        // prompts and pre-login credential material outside the process. Tools
+        // that deliberately call Authorization Services fail closed here rather
+        // than acting through those unsandboxed system mediators.
+        "com.apple.authd",
+        "com.apple.CoreAuthentication.agent",
+        "com.apple.CoreAuthentication.daemon",
         // Smartcard/token keychain items are exposed through ctkd rather than
         // by reading a keychain file in the client process.
         "com.apple.ctkd.token-client",
@@ -3106,6 +3113,10 @@ mod tests {
         assert!(!p.contains("unix-socket"));
         assert!(p.contains("(deny appleevent-send)"));
         assert!(p.contains("(deny lsopen)"), "lsopen operation deny missing from {p}");
+        assert!(
+            p.contains("(deny authorization-right-obtain)\n"),
+            "authorization-right-obtain operation deny missing from {p}"
+        );
         for service in [
             "com.apple.coreservices.launchservicesd",
             "com.apple.CoreServices.coreservicesd",
@@ -3119,6 +3130,9 @@ mod tests {
             "com.apple.security.agent",
             "com.apple.security.agent.login",
             "com.apple.security.authhost",
+            "com.apple.authd",
+            "com.apple.CoreAuthentication.agent",
+            "com.apple.CoreAuthentication.daemon",
             "com.apple.ctkd.token-client",
             "com.apple.trustd",
             "com.apple.trustd.agent",
@@ -3266,8 +3280,10 @@ mod tests {
         assert!(
             networked.contains(r#"(deny mach-lookup (global-name "com.apple.securityd"))"#)
                 && networked.contains(securityd_rule)
-                && networked.contains(r#"(deny mach-lookup (global-name "com.apple.SecurityServer"))"#),
-            "keychain IPC stays denied with the network on: {networked}"
+                && networked.contains(r#"(deny mach-lookup (global-name "com.apple.SecurityServer"))"#)
+                && networked.contains(r#"(deny mach-lookup (global-name "com.apple.authd"))"#)
+                && networked.contains("(deny authorization-right-obtain)\n"),
+            "keychain and authorization IPC stay denied with the network on: {networked}"
         );
         assert!(!seatbelt_profile(&[], false, &empty, true, false).contains(".git/hooks"));
 
