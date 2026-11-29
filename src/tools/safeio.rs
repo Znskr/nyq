@@ -103,9 +103,76 @@ fn split_rel(rel: &Path) -> io::Result<(Vec<OsString>, OsString)> {
     Ok((names, file_name))
 }
 
-/// Open a private Windows file without following a reparse point. The handle's
-/// final path is compared with the long canonical spelling of the requested
-/// object, closing 8.3 and symlink spelling aliases.
+/// Parent directories of a private file, not including the file itself.
+///
+/// `FILE_FLAG_OPEN_REPARSE_POINT` applies only to the final component, so each
+/// of these spellings is opened on its own. The list is lexical: `.` is
+/// skipped and `..` is rejected rather than resolved, because resolving it
+/// would hide a reparse point in an earlier component.
+#[cfg(any(windows, test))]
+fn private_parent_spellings(path: &str) -> Result<Vec<String>, String> {
+    let norm = crate::winpath::normalize_spelling(path).map_err(|e| e.to_string())?;
+    let (root, rest) = if let Some(unc) = norm.strip_prefix("\\\\") {
+        let mut parts = unc.split('\\').filter(|part| !part.is_empty());
+        let server = parts
+            .next()
+            .ok_or_else(|| "UNC path is missing a server".to_string())?;
+        let share = parts
+            .next()
+            .ok_or_else(|| "UNC path is missing a share".to_string())?;
+        (format!("\\\\{server}\\{share}"), parts.collect::<Vec<_>>())
+    } else if norm.len() >= 3 && norm.as_bytes()[1] == b':' && norm.as_bytes()[2] == b'\\' {
+        (
+            norm[..3].to_string(),
+            norm[3..]
+                .split('\\')
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        (
+            String::new(),
+            norm.split('\\')
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>(),
+        )
+    };
+    if rest.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut acc = String::new();
+    if !root.is_empty() {
+        out.push(root.clone());
+        acc = if root.ends_with('\\') {
+            root
+        } else {
+            format!("{root}\\")
+        };
+    }
+    for part in &rest[..rest.len() - 1] {
+        if *part == "." {
+            continue;
+        }
+        if *part == ".." {
+            return Err("private path cannot contain ..".into());
+        }
+        if acc.is_empty() {
+            acc = (*part).to_string();
+        } else if acc.ends_with('\\') {
+            acc.push_str(part);
+        } else {
+            acc.push('\\');
+            acc.push_str(part);
+        }
+        out.push(acc.clone());
+    }
+    Ok(out)
+}
+
+/// Open a private Windows file without following a reparse point in the file
+/// or in any parent. New files are created with the user-only DACL already
+/// installed. `Ok`'s bool is true when this call created the file.
 #[cfg(windows)]
 fn open_private_windows(
     path: &Path,
@@ -113,61 +180,56 @@ fn open_private_windows(
     read: bool,
     create: bool,
     create_new: bool,
-) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
+) -> io::Result<(File, bool)> {
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, WRITE_DAC,
+        CREATE_NEW, FILE_APPEND_DATA, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_ALWAYS,
+        OPEN_EXISTING, WRITE_DAC,
     };
     crate::winpath::validate_path(path)?;
-    let mut opts = OpenOptions::new();
-    opts.write(true);
-    // GENERIC_WRITE does not imply WRITE_DAC on files. Request it explicitly
-    // so the verified handle itself can receive its private DACL.
-    let mut access = FILE_GENERIC_WRITE | WRITE_DAC;
+    let _parents = ensure_private_ancestors(path)?;
+    let mut access = WRITE_DAC;
+    let disposition = if create_new {
+        access |= FILE_GENERIC_WRITE;
+        CREATE_NEW
+    } else if append {
+        access |= FILE_APPEND_DATA;
+        if create {
+            OPEN_ALWAYS
+        } else {
+            OPEN_EXISTING
+        }
+    } else if create {
+        access |= FILE_GENERIC_WRITE;
+        OPEN_ALWAYS
+    } else {
+        access |= FILE_GENERIC_WRITE;
+        OPEN_EXISTING
+    };
     if read {
         access |= FILE_GENERIC_READ;
     }
-    opts.access_mode(access);
-    if create_new {
-        opts.create_new(true);
-    } else {
-        opts.create(create);
-    }
-    if append {
-        opts.append(true);
-    }
-    if read {
-        opts.read(true);
-    }
-    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    let file = opts.open(path)?;
+    let (file, created) =
+        create_private_file(path, access, disposition, disposition != OPEN_EXISTING)?;
     verify_private_windows(&file, path)?;
-    Ok(file)
+    Ok((file, created))
 }
 
 /// Verify that an opened Windows handle is the requested non-reparse object.
+/// The expected path is the lexical spelling. A canonical path would follow
+/// ancestor reparse points and then compare a redirected file to itself.
 #[cfg(windows)]
 fn verify_private_windows(file: &File, path: &Path) -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
-    };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    if reparse_attributes(file)?
+        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+        != 0
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "private file is a reparse point",
         ));
     }
     let actual = final_path_by_handle(file)?;
-    let expected = crate::winpath::canonicalize(path)
-        .ok()
-        .and_then(|p| crate::winpath::long_path(&p).ok().or(Some(p)))
-        .unwrap_or_else(|| path.to_path_buf());
-    if windows_path_key(&actual) != windows_path_key(&expected) {
+    if windows_path_key(&actual) != windows_path_key(path) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "private file final path does not match its requested path",
@@ -176,6 +238,219 @@ fn verify_private_windows(file: &File, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn reparse_attributes(file: &File) -> io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.dwFileAttributes)
+}
+
+/// Open every existing parent without following it, refuse a reparse point,
+/// and create a missing parent with the same user-only DACL. The returned
+/// handles omit delete sharing so a parent cannot be renamed away while the
+/// private file is created.
+#[cfg(windows)]
+fn ensure_private_ancestors(path: &Path) -> io::Result<Vec<File>> {
+    let parents = private_parent_spellings(&path.to_string_lossy()).map_err(io::Error::other)?;
+    let mut pins = Vec::with_capacity(parents.len());
+    for parent in parents {
+        let parent = PathBuf::from(parent);
+        match open_private_dir(&parent) {
+            Ok(dir) => pins.push(dir),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && !is_volume_root(&parent) => {
+                create_private_dir(&parent)?;
+                pins.push(open_private_dir(&parent)?);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(pins)
+}
+
+#[cfg(windows)]
+fn is_volume_root(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    (text.len() == 3 && text.as_bytes()[1] == b':' && text.as_bytes()[2] == b'\\')
+        || (text.starts_with("\\\\") && text.matches('\\').count() == 3)
+}
+
+#[cfg(windows)]
+fn open_private_dir(path: &Path) -> io::Result<File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW returned a fresh handle we own.
+    let file = unsafe { File::from_raw_handle(raw as _) };
+    let attrs = reparse_attributes(&file)?;
+    if attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private path parent is not a directory",
+        ));
+    }
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private path parent is a reparse point",
+        ));
+    }
+    let actual = final_path_by_handle(&file)?;
+    if windows_path_key(&actual) != windows_path_key(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private path parent was redirected",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let sd = PrivateSecurity::new()?;
+    let sa = sd.attributes();
+    let rc = unsafe { CreateDirectoryW(wide.as_ptr(), &sa) };
+    if rc == 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// User-only security descriptor kept alive for the `CreateFileW` /
+/// `CreateDirectoryW` call that consumes it.
+#[cfg(windows)]
+struct PrivateSecurity {
+    sd: *mut core::ffi::c_void,
+}
+
+#[cfg(windows)]
+impl PrivateSecurity {
+    fn new() -> io::Result<Self> {
+        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        let sddl = private_sddl(&current_user_sid()?);
+        let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut sd = std::ptr::null_mut();
+        let rc = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { sd })
+    }
+
+    fn attributes(&self) -> windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>()
+                as u32,
+            lpSecurityDescriptor: self.sd,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PrivateSecurity {
+    fn drop(&mut self) {
+        if !self.sd.is_null() {
+            unsafe { windows_sys::Win32::Foundation::LocalFree(self.sd as _) };
+        }
+    }
+}
+
+/// Create or open `path` with share mode 0. When `secure` is set, the
+/// user-only DACL is passed to `CreateFileW` and applies to a file this call
+/// creates, so the file never exists under the inherited ACL.
+#[cfg(windows)]
+fn create_private_file(
+    path: &Path,
+    access: u32,
+    disposition: u32,
+    secure: bool,
+) -> io::Result<(File, bool)> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let security = if secure {
+        Some(PrivateSecurity::new()?)
+    } else {
+        None
+    };
+    let sa = security.as_ref().map(PrivateSecurity::attributes);
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            0,
+            sa.as_ref()
+                .map(|sa| sa as *const _)
+                .unwrap_or(std::ptr::null()),
+            disposition,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let created =
+        std::io::Error::last_os_error().raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32);
+    // SAFETY: CreateFileW returned a fresh handle we own.
+    let file = unsafe { File::from_raw_handle(raw as _) };
+    Ok((file, created))
+}
+
+/// Refuse to publish a private file onto a reparse point.
+#[cfg(windows)]
+fn reject_reparse_destination(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, OPEN_EXISTING};
+    match create_private_file(path, FILE_GENERIC_READ, OPEN_EXISTING, false) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+        Ok((file, _)) => verify_private_windows(&file, path),
+    }
+}
 
 #[cfg(any(windows, test))]
 fn private_sddl(user_sid: &str) -> String {
@@ -187,7 +462,7 @@ fn private_sddl(user_sid: &str) -> String {
 /// Resolve the current access token's user SID as SDDL text.
 #[cfg(windows)]
 fn current_user_sid() -> io::Result<String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -303,17 +578,21 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)?;
+        // Held across creation and rename so a parent cannot be swapped for a
+        // junction between those steps. The file itself is created with its
+        // user-only DACL; nothing is applied after the handle exists.
+        let pins = ensure_private_ancestors(path)?;
         let tmp = parent.join(format!(".nyq-private-{}.tmp", uuid::Uuid::new_v4()));
         let result = (|| {
-            let mut file = open_private_windows(&tmp, false, false, false, true)?;
-            set_private_dacl(&file)?;
+            let (mut file, _) = open_private_windows(&tmp, false, false, false, true)?;
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
+            reject_reparse_destination(path)?;
             rename_over(&tmp, path)?;
             sync_dir(parent)
         })();
+        drop(pins);
         if result.is_err() {
             let _ = fs::remove_file(&tmp);
         }
@@ -364,13 +643,11 @@ pub fn create_private_new(path: &Path, bytes: &[u8]) -> io::Result<bool> {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)?;
-        let mut file = match open_private_windows(path, false, false, false, true) {
-            Ok(file) => file,
+        let (mut file, _) = match open_private_windows(path, false, false, false, true) {
+            Ok(opened) => opened,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
             Err(e) => return Err(e),
         };
-        set_private_dacl(&file)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -585,16 +862,16 @@ pub fn open_read_private(path: &Path, write: bool) -> io::Result<File> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING,
+        };
         crate::winpath::validate_path(path)?;
-        let mut opts = OpenOptions::new();
-        opts.read(true);
+        let _parents = ensure_private_ancestors(path)?;
+        let mut access = FILE_GENERIC_READ;
         if write {
-            opts.write(true);
+            access |= FILE_GENERIC_WRITE;
         }
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        let file = opts.open(path)?;
+        let (file, _) = create_private_file(path, access, OPEN_EXISTING, false)?;
         verify_private_windows(&file, path)?;
         Ok(file)
     }
@@ -654,14 +931,12 @@ pub fn open_append_private(path: &Path, read: bool) -> io::Result<File> {
     }
     #[cfg(windows)]
     {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent)?;
+        let (file, created) = open_private_windows(path, true, read, true, false)?;
+        // A file this call created already has the user-only DACL from
+        // CreateFileW. An existing file still needs that DACL installed.
+        if !created {
+            set_private_dacl(&file)?;
         }
-        let file = open_private_windows(path, true, read, true, false)?;
-        set_private_dacl(&file)?;
         Ok(file)
     }
     #[cfg(not(any(unix, windows)))]
@@ -684,7 +959,7 @@ pub fn open_append_private(path: &Path, read: bool) -> io::Result<File> {
 
 /// Create `dir` and any missing ancestors at mode 0700. An existing directory
 /// is left alone, so a log under `/tmp` does not tighten `/tmp` itself.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn create_missing_private_dir(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() || dir.exists() {
         return Ok(());
@@ -778,9 +1053,11 @@ fn follow_final_depth(path: &Path, depth: usize) -> io::Result<PathBuf> {
                 return Ok(path.to_path_buf());
             };
             match path.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => Ok(crate::winpath::canonicalize(parent)
-                    .unwrap_or_else(|_| parent.to_path_buf())
-                    .join(name)),
+                Some(parent) if !parent.as_os_str().is_empty() => {
+                    Ok(crate::winpath::canonicalize(parent)
+                        .unwrap_or_else(|_| parent.to_path_buf())
+                        .join(name))
+                }
                 _ => Ok(path.to_path_buf()),
             }
         }
@@ -2356,15 +2633,39 @@ mod tests {
         assert_eq!(got, 0o4755, "setuid bit cleared");
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
     }
-#[cfg(test)]
-mod windows_private_tests {
-    #[test]
-    fn private_sddl_removes_inheritance_and_grants_only_user_and_system() {
-        assert_eq!(
-            super::private_sddl("S-1-5-21-test"),
-            "D:P(A;;FA;;;S-1-5-21-test)(A;;FA;;;SY)"
-        );
-    }
-}
+    #[cfg(test)]
+    mod windows_private_tests {
+        #[test]
+        fn private_sddl_removes_inheritance_and_grants_only_user_and_system() {
+            assert_eq!(
+                super::private_sddl("S-1-5-21-test"),
+                "D:P(A;;FA;;;S-1-5-21-test)(A;;FA;;;SY)"
+            );
+        }
 
+        #[test]
+        fn private_opens_name_every_parent_component() {
+            let parents = super::private_parent_spellings(r"C:\Users\me\.nyq\auth.json").unwrap();
+            assert_eq!(
+                parents,
+                [r"C:\", r"C:\Users", r"C:\Users\me", r"C:\Users\me\.nyq"]
+            );
+            let unc = super::private_parent_spellings(r"\\server\share\a\b\secret.json").unwrap();
+            assert_eq!(
+                unc,
+                [
+                    r"\\server\share",
+                    r"\\server\share\a",
+                    r"\\server\share\a\b"
+                ]
+            );
+            assert!(super::private_parent_spellings(r"dir\file").unwrap() == ["dir"]);
+            assert!(
+                super::private_parent_spellings(r"C:\a\.\b\file").unwrap()
+                    == [r"C:\", r"C:\a", r"C:\a\b"]
+            );
+            assert!(super::private_parent_spellings(r"C:\a\..\secret").is_err());
+            assert!(super::private_parent_spellings(r"C:\CONOUT$\auth.json").is_err());
+        }
+    }
 }
