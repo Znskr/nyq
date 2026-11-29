@@ -108,9 +108,25 @@ pub fn feature(name: &str) -> bool {
         .unwrap_or(true)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static CI_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Force the CI profile predicate in one test thread. Tests run in separate
+/// threads, so this does not serialize the suite or change user settings.
+#[cfg(test)]
+pub(crate) fn force_is_ci_for_test(value: Option<bool>) {
+    CI_OVERRIDE.with(|cell| cell.set(value));
+}
+
 /// The built-in `ci` profile. Scrubbing and untrusted instruction handling
 /// key off the profile name, not a setting a repository file could flip.
 pub fn is_ci() -> bool {
+    #[cfg(test)]
+    if let Some(value) = CI_OVERRIDE.with(|cell| cell.get()) {
+        return value;
+    }
     crate::settings::profile_name().as_deref() == Some("ci")
 }
 
@@ -119,6 +135,20 @@ pub fn is_ci() -> bool {
 /// sandbox's network flag alone is not git-credential consent.
 pub fn network_git_allowed() -> bool {
     !is_ci() || crate::settings::current().ci_allow_network_git
+}
+
+/// Whether a shell command is on the user-configured CI allowlist.
+///
+/// Entries are plain command prefixes (`cargo test`, `npm run build`) and use
+/// the same conservative matching as `bash:` permission grants: shell control
+/// operators never match, and modelled programs cannot hide writes or nested
+/// execution in trailing flags. Project settings cannot contribute entries.
+pub fn ci_command_allowed(command: &str, cwd: &Path, extra: &[PathBuf]) -> bool {
+    is_ci()
+        && crate::settings::current()
+            .ci_allowed_commands
+            .iter()
+            .any(|prefix| crate::agent::bash_matches_in(prefix, command, cwd, extra))
 }
 
 /// `headless = true` in a profile makes the session run in print mode.

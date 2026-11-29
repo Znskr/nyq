@@ -415,6 +415,32 @@ mod tests {
         drain_terminal_typeahead();
     }
 
+    #[tokio::test]
+    async fn print_yolo_never_auto_approves_a_mandatory_person_request() {
+        let req = ApprovalRequest {
+            tool: "bash",
+            summary: "touch x",
+            preview: None,
+            rule: None,
+            save_rule: None,
+            needs_person: true,
+        };
+        let mut ui = PlainUi::new(true);
+        assert_eq!(ui.approve(&req).await, Approval::No);
+        let approver = PlainApprover {
+            yolo: true,
+            prompt: false,
+        };
+        assert_eq!(approver.approve("subagent", &req).await, Approval::No);
+
+        let ordinary = ApprovalRequest {
+            needs_person: false,
+            ..req
+        };
+        assert_eq!(ui.approve(&ordinary).await, Approval::Yes);
+        assert_eq!(approver.approve("subagent", &ordinary).await, Approval::Yes);
+    }
+
     #[test]
     fn run_record_tracks_the_final_answer_and_tool_results() {
         let mut ui = PlainUi::new(false);

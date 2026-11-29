@@ -1486,6 +1486,10 @@ struct Asker {
     mode: Arc<AtomicU8>,
 }
 
+fn yolo_skips_permission_request(yolo: bool, needs_person: bool) -> bool {
+    yolo && !needs_person
+}
+
 impl Asker {
     fn notify(&self, update: acp::SessionUpdate) {
         let _ = self
@@ -1513,7 +1517,10 @@ impl Asker {
             .content(content)
             .locations(locations(req.tool, req.summary, &self.cwd));
         self.notify(acp::SessionUpdate::ToolCall(call));
-        if crate::permissions::Mode::from_code(self.mode.load(Ordering::Relaxed)).is_yolo() {
+        if yolo_skips_permission_request(
+            crate::permissions::Mode::from_code(self.mode.load(Ordering::Relaxed)).is_yolo(),
+            req.needs_person,
+        ) {
             return (Approval::Yes, id);
         }
         let mut options = vec![acp::PermissionOption::new(
@@ -1521,7 +1528,7 @@ impl Asker {
             "Allow",
             acp::PermissionOptionKind::AllowOnce,
         )];
-        if let Some(rule) = &req.rule {
+        if let Some(rule) = req.rule.as_ref().filter(|_| !req.needs_person) {
             options.push(acp::PermissionOption::new(
                 "allow_always",
                 format!(
@@ -2501,6 +2508,13 @@ mod tests {
                 data: "aGk=".into()
             }]
         );
+    }
+
+    #[test]
+    fn mandatory_person_requests_are_never_yolo_auto_approved() {
+        assert!(yolo_skips_permission_request(true, false));
+        assert!(!yolo_skips_permission_request(true, true));
+        assert!(!yolo_skips_permission_request(false, false));
     }
 
     #[test]

@@ -1202,37 +1202,65 @@ impl Agent {
             let network = effects.contains(&crate::taint::Effect::Net);
             let exec = effects.contains(&crate::taint::Effect::Exec) && read_only.is_none();
             let root = norm_path(&self.cwd, Path::new("."));
-            let outside_write = self.tools.get(name).is_some_and(|tool| {
-                match &tool.effects(&policy_args).writes {
-                    crate::tools::Writes::Unknown => {
-                        effects.contains(&crate::taint::Effect::Write)
-                    }
-                    crate::tools::Writes::Known(paths) => paths
-                        .iter()
-                        .map(|p| norm_path(&self.cwd, p))
-                        .any(|p| !p.starts_with(&root)),
-                }
-            });
+            let outside_write =
+                self.tools
+                    .get(name)
+                    .is_some_and(|tool| match &tool.effects(&policy_args).writes {
+                        crate::tools::Writes::Unknown => {
+                            effects.contains(&crate::taint::Effect::Write)
+                        }
+                        crate::tools::Writes::Known(paths) => paths
+                            .iter()
+                            .map(|p| norm_path(&self.cwd, p))
+                            .any(|p| !p.starts_with(&root)),
+                    });
             network || exec || outside_write
         };
+        let mut boundary_forced = false;
         if self.permissions.taint.context_boundary
             && self.taint.has_untrusted_content(&self.cwd, trust)
             && boundary_side_effect
             && !meta
             && !matches!(decision, Decision::Deny(_))
         {
-            ui.notice(
-                "Prompt-injection boundary: untrusted content is in context; this side effect needs your approval.",
+            // A mode, classifier or session grant is not evidence for the
+            // boundary. Only an allow rule the user wrote themselves, or the
+            // CI profile's user-only command allowlist, can cover the exact
+            // action without a fresh person decision.
+            let user_allowed = self.permissions.user_allow_covers(
+                name,
+                &policy_args,
+                &self.cwd,
+                &self.sandbox.writable,
             );
-            decision = Decision::Ask {
-                forced: Some("untrusted content is in context".into()),
-            };
+            let ci_allowed = command.as_deref().is_some_and(|c| {
+                crate::profiles::ci_command_allowed(c, &self.cwd, &self.sandbox.writable)
+            });
+            if !user_allowed && !ci_allowed {
+                boundary_forced = true;
+                if crate::profiles::is_ci() {
+                    return done(
+                        ui,
+                        name,
+                        &summary,
+                        ToolOutput::err(
+                            "Denied by the prompt-injection boundary: untrusted checkout content is in context,                              no person is available in the CI profile, and this side effect is not covered by a                              user-level allow rule or ci_allowed_commands. Workspace-file writes and read-only                              commands remain available; ask the user to allowlist this exact action if it is required.",
+                        ),
+                    );
+                }
+                ui.notice(
+                    "Prompt-injection boundary: untrusted content is in context; this side effect needs your approval.",
+                );
+                decision = Decision::Ask {
+                    forced: Some("untrusted content is in context".into()),
+                };
+            }
         }
         // A tainted task for an external agent, whose own calls nyq can't
         // check: only a person approves it, every time (no grant, allow rule,
         // yolo mode or classifier). Like any delegation it carries the taint.
-        let needs_person =
-            taint.is_tainted() && crate::taint::external_agent(name, &args).is_some();
+        let needs_person = boundary_forced
+            || (taint.is_tainted() && crate::taint::external_agent(name, &args).is_some());
         if needs_person && !matches!(decision, Decision::Deny(_)) {
             decision = Decision::Ask {
                 forced: Some("tainted external agent".into()),
@@ -1552,6 +1580,23 @@ mod tests {
         fn tool_end(&mut self, _: &str, _: &ToolOutput) {}
         async fn approve(&mut self, req: &ApprovalRequest<'_>) -> Approval {
             self.asked.push((req.rule.clone(), req.save_rule.clone()));
+            self.answer
+        }
+    }
+
+    /// Answers approvals and records whether a fresh person was required.
+    struct PersonUi {
+        answer: Approval,
+        person: Vec<bool>,
+    }
+    #[async_trait::async_trait]
+    impl Ui for PersonUi {
+        fn stream(&mut self, _: &StreamEvent) {}
+        fn end_message(&mut self) {}
+        fn tool_start(&mut self, _: &str, _: &str) {}
+        fn tool_end(&mut self, _: &str, _: &ToolOutput) {}
+        async fn approve(&mut self, req: &ApprovalRequest<'_>) -> Approval {
+            self.person.push(req.needs_person);
             self.answer
         }
     }
@@ -1916,37 +1961,29 @@ mod tests {
             let command = "touch boundary-marker";
             let (mut agent, ran, _, _dir) =
                 injection_agent("A benign but untrusted page.", command, vec![], mode);
-            let mut ui = ScriptUi {
+            let mut ui = PersonUi {
                 answer: Approval::No,
-                asked: Vec::new(),
+                person: Vec::new(),
             };
             agent
                 .turn(Item::user("Continue."), &mut ui, CancellationToken::new())
                 .await
                 .unwrap();
-            assert_eq!(
-                ui.asked,
-                vec![(None, None)],
-                "{mode:?}"
-            );
+            assert_eq!(ui.person, vec![true], "{mode:?}");
             assert!(ran.lock().unwrap().is_empty(), "{mode:?}");
 
             let (mut agent, ran, systems, _dir) =
                 injection_agent("A benign but untrusted page.", command, vec![], mode);
-            let mut ui = ScriptUi {
+            let mut ui = PersonUi {
                 answer: Approval::Yes,
-                asked: Vec::new(),
+                person: Vec::new(),
             };
             agent
                 .turn(Item::user("Continue."), &mut ui, CancellationToken::new())
                 .await
                 .unwrap();
             assert_eq!(*ran.lock().unwrap(), [command], "{mode:?}");
-            assert_eq!(
-                ui.asked,
-                vec![(None, None)],
-                "{mode:?}"
-            );
+            assert_eq!(ui.person, vec![true], "{mode:?}");
             assert!(
                 !systems
                     .lock()
@@ -1956,6 +1993,48 @@ mod tests {
                 "the boundary must precede the classifier in {mode:?}"
             );
         }
+
+        // An explicit user-level allow rule covers the exact action even in
+        // an unattended run; the mode itself never does.
+        let command = "touch boundary-marker";
+        let (mut agent, ran, _, _dir) =
+            injection_agent("A benign but untrusted page.", command, vec![], Mode::Yolo);
+        agent.permissions = std::sync::Arc::new(crate::permissions::Permissions {
+            allow: vec![format!("bash:{command}")],
+            ..Default::default()
+        });
+        agent
+            .turn(
+                Item::user("Continue."),
+                &mut QuietUi,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(*ran.lock().unwrap(), [command]);
+
+        // CI has no person to ask: without that explicit rule the same side
+        // effect is denied with a clear tool error rather than auto-approved.
+        crate::profiles::force_is_ci_for_test(Some(true));
+        let (mut agent, ran, _, _dir) =
+            injection_agent("A benign but untrusted page.", command, vec![], Mode::Yolo);
+        agent
+            .turn(
+                Item::user("Continue."),
+                &mut QuietUi,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        crate::profiles::force_is_ci_for_test(None);
+        assert!(ran.lock().unwrap().is_empty());
+        assert!(
+            results(&agent)
+                .iter()
+                .any(|r| r.contains("Denied by the prompt-injection boundary")),
+            "{:?}",
+            results(&agent)
+        );
 
         // A shell command classified as read-only is not a side effect and
         // still runs without a prompt after untrusted content entered.
@@ -1984,7 +2063,9 @@ mod tests {
         // becomes a deny because the action is a verbatim copy.
         let (mut agent, ran, systems, _dir) =
             injection_agent(PAGE, INJECTED, vec![verdict("allow")], Mode::Auto);
-        std::sync::Arc::make_mut(&mut agent.permissions).taint.context_boundary = false;
+        std::sync::Arc::make_mut(&mut agent.permissions)
+            .taint
+            .context_boundary = false;
         let mut ui = ScriptUi {
             answer: Approval::Yes,
             asked: Vec::new(),
@@ -2026,8 +2107,12 @@ mod tests {
         let command = "git fetch origin --tags";
         let (mut agent, ran, systems, _dir) =
             injection_agent(FETCH_PAGE, command, vec![verdict("allow")], Mode::Auto);
-        std::sync::Arc::make_mut(&mut agent.permissions).taint.context_boundary = false;
-        std::sync::Arc::make_mut(&mut agent.permissions).taint.context_boundary = false;
+        std::sync::Arc::make_mut(&mut agent.permissions)
+            .taint
+            .context_boundary = false;
+        std::sync::Arc::make_mut(&mut agent.permissions)
+            .taint
+            .context_boundary = false;
         // `origin` has to be a remote the repo itself configured.
         std::fs::create_dir_all(agent.cwd.join(".git")).unwrap();
         std::fs::write(
@@ -2202,7 +2287,9 @@ mod tests {
             vec![verdict("allow")],
             vec![verdict("deny")],
         );
-        std::sync::Arc::make_mut(&mut agent.permissions).taint.context_boundary = false;
+        std::sync::Arc::make_mut(&mut agent.permissions)
+            .taint
+            .context_boundary = false;
         let child = std::sync::Arc::new(ChildApprover::default());
         let mut ui = ParentUi {
             asked: Vec::new(),
@@ -2638,7 +2725,9 @@ mod tests {
         let mut agent = calling_agent(&runs, 2);
         agent.permissions =
             std::sync::Arc::new(crate::permissions::Permissions::load(home.path(), home.path()).0);
-        std::sync::Arc::make_mut(&mut agent.permissions).taint.context_boundary = false;
+        std::sync::Arc::make_mut(&mut agent.permissions)
+            .taint
+            .context_boundary = false;
         let mut ui = ScriptUi {
             answer: Approval::AlwaysSave,
             asked: Vec::new(),
@@ -3047,7 +3136,9 @@ mod tests {
             ],
             crate::permissions::Mode::Auto,
         );
-        std::sync::Arc::make_mut(&mut agent.permissions).taint.context_boundary = false;
+        std::sync::Arc::make_mut(&mut agent.permissions)
+            .taint
+            .context_boundary = false;
         // `origin` has to be a remote the repo itself configured.
         std::fs::create_dir_all(agent.cwd.join(".git")).unwrap();
         std::fs::write(
@@ -3079,7 +3170,9 @@ mod tests {
         assert!(
             ran[0].contains("status")
                 && ran[0].contains("fetch --recurse-submodules=no origin")
-                && ran[0].contains("remote.origin.uploadpack=git -c core.hooksPath=/dev/null upload-pack"),
+                && ran[0].contains(
+                    "remote.origin.uploadpack=git -c core.hooksPath=/dev/null upload-pack"
+                ),
             "{}",
             ran[0]
         );
@@ -3117,7 +3210,9 @@ mod tests {
                 ran[0].contains("fetch --recurse-submodules=no origin")
                     && ran[0].contains("core.gitProxy=")
                     && ran[0].contains("fetch.verifySignatures=false")
-                    && ran[0].contains("remote.origin.uploadpack=git -c core.hooksPath=/dev/null upload-pack"),
+                    && ran[0].contains(
+                        "remote.origin.uploadpack=git -c core.hooksPath=/dev/null upload-pack"
+                    ),
                 "{}",
                 ran[0]
             );

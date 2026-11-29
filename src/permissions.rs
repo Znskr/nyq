@@ -600,6 +600,32 @@ impl Permissions {
             .map(|r| format!("{} {r} (project .nyq/permissions.json)", action.as_str()))
     }
 
+    /// Whether an explicit user-level allow rule covers this concrete call.
+    ///
+    /// This deliberately ignores the permission mode, classifier, session
+    /// grants and project files: it is the boundary exception for unattended
+    /// runs, where only a rule the user wrote (globally or for this workspace
+    /// in their own permissions file) may stand in for a fresh approval.
+    pub fn user_allow_covers(
+        &self,
+        tool: &str,
+        args: &Value,
+        cwd: &Path,
+        extra: &[PathBuf],
+    ) -> bool {
+        let path_allow = self
+            .allow
+            .iter()
+            .chain(self.local.iter())
+            .any(|p| path_rule_matches(p, tool, args, cwd, true))
+            && !(is_file_tool(tool)
+                && (crate::agent::paths_under_git(tool, args, cwd)
+                    || crate::agent::paths_under_sink(tool, args, cwd)));
+        path_allow
+            || (self.find(Action::Allow, tool, args, cwd).is_some()
+                && allow_applies(tool, args, cwd, extra))
+    }
+
     /// The first taint rule (`… when tainted-by:…`) covering a call with
     /// this taint: deny rules (user, project), then ask rules (user, project,
     /// then the strict built-ins). Returns the action and the rule as shown.
@@ -1681,10 +1707,12 @@ mod tests {
         assert!(parse(r#"{"taint":{"mode":"lax"}}"#).is_err());
         assert_eq!(parse("{}").unwrap().taint, TaintPolicy::default());
         assert!(TaintPolicy::default().context_boundary);
-        assert!(!parse(r#"{"taint":{"context_boundary":false}}"#)
-            .unwrap()
-            .taint
-            .context_boundary);
+        assert!(
+            !parse(r#"{"taint":{"context_boundary":false}}"#)
+                .unwrap()
+                .taint
+                .context_boundary
+        );
         assert!(parse(r#"{"taint":{"context_boundary":"never"}}"#).is_err());
     }
 

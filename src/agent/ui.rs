@@ -29,8 +29,10 @@ pub struct ApprovalRequest<'a> {
     /// (e.g. `bash:cargo test`); None when saving isn't offered.
     pub save_rule: Option<String>,
     /// Only a person may answer: a frontend that approves on its own (print
-    /// mode with yolo, the `ci` profile) denies instead. Set for a tainted
-    /// call to an external agent and for its permission requests.
+    /// mode with yolo, the `ci` profile) denies instead, and ACP must still
+    /// send a permission request in yolo mode. Set for the untrusted-context
+    /// boundary, a tainted call to an external agent, and their permission
+    /// requests. Always/save options are not valid for these requests.
     pub needs_person: bool,
 }
 

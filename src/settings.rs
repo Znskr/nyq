@@ -319,6 +319,12 @@ pub struct Settings {
     /// by default because a CI checkout can carry persisted repo-local git
     /// credentials. A project settings file cannot set this.
     pub ci_allow_network_git: bool,
+    /// Command prefixes the CI profile may run after untrusted checkout
+    /// content has entered context (for example `cargo test`). Matching uses
+    /// the same conservative shell-prefix rules as `bash:` permission rules.
+    /// A project settings file cannot set this.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ci_allowed_commands: Vec<String>,
     /// Let sandboxed macOS commands use the pasteboard (`pbpaste`/`pbcopy` or
     /// NSPasteboard). Denied by default because the pasteboard can carry a
     /// copied password or token. A project settings file cannot set this.
@@ -420,6 +426,7 @@ impl Default for Settings {
             ci_env_passthrough: Vec::new(),
             ci_trust_repo: false,
             ci_allow_network_git: false,
+            ci_allowed_commands: Vec::new(),
             macos_allow_pasteboard: false,
             max_agent_steps: None,
             max_agent_cost_usd: None,

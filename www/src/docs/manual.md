@@ -516,7 +516,22 @@ ci_env_passthrough = ["MY_READ_ONLY_TOKEN"]
 Network stays off unless you pass `--allow-network`. Even when the network
 is on, `git push`, `git fetch`, `git pull`, `git clone`, and other network-use
 git operations are refused unless you explicitly set
-`ci_allow_network_git = true` in your own settings. Repository-local git
+`ci_allow_network_git = true` in your own settings.
+
+Because no person is present to answer a fresh prompt-injection approval, the
+untrusted-context boundary fails closed in this profile. Workspace-file writes
+and read-only commands still run. Another side effect runs only when your own
+permissions file explicitly allows that concrete action, or—for test and build
+commands—its conservative command prefix is listed in your own settings:
+
+```toml
+ci_allowed_commands = ["cargo test", "cargo build", "npm run build"]
+```
+
+Entries use the same matching rules as `bash:` permission grants: shell
+control operators never match, and dangerous trailing flags do not inherit the
+grant. A repository `.nyq/settings.toml` cannot add entries. Without such a
+rule the model receives a clear boundary denial as a tool error. Repository-local git
 configuration is treated as credential-bearing in this profile: `.git/config`,
 `config.worktree`, and credential/helper-shaped files in `.git` are unreadable
 to file tools and masked or denied inside the sandbox, while nyq's hardened
@@ -1155,11 +1170,17 @@ There is also a structural boundary, on by default: once untrusted content has
 entered the context (a web page, MCP answer, extension or child report, external
 agent output, or an untrusted file), a later call with side effects needs a
 fresh approval from you even in auto or yolo mode. That covers network access,
-shell commands not classified as read-only, subagent delegation, and writes
-outside the workspace. It is deliberately independent of textual copy
-detection, so a paraphrase cannot bypass it. Workspace-local writes and
-read-only shell commands can still run unattended. The boundary is a
-user-level setting only: `"taint": {"context_boundary": false}` in
+shell commands not classified as read-only, subagent delegation, writes
+outside the workspace, and writes to execution sinks such as repository git
+metadata, CI configuration, editor tasks, and prompt-instruction files. It is
+deliberately independent of textual copy detection, so a paraphrase cannot
+bypass it. Ordinary workspace-local writes and read-only shell commands can
+still run unattended. ACP sessions still send a real permission request in
+yolo mode for these calls, with allow-once and reject only; print/headless
+mode denies them unless `--prompt-permissions` can reach a terminal. In the CI
+profile they fail closed unless your own explicit allow rule covers the exact
+action or the command is in user-level `ci_allowed_commands`. The boundary is
+a user-level setting only: `"taint": {"context_boundary": false}` in
 `~/.nyq/permissions.json` disables it for people who explicitly accept that
 risk. A project `.nyq/permissions.json` cannot enable, disable, or otherwise
 control it.
