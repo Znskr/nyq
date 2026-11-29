@@ -8,6 +8,7 @@
 //!   `workspaces.<path>.allow`, so a repository can never grant itself.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -263,7 +264,9 @@ fn grant_key(home: &Path) -> Result<Vec<u8>> {
 fn read_key(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut file = crate::tools::safeio::open_read_private(path, false)?;
     let mut buf = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut buf)?;
+    // A grant key is exactly 32 bytes. Reading one extra byte is enough to
+    // reject an oversized file without materializing it.
+    std::io::Read::take(&mut file, 33).read_to_end(&mut buf)?;
     Ok(buf)
 }
 
@@ -856,5 +859,15 @@ mod tests {
             !s.saved_taint().inputs.is_empty(),
             "a permissions line without taint cleared the ledger"
         );
+    }
+
+    #[test]
+    fn grant_key_reads_are_capped_before_the_length_check() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("grant-key");
+        std::fs::write(&path, vec![7u8; 1024]).unwrap();
+        assert_eq!(read_key(&path).unwrap().len(), 33);
+        let err = grant_key(home.path()).unwrap_err();
+        assert!(err.to_string().contains("is not a grant key"), "{err:#}");
     }
 }

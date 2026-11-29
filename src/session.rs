@@ -1534,9 +1534,23 @@ pub(crate) fn transcript_items(path: &Path) -> Result<Vec<Item>> {
 fn read_private_bytes(path: &Path) -> Result<Vec<u8>> {
     let mut file = crate::tools::safeio::open_read_private(path, false)
         .with_context(|| format!("reading {}", path.display()))?;
+    read_transcript_capped(&mut file, path)
+}
+
+/// Read one transcript with its hard resume cap. The bytes are bounded before
+/// parsing or HMAC validation can allocate for an attacker-enlarged file.
+fn read_transcript_capped(file: &mut File, path: &Path) -> Result<Vec<u8>> {
     let mut data = Vec::new();
-    file.read_to_end(&mut data)
+    std::io::Read::take(&mut *file, OVERSIZED_BYTES.saturating_add(1))
+        .read_to_end(&mut data)
         .with_context(|| format!("reading {}", path.display()))?;
+    if data.len() as u64 > OVERSIZED_BYTES {
+        bail!(
+            "{} exceeds the {} MiB session transcript limit; refusing to load it",
+            path.display(),
+            OVERSIZED_BYTES / (1024 * 1024)
+        );
+    }
     Ok(data)
 }
 
@@ -1559,9 +1573,7 @@ pub fn load(dir: &Path, which: &str, cwd: &Path) -> Result<(Session, Meta, Vec<I
     let mut file = crate::tools::safeio::open_read_private(&meta.path, true)
         .with_context(|| format!("opening {}", meta.path.display()))?;
     let lock = lock_session(&meta.path)?;
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)
-        .with_context(|| format!("reading {}", meta.path.display()))?;
+    let mut data = read_transcript_capped(&mut file, &meta.path)?;
     let mut parsed = parse_items(&data);
     // A compaction that never ended may have saved its summary and only part
     // of the kept tail. Its writes all start at that `Compaction` line, after
@@ -1838,7 +1850,14 @@ pub fn health(dir: &Path) -> (usize, Vec<String>) {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let Ok(data) = fs::read(&path) else {
+        if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > OVERSIZED_BYTES {
+            problems.push(format!(
+                "{id}: over {} MB; resume refuses it, /compact is unavailable until it is salvaged or deleted",
+                OVERSIZED_BYTES / (1024 * 1024)
+            ));
+            continue;
+        }
+        let Ok(data) = read_private_bytes(&path) else {
             problems.push(format!("{id}: unreadable"));
             continue;
         };
@@ -1857,11 +1876,6 @@ pub fn health(dir: &Path) -> (usize, Vec<String>) {
         };
         if let Some(p) = problem {
             problems.push(format!("{id}: {}", p.replace("ID", &id)));
-        } else if data.len() as u64 > OVERSIZED_BYTES {
-            problems.push(format!(
-                "{id}: over {} MB and slow to load; /compact it or delete it",
-                OVERSIZED_BYTES / (1024 * 1024)
-            ));
         }
     }
     (count, problems)
@@ -3216,6 +3230,29 @@ mod tests {
         assert_eq!(
             s.saved_permissions().unwrap()["grants"],
             serde_json::json!(["bash:ls"])
+        );
+    }
+
+    #[test]
+    fn oversized_transcripts_are_refused_before_loading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = Session::create(tmp.path(), Path::new("/w"), "m").unwrap();
+        s.append(&user("hi")).unwrap();
+        let id = s.id.clone();
+        let path = s.path.clone();
+        drop(s);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(OVERSIZED_BYTES + 1)
+            .unwrap();
+        let err = load(tmp.path(), &id, Path::new("/w"))
+            .err()
+            .expect("an oversized transcript loaded");
+        assert!(
+            err.to_string().contains("exceeds the 64 MiB session transcript limit"),
+            "{err:#}"
         );
     }
 
