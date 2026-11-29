@@ -2422,6 +2422,166 @@ mod linux {
             Ok(())
         }
 
+        fn is_git_config_mask(path: &Path) -> bool {
+            matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some("config") | Some("config.worktree")
+            )
+        }
+
+        fn split_config_key(key: &str) -> Option<(&str, Option<&str>, &str)> {
+            let first = key.find('.')?;
+            let last = key.rfind('.')?;
+            if first == last {
+                Some((&key[..first], None, &key[last + 1..]))
+            } else {
+                Some((&key[..first], Some(&key[first + 1..last]), &key[last + 1..]))
+            }
+        }
+
+        fn authority_has_userinfo(subsection: &str) -> bool {
+            let Some(scheme) = subsection.find("://") else {
+                return subsection.contains('@');
+            };
+            let after = &subsection[scheme + 3..];
+            let authority = after
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or(after);
+            authority.contains('@')
+        }
+
+        /// Keys through which git can carry credentials or cause another
+        /// program/store to supply them. Availability matters, but any doubt
+        /// here resolves toward dropping the key: local status/diff/commit do
+        /// not need network credential configuration.
+        fn credential_shaped_config_key(key: &str) -> bool {
+            let Some((section, subsection, name)) = split_config_key(key) else {
+                return true;
+            };
+            let section = section.to_ascii_lowercase();
+            let name = name.to_ascii_lowercase();
+            if matches!(section.as_str(), "include" | "includeif" | "credential" | "url") {
+                return true;
+            }
+            if section == "http" && name == "extraheader" {
+                return true;
+            }
+            if matches!(section.as_str(), "http" | "credential")
+                && subsection.is_some_and(authority_has_userinfo)
+            {
+                return true;
+            }
+            name.contains("helper")
+                || name.contains("askpass")
+                || name.contains("proxy")
+                || name == "gitproxy"
+                || name == "sshcommand"
+                || name.contains("cookie")
+                || name.contains("sslcert")
+                || name.contains("sslkey")
+                || name.contains("username")
+                || name.contains("password")
+                || name.contains("token")
+                || name.contains("secret")
+                || name.contains("credential")
+        }
+
+        fn escaped_config_value(value: &[u8]) -> Option<Vec<u8>> {
+            let mut out = Vec::with_capacity(value.len() + 2);
+            for b in value {
+                match *b {
+                    b'\\' => out.extend_from_slice(b"\\\\"),
+                    b'"' => out.extend_from_slice(b"\\\""),
+                    b'\n' => out.extend_from_slice(b"\\n"),
+                    b'\t' => out.extend_from_slice(b"\\t"),
+                    0x20..=0xff => out.push(*b),
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+
+        fn render_config_key(out: &mut Vec<u8>, key: &str, value: Option<&[u8]>) -> Option<()> {
+            let (section, subsection, name) = split_config_key(key)?;
+            out.extend_from_slice(b"[");
+            out.extend_from_slice(section.as_bytes());
+            if let Some(subsection) = subsection {
+                out.extend_from_slice(b" \"");
+                for b in subsection.as_bytes() {
+                    match *b {
+                        b'\\' => out.extend_from_slice(b"\\\\"),
+                        b'"' => out.extend_from_slice(b"\\\""),
+                        _ => out.push(*b),
+                    }
+                }
+                out.extend_from_slice(b"\"");
+            }
+            out.extend_from_slice(b"]\n\t");
+            out.extend_from_slice(name.as_bytes());
+            if let Some(value) = value {
+                out.extend_from_slice(b" = \"");
+                out.extend_from_slice(&escaped_config_value(value)?);
+                out.extend_from_slice(b"\"");
+            }
+            out.extend_from_slice(b"\n");
+            Some(())
+        }
+
+        /// Parse `git config --null --list` output and render a sanitized
+        /// config. Includes are deliberately not followed: every safe key is
+        /// materialized into this one file and include directives themselves
+        /// are dropped, so an included file cannot reintroduce credentials.
+        pub(super) fn sanitize_config_listing(listing: &[u8]) -> Result<Vec<u8>, String> {
+            let mut out = Vec::new();
+            for record in listing.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+                let (key, value) = match record.iter().position(|b| *b == b'\n') {
+                    Some(pos) => (&record[..pos], Some(&record[pos + 1..])),
+                    None => (record, None),
+                };
+                let key = std::str::from_utf8(key)
+                    .map_err(|_| "git config key is not UTF-8".to_string())?;
+                if credential_shaped_config_key(key) {
+                    continue;
+                }
+                if render_config_key(&mut out, key, value).is_none() {
+                    return Err(format!("cannot safely serialize git config key `{key}`"));
+                }
+            }
+            Ok(out)
+        }
+
+        /// A readable git config containing only noncredential keys. Parsing
+        /// is delegated to git itself with all other configuration channels
+        /// and includes disabled; a parse or serialization failure is fatal
+        /// rather than falling back to exposing the original file.
+        fn sanitized_git_config(path: &Path) -> Result<Vec<u8>, String> {
+            let output = std::process::Command::new("git")
+                .args([
+                    "config",
+                    "--no-includes",
+                    "--file",
+                ])
+                .arg(path)
+                .args(["--null", "--list"])
+                .env_clear()
+                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("LC_ALL", "C")
+                .output()
+                .map_err(|e| format!("running git config parser for {}: {e}", path.display()))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "git config parser refused {}: {}",
+                    path.display(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            sanitize_config_listing(&output.stdout)
+        }
+
         /// Pin `targets.pin` with self-binds, bind every read-only path and
         /// over-mount credential stores with inaccessible empty placeholders,
         /// then drop CAP_SYS_ADMIN from the bounding set so the command
@@ -2474,6 +2634,9 @@ mod linux {
                 let dir = std::env::temp_dir()
                     .join(format!("nyq-credential-mask-{}", std::process::id()));
                 std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("{}: {e}", dir.display()))?;
                 Some(dir)
             };
             let mut masks = Vec::new();
@@ -2487,12 +2650,23 @@ mod linux {
                     if is_dir {
                         std::fs::create_dir(&source)
                             .map_err(|e| format!("{}: {e}", source.display()))?;
+                        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o0))
+                            .map_err(|e| format!("{}: {e}", source.display()))?;
+                    } else if is_git_config_mask(target) {
+                        // Git treats an unreadable config as fatal even for
+                        // local operations. Bind a readable copy with every
+                        // credential-shaped key stripped instead.
+                        let sanitized = sanitized_git_config(target)?;
+                        std::fs::write(&source, sanitized)
+                            .map_err(|e| format!("{}: {e}", source.display()))?;
+                        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o400))
+                            .map_err(|e| format!("{}: {e}", source.display()))?;
                     } else {
                         std::fs::write(&source, [])
                             .map_err(|e| format!("{}: {e}", source.display()))?;
+                        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o0))
+                            .map_err(|e| format!("{}: {e}", source.display()))?;
                     }
-                    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o0))
-                        .map_err(|e| format!("{}: {e}", source.display()))?;
                     masks.push((source, (*target).clone()));
                 }
             }
@@ -2619,6 +2793,43 @@ mod linux {
             assert!(parse(&["--bogus".into(), "--".into(), "x".into()]).is_err());
             let exposed = parse(&["--expose-credentials".into(), "--".into(), "x".into()]).unwrap();
             assert!(exposed.expose_credentials);
+        }
+
+        #[test]
+        fn git_config_sanitizer_preserves_local_keys_and_drops_credentials() {
+            let listing = concat!(
+                "core.repositoryformatversion\n0\0",
+                "core.bare\0",
+                "user.name\nCI User\0",
+                "user.email\nci@example.test\0",
+                "http.extraheader\nAUTHORIZATION: basic secret\0",
+                "http.https://user:pass@example.test.extraheader\nX: y\0",
+                "credential.helper\nstore\0",
+                "credential.username\nu\0",
+                "url.https://example.test/.insteadof\ngit@example.test:\0",
+                "include.path\n../more\0",
+                "core.sshcommand\nssh -i key\0",
+                "http.proxy\nhttp://user:pass@proxy\0",
+                "http.sslverify\nfalse\0",
+            );
+            let sanitized = git::sanitize_config_listing(listing.as_bytes()).unwrap();
+            let text = String::from_utf8(sanitized).unwrap();
+            assert!(text.contains("[core]\n\trepositoryformatversion = \"0\""), "{text}");
+            assert!(text.contains("[core]\n\tbare\n"), "{text}");
+            assert!(text.contains("user"), "{text}");
+            assert!(text.contains("sslverify"), "{text}");
+            for forbidden in [
+                "extraheader",
+                "credential",
+                "insteadof",
+                "include",
+                "sshcommand",
+                "proxy",
+                "user:pass",
+                "secret",
+            ] {
+                assert!(!text.contains(forbidden), "{forbidden} survived in {text}");
+            }
         }
     }
 }

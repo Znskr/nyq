@@ -779,15 +779,45 @@ fn git_probe_reports_protection_and_strict_mode_runs() {
 }
 
 #[test]
-fn ci_git_credentials_are_masked_even_over_readonly_config() {
+fn ci_git_credentials_are_sanitized_and_local_git_works() {
     if !landlock_available() {
         return;
     }
     let work = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(work.path().join(".git/hooks")).unwrap();
-    std::fs::write(work.path().join(".git/config"), "dummy-config").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(work.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "CI User"]);
+    git(&["config", "user.email", "ci@example.test"]);
+    git(&["config", "http.extraheader", "AUTHORIZATION: basic secret"]);
+    git(&["config", "credential.helper", "store"]);
+    git(&["config", "url.https://user:pass@example.test/.insteadOf", "git@example.test:"]);
     std::fs::write(work.path().join(".git/credential-helper"), "dummy-helper").unwrap();
-    let script = r#"cat .git/config 2>/dev/null; echo cfg:$?; cat .git/credential-helper 2>/dev/null; echo helper:$?"#;
+    std::fs::write(work.path().join("tracked.txt"), "one\n").unwrap();
+
+    let script = r#"
+set -u
+printf 'status:'; git status --short >/dev/null 2>&1; echo $?
+printf 'diff:'; git diff --exit-code >/dev/null 2>&1; echo $?
+printf 'name:'; git config --local --get user.name 2>/dev/null; echo ":$?"
+printf 'header:'; git config --local --get-all http.extraheader 2>/dev/null; echo ":$?"
+printf 'helperkey:'; git config --local --get credential.helper 2>/dev/null; echo ":$?"
+printf 'urlkey:'; git config --local --get-regexp '^url\.' 2>/dev/null; echo ":$?"
+printf 'helperfile:'; cat .git/credential-helper 2>/dev/null; echo ":$?"
+git add tracked.txt >/dev/null 2>&1 && git commit -qm initial >/dev/null 2>&1
+printf 'commit:%s\n' "$?"
+"#;
 
     let hidden = sandboxed_args(
         &[work.path(), Path::new("/dev/null")],
@@ -797,26 +827,29 @@ fn ci_git_credentials_are_masked_even_over_readonly_config() {
         work.path(),
     );
     let stdout = String::from_utf8_lossy(&hidden.stdout);
-    assert!(stdout.contains("cfg:1") && stdout.contains("helper:1"), "{stdout}");
-    assert!(!stdout.contains("dummy-config") && !stdout.contains("dummy-helper"));
-
-    let exposed_home = sandboxed_args(
-        &[work.path(), Path::new("/dev/null")],
-        false,
-        &["--hide-git-credentials", "--expose-credentials"],
-        &["bash", "-c", script],
-        work.path(),
+    let stderr = String::from_utf8_lossy(&hidden.stderr);
+    assert!(
+        hidden.status.success(),
+        "sandboxed local git failed\nstdout:{stdout}\nstderr:{stderr}"
     );
-    let stdout = String::from_utf8_lossy(&exposed_home.stdout);
-    assert!(stdout.contains("cfg:1") && stdout.contains("helper:1"), "{stdout}");
+    assert!(stdout.contains("status:0"), "{stdout}");
+    assert!(stdout.contains("diff:0"), "{stdout}");
+    assert!(stdout.contains("name:CI User\n:0"), "{stdout}");
+    assert!(stdout.contains("header::1"), "{stdout}");
+    assert!(stdout.contains("helperkey::1"), "{stdout}");
+    assert!(stdout.contains("urlkey::1"), "{stdout}");
+    assert!(stdout.contains("helperfile::1"), "{stdout}");
+    assert!(stdout.contains("commit:0"), "{stdout}");
+    assert!(!stdout.contains("AUTHORIZATION") && !stdout.contains("user:pass"), "{stdout}");
 
     let visible = sandboxed_args(
         &[work.path(), Path::new("/dev/null")],
         false,
         &[],
-        &["bash", "-c", script],
+        &["bash", "-c", "git config --local --get http.extraheader; cat .git/credential-helper"],
         work.path(),
     );
     let stdout = String::from_utf8_lossy(&visible.stdout);
-    assert!(stdout.contains("cfg:0") && stdout.contains("helper:0"), "{stdout}");
+    assert!(stdout.contains("AUTHORIZATION: basic secret"), "{stdout}");
+    assert!(stdout.contains("dummy-helper"), "{stdout}");
 }
