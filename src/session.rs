@@ -855,8 +855,8 @@ impl Session {
         if ledger.is_empty() && current.is_none() {
             return Ok(());
         }
-        let value = serde_json::to_value(ledger)
-            .with_context(|| format!("encoding the taint ledger for {}", self.id))?;
+        let value = crate::grants::sign_taint(ledger)
+            .with_context(|| format!("signing the taint ledger for {}", self.id))?;
         if current == Some(&value) {
             return Ok(());
         }
@@ -1274,14 +1274,31 @@ fn latest_permissions(data: &[u8]) -> Option<serde_json::Value> {
         }
         let state = value.get("state").cloned().unwrap_or(serde_json::Value::Null);
         if let Some(taint) = state.get(TAINT_FIELD) {
-            carried = Some(taint.clone());
+            // Only a signed ledger may replace an earlier one. An unsigned,
+            // malformed or wrongly signed permissions line is treated as
+            // though it omitted taint, so it cannot clear or weaken the
+            // stricter ledger already established in this transcript.
+            if crate::grants::verified_taint(taint).is_some() {
+                carried = Some(taint.clone());
+            }
         }
         last = Some(state);
     }
     let mut state = last?;
-    if state.get(TAINT_FIELD).is_none() {
-        if let (Some(obj), Some(taint)) = (state.as_object_mut(), carried) {
-            obj.insert(TAINT_FIELD.to_string(), taint);
+    let last_is_signed = state
+        .get(TAINT_FIELD)
+        .and_then(|taint| crate::grants::verified_taint(taint))
+        .is_some();
+    if !last_is_signed {
+        if let Some(obj) = state.as_object_mut() {
+            match carried {
+                Some(taint) => {
+                    obj.insert(TAINT_FIELD.to_string(), taint);
+                }
+                None => {
+                    obj.remove(TAINT_FIELD);
+                }
+            }
         }
     }
     Some(state)
@@ -3203,7 +3220,7 @@ mod tests {
         drop(s);
 
         // A later line that simply omits `taint` keeps the ledger. A line
-        // that carries an unreadable `taint` does not invent one.
+        // that carries an unreadable or unsigned `taint` cannot replace it.
         let omitted = serde_json::json!({"grants": ["bash:ls"]});
         let mut text = std::fs::read_to_string(&path).unwrap();
         text.push_str(&serde_json::json!({"type": "permissions", "state": omitted}).to_string());
@@ -3226,11 +3243,44 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let (s, _, items) = load(dir, &id, Path::new("/w")).unwrap();
         assert_eq!(items, vec![user("hi")]);
-        assert!(s.saved_taint().is_empty());
+        assert_eq!(s.saved_taint(), ledger);
         assert_eq!(
             s.saved_permissions().unwrap()["grants"],
             serde_json::json!(["bash:ls"])
         );
+    }
+
+    #[test]
+    fn unsigned_permissions_lines_cannot_clear_or_replace_signed_taint() {
+        use crate::taint::{Label, Ledger, WrittenFile};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut s = Session::create(dir, Path::new("/w"), "m").unwrap();
+        s.append(&user("hi")).unwrap();
+        let ledger = Ledger {
+            inputs: Vec::new(),
+            files: vec![WrittenFile {
+                path: "/w/setup.sh".into(),
+                labels: vec![Label::Web("evil.example".into())],
+            }],
+        };
+        s.save_taint(&ledger).unwrap();
+        let id = s.id.clone();
+        let path = s.path.clone();
+        drop(s);
+
+        for forged in [
+            serde_json::json!({"taint": null}),
+            serde_json::json!({"taint": {"inputs": [], "files": [], "mac": "0000000000000000000000000000000000000000000000000000000000000000"}}),
+        ] {
+            let mut text = std::fs::read_to_string(&path).unwrap();
+            text.push_str(&serde_json::json!({"type": "permissions", "state": forged}).to_string());
+            text.push('\n');
+            std::fs::write(&path, text).unwrap();
+            let (s, _, _) = load(dir, &id, Path::new("/w")).unwrap();
+            assert_eq!(s.saved_taint(), ledger, "forged state: {forged}");
+            drop(s);
+        }
     }
 
     #[test]

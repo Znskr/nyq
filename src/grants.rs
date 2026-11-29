@@ -223,6 +223,38 @@ fn mac_body(cwd: &str, grants: &[String], rules: &[SessionRule]) -> Vec<u8> {
     .unwrap_or_default()
 }
 
+fn taint_body(ledger: &serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({ "v": 1, "taint": ledger })).unwrap_or_default()
+}
+
+pub(crate) fn sign_taint(ledger: &crate::taint::Ledger) -> Result<serde_json::Value> {
+    let mut value = serde_json::to_value(ledger)?;
+    let key = grant_key(&crate::config::key_dir())?;
+    let mac = hex(&hmac_sha256(&key, &taint_body(&value)));
+    if let Some(map) = value.as_object_mut() {
+        map.insert("mac".into(), mac.into());
+    }
+    Ok(value)
+}
+
+/// A taint value whose embedded signature verifies with the existing grant
+/// key. The key is only read here, never created: loading a session must not
+/// make an unsigned legacy ledger look valid by creating a fresh key.
+pub(crate) fn verified_taint(value: &serde_json::Value) -> Option<crate::taint::Ledger> {
+    let map = value.as_object()?;
+    let mac = map.get("mac")?.as_str()?;
+    if mac.len() != 64 || !mac.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut body = value.clone();
+    body.as_object_mut()?.shift_remove("mac");
+    let ledger: crate::taint::Ledger = serde_json::from_value(body.clone()).ok()?;
+    let key = read_key(&crate::config::key_dir().join("grant-key")).ok()?;
+    let expect = hmac_sha256(&key, &taint_body(&body));
+    let got = unhex(mac)?;
+    (got.len() == 32 && ct_eq(&expect, &got)).then_some(ledger)
+}
+
 fn sign(key_dir: &Path, cwd: &str, grants: &[String], rules: &[SessionRule]) -> Result<String> {
     let key = grant_key(key_dir)?;
     Ok(hex(&hmac_sha256(&key, &mac_body(cwd, grants, rules))))
@@ -892,8 +924,14 @@ mod tests {
         let sessions = dir.path().join("sessions");
         let mut s = crate::session::Session::create(&sessions, dir.path(), "m").unwrap();
         s.append(&crate::types::Item::user("hi")).unwrap();
-        s.save_permissions(json!({"taint": {"inputs":[{"text":"from the web"}]}}))
-            .unwrap();
+        let ledger = crate::taint::Ledger {
+            inputs: vec![crate::taint::TaintedText {
+                labels: vec![crate::taint::Label::Web("web".into())],
+                text: "from the web".into(),
+            }],
+            files: Vec::new(),
+        };
+        s.save_taint(&ledger).unwrap();
         s.save_permissions(json!({"grants": ["bash:ls"]})).unwrap();
         let id = s.id.clone();
         drop(s);
