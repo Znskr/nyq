@@ -2670,7 +2670,7 @@ mod linux {
                     return;
                 }
                 self.finished = true;
-                kill_path(&self.path);
+                let _ = revoke_path(&self.path, std::time::Duration::from_millis(200));
                 retire(self.id);
             }
         }
@@ -2735,6 +2735,42 @@ mod linux {
             let _ = std::fs::write(path.join("cgroup.kill"), "1");
         }
 
+        fn frozen(path: &Path) -> bool {
+            std::fs::read_to_string(path.join("cgroup.events"))
+                .map(|events| events.lines().any(|line| line == "frozen 1"))
+                .unwrap_or(false)
+        }
+
+        /// Kill a unit with a bounded freeze/retry protocol. Freezing first
+        /// closes the fork race of a single `cgroup.kill` iteration on kernels
+        /// without the very latest cgroup fix; the kill write itself also
+        /// reaches frozen tasks. Poll because cgroup death is asynchronous.
+        /// A unit that remains nonempty is left frozen where possible rather
+        /// than being mistaken for cleaned up.
+        fn revoke_path(path: &Path, timeout: std::time::Duration) -> bool {
+            let freeze = path.join("cgroup.freeze");
+            let freezing = std::fs::write(&freeze, "1").is_ok();
+            if freezing {
+                for _ in 0..20 {
+                    if frozen(path) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                kill_path(path);
+                if empty(path) {
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
         /// Kill and remove stale nyq units left by an earlier process. The
         /// random per-process session component prevents a live unit in this
         /// process from being mistaken for a stale one; a SIGKILLed nyq cannot
@@ -2761,8 +2797,7 @@ mod linux {
                     continue;
                 }
                 let path = entry.path();
-                kill_path(&path);
-                if empty(&path) {
+                if revoke_path(&path, std::time::Duration::from_millis(250)) && empty(&path) {
                     let _ = std::fs::remove_dir(&path);
                 }
                 cleaned += 1;
@@ -2820,7 +2855,7 @@ mod linux {
                 for entry in entries.iter_mut().filter(|entry| {
                     !entry.retired && Arc::ptr_eq(&entry.latch, latch)
                 }) {
-                    kill_path(&entry.path);
+                    let _ = revoke_path(&entry.path, std::time::Duration::from_millis(750));
                     entry.retired = true;
                     killed += 1;
                 }

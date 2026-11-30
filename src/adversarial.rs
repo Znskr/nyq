@@ -36,6 +36,9 @@ pub(crate) async fn run(args: &[std::ffi::OsString]) -> Result<()> {
         "bash-exact-rule" => bash_exact_rule(&text[1..]),
         "typed-check" => typed_check(&text[1..]).await,
         "contained-revoke" => contained_revoke(&text[1..]).await,
+        "contained-namespace-teardown" => contained_namespace_teardown(&text[1..]).await,
+        "contained-revoke-live" => contained_revoke_live(&text[1..]).await,
+        "cgroup-revoke-direct" => cgroup_revoke_direct(&text[1..]).await,
         "contained-kill-nyq" => contained_kill_nyq(&text[1..]).await,
         other => bail!("unknown adversarial test command `{other}`"),
     }
@@ -210,6 +213,174 @@ async fn contained_revoke(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+
+#[cfg(target_os = "linux")]
+fn heartbeat_lines(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_heartbeat(path: &Path, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if heartbeat_lines(path) > 0 {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    heartbeat_lines(path) > 0
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_cgroup_empty(path: &Path, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        let empty = std::fs::read_to_string(path.join("cgroup.procs"))
+            .map(|procs| procs.trim().is_empty())
+            .unwrap_or(true);
+        if empty {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+async fn measure_live_revocation(
+    mut child: tokio::process::Child,
+    cgroup: &Path,
+    latch: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    heartbeat: &Path,
+) -> Result<serde_json::Value> {
+    let started = wait_heartbeat(heartbeat, std::time::Duration::from_secs(3)).await;
+    let running_before = matches!(child.try_wait(), Ok(None));
+    let before = heartbeat_lines(heartbeat);
+    let killed = crate::sandbox::revoke_network_containments(latch);
+    let procs_empty = wait_cgroup_empty(cgroup, std::time::Duration::from_secs(2)).await;
+    let reaped = matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await,
+        Ok(Ok(_))
+    );
+    if !reaped {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    let mut samples = vec![before];
+    for _ in 0..3 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        samples.push(heartbeat_lines(heartbeat));
+    }
+    let stable = samples.windows(2).all(|pair| pair[0] == pair[1]);
+    let report = json!({
+        "started": started,
+        "running_before_revoke": running_before,
+        "killed": killed,
+        "procs_empty": procs_empty,
+        "reaped": reaped,
+        "samples": samples,
+        "stable": stable,
+    });
+    println!("{report}");
+    anyhow::ensure!(started, "heartbeat did not start before revocation");
+    anyhow::ensure!(running_before, "namespace init was not alive during revocation");
+    anyhow::ensure!(killed == 1, "expected exactly one revocation unit");
+    anyhow::ensure!(procs_empty, "cgroup remained populated after revocation");
+    anyhow::ensure!(stable, "heartbeat continued after revocation");
+    Ok(report)
+}
+
+#[cfg(target_os = "linux")]
+async fn contained_revoke_live(args: &[String]) -> Result<()> {
+    if args.len() != 3 {
+        bail!("usage: nyq __adversarial contained-revoke-live CWD SCRIPT HEARTBEAT");
+    }
+    let latch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let containment = crate::sandbox::prepare_network_containment(latch.clone())?;
+    let policy = crate::sandbox::Policy {
+        network: true,
+        ..Default::default()
+    };
+    let mut cmd = crate::sandbox::shell_command_with_containment(
+        &policy,
+        Path::new(&args[0]),
+        &args[1],
+        Some(containment.path()),
+    )?;
+    let child = cmd.spawn()?;
+    let cgroup = containment.path().to_path_buf();
+    measure_live_revocation(child, &cgroup, &latch, Path::new(&args[2])).await?;
+    drop(containment);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn cgroup_revoke_direct(args: &[String]) -> Result<()> {
+    if args.len() != 3 {
+        bail!("usage: nyq __adversarial cgroup-revoke-direct CWD SCRIPT HEARTBEAT");
+    }
+    let latch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let containment = crate::sandbox::prepare_network_containment(latch.clone())?;
+    let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
+    cmd.arg(crate::sandbox::HELPER_ARG)
+        .arg("--cgroup")
+        .arg(containment.path())
+        .arg("--net")
+        .arg("--write")
+        .arg(&args[0])
+        .arg("--")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(&args[1])
+        .current_dir(&args[0]);
+    let child = cmd.spawn()?;
+    let cgroup = containment.path().to_path_buf();
+    measure_live_revocation(child, &cgroup, &latch, Path::new(&args[2])).await?;
+    drop(containment);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn contained_namespace_teardown(args: &[String]) -> Result<()> {
+    if args.len() != 3 {
+        bail!("usage: nyq __adversarial contained-namespace-teardown CWD SCRIPT HEARTBEAT");
+    }
+    let latch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let containment = crate::sandbox::prepare_network_containment(latch.clone())?;
+    let policy = crate::sandbox::Policy {
+        network: true,
+        ..Default::default()
+    };
+    let mut cmd = crate::sandbox::shell_command_with_containment(
+        &policy,
+        Path::new(&args[0]),
+        &args[1],
+        Some(containment.path()),
+    )?;
+    let mut child = cmd.spawn()?;
+    let status = child.wait().await?;
+    let procs_empty = wait_cgroup_empty(containment.path(), std::time::Duration::from_secs(1)).await;
+    let mut samples = vec![heartbeat_lines(Path::new(&args[2]))];
+    for _ in 0..3 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        samples.push(heartbeat_lines(Path::new(&args[2])));
+    }
+    let stable = samples.windows(2).all(|pair| pair[0] == pair[1]);
+    let killed = crate::sandbox::revoke_network_containments(&latch);
+    drop(containment);
+    println!(
+        "{}",
+        json!({"command_success": status.success(), "procs_empty": procs_empty, "samples": samples, "stable": stable, "cleanup_killed": killed})
+    );
+    anyhow::ensure!(status.success(), "contained teardown command failed: {status}");
+    anyhow::ensure!(procs_empty, "processes survived PID-namespace teardown");
+    anyhow::ensure!(stable, "heartbeat continued after PID-namespace teardown");
+    Ok(())
+}
+
 /// The R55-005 reproduction shape: the confined command starts a detached
 /// heartbeat and then attacks what would have been nyq through the host
 /// process tree. The harness stays alive to revoke the cgroup when PID
@@ -251,6 +422,21 @@ async fn contained_revoke(_args: &[String]) -> Result<()> {
 
 #[cfg(not(target_os = "linux"))]
 async fn contained_kill_nyq(_args: &[String]) -> Result<()> {
+    bail!("cgroup containment is Linux-only")
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn contained_namespace_teardown(_args: &[String]) -> Result<()> {
+    bail!("cgroup containment is Linux-only")
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn contained_revoke_live(_args: &[String]) -> Result<()> {
+    bail!("cgroup containment is Linux-only")
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn cgroup_revoke_direct(_args: &[String]) -> Result<()> {
     bail!("cgroup containment is Linux-only")
 }
 

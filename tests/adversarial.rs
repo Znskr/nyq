@@ -59,6 +59,21 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
+#[cfg(target_os = "linux")]
+fn cgroup_unavailable(stderr: &str) -> bool {
+    stderr.contains("cgroup.kill is unavailable")
+        || stderr.contains("no cgroup v2 entry")
+        || stderr.contains("no trusted bwrap binary")
+}
+
+#[cfg(target_os = "linux")]
+fn detached_heartbeat(marker: &Path) -> String {
+    format!(
+        "HB={}; export HB; setsid sh -c 'while true; do echo tick >> \"$HB\"; sleep 0.1; done' 0<&- 1>&- 2>&- &",
+        shell_quote(marker)
+    )
+}
+
 #[cfg(unix)]
 #[test]
 fn malicious_repo_hooks_and_filters_do_not_execute_in_internal_git() {
@@ -848,34 +863,97 @@ fn untrusted_context_latch_network_isolates_even_when_boundary_prompts_are_disab
 
 #[cfg(target_os = "linux")]
 #[test]
-fn revoking_network_containment_kills_double_forking_setsid_descendants() {
+fn pid_namespace_teardown_kills_detached_heartbeat() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("heartbeat");
+    let ready = dir.path().join("ready");
     let script = format!(
-        "setsid sh -c 'while true; do echo tick >> \"{}\"; sleep 0.1; done' 0<&- 1>&- 2>&- &",
-        marker.display()
+        "RD={}; export RD; {}
+while test ! -f \"$RD\"; do sleep 0.01; done",
+        shell_quote(&ready),
+        detached_heartbeat(&marker).replacen("while true", "echo ready > \"$RD\"; while true", 1)
     );
     let out = helper(
         &[
-            "contained-revoke".into(),
+            "contained-namespace-teardown".into(),
             dir.path().display().to_string(),
             script,
+            marker.display().to_string(),
         ],
         dir.path(),
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    if stderr.contains("cgroup.kill is unavailable") || stderr.contains("no cgroup v2 entry") {
-        eprintln!("skipping: cgroup v2 delegation unavailable");
+    if cgroup_unavailable(&stderr) {
+        eprintln!("skipping: cgroup v2 delegation or system bwrap unavailable");
         return;
     }
-    assert!(out.status.success(), "stderr: {stderr}");
-    let before = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
-    // With PID-namespace supervision the namespace may already have torn the
-    // child down before its first write; zero ticks is also proof that it did
-    // not survive as an independent network-capable worker.
-    thread::sleep(Duration::from_millis(350));
-    let after = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
-    assert_eq!(after, before, "setsid descendant survived cgroup revocation");
+    assert!(
+        out.status.success(),
+        "stderr: {stderr}\nstdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn live_revocation_script(marker: &Path) -> String {
+    format!(
+        "{}
+while true; do sleep 1; done",
+        detached_heartbeat(marker)
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn assert_live_revocation_shape(command: &str, script: String, dir: &tempfile::TempDir, marker: &Path) {
+    let out = helper(
+        &[
+            command.into(),
+            dir.path().display().to_string(),
+            script,
+            marker.display().to_string(),
+        ],
+        dir.path(),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if cgroup_unavailable(&stderr) {
+        eprintln!("skipping: cgroup v2 delegation or system bwrap unavailable");
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "stderr: {stderr}\nstdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["running_before_revoke"], true);
+    assert_eq!(report["procs_empty"], true);
+    assert_eq!(report["stable"], true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn revoking_network_containment_kills_live_setsid_descendants() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("heartbeat");
+    assert_live_revocation_shape(
+        "contained-revoke-live",
+        live_revocation_script(&marker),
+        &dir,
+        &marker,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cgroup_kill_without_pid_namespace_kills_live_setsid_descendants() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("heartbeat");
+    assert_live_revocation_shape(
+        "cgroup-revoke-direct",
+        live_revocation_script(&marker),
+        &dir,
+        &marker,
+    );
 }
 
 #[cfg(target_os = "linux")]
