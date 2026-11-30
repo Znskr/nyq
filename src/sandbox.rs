@@ -1602,22 +1602,144 @@ fn shell_process(argv: &[String]) -> tokio::process::Command {
     c
 }
 
+/// A security-intermediary binary resolved from a fixed system location.
+/// The device/inode pair is recorded when the path is validated so callers do
+/// not silently swap to a different file at the same path.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[derive(Clone, Debug)]
+struct TrustedSystemBinary {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+impl TrustedSystemBinary {
+    fn verify_unchanged(&self) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&self.path)?;
+            anyhow::ensure!(
+                meta.dev() == self.dev && meta.ino() == self.ino,
+                "trusted binary {} changed after validation",
+                self.path.display()
+            );
+        }
+        #[cfg(not(unix))]
+        anyhow::ensure!(self.path.is_file(), "{} is not a file", self.path.display());
+        Ok(())
+    }
+
+    fn command(&self) -> anyhow::Result<std::process::Command> {
+        self.verify_unchanged()?;
+        Ok(std::process::Command::new(&self.path))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn validate_trusted_system_binary(path: &Path) -> anyhow::Result<TrustedSystemBinary> {
+    anyhow::ensure!(path.is_absolute(), "{} is not absolute", path.display());
+    let real = crate::winpath::canonicalize(path)?;
+    let meta = std::fs::metadata(&real)?;
+    anyhow::ensure!(meta.is_file(), "{} is not a regular file", real.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(meta.uid() == 0, "{} is not root-owned", real.display());
+        anyhow::ensure!(
+            meta.mode() & 0o022 == 0,
+            "{} is writable by group or other users",
+            real.display()
+        );
+        anyhow::ensure!(
+            meta.mode() & 0o111 != 0,
+            "{} is not executable",
+            real.display()
+        );
+        for dir in real.ancestors().skip(1) {
+            let meta = std::fs::metadata(dir)?;
+            anyhow::ensure!(
+                meta.uid() == 0 && meta.mode() & 0o022 == 0,
+                "trusted binary directory {} is not root-controlled",
+                dir.display()
+            );
+        }
+        Ok(TrustedSystemBinary {
+            path: real,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    Ok(TrustedSystemBinary { path: real })
+}
+
+/// Resolve a security-boundary helper without consulting the session's PATH.
+/// Only fixed system locations are candidates, and each must be a root-owned,
+/// non-group/world-writable executable beneath root-controlled directories.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn trusted_system_binary(name: &str, candidates: &[&str]) -> anyhow::Result<TrustedSystemBinary> {
+    let mut reasons = Vec::new();
+    for candidate in candidates {
+        match validate_trusted_system_binary(Path::new(candidate)) {
+            Ok(binary) => return Ok(binary),
+            Err(e) => reasons.push(format!("{candidate}: {e:#}")),
+        }
+    }
+    anyhow::bail!(
+        "no trusted {name} binary found in fixed system locations ({})",
+        reasons.join("; ")
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn trusted_bwrap() -> anyhow::Result<TrustedSystemBinary> {
+    trusted_system_binary("bwrap", &["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"])
+}
+
+#[cfg(target_os = "macos")]
+fn trusted_sandbox_exec() -> anyhow::Result<TrustedSystemBinary> {
+    trusted_system_binary("sandbox-exec", &["/usr/bin/sandbox-exec"])
+}
+
+#[cfg(all(any(target_os = "linux", test), unix))]
+fn same_file_identity(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(all(any(target_os = "linux", test), not(unix)))]
+fn same_file_identity(a: &Path, b: &Path) -> bool {
+    crate::winpath::canonicalize(a).ok() == crate::winpath::canonicalize(b).ok()
+}
+
 /// `NYQ_SANDBOX_HELPER` may name this same binary (a path alias). Any other
 /// path is refused so a helper cannot skip Landlock and run the command raw.
+/// The helper is never looked up on PATH: it is the canonical absolute path
+/// of the already-running nyq executable, pinned by file identity.
 #[cfg(any(target_os = "linux", test))]
 fn trusted_helper(current: &Path, override_path: Option<&Path>) -> anyhow::Result<PathBuf> {
+    let current_real = crate::winpath::canonicalize(current)?;
+    anyhow::ensure!(
+        current_real.is_absolute(),
+        "current nyq executable path is not absolute"
+    );
     if let Some(over) = override_path {
-        let current_real =
-            crate::winpath::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
         let over_real = crate::winpath::canonicalize(over).unwrap_or_else(|_| over.to_path_buf());
-        if current_real != over_real {
+        if !same_file_identity(&current_real, &over_real) {
             anyhow::bail!(
                 "NYQ_SANDBOX_HELPER ({}) is not this nyq binary",
                 over.display()
             );
         }
     }
-    Ok(current.to_path_buf())
+    Ok(current_real)
 }
 
 #[cfg(target_os = "linux")]
@@ -1631,12 +1753,17 @@ fn wrap(
     let over = std::env::var_os("NYQ_SANDBOX_HELPER").map(PathBuf::from);
     let exe = trusted_helper(&current, over.as_deref())?;
     if let Some(cgroup) = containment.filter(|_| policy.network) {
-        if std::process::Command::new("bwrap").arg("--version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_err() {
-            anyhow::bail!("bwrap is required for PID-isolated network-enabled commands; refusing to run this network-enabled command uncontained");
+        let bwrap = trusted_bwrap().map_err(|e| {
+            anyhow::anyhow!(
+                "bwrap is required for PID-isolated network-enabled commands; refusing to run this network-enabled command uncontained: {e:#}"
+            )
+        })?;
+        if bwrap.command()?.arg("--version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_err() {
+            anyhow::bail!("{} did not run; refusing to run this network-enabled command uncontained", bwrap.path.display());
         }
         let helper = linux::helper_args(&exe, &writable_roots(policy, cwd), policy, argv, None);
         let mut wrapped = vec![
-            "bwrap".to_string(), "--dev-bind".into(), "/".into(), "/".into(),
+            bwrap.path.display().to_string(), "--dev-bind".into(), "/".into(), "/".into(),
             "--proc".into(), "/proc".into(), "--unshare-pid".into(), "--die-with-parent".into(),
             "--chdir".into(), cwd.display().to_string(), "--".into(),
         ];
@@ -1685,8 +1812,9 @@ fn wrap(
         discovered
     };
     let hide = !policy.expose_credentials || policy.hide_git_credentials;
+    let sandbox_exec = trusted_sandbox_exec()?;
     let mut v = vec![
-        "/usr/bin/sandbox-exec".to_string(),
+        sandbox_exec.path.display().to_string(),
         "-p".into(),
         seatbelt_profile_with_credentials(
             &writable,
@@ -2040,7 +2168,7 @@ pub fn network_control_available(policy: &Policy) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        return Path::new("/usr/bin/sandbox-exec").exists();
+        return trusted_sandbox_exec().is_ok();
     }
     #[allow(unreachable_code)]
     false
@@ -2056,11 +2184,9 @@ pub fn check(policy: &Policy) -> Result<(), String> {
         .map(|_| ())
         .ok_or_else(|| "Landlock is not supported or not enabled in this kernel".into());
     #[cfg(target_os = "macos")]
-    return if Path::new("/usr/bin/sandbox-exec").exists() {
-        Ok(())
-    } else {
-        Err("/usr/bin/sandbox-exec not found".into())
-    };
+    return trusted_sandbox_exec()
+        .map(|_| ())
+        .map_err(|e| format!("trusted /usr/bin/sandbox-exec is unavailable: {e:#}"));
     #[allow(unreachable_code)]
     Err("sandboxing is not supported on this platform".into())
 }
@@ -2152,7 +2278,7 @@ pub fn status(policy: &Policy) -> SandboxStatus {
     #[cfg(target_os = "macos")]
     return SandboxStatus {
         backend: Backend::Seatbelt,
-        enforcement: if Path::new("/usr/bin/sandbox-exec").exists() {
+        enforcement: if trusted_sandbox_exec().is_ok() {
             Enforcement::Full
         } else {
             Enforcement::None

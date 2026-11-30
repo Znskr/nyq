@@ -878,6 +878,55 @@ fn revoking_network_containment_kills_double_forking_setsid_descendants() {
     assert_eq!(after, before, "setsid descendant survived cgroup revocation");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn containment_does_not_resolve_bwrap_from_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_bin = dir.path().join("fake-bin");
+    std::fs::create_dir(&fake_bin).unwrap();
+    let marker = dir.path().join("fake-bwrap-used");
+    let fake = fake_bin.join("bwrap");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho used >> {}\nexit 127\n",
+            shell_quote(&marker)
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut argv = vec!["__adversarial".to_string()];
+    argv.extend([
+        "contained-revoke".to_string(),
+        dir.path().display().to_string(),
+        "true".to_string(),
+    ]);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nyq"));
+    let mut path = vec![fake_bin];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    cmd.args(argv)
+        .current_dir(dir.path())
+        .env("PATH", std::env::join_paths(path).unwrap());
+    let out = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("cgroup.kill is unavailable")
+        || stderr.contains("no cgroup v2 entry")
+        || stderr.contains("no trusted bwrap binary")
+    {
+        eprintln!("skipping: cgroup v2 delegation or system bwrap unavailable");
+        return;
+    }
+    assert!(
+        !marker.exists(),
+        "a fake bwrap on PATH was used for containment; stderr: {stderr}"
+    );
+    assert!(out.status.success(), "stderr: {stderr}");
+}
+
 #[test]
 fn external_typed_fallback_validator_gets_no_network_while_latched() {
     if Command::new("python3").arg("--version").output().is_err() {
