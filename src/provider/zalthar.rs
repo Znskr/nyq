@@ -7,8 +7,11 @@
 //! exchange at `{api}/api/cli/token` that mints an API key. The key and the
 //! returned `base_url`/`default_model` are stored in `<home>/auth.json`
 //! (mode 0600) like the other hosted-service keys; `nyq login zalthar
-//! --api-key` pastes a console key instead, and `nyq logout zalthar` removes
-//! it. `GET {api}/api/cli/whoami` reports the plan and its usage windows.
+//! --api-key` pastes a console key instead. A pasted key is stored only when
+//! it can call inference: whoami `scopes` must include `inference`, or, when
+//! whoami omits scopes, `GET {api}/v1/models` must accept the key. That
+//! listing is not billed. `nyq logout zalthar` removes the stored key.
+//! `GET {api}/api/cli/whoami` reports the plan and its usage windows.
 //!
 //! Over a plan window's limit the gateway answers HTTP 429 with error code
 //! `plan_quota_exceeded`, `Retry-After` and `x-zalthar-quota-reset`; nyq
@@ -494,23 +497,44 @@ async fn login_at(
     Ok(message)
 }
 
-/// `nyq login zalthar --api-key`: check a pasted key with whoami, then store
-/// it with its account metadata. A refused key is not saved; a key that
-/// could not be checked is saved with a warning.
+/// Shown when a pasted key cannot call inference. Whoami allows `read`.
+const LACKS_INFERENCE: &str =
+    "this key lacks the inference scope; create a key with inference access.";
+
+/// `nyq login zalthar --api-key`: check a pasted key with whoami, require
+/// the `inference` scope, then store it with its account metadata. A refused
+/// key is not saved; a key that could not be checked is saved with a warning.
 pub async fn login_key(home: &Path, key: &str) -> Result<String> {
     login_key_at(home, key, &api_url()).await
+}
+
+fn auth_refused(err: &anyhow::Error) -> bool {
+    err.chain().any(|c| {
+        c.downcast_ref::<super::sse::HttpError>()
+            .is_some_and(|h| matches!(h.status, 401 | 403))
+    })
+}
+
+fn verify_email(err: &anyhow::Error) -> bool {
+    format!("{err:#}")
+        .to_ascii_lowercase()
+        .contains(super::sse::VERIFY_EMAIL_MESSAGE)
+}
+
+fn lacks_inference(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}").to_ascii_lowercase();
+    text.contains("lacks the inference scope")
+        || text.contains("does not have the inference scope")
+        || text.contains("needs the read or inference scope")
 }
 
 async fn login_key_at(home: &Path, key: &str, api: &str) -> Result<String> {
     anyhow::ensure!(!key.trim().is_empty(), "the API key is empty");
     let who = match whoami_at(api, key).await {
         Ok(who) => who,
-        Err(e)
-            if e.chain().any(|c| {
-                c.downcast_ref::<super::sse::HttpError>()
-                    .is_some_and(|h| matches!(h.status, 401 | 403))
-            }) =>
-        {
+        Err(e) if verify_email(&e) => bail!("{}", super::sse::VERIFY_EMAIL_MESSAGE),
+        Err(e) if lacks_inference(&e) => bail!("{LACKS_INFERENCE}"),
+        Err(e) if auth_refused(&e) => {
             bail!("Zalthar rejected this API key, so it was not saved: {e:#}")
         }
         Err(e) => {
@@ -521,6 +545,18 @@ async fn login_key_at(home: &Path, key: &str, api: &str) -> Result<String> {
             ));
         }
     };
+    if let Err(e) = require_inference(api, key, &who).await {
+        if verify_email(&e) {
+            bail!("{}", super::sse::VERIFY_EMAIL_MESSAGE);
+        }
+        if lacks_inference(&e) {
+            bail!("{LACKS_INFERENCE}");
+        }
+        if auth_refused(&e) {
+            bail!("Zalthar rejected this API key, so it was not saved: {e:#}");
+        }
+        bail!("could not confirm this key has the inference scope, so it was not saved: {e:#}");
+    }
     // Whoami carries no gateway URL. Do not keep a previous `base_url`: a
     // browser sign-in could have stored one this key was never checked
     // against. Reset to the API we just called, or to the user's explicit
@@ -562,6 +598,10 @@ pub struct Whoami {
     pub org_id: String,
     pub org_name: String,
     pub key_id: String,
+    /// Present when the platform returns the key's scopes. Absent on older
+    /// whoami responses, which only prove `read` or `inference`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
     #[serde(default)]
     pub plan: Option<Plan>,
 }
@@ -600,6 +640,39 @@ async fn whoami_at(api: &str, key: &str) -> Result<Whoami> {
     )
     .await
     .context("invalid Zalthar whoami response")
+}
+
+fn scope_is_inference(scope: &str) -> bool {
+    scope.trim().eq_ignore_ascii_case("inference")
+}
+
+/// Whoami with `scopes` is authoritative. Otherwise `GET {api}/v1/models`
+/// is the gateway's inference-scoped listing: it refuses a read-only key
+/// and does not reserve or bill tokens.
+async fn require_inference(api: &str, key: &str, who: &Whoami) -> Result<()> {
+    if let Some(scopes) = &who.scopes {
+        if scopes.iter().any(|s| scope_is_inference(s)) {
+            return Ok(());
+        }
+        bail!("{LACKS_INFERENCE}");
+    }
+    let response = crate::http::authed_client()
+        .get(format!("{}/v1/models", api.trim_end_matches('/')))
+        .header(reqwest::header::USER_AGENT, crate::config::USER_AGENT)
+        .bearer_auth(key.trim())
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .context("checking whether this Zalthar key can run inference")?;
+    let response = super::sse::checked(response).await?;
+    // Success is the inference gate. The catalog is not part of sign-in.
+    let _ = crate::http::error_text(
+        response,
+        crate::http::BODY_IDLE_TIMEOUT,
+        crate::http::BODY_TOTAL_TIMEOUT,
+    )
+    .await;
+    Ok(())
 }
 
 /// What happened to the stored key on the server during `nyq logout zalthar`.
@@ -1180,6 +1253,7 @@ mod tests {
             200,
             json!({
                 "org_id":"org_1","org_name":"Acme","key_id":"key_1",
+                "scopes":["inference","read"],
                 "plan":{"code":"nyq-pro","name":"nyq Pro","status":"active","windows":[
                     {"name":"5h","used_requests":12,"limit_requests":600,"used_tokens":1234,"limit_tokens":4000000,"resets_at":"2026-11-24T18:30:00Z"}
                 ]}
@@ -1308,6 +1382,7 @@ mod tests {
             200,
             json!({
                 "org_id":"org_1","org_name":"Acme","key_id":"key_1",
+                "scopes":["inference","read"],
                 "plan":{"code":"nyq-pro","name":"nyq Pro","status":"active"}
             })
             .to_string(),
@@ -1333,6 +1408,183 @@ mod tests {
             stored.default_model.as_deref(),
             Some("nyq-pro/deepseek-flash")
         );
+        task.await.unwrap();
+    }
+
+    fn whoami_body(scopes: Option<&[&str]>) -> String {
+        let mut body = json!({
+            "org_id": "org_1",
+            "org_name": "Acme",
+            "key_id": "key_1",
+            "plan": {"code": "nyq-pro", "name": "nyq Pro", "status": "active"}
+        });
+        if let Some(scopes) = scopes {
+            body["scopes"] = json!(scopes);
+        }
+        body.to_string()
+    }
+
+    #[tokio::test]
+    async fn pasted_read_only_scope_is_refused() {
+        for scopes in [Some(&["read"][..]), Some(&[][..])] {
+            let (api, mut requests, task) = server(vec![(200, whoami_body(scopes))]).await;
+            let dir = tempfile::tempdir().unwrap();
+            let err = login_key_at(dir.path(), "zk-read", &api)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err, LACKS_INFERENCE);
+            assert!(stored(dir.path()).is_none());
+            let request = requests.recv().await.unwrap().to_lowercase();
+            assert!(request.starts_with("get /api/cli/whoami "), "{request}");
+            assert!(
+                requests.try_recv().is_err(),
+                "whoami scopes are enough; models must not be probed"
+            );
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn pasted_inference_scope_skips_the_probe() {
+        let (api, mut requests, task) =
+            server(vec![(200, whoami_body(Some(&["READ", "Inference"])))]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let msg = login_key_at(dir.path(), "zk-infer", &api).await.unwrap();
+        assert!(msg.starts_with("Signed in to Zalthar."), "{msg}");
+        assert_eq!(stored(dir.path()).unwrap().key, "zk-infer");
+        let request = requests.recv().await.unwrap().to_lowercase();
+        assert!(request.starts_with("get /api/cli/whoami "), "{request}");
+        assert!(requests.try_recv().is_err());
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pasted_key_without_scopes_probes_models() {
+        let (api, mut requests, task) = server(vec![
+            (200, whoami_body(None)),
+            (200, r#"{"object":"list","data":[]}"#.into()),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let msg = login_key_at(dir.path(), "zk-pasted", &api).await.unwrap();
+        assert!(msg.starts_with("Signed in to Zalthar."), "{msg}");
+        assert_eq!(stored(dir.path()).unwrap().key, "zk-pasted");
+        let who = requests.recv().await.unwrap().to_lowercase();
+        assert!(
+            who.starts_with("get /api/cli/whoami ")
+                && who.contains("authorization: bearer zk-pasted"),
+            "{who}"
+        );
+        let probe = requests.recv().await.unwrap().to_lowercase();
+        assert!(
+            probe.starts_with("get /v1/models ")
+                && probe.contains("authorization: bearer zk-pasted"),
+            "{probe}"
+        );
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pasted_key_without_scopes_is_refused_when_models_deny_inference() {
+        let (api, mut requests, task) = server(vec![
+            (200, whoami_body(None)),
+            (
+                403,
+                r#"{"error":{"message":"This API key does not have the inference scope.","type":"permission_error","code":"permission_denied"}}"#
+                    .into(),
+            ),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let err = login_key_at(dir.path(), "zk-read", &api)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, LACKS_INFERENCE);
+        assert!(stored(dir.path()).is_none());
+        let _who = requests.recv().await.unwrap();
+        let probe = requests.recv().await.unwrap().to_lowercase();
+        assert!(probe.starts_with("get /v1/models "), "{probe}");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pasted_key_email_gate_is_not_a_bad_key() {
+        let (api, _requests, task) = server(vec![(
+            403,
+            r#"{"_tag":"Forbidden","message":"A verified organization owner or admin is required to use this API key."}"#
+                .into(),
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let err = login_key_at(dir.path(), "zk-unverified", &api)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, crate::provider::sse::VERIFY_EMAIL_MESSAGE);
+        assert!(!err.to_ascii_lowercase().contains("rejected"), "{err}");
+        assert!(stored(dir.path()).is_none());
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pasted_key_email_gate_on_the_models_probe() {
+        let (api, _requests, task) = server(vec![
+            (200, whoami_body(None)),
+            (
+                403,
+                r#"{"error":{"message":"A verified organization owner or admin is required to use this API key.","type":"permission_error","code":"permission_denied"}}"#
+                    .into(),
+            ),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let err = login_key_at(dir.path(), "zk-unverified", &api)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, crate::provider::sse::VERIFY_EMAIL_MESSAGE);
+        assert!(stored(dir.path()).is_none());
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exchange_names_the_verified_email_gate() {
+        let (url, _requests, task) = server(vec![(
+            403,
+            r#"{"_tag":"Forbidden","message":"Verify your email first."}"#.into(),
+        )])
+        .await;
+        let err = exchange(&url, "c", "v").await.unwrap_err().to_string();
+        assert!(
+            err.contains(crate::provider::sse::VERIFY_EMAIL_MESSAGE),
+            "{err}"
+        );
+        assert!(
+            !err.to_ascii_lowercase().contains("api access denied"),
+            "{err}"
+        );
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_inference_scope_is_not_saved() {
+        let (api, _requests, task) = server(vec![
+            (200, whoami_body(None)),
+            (500, "upstream down".into()),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let err = login_key_at(dir.path(), "zk-unknown", &api)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("could not confirm") && err.contains("not saved"),
+            "{err}"
+        );
+        assert!(stored(dir.path()).is_none());
         task.await.unwrap();
     }
 }

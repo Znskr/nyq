@@ -509,10 +509,27 @@ fn quota_message(
     })
 }
 
+/// The platform's verified-email gate (whoami, token exchange, and the
+/// gateway) answers 403 with one of these phrases. nyq Pro should say where
+/// to fix it instead of a generic "API access denied".
+pub(crate) const VERIFY_EMAIL_MESSAGE: &str = "verify your email at app.zalthar.com";
+
+pub(crate) fn email_verification_denied(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("verify your email first")
+        || lower.contains("verify your email before using")
+        || lower.contains("verified organization owner or admin")
+}
+
 /// "API access denied · HTTP 403 · Provider: X · code: message" from a JSON
 /// error body; other bodies are shown as an excerpt after the status.
+/// A 403 from the platform's verified-email gate is
+/// [`VERIFY_EMAIL_MESSAGE`].
 pub fn http_error(status: reqwest::StatusCode, body: &str) -> String {
     let code = status.as_u16();
+    if code == 403 && email_verification_denied(body) {
+        return VERIFY_EMAIL_MESSAGE.to_string();
+    }
     let parsed = serde_json::from_str::<Value>(body).ok();
     let Some(error) = parsed
         .as_ref()
@@ -682,6 +699,34 @@ mod parsing_tests {
         assert_eq!(
             e(403, r#"{"error":{"code":"model_not_allowed","message":"this key may not use the model","provider":"anthropic"}}"#),
             "API access denied · HTTP 403 · Provider: anthropic · model_not_allowed: this key may not use the model"
+        );
+        assert_eq!(
+            e(
+                403,
+                r#"{"error":{"message":"A verified organization owner or admin is required to use this API key.","type":"permission_error","code":"permission_denied"}}"#
+            ),
+            super::VERIFY_EMAIL_MESSAGE
+        );
+        assert_eq!(
+            e(
+                403,
+                r#"{"_tag":"Forbidden","message":"Verify your email first."}"#
+            ),
+            super::VERIFY_EMAIL_MESSAGE
+        );
+        assert_eq!(
+            e(
+                403,
+                r#"{"error":{"message":"Verify your email before using the playground.","code":"permission_denied"}}"#
+            ),
+            super::VERIFY_EMAIL_MESSAGE
+        );
+        assert_eq!(
+            e(
+                403,
+                r#"{"error":{"message":"This API key does not have the inference scope.","type":"permission_error","code":"permission_denied"}}"#
+            ),
+            "API access denied · HTTP 403 · permission_denied: This API key does not have the inference scope."
         );
         assert_eq!(
             e(401, r#"{"error":{"code":"api_key_required","message":"Set OPENCODE_API_KEY\n to use this endpoint."}}"#),
