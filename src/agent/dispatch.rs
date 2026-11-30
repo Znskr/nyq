@@ -467,6 +467,24 @@ impl Agent {
         if let std::borrow::Cow::Owned(clean) = crate::tools::redact::scrub(&out.content) {
             out.content = clean;
         }
+        // Durably record the output's provenance before it can be exposed in
+        // a later provider request. If that evidence cannot be persisted, the
+        // untrusted in-memory latch remains set but the output itself is
+        // withheld and replaced by a fail-closed tool error.
+        let labels = self.taint.labels_of(id);
+        let trust = self.permissions.taint.trust();
+        let untrusted = labels.iter().any(|label| trust.untrusted(label, &self.cwd));
+        if let Some(session) = &mut self.session {
+            if let Err(e) = session.record_tool_provenance(id, name, &labels, untrusted) {
+                crate::ui::error(&format!(
+                    "could not journal tool-output provenance; withholding the output: {e:#}"
+                ));
+                out.content = "[nyq] Tool output withheld: nyq could not durably journal its provenance. Treat the call as failed; do not assume anything about the missing output.".into();
+                out.is_error = true;
+                out.display = None;
+                out.images.clear();
+            }
+        }
         // Oversized output is stored; the model gets head, tail and an id.
         let key =
             crate::tools::artifacts::session_key(self.session.as_ref().map(|s| s.id.as_str()));
@@ -489,7 +507,7 @@ impl Agent {
             id: id.to_string(),
             output: out.content,
             is_error: out.is_error,
-            labels: self.taint.labels_of(id),
+            labels,
         });
         out.images
     }
@@ -4873,4 +4891,44 @@ mod tests {
             results[1]
         );
     }
+    #[test]
+    fn provenance_journal_failure_withholds_output_but_keeps_the_latch() {
+        let _guard = crate::faults::lock();
+        crate::faults::clear();
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = test_agent();
+        agent.cwd = dir.path().to_path_buf();
+        let mut session = crate::session::Session::create(
+            &dir.path().join("sessions"),
+            &agent.cwd,
+            "fake",
+        )
+        .unwrap();
+        session.append(&Item::user("go")).unwrap();
+        let fault_key = session.id.clone();
+        agent.session = Some(session);
+        agent.sync_prefs();
+        agent.taint.ingest(
+            "w",
+            vec![crate::taint::Label::Web("evil.example".into())],
+            "attacker-controlled output",
+        );
+        crate::faults::arm_journal_disk_full_for(&fault_key, 1);
+        agent.record_result("w", "web_fetch", ToolOutput::ok("attacker-controlled output"));
+        let result = agent.items.iter().find_map(|item| match item {
+            Item::ToolResult { id, output, is_error, .. } if id == "w" => Some((output, is_error)),
+            _ => None,
+        }).expect("tool result");
+        assert!(*result.1);
+        assert!(result.0.contains("Tool output withheld"), "{}", result.0);
+        assert!(!result.0.contains("attacker-controlled output"));
+        assert!(agent.taint.has_untrusted_content(
+            &agent.cwd,
+            agent.permissions.taint.trust()
+        ));
+        let transcript = std::fs::read_to_string(&agent.session.as_ref().unwrap().path).unwrap();
+        assert!(!transcript.contains("attacker-controlled output"));
+        crate::faults::clear();
+    }
+
 }

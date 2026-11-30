@@ -17,6 +17,7 @@ mod envscrub;
 mod export;
 mod extensions;
 mod external_agent;
+mod faults;
 mod fileutil;
 mod git_repo;
 mod github;

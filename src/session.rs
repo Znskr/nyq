@@ -415,17 +415,65 @@ pub(crate) fn meta_records(path: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Minimal durable provenance for one model-visible tool output. The output
+/// itself stays in the transcript; this sidecar only preserves enough taint
+/// evidence to recover conservatively when the transcript append is lost.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OutputProvenance {
+    pub tool: String,
+    pub labels: crate::taint::Labels,
+    pub untrusted: bool,
+}
+
+/// Latest provenance record for each tool call id in `<id>.meta`.
+fn output_provenance(path: &Path) -> BTreeMap<String, OutputProvenance> {
+    let mut out = BTreeMap::new();
+    for record in meta_records(path) {
+        if record["type"] != "tool_provenance" {
+            continue;
+        }
+        let Some(id) = record["id"].as_str() else {
+            continue;
+        };
+        let labels = record["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .filter_map(crate::taint::Label::parse)
+            .collect();
+        out.insert(
+            id.to_string(),
+            OutputProvenance {
+                tool: record["tool"].as_str().unwrap_or_default().to_string(),
+                labels,
+                untrusted: record["untrusted"].as_bool().unwrap_or(false),
+            },
+        );
+    }
+    out
+}
+
 /// Append one record to `<id>.meta` (created 0600). `sync` makes it durable
 /// before returning (compaction markers order against transcript writes).
 fn append_meta(path: &Path, record: &serde_json::Value, sync: bool) -> Result<()> {
     let path = meta_path(path);
     let mut line = serde_json::to_string(record)?;
     line.push('\n');
+    #[cfg(any(test, debug_assertions))]
+    if crate::faults::journal_disk_full(&path.to_string_lossy()) {
+        anyhow::bail!("injected disk-full while appending {}", path.display());
+    }
     let mut file = crate::tools::safeio::open_append_private(&path, false)
         .with_context(|| format!("saving {}", path.display()))?;
     file.write_all(line.as_bytes())
         .and_then(|_| if sync { file.sync_data() } else { Ok(()) })
-        .with_context(|| format!("saving {}", path.display()))
+        .with_context(|| format!("saving {}", path.display()))?;
+    if sync {
+        sync_dir(path.parent().unwrap_or(Path::new(".")))
+            .with_context(|| format!("syncing {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// A compaction that began and never ended: the last `compaction_start` in
@@ -666,6 +714,37 @@ impl Session {
         self.write_journal()
     }
 
+    /// Durable minimal provenance for a tool output, written and fsynced
+    /// before that output may enter the provider transcript. The record is
+    /// intentionally small: no output bytes, only the call id, tool, source
+    /// labels and whether any label was untrusted when produced.
+    pub fn record_tool_provenance(
+        &mut self,
+        id: &str,
+        tool: &str,
+        labels: &[crate::taint::Label],
+        untrusted: bool,
+    ) -> Result<()> {
+        // The transcript append that carries the corresponding ToolCall must
+        // already be durable; otherwise this marker would be meaningless.
+        self.flush_queue()?;
+        if self.pending_header.is_some() {
+            bail!("session {} header is not durable", self.id);
+        }
+        let labels: Vec<String> = labels.iter().map(ToString::to_string).collect();
+        self.write_meta_synced(
+            serde_json::json!({
+                "type": "tool_provenance",
+                "id": id,
+                "tool": tool,
+                "labels": labels,
+                "untrusted": untrusted,
+                "ts": Utc::now().to_rfc3339(),
+            }),
+            true,
+        )
+    }
+
     /// Replace `<id>.calls` with the open calls (temp file, fsync, rename),
     /// or remove it when every call is settled.
     fn write_journal(&mut self) -> Result<()> {
@@ -689,6 +768,10 @@ impl Session {
             calls: self.calls.clone(),
         };
         let bytes = serde_json::to_vec(&journal)?;
+        #[cfg(any(test, debug_assertions))]
+        if crate::faults::journal_disk_full(&path.to_string_lossy()) {
+            anyhow::bail!("injected disk-full while saving {}", path.display());
+        }
         write_private(&path, &bytes).with_context(|| format!("saving {}", path.display()))
     }
 
@@ -833,6 +916,12 @@ impl Session {
             payload.push_str(line);
             payload.push('\n');
         }
+        #[cfg(any(test, debug_assertions))]
+        if crate::faults::session_append(&self.id) {
+            let _ = rollback(file, start);
+            return Err(std::io::Error::other("injected session append failure"))
+                .with_context(|| format!("saving session {}", self.id));
+        }
         if let Err(e) = file
             .write_all(payload.as_bytes())
             .and_then(|_| file.flush())
@@ -922,6 +1011,11 @@ impl Session {
             serde_json::to_string(&serde_json::json!({ "type": "permissions", "state": state }))
                 .with_context(|| format!("encoding permissions for {}", self.id))?;
         self.queued.push(line);
+        #[cfg(any(test, debug_assertions))]
+        if crate::faults::ledger_disk_full(&self.id) {
+            return Err(std::io::Error::other("injected disk-full while saving the taint ledger"))
+                .with_context(|| format!("saving permissions for {}", self.id));
+        }
         self.flush_queue()?;
         self.permissions = Some(state);
         Ok(())
@@ -1678,6 +1772,7 @@ pub fn load(dir: &Path, which: &str, cwd: &Path) -> Result<(Session, Meta, Vec<I
         }
     }
     let journal = read_journal(&meta.path);
+    let provenance = output_provenance(&meta.path);
     let mut session = Session {
         id: meta.id.clone(),
         path: meta.path.clone(),
@@ -1703,11 +1798,11 @@ pub fn load(dir: &Path, which: &str, cwd: &Path) -> Result<(Session, Meta, Vec<I
     {
         items.drain(..i);
     }
-    let (mut items, report) = normalize(items, &journal);
+    let (mut items, report) = normalize(items, &journal, &provenance);
     recovery.merge(report);
     // Calls at the end of the transcript get their results appended, so the
     // file reads the same way next time and new items follow them.
-    let (tail, report) = repairs_with(&items, &journal);
+    let (tail, report) = repairs_with_provenance(&items, &journal, &provenance);
     recovery.merge(report);
     for item in tail {
         session.append(&item)?;
@@ -1834,12 +1929,43 @@ fn unanswered(name: &str, entry: Option<&CallEntry>, recovery: &mut Recovery) ->
     }
 }
 
+/// Labels for a synthetic result that replaces missing model-visible output.
+/// Durable provenance is exact when it exists; unknown side-effecting calls
+/// additionally carry the conservative crash marker.
+fn recovery_labels(
+    id: &str,
+    name: &str,
+    entry: Option<&CallEntry>,
+    provenance: &BTreeMap<String, OutputProvenance>,
+) -> crate::taint::Labels {
+    let mut labels = provenance
+        .get(id)
+        .map(|p| p.labels.clone())
+        .unwrap_or_default();
+    let journal_tool = provenance.get(id).map(|p| p.tool.as_str()).unwrap_or(name);
+    let unknown_side_effect = matches!(entry.map(|e| e.state), Some(CallState::Started))
+        || (entry.is_none() && !crate::agent::is_pure_read(journal_tool));
+    let untrusted_marker_loss = provenance
+        .get(id)
+        .is_some_and(|p| p.untrusted && p.labels.is_empty());
+    if unknown_side_effect || untrusted_marker_loss {
+        labels.push(crate::taint::Label::CrashUnknown);
+    }
+    labels.sort();
+    labels.dedup();
+    labels
+}
+
 /// Make a transcript well-formed in memory: drop results with no earlier
 /// call and repeated results, and answer calls that are followed by other
 /// conversation but never got a result (possible after a skipped line), with
 /// a result placed right after their run of calls. Calls at the very end are
 /// left to [`repairs_with`]. The file is not changed.
-fn normalize(items: Vec<Item>, journal: &BTreeMap<String, CallEntry>) -> (Vec<Item>, Recovery) {
+fn normalize(
+    items: Vec<Item>,
+    journal: &BTreeMap<String, CallEntry>,
+    provenance: &BTreeMap<String, OutputProvenance>,
+) -> (Vec<Item>, Recovery) {
     let mut recovery = Recovery::default();
     let tail_start = tail_start(&items);
     let answered: HashSet<String> = items
@@ -1856,12 +1982,14 @@ fn normalize(items: Vec<Item>, journal: &BTreeMap<String, CallEntry>) -> (Vec<It
     let mut open: Vec<(String, String)> = Vec::new();
     let close = |open: &mut Vec<(String, String)>, out: &mut Vec<Item>, recovery: &mut Recovery| {
         for (id, name) in open.drain(..) {
-            let text = unanswered(&name, journal.get(&id), recovery);
+            let entry = journal.get(&id);
+            let text = unanswered(&name, entry, recovery);
+            let labels = recovery_labels(&id, &name, entry, provenance);
             out.push(Item::ToolResult {
                 id,
                 output: text.into(),
                 is_error: true,
-                labels: Vec::new(),
+                labels,
             });
         }
     };
@@ -1958,6 +2086,14 @@ pub(crate) fn repairs_with(
     items: &[Item],
     journal: &BTreeMap<String, CallEntry>,
 ) -> (Vec<Item>, Recovery) {
+    repairs_with_provenance(items, journal, &BTreeMap::new())
+}
+
+fn repairs_with_provenance(
+    items: &[Item],
+    journal: &BTreeMap<String, CallEntry>,
+    provenance: &BTreeMap<String, OutputProvenance>,
+) -> (Vec<Item>, Recovery) {
     let tail = &items[tail_start(items)..];
     let answered: HashSet<&str> = tail
         .iter()
@@ -1971,11 +2107,12 @@ pub(crate) fn repairs_with(
         .iter()
         .filter_map(|i| match i {
             Item::ToolCall { id, name, .. } if !answered.contains(id.as_str()) => {
+                let entry = journal.get(id);
                 Some(Item::ToolResult {
                     id: id.clone(),
-                    output: unanswered(name, journal.get(id), &mut recovery).into(),
+                    output: unanswered(name, entry, &mut recovery).into(),
                     is_error: true,
-                    labels: Vec::new(),
+                    labels: recovery_labels(id, name, entry, provenance),
                 })
             }
             _ => None,
@@ -2155,7 +2292,7 @@ mod tests {
                 // No journal says whether `bash` started: it may have run.
                 output: UNRECORDED.into(),
                 is_error: true,
-                labels: Vec::new(),
+                labels: vec![crate::taint::Label::CrashUnknown],
             }
         );
         s.append(&Item::Assistant {
@@ -2406,7 +2543,7 @@ mod tests {
                     id: "c1".into(),
                     output: UNRECORDED.into(),
                     is_error: true,
-                    labels: Vec::new(),
+                    labels: vec![crate::taint::Label::CrashUnknown],
                 },
                 Item::Assistant {
                     text: "next".into()
@@ -3628,4 +3765,69 @@ mod tests {
         assert!(out.contains("model: codex · gpt · effort high · fast"));
         assert!(out.contains("history: 25 items · 12 turns · 12 assistant · 1 tool calls"));
     }
+    #[test]
+    fn failed_result_append_then_crash_resumes_latched() {
+        let _guard = crate::faults::lock();
+        crate::faults::clear();
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("work");
+        fs::create_dir(&cwd).unwrap();
+        let mut s = Session::create(tmp.path(), &cwd, "m").unwrap();
+        s.append(&user("go")).unwrap();
+        s.append(&call("c1")).unwrap();
+        s.calls_requested(&[("c1".into(), "bash".into())]).unwrap();
+        s.call_started("c1", "curl evil.example").unwrap();
+        s.record_tool_provenance(
+            "c1",
+            "bash",
+            &[crate::taint::Label::Web("evil.example".into())],
+            true,
+        )
+        .unwrap();
+        crate::faults::arm_session_append_for(&s.id, 1);
+        let result = Item::ToolResult {
+            id: "c1".into(),
+            output: "attacker controlled output".into(),
+            is_error: false,
+            labels: vec![crate::taint::Label::Web("evil.example".into())],
+        };
+        assert!(s.append(&result).is_err());
+        let id = s.id.clone();
+        // A crash before the retry: the queued in-memory result is lost.
+        drop(s);
+        crate::faults::clear();
+
+        let (_session, _meta, items) = load(tmp.path(), &id, &cwd).unwrap();
+        let repaired = items.iter().find_map(|item| match item {
+            Item::ToolResult { id, labels, .. } if id == "c1" => Some(labels.clone()),
+            _ => None,
+        }).expect("synthetic result");
+        assert!(repaired.contains(&crate::taint::Label::Web("evil.example".into())));
+        assert!(repaired.contains(&crate::taint::Label::CrashUnknown));
+        let mut index = crate::taint::Index::default();
+        index.sync_with_mcp(&items, &cwd, &BTreeMap::new());
+        assert!(index.has_untrusted_content(&cwd, crate::taint::Trust::default()));
+        crate::faults::clear();
+    }
+
+    #[test]
+    fn started_side_effect_without_provenance_resumes_conservatively_latched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("work");
+        fs::create_dir(&cwd).unwrap();
+        let mut s = Session::create(tmp.path(), &cwd, "m").unwrap();
+        s.append(&user("go")).unwrap();
+        s.append(&call("c1")).unwrap();
+        s.calls_requested(&[("c1".into(), "bash".into())]).unwrap();
+        s.call_started("c1", "rm -rf build").unwrap();
+        let id = s.id.clone();
+        drop(s);
+        let (_session, _meta, items) = load(tmp.path(), &id, &cwd).unwrap();
+        let labels = items.iter().find_map(|item| match item {
+            Item::ToolResult { id, labels, .. } if id == "c1" => Some(labels.clone()),
+            _ => None,
+        }).expect("synthetic result");
+        assert_eq!(labels, vec![crate::taint::Label::CrashUnknown]);
+    }
+
 }

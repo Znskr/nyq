@@ -98,6 +98,9 @@ pub enum Label {
     Project(String),
     /// Skill text.
     Skill,
+    /// A crash/restart hid whether model-visible output or side effects were
+    /// fully recorded; conservative recovery provenance.
+    CrashUnknown,
 }
 
 pub type Labels = Vec<Label>;
@@ -115,6 +118,7 @@ impl Label {
             Label::External(_) => "external",
             Label::Project(_) => "project",
             Label::Skill => "skill",
+            Label::CrashUnknown => "crash-unknown",
         }
     }
 
@@ -127,7 +131,7 @@ impl Label {
             | Label::Child(v)
             | Label::External(v)
             | Label::Project(v) => Some(v),
-            Label::User | Label::Exec | Label::Skill => None,
+            Label::User | Label::Exec | Label::Skill | Label::CrashUnknown => None,
         }
     }
 
@@ -140,6 +144,7 @@ impl Label {
             ("user", None) => Label::User,
             ("exec", None) => Label::Exec,
             ("skill", None) => Label::Skill,
+            ("crash-unknown", None) => Label::CrashUnknown,
             ("file", Some(v)) => Label::File(v),
             ("web", Some(v)) => Label::Web(v),
             ("mcp", Some(v)) => Label::Mcp(v),
@@ -166,6 +171,7 @@ impl Label {
 /// The label kinds a rule may name.
 pub const KINDS: &[&str] = &[
     "user", "file", "exec", "web", "mcp", "ext", "child", "external", "project", "skill",
+    "crash-unknown",
 ];
 
 impl fmt::Display for Label {
@@ -1376,7 +1382,8 @@ impl Trust {
             | Label::Ext(_)
             | Label::Child(_)
             | Label::External(_)
-            | Label::Project(_) => true,
+            | Label::Project(_)
+            | Label::CrashUnknown => true,
             Label::File(path) => {
                 if self.workspace_files_untrusted {
                     return true;
