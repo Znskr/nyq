@@ -290,6 +290,14 @@ impl crate::tools::Tool for Probe {
             parameters: serde_json::json!({}),
         }
     }
+    /// A probe named like an MCP tool (`mcp__server__tool`) carries that
+    /// registration identity, as a real MCP tool would; deferred selection
+    /// is keyed on it.
+    fn mcp_origin(&self) -> Option<(String, String)> {
+        let rest = self.name.strip_prefix("mcp__")?;
+        let (server, tool) = rest.split_once("__")?;
+        Some((server.into(), tool.into()))
+    }
     fn effects(&self, args: &Value) -> crate::tools::Effects {
         (self.effects)(args)
     }

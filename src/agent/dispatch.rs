@@ -3351,9 +3351,15 @@ mod tests {
             .unwrap();
         assert_eq!(ui.asked.len(), 2);
         assert!(
-            ui.asked.iter().all(|(_, save)| save
-                .as_deref()
-                .is_some_and(|r| r.starts_with("exact:v1:mcp:wiki:ask:"))),
+            ui.asked
+                .iter()
+                .all(|(_, save)| save.as_deref().is_some_and(|r| {
+                    // Exact saves are schema-pinned `exact:v2:` rules for this
+                    // one MCP tool.
+                    r.starts_with("exact:v2:")
+                        && crate::agent::permission_rules::exact_rule_identity(r).as_deref()
+                            == Some("mcp:wiki:ask")
+                })),
             "{:?}",
             ui.asked
         );

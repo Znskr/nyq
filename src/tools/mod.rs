@@ -929,9 +929,10 @@ impl Registry {
 
     #[cfg(test)]
     pub(crate) fn select_mcp_for_test(&mut self, name: &str) {
-        if let Some(key) = self.mcp_selection_key(name) {
-            self.selected.insert(key);
-        }
+        let key = self
+            .mcp_selection_key(name)
+            .unwrap_or_else(|| panic!("{name} is not a registered MCP tool with an origin"));
+        self.selected.insert(key);
     }
 
     /// Whether a deferred MCP tool's exact registered schema was explicitly
