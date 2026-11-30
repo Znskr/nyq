@@ -1104,3 +1104,42 @@ fn file_and_search_results_redact_password_assignments() {
         }
     }
 }
+
+#[test]
+fn a_simple_shell_read_allows_a_following_edit() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("code.txt"), "alpha\nbeta\n").unwrap();
+
+    let bash_call = delta(
+        json!({"tool_calls": [{"index": 0, "id": "call_read", "type": "function",
+        "function": {"name": "bash", "arguments": "{\"command\":\"sed -n '1,20p' code.txt\"}"}}]}),
+    );
+    let edit_call = delta(
+        json!({"tool_calls": [{"index": 0, "id": "call_edit", "type": "function",
+        "function": {"name": "edit_file", "arguments": "{\"path\":\"code.txt\",\"old_string\":\"beta\",\"new_string\":\"gamma\"}"}}]}),
+    );
+    let (url, _seen) = fake_server(vec![
+        vec![bash_call],
+        vec![edit_call],
+        vec![delta(json!({"content": "Done."}))],
+    ]);
+    let out = Command::new(env!("CARGO_BIN_EXE_nyq"))
+        .args(["--print", "--yolo", "--sandbox", "off", "update the file"])
+        .current_dir(work.path())
+        .env("NYQ_HOME", home.path())
+        .env("HOME", home.path())
+        .env("NYQ_BASE_URL", url)
+        .env("NYQ_MODEL", "fake-model")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("code.txt")).unwrap(),
+        "alpha\ngamma\n"
+    );
+}

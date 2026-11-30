@@ -192,6 +192,119 @@ pub fn read_only(cmd: &str, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
     read_only_impl(cmd, cwd, extra, true)
 }
 
+/// Files a simple shell command prints or scans, resolved against `cwd`.
+///
+/// This is deliberately narrower than a shell: pipelines and `&&`/`;` chains
+/// of literal `cat`, `head`, `tail`, print-only `sed -n`, and file-operand
+/// `grep`/`rg` commands. Anything dynamic or redirected yields no reads. The
+/// result feeds the read-before-edit ledger; it is not a security decision,
+/// so false negatives are fine and dangerous spellings are simply ignored.
+pub(crate) fn simple_file_reads(cmd: &str, cwd: &Path) -> Vec<PathBuf> {
+    let tokens = lex(cmd.trim());
+    let mut stages: Vec<Vec<Word>> = vec![Vec::new()];
+    for token in tokens.unwrap_or_default() {
+        match token {
+            Token::Word(w) => stages.last_mut().unwrap().push(w),
+            Token::Op(op) if matches!(op.as_str(), "&&" | ";" | "|") => stages.push(Vec::new()),
+            Token::Op(_) => return Vec::new(),
+        }
+    }
+    let mut out = Vec::new();
+    let mut dir = cwd.to_path_buf();
+    for words in stages.iter().filter(|s| !s.is_empty()) {
+        if words.iter().any(|w| w.dynamic) {
+            continue;
+        }
+        let w: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        let Some((&program, args)) = w.split_first() else {
+            continue;
+        };
+        let mut push = |p: &str| {
+            if let Some(full) = crate::agent::lexical(&dir, p) {
+                if !out.contains(&full) {
+                    out.push(full);
+                }
+            }
+        };
+        match program {
+            "cd" => {
+                if let [target] = args {
+                    if let Some(full) = crate::agent::lexical(&dir, target) {
+                        dir = full;
+                    }
+                }
+            }
+            "cat" => {
+                if let Some((_, ops)) = split_options(args, |_| BOOL) {
+                    for p in ops {
+                        push(p);
+                    }
+                }
+            }
+            "head" | "tail" => {
+                let flag = |f: &str| match f {
+                    "-n" | "-c" | "--lines" | "--bytes" => VALUE,
+                    "-q" | "-v" | "-z" | "--quiet" | "--silent" | "--verbose" => BOOL,
+                    _ if f.starts_with('-') && f.len() > 1 => BOOL,
+                    _ => None,
+                };
+                if let Some((_, ops)) = split_options(args, flag) {
+                    for p in ops {
+                        push(p);
+                    }
+                }
+            }
+            "sed" => {
+                // Only `sed -n SCRIPT FILE...` where SCRIPT is a print script
+                // (`1,20p`, `/re/,+8p`). `sed` can write
+                // with `-i` or `w`; those spellings simply do not count.
+                if args.iter().any(|a| *a == "-i" || a.starts_with("-i")) || !args.contains(&"-n") {
+                    continue;
+                }
+                let mut positional = Vec::new();
+                let mut i = 0;
+                while i < args.len() {
+                    match args[i] {
+                        "-e" => {
+                            i += 1;
+                        }
+                        a if a.starts_with('-') => {}
+                        a => positional.push(a),
+                    }
+                    i += 1;
+                }
+                let script_count = positional
+                    .iter()
+                    .take_while(|s| s.ends_with('p') && !s.contains('w'))
+                    .count();
+                if script_count == 0 {
+                    continue;
+                }
+                for p in positional.iter().skip(script_count) {
+                    push(p);
+                }
+            }
+            "grep" | "rg" => {
+                let rg = program == "rg";
+                if let Some((pattern_given, ops)) = split_options(args, |f| search_flag(rg, f)) {
+                    let pattern_given = pattern_given
+                        || (rg && args.iter().any(|a| matches!(*a, "--files" | "--type-list")));
+                    let files = if pattern_given {
+                        &ops[..]
+                    } else {
+                        ops.get(1..).unwrap_or(&[])
+                    };
+                    for p in files {
+                        push(p);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Shell-quote one word.
 fn quote(w: &str) -> String {
     let plain = !w.is_empty()
@@ -1395,6 +1508,26 @@ mod tests {
     fn ro(cmd: &str) -> Option<String> {
         let dir = test_repo();
         read_only(cmd, dir.path(), &[])
+    }
+
+    #[test]
+    fn simple_shell_reads_are_extracted_conservatively() {
+        let root = std::env::temp_dir().join("nyq-shell-read-test");
+        let reads = simple_file_reads(
+            "cd sub && sed -n '1,20p' src/a.rs && grep -n needle src/b.rs | head -5; cat c.txt",
+            &root,
+        );
+        assert_eq!(
+            reads,
+            vec![
+                root.join("sub/src/a.rs"),
+                root.join("sub/src/b.rs"),
+                root.join("sub/c.txt"),
+            ]
+        );
+        assert!(simple_file_reads("cat a.txt > copy", &root).is_empty());
+        assert!(simple_file_reads("cat $file", &root).is_empty());
+        assert!(simple_file_reads("sed -i s/a/b/ a.txt", &root).is_empty());
     }
 
     #[test]

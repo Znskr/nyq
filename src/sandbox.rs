@@ -29,7 +29,13 @@
 //! have no sandbox; `check` reports that. `NYQ_SANDBOX_GIT_WRITABLE=1` opts
 //! out of git-metadata protection on both, `NYQ_SANDBOX_GIT_STRICT=1`
 //! refuses to run when that protection cannot be applied (the default is a
-//! warning and `partial` enforcement status).
+//! warning and `partial` enforcement status). In the non-strict fallback the
+//! helper applies every mount the kernel accepts, reports precisely which pin
+//! or read-only bind failed, and the outer process strips that static report
+//! from model-visible tool output after surfacing it once on user stderr:
+//! failed pins lose rename protection and failed read-only paths stay
+//! writable, while accepted mounts and the post-command link check remain in
+//! force.
 #![cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
@@ -105,9 +111,11 @@ impl Default for Policy {
 static SHOWN_NOTES: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
     std::sync::Mutex::new(None);
 
-/// The sandbox helper prints its notes (e.g. ".git metadata stays writable"
-/// when a nested user namespace refuses the mounts) on every command. Keep
-/// each distinct note the first time only; `SECURITY` warnings always stay.
+/// The sandbox helper prints its notes on every command. Keep each distinct
+/// operational note the first time only; `SECURITY` warnings always stay.
+/// `.git metadata stays writable` is different: it is a static degradation
+/// report, not command output. The outer process reports it once on stderr
+/// and the model never pays for it in tool results.
 pub fn first_notes_only(text: String) -> String {
     if !text.contains("nyq sandbox: ") {
         return text;
@@ -117,6 +125,9 @@ pub fn first_notes_only(text: String) -> String {
     text.split_inclusive('\n')
         .filter(|line| {
             let l = line.trim_end();
+            if l.starts_with("nyq sandbox: .git metadata stays writable:") {
+                return false;
+            }
             !l.starts_with("nyq sandbox: ") || l.contains("SECURITY") || shown.insert(l.to_string())
         })
         .collect()
@@ -2396,12 +2407,26 @@ mod linux {
                 libc::MOVE_MOUNT_F_EMPTY_PATH
             };
             unsafe {
-                let tree = libc::syscall(
-                    libc::SYS_open_tree,
-                    libc::AT_FDCWD,
-                    src.as_ptr(),
-                    libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC,
-                );
+                let clone = libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC;
+                let mut recursive = false;
+                let mut tree =
+                    libc::syscall(libc::SYS_open_tree, libc::AT_FDCWD, src.as_ptr(), clone);
+                if tree < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL)
+                {
+                    // In a nested user namespace, mounts inherited from the
+                    // outer namespace are locked. A non-recursive clone of
+                    // their parent fails with EINVAL even though cloning the
+                    // subtree (locked children included) is allowed. That is
+                    // the bubblewrap case: the workspace is a bind below a
+                    // tmpfs, so an ancestor pin only succeeds recursively.
+                    recursive = true;
+                    tree = libc::syscall(
+                        libc::SYS_open_tree,
+                        libc::AT_FDCWD,
+                        src.as_ptr(),
+                        clone | libc::AT_RECURSIVE as u32,
+                    );
+                }
                 if tree < 0 {
                     return Err(format!(
                         "open_tree {}: {}",
@@ -2416,11 +2441,18 @@ mod linux {
                         propagation: 0,
                         userns_fd: 0,
                     };
+                    // A recursive clone carries submounts along; make them
+                    // read-only too so none stays writable under the bind.
+                    let flags = if recursive {
+                        libc::AT_EMPTY_PATH | libc::AT_RECURSIVE
+                    } else {
+                        libc::AT_EMPTY_PATH
+                    };
                     if libc::syscall(
                         libc::SYS_mount_setattr,
                         tree,
                         c"".as_ptr(),
-                        libc::AT_EMPTY_PATH,
+                        flags,
                         &attr,
                         std::mem::size_of::<libc::mount_attr>(),
                     ) != 0
@@ -2914,11 +2946,23 @@ mod linux {
                 enter_namespaces()?;
                 // Pins first: the read-only git binds land inside an
                 // already pinned tree.
+                // Apply every pin and read-only bind that the kernel accepts
+                // even when one path fails. In particular, an ancestor that
+                // cannot be cloned in a nested namespace must not leave
+                // hooks/config writable when the read-only binds themselves
+                // would have worked. The caller still gets an explicit
+                // partial-protection error afterwards (fatal when strict or
+                // when credential masks are in play).
+                let mut failures = Vec::new();
                 for p in &pins {
-                    bind(p, false)?;
+                    if let Err(e) = bind(p, false) {
+                        failures.push(format!("pin {}: {e}", p.display()));
+                    }
                 }
                 for m in &mounts {
-                    bind(m, true)?;
+                    if let Err(e) = bind(m, true) {
+                        failures.push(format!("read-only {}: {e}", m.display()));
+                    }
                 }
                 // Credential masks last: `.git/config` is also one of the
                 // ordinary read-only git mounts, and the inaccessible mask
@@ -2943,6 +2987,12 @@ mod linux {
                     std::env::set_current_dir(&dir).map_err(|e| {
                         format!("re-enter {} through the mounts: {e}", dir.display())
                     })?;
+                }
+                if !failures.is_empty() {
+                    return Err(format!(
+                        "{} (rename protection is lost for any failed pin; failed read-only paths stay writable)",
+                        failures.join("; ")
+                    ));
                 }
                 Ok(())
             })();
@@ -3160,12 +3210,17 @@ mod linux {
 mod note_tests {
     #[test]
     fn repeated_helper_notes_are_shown_once_security_always() {
-        let note =
-            "nyq sandbox: .git metadata stays writable: open_tree /x/.git: denied (note-test)\n";
+        let note = "nyq sandbox: .git is a file; metadata is not protected (note-test)\n";
         let first = super::first_notes_only(format!("{note}hello\n"));
         assert_eq!(first, format!("{note}hello\n"));
         let again = super::first_notes_only(format!("{note}hello\n"));
         assert_eq!(again, "hello\n");
+        let degraded =
+            "nyq sandbox: .git metadata stays writable: open_tree /x/.git: denied (note-test)\n";
+        assert_eq!(
+            super::first_notes_only(format!("{degraded}hello\n")),
+            "hello\n"
+        );
         let sec = "nyq sandbox: SECURITY: .git was swapped (note-test)\n";
         assert_eq!(super::first_notes_only(sec.into()), sec);
         assert_eq!(super::first_notes_only(sec.into()), sec);

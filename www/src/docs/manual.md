@@ -816,10 +816,13 @@ with a notice instead of an error. `max_agent_cost_usd` /
 `NYQ_MAX_AGENT_COST_USD` optionally caps the priced cost of one turn; when the ceiling
 is crossed nyq keeps the response but stops before further tool side effects. Cost
 enforcement needs known pricing for the active provider/model. If 15 tool rounds in a row change nothing in the
-workspace while most of the calls download, install, or work in temporary or home
-directories outside it, nyq steers the model back to editing the code (in a typed task
-this is a stall for the escalation ladder); edits made through the shell in a git
-workspace count as changes. If a file changes
+workspace while enough of their calls fetch upstream code or patches, read other
+trees or dependency installations for a ready-made answer, or repeat environment
+setup without leading to a test or other code run, nyq steers the model back to
+editing the code (in a typed task this is a stall for the escalation ladder).
+Creating or filling the project's environment and running its tests count as
+legitimate setup and feedback, not as drift by themselves; edits made through the
+shell in a git workspace count as changes. If a file changes
 while its edit or write waits for approval, the call is refused rather than applying a
 diff you didn't see.
 
@@ -835,7 +838,10 @@ do not count), or if the last such run reported failures (a non-zero exit, or fa
 markers such as `1 failed`, `FAILED (errors=2)` or a traceback in the output). `high`
 allows up to three such rounds and adds one review of the diff before the final answer
 (source of the problem, other call sites, edge cases, preconditions of code it now calls,
-compatibility, and reporting exactly what ran). The same state of the code is never sent
+compatibility, and reporting exactly what ran). That review is proportional: it is
+skipped when the change is small in a git workspace (one source file and no more
+than 40 added plus removed lines) and a run after the last edit passed; larger or
+multi-file changes, and changes without a passing run, still get it. The same state of the code is never sent
 back twice, so a model that explains why nothing can run is not asked again. Turns that
 change no code, subagents and typed tasks are not affected, and nothing is added to the
 system prompt. `nyq doctor` and `--dump-config` show the setting.

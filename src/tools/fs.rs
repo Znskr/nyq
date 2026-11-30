@@ -199,8 +199,9 @@ fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(bytes).into()
 }
 
-/// Per-session record of files `read_file` returned or the write tools
-/// touched, each with the content hash seen then. Mutating tools refuse an
+/// Per-session record of files `read_file` returned, simple shell commands
+/// printed or scanned, or the write tools touched, each with the content
+/// hash seen then. Mutating tools refuse an
 /// existing file that was never recorded ("read it first") or whose bytes
 /// changed ("re-read"); a missing file (a creation) passes unconditionally,
 /// as does the guard when the `read_before_edit` setting is off. Files the
@@ -220,11 +221,25 @@ impl FileLedger {
     /// Record `path`'s current content hash (a successful read or write).
     pub(crate) fn note(&self, path: &Path) {
         if let Some(hash) = content_hash(path) {
-            self.seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(Self::key(path), hash);
+            self.note_stamp(path, hash);
         }
+    }
+
+    /// The content hash [`note`](Self::note) would record for `path` now;
+    /// None for anything but a readable regular file.
+    pub(crate) fn stamp(path: &Path) -> Option<[u8; 32]> {
+        content_hash(path)
+    }
+
+    /// Record a content hash captured earlier with [`stamp`](Self::stamp).
+    /// Shell reads are stamped when the command starts and committed only
+    /// after it succeeds, so a change made later in the same command still
+    /// looks stale to the next edit.
+    pub(crate) fn note_stamp(&self, path: &Path, hash: [u8; 32]) {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(Self::key(path), hash);
     }
 
     /// Record `path` when it is a binary file (judged by its head): one the

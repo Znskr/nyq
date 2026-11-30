@@ -3,8 +3,10 @@
 //!
 //! This extends the W9 stall handling (`task.rs`) to plain turns. Every tool
 //! call is classified ([`classify`]): did it write a file inside the
-//! workspace, and was it off-site (a download or install, a web tool, or work
-//! in a temporary or home directory outside the workspace)? After
+//! workspace, was it environment setup, and was it off-site (fetching upstream
+//! code or patches, a web tool, or reading another tree)? Dependency setup is
+//! part of the work while it leads to code running; a long install loop counts
+//! as off-site after [`SETUP_GRACE`] setup calls without such feedback. After
 //! [`QUIET_ROUNDS`] consecutive tool rounds without a workspace write, with
 //! enough of their calls off-site, the turn gets a steer back to the code. In
 //! a typed task the steer is a [`StallReason::OffTask`] stall, so the
@@ -30,6 +32,8 @@ pub(crate) const QUIET_ROUNDS: usize = 15;
 const MIN_OFFSITE: usize = 5;
 /// Steers per turn.
 const MAX_STEERS: usize = 3;
+/// Environment setup calls tolerated before they count as an install loop.
+const SETUP_GRACE: usize = 8;
 
 /// Per-turn drift state (reset at the start of each turn).
 #[derive(Default)]
@@ -44,26 +48,48 @@ pub struct Drift {
     round_calls: usize,
     round_offsite: usize,
     steers: usize,
+    /// Environment setup calls since code last ran or the workspace changed.
+    setup: usize,
     /// `git status`/`git diff` fingerprint at the start of the quiet stretch
     /// (None: not a git workspace, or not taken yet).
     baseline: Option<u64>,
 }
 
-/// Fetching or installing from the network.
-static FETCH: LazyLock<Regex> = LazyLock::new(|| {
+/// Fetching upstream source or patches, rather than installing dependencies.
+static UPSTREAM_FETCH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?x)\b(
             curl | wget | aria2c
-          | git \s+ (clone|fetch)
-          | (pip3?|python[0-9.]*\s+-m\s+pip) \s+ (download|install)
-          | uv \s+ (pip|add|venv|tool|python\s+install)
-          | (npm|pnpm) \s+ (i|install|ci|add) | yarn \s+ add
-          | cargo \s+ install | go \s+ (get|install)
-          | (apt-get|apt|dnf|yum|brew|conda|mamba) \s+ (install|download)
+          | git \s+ (clone|fetch|pull)
+          | (pip3?|python[0-9.]*\s+-m\s+pip) \s+ (download|wheel)
         )\b",
     )
-    .expect("fetch regex")
+    .expect("upstream fetch regex")
 });
+/// Creating or filling the project's build/test environment.
+static SETUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?x)\b(
+            (pip3?|python[0-9.]*\s+-m\s+pip) \s+ install
+          | python[0-9.]*\s+-m\s+(ensurepip|venv|virtualenv)
+          | uv \s+ (pip\s+install|add|venv|tool\s+install|python\s+install)
+          | (npm|pnpm) \s+ (i|install|ci|add) | yarn \s+ (add|install)
+          | cargo \s+ install | go \s+ (get|install)
+          | (apt-get|apt|dnf|yum|brew|conda|mamba) \s+ install
+        )\b",
+    )
+    .expect("setup regex")
+});
+/// Commands that read or search files (as opposed to executing them).
+static INSPECT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(cat|sed|grep|rg|find|ls|head|tail|awk|perl|tar|unzip|zipinfo|du|stat|readlink)\b",
+    )
+    .expect("inspect regex")
+});
+/// A dependency installation tree, including a virtualenv inside the workspace.
+static SITE_PACKAGES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|/)(site|dist)-packages(?:/|$)").expect("packages regex"));
 /// `cd` into an absolute directory, or a search from the filesystem root.
 static CD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?:^|[\s;&|(])cd\s+["']?(/[^\s;&|)"']*)"#).expect("cd regex"));
@@ -74,7 +100,99 @@ static ABS_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:^|[\s'"=:;|&(<>])(/[A-Za-z0-9_.@+~-][^\s'";|&)<>]*)"#).expect("path regex")
 });
 
-/// What one tool call did, for drift: (wrote inside the workspace, off-site).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Classified {
+    pub wrote: bool,
+    pub offsite: bool,
+    pub setup: bool,
+}
+
+fn command_position(command: &str, pos: usize) -> bool {
+    let before = &command[..pos];
+    let start = before
+        .rfind([';', '&', '|', '\n'])
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    before[start..].split_whitespace().all(|w| {
+        (w.contains('=') && !w.starts_with('-'))
+            || matches!(
+                w,
+                "timeout" | "time" | "env" | "nice" | "stdbuf" | "sudo" | "command" | "exec"
+            )
+            || w.starts_with('-')
+            || w.chars().next().is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
+fn redirection_target(command: &str, pos: usize) -> bool {
+    command[..pos].trim_end().ends_with('>')
+}
+
+fn executed_script(command: &str, pos: usize) -> bool {
+    let before = command[..pos].trim_end();
+    let Some(program) = before.split_whitespace().last() else {
+        return false;
+    };
+    let program = program.rsplit('/').next().unwrap_or(program);
+    program.starts_with("python")
+        || program.starts_with("pypy")
+        || matches!(
+            program,
+            "node" | "ruby" | "perl" | "php" | "julia" | "Rscript"
+        )
+}
+
+fn temporary_or_home(path: &Path, cwd: &Path, home: Option<&Path>) -> bool {
+    !path.starts_with(cwd)
+        && (path.starts_with("/tmp")
+            || path.starts_with("/var/tmp")
+            || home.is_some_and(|h| path.starts_with(h) && !cwd.starts_with(path)))
+}
+
+/// Whether a shell command reads or searches outside the project. Running an
+/// interpreter or test binary from a virtualenv, user site or temporary
+/// directory is not off-site; reading that tree is.
+fn inspects_outside(command: &str, cwd: &Path, home: Option<&Path>) -> bool {
+    if ROOT_FIND.is_match(command) || !INSPECT.is_match(command) {
+        return ROOT_FIND.is_match(command);
+    }
+    if SITE_PACKAGES.is_match(command) {
+        return true;
+    }
+    if CD.captures_iter(command).any(|c| {
+        if Path::new(&c[1]).starts_with(cwd) {
+            return false;
+        }
+        let Some(whole) = c.get(0) else { return false };
+        let rest = command[whole.end()..].trim_start();
+        let rest = rest.strip_prefix("&&").unwrap_or(rest).trim_start();
+        let program = rest.split_whitespace().next().unwrap_or("");
+        INSPECT.is_match(program)
+    }) {
+        return true;
+    }
+    ABS_PATH.captures_iter(command).any(|c| {
+        let raw = c[1].trim_end_matches([',', '.', ':']);
+        let path = Path::new(raw);
+        let packages = SITE_PACKAGES.is_match(raw);
+        if !packages && !temporary_or_home(path, cwd, home) {
+            return false;
+        }
+        if path.starts_with(cwd) && !packages {
+            return false;
+        }
+        let pos = c.get(1).map(|m| m.start()).unwrap_or(0);
+        let before = command[..pos].trim_end();
+        if before.split_whitespace().last() == Some("cd") {
+            return false;
+        }
+        !command_position(command, pos)
+            && !redirection_target(command, pos)
+            && !executed_script(command, pos)
+    })
+}
+
+/// What one tool call did, for drift.
 pub(crate) fn classify(
     name: &str,
     arguments: &Value,
@@ -82,34 +200,43 @@ pub(crate) fn classify(
     ran: Option<(&Concurrency, &[PathBuf])>,
     cwd: &Path,
     home: Option<&Path>,
-) -> (bool, bool) {
+) -> Classified {
     let inside = |p: &Path| p.starts_with(cwd);
     let wrote = !out.is_error
         && (out.changed
             || matches!(ran, Some((Concurrency::WriteFs(_), writes)) if writes.iter().any(|w| inside(w))));
     if matches!(name, "web_fetch" | "web_search") {
-        return (wrote, true);
+        return Classified {
+            wrote,
+            offsite: true,
+            setup: false,
+        };
     }
-    // A temporary or home directory outside the workspace.
-    let elsewhere = |p: &str| {
-        let path = Path::new(p);
-        !inside(path)
-            && (path.starts_with("/tmp")
-                || path.starts_with("/var/tmp")
-                || home.is_some_and(|h| path.starts_with(h) && !cwd.starts_with(path)))
-    };
-    let offsite = if let Some(cmd) = arguments.get("command").and_then(Value::as_str) {
-        FETCH.is_match(cmd)
-            || ROOT_FIND.is_match(cmd)
-            || CD.captures_iter(cmd).any(|c| !inside(Path::new(&c[1])))
-            || ABS_PATH.captures_iter(cmd).any(|c| elsewhere(&c[1]))
+    let (offsite, setup) = if let Some(cmd) = arguments.get("command").and_then(Value::as_str) {
+        let setup = SETUP.is_match(cmd) && !UPSTREAM_FETCH.is_match(cmd);
+        (
+            UPSTREAM_FETCH.is_match(cmd) || (!setup && inspects_outside(cmd, cwd, home)),
+            setup,
+        )
     } else {
-        ["path", "file_path", "dir"]
+        let writing = matches!(
+            name,
+            "write_file" | "edit_file" | "multi_edit" | "apply_patch"
+        );
+        let offsite = ["path", "file_path", "dir"]
             .iter()
             .filter_map(|k| arguments.get(*k).and_then(Value::as_str))
-            .any(|p| p.starts_with('/') && !inside(Path::new(p)))
+            .any(|p| {
+                (!writing && SITE_PACKAGES.is_match(p))
+                    || (p.starts_with('/') && !inside(Path::new(p)))
+            });
+        (offsite, false)
     };
-    (wrote, offsite)
+    Classified {
+        wrote,
+        offsite,
+        setup,
+    }
 }
 
 /// A hash of the workspace's git state (status and unstaged/staged diff), to
@@ -137,9 +264,9 @@ pub(super) fn fingerprint(cwd: &Path) -> Option<u64> {
 pub(crate) fn steer_note(quiet: usize, offsite: usize, cwd: &Path) -> String {
     format!(
         "[Steer] The last {quiet} steps changed nothing in the workspace ({}); {offsite} of their tool calls went to \
-         downloading or installing, or to files outside it. The work is in this workspace: make your best edit to \
-         the code here now, then check it with what is available locally. If something truly blocks you, say what \
-         it is instead of looking further afield.",
+         fetching upstream code or patches, repeated environment setup without a test run, or files outside it. \
+         The work is in this workspace: make your best edit to the code here now, then check it with what is \
+         available locally. If something truly blocks you, say what it is instead of looking further afield.",
         cwd.display()
     )
 }
@@ -160,11 +287,20 @@ impl Agent {
     ) {
         let args: Value = serde_json::from_str(arguments).unwrap_or_default();
         let home = dirs::home_dir();
-        let (wrote, offsite) = classify(name, &args, out, ran, &self.cwd, home.as_deref());
+        let mut class = classify(name, &args, out, ran, &self.cwd, home.as_deref());
         let d = &mut self.task.drift;
+        let command = args.get("command").and_then(Value::as_str);
+        if command.is_some_and(super::diligence::runs_code) {
+            d.setup = 0;
+        } else if class.setup {
+            d.setup += 1;
+            if d.setup > SETUP_GRACE {
+                class.offsite = true;
+            }
+        }
         d.round_calls += 1;
-        d.round_wrote |= wrote;
-        d.round_offsite += usize::from(offsite);
+        d.round_wrote |= class.wrote;
+        d.round_offsite += usize::from(class.offsite);
     }
 
     /// After a tool round: count it, and steer when the turn has drifted.
@@ -174,7 +310,7 @@ impl Agent {
         let (wrote, calls, offsite) = (d.round_wrote, d.round_calls, d.round_offsite);
         (d.round_wrote, d.round_calls, d.round_offsite) = (false, 0, 0);
         if wrote {
-            (d.quiet, d.calls, d.offsite, d.baseline) = (0, 0, 0, None);
+            (d.quiet, d.calls, d.offsite, d.baseline, d.setup) = (0, 0, 0, None, 0);
             return;
         }
         if d.quiet == 0 {
@@ -193,7 +329,7 @@ impl Agent {
         let now = fingerprint(&cwd);
         let changed = now.is_some() && now != d.baseline;
         let (quiet, offsite) = (d.quiet, d.offsite);
-        (d.quiet, d.calls, d.offsite, d.baseline) = (0, 0, 0, now);
+        (d.quiet, d.calls, d.offsite, d.baseline, d.setup) = (0, 0, 0, now, 0);
         if changed {
             return;
         }
@@ -223,6 +359,14 @@ mod tests {
         ToolOutput::ok("fine")
     }
 
+    fn cl(wrote: bool, offsite: bool, setup: bool) -> Classified {
+        Classified {
+            wrote,
+            offsite,
+            setup,
+        }
+    }
+
     #[test]
     fn classifies_downloads_temp_dirs_and_workspace_writes() {
         let cwd = Path::new("/work/repo");
@@ -233,31 +377,34 @@ mod tests {
                 "bash",
                 json!({"command": "pip download django==3.2 -d /tmp/dl"})
             ),
-            (false, true)
+            cl(false, true, false)
         );
         assert_eq!(
             c(
                 "bash",
                 json!({"command": "curl -sL https://example.com/x.py"})
             ),
-            (false, true)
+            cl(false, true, false)
         );
         assert_eq!(
             c("bash", json!({"command": "cd /tmp/copy && grep -rn foo ."})),
-            (false, true)
+            cl(false, true, false)
         );
         assert_eq!(
             c("bash", json!({"command": "find / -name '*.py'"})),
-            (false, true)
+            cl(false, true, false)
         );
         assert_eq!(
             c("bash", json!({"command": "ls /home/u/.cache/pip"})),
-            (false, true)
+            cl(false, true, false)
         );
-        assert_eq!(c("web_fetch", json!({"url": "https://x"})), (false, true));
+        assert_eq!(
+            c("web_fetch", json!({"url": "https://x"})),
+            cl(false, true, false)
+        );
         assert_eq!(
             c("read_file", json!({"path": "/tmp/x/models.py"})),
-            (false, true)
+            cl(false, true, false)
         );
         // Ordinary work in the workspace is not off-site.
         assert_eq!(
@@ -265,22 +412,59 @@ mod tests {
                 "bash",
                 json!({"command": "python -m pytest tests/test_x.py"})
             ),
-            (false, false)
+            cl(false, false, false)
         );
         assert_eq!(
             c("bash", json!({"command": "cd /work/repo/src && ls"})),
-            (false, false)
+            cl(false, false, false)
         );
         assert_eq!(
             c(
                 "bash",
                 json!({"command": "/usr/bin/python3 setup.py build"})
             ),
-            (false, false)
+            cl(false, false, false)
         );
         assert_eq!(
             c("read_file", json!({"path": "src/lib.rs"})),
-            (false, false)
+            cl(false, false, false)
+        );
+        // Dependency installation and environment creation are setup, not
+        // off-site research; reading a dependency tree still is.
+        assert_eq!(
+            c(
+                "bash",
+                json!({"command": "python -m pip install -q asgiref sqlparse"})
+            ),
+            cl(false, false, true)
+        );
+        assert_eq!(
+            c(
+                "bash",
+                json!({"command": "python -m venv .venv && .venv/bin/pip install -e ."})
+            ),
+            cl(false, false, true)
+        );
+        assert_eq!(
+            c(
+                "bash",
+                json!({"command": ".venv/bin/python -m pytest tests/test_x.py"})
+            ),
+            cl(false, false, false)
+        );
+        assert_eq!(
+            c(
+                "bash",
+                json!({"command": "grep -rn ready_made .venv/lib/python3.12/site-packages/pkg"})
+            ),
+            cl(false, true, false)
+        );
+        assert_eq!(
+            c(
+                "read_file",
+                json!({"path": "/work/repo/.venv/lib/python3.12/site-packages/pkg/mod.py"})
+            ),
+            cl(false, true, false)
         );
         // A file-tool write inside the workspace is a write.
         let writes = [PathBuf::from("/work/repo/src/lib.rs")];
@@ -295,7 +479,7 @@ mod tests {
                 cwd,
                 Some(home)
             ),
-            (true, false)
+            cl(true, false, false)
         );
         // ...unless it failed.
         assert_eq!(
@@ -307,7 +491,7 @@ mod tests {
                 cwd,
                 Some(home)
             ),
-            (false, false)
+            cl(false, false, false)
         );
     }
 
@@ -367,6 +551,22 @@ mod tests {
     #[tokio::test]
     async fn quiet_local_rounds_are_left_alone() {
         let (agent, _) = run_rounds("python -m pytest -q", QUIET_ROUNDS + 5).await;
+        assert_eq!(steers(&agent), 0);
+    }
+
+    #[tokio::test]
+    async fn a_long_install_loop_is_steered() {
+        let (agent, _) = run_rounds("python -m pip install -q missing-dep", QUIET_ROUNDS + 1).await;
+        assert_eq!(steers(&agent), 1);
+    }
+
+    #[tokio::test]
+    async fn setup_that_runs_code_is_left_alone() {
+        let (agent, _) = run_rounds(
+            "python -m pip install -q missing-dep && python -m pytest -q",
+            QUIET_ROUNDS + 5,
+        )
+        .await;
         assert_eq!(steers(&agent), 0);
     }
 

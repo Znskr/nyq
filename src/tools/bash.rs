@@ -3,6 +3,7 @@
 
 use std::io;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -18,6 +19,22 @@ const MAX_TIMEOUT: u64 = 600;
 /// How long to wait after the child exits for its output pipes to close, and
 /// how long a terminated process group gets before we SIGKILL it.
 pub(super) const GRACE: Duration = Duration::from_secs(2);
+
+/// Report a degraded .git mount policy once on the user's stderr; the helper's
+/// per-command copy is stripped from model-visible output.
+static GIT_DEGRADED_NOTED: AtomicBool = AtomicBool::new(false);
+
+fn note_git_degraded(bytes: &[u8]) {
+    const MARK: &[u8] = b"nyq sandbox: .git metadata stays writable:";
+    if !bytes.windows(MARK.len()).any(|w| w == MARK)
+        || GIT_DEGRADED_NOTED.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    crate::ui::error(
+        "sandbox: .git metadata protection is degraded in this environment; failed pins lose rename protection and failed read-only paths stay writable. Run `nyq doctor` for the exact enforcement state.",
+    );
+}
 
 struct Bash;
 
@@ -152,6 +169,7 @@ impl Tool for Bash {
             &ctx.cancel,
             Some(timeout),
             store,
+            Some(&ctx.file_ledger),
         )
         .await
     }
@@ -166,7 +184,7 @@ pub(crate) async fn run_shell(
     cancel: &tokio_util::sync::CancellationToken,
     timeout: Option<Duration>,
 ) -> ToolOutput {
-    run_command(command, cwd, sandbox, cancel, timeout, None).await
+    run_command(command, cwd, sandbox, cancel, timeout, None, None).await
 }
 
 async fn run_command(
@@ -176,10 +194,22 @@ async fn run_command(
     cancel: &tokio_util::sync::CancellationToken,
     timeout: Option<Duration>,
     store: Option<(std::path::PathBuf, String)>,
+    file_ledger: Option<&std::sync::Arc<super::fs::FileLedger>>,
 ) -> ToolOutput {
     if let Some(error) = ci_network_git_block(command) {
         return ToolOutput::err(error);
     }
+    // Simple shell reads count for the read-before-edit ledger. Stamp them
+    // (content hashes) before the command starts; they are committed only
+    // after it succeeds.
+    let shell_reads: Vec<_> = if file_ledger.is_some() {
+        crate::command_effect::simple_file_reads(command, cwd)
+            .into_iter()
+            .filter_map(|p| super::fs::FileLedger::stamp(&p).map(|hash| (p, hash)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Records the .git symlinks a sandboxed command could swap; finish()
     // after the wait (Drop on the early-return paths) reverts a swap.
     let mut git_guard = crate::sandbox::GitLinkGuard::watch(sandbox, cwd);
@@ -243,6 +273,13 @@ async fn run_command(
         Outcome::TimedOut => (terminate(&mut child, pid, job.as_ref()).await, true),
     };
 
+    if !timed_out && status.as_ref().is_some_and(|s| s.success()) {
+        if let Some(ledger) = file_ledger {
+            for (path, hash) in shell_reads {
+                ledger.note_stamp(&path, hash);
+            }
+        }
+    }
     // The child is dead (exit or kill): revert any .git symlink swap it
     // made before the output is rendered.
     let link_warnings = git_guard.finish();
@@ -251,6 +288,7 @@ async fn run_command(
     capture.finish();
     let bytes = capture.render();
     drop(capture);
+    note_git_degraded(bytes.as_bytes());
     let (exit, failed) = match status.as_ref().and_then(exit_note) {
         Some(note) => match status
             .as_ref()
@@ -851,6 +889,46 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn successful_simple_shell_reads_prime_the_edit_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let ctx = make_ctx(dir.path(), &cancel);
+        std::fs::write(dir.path().join("seen.txt"), "one\ntwo\n").unwrap();
+        let out = run_command(
+            "sed -n '1,5p' seen.txt",
+            dir.path(),
+            &ctx.sandbox,
+            &ctx.cancel,
+            None,
+            None,
+            Some(&ctx.file_ledger),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(ctx
+            .file_ledger
+            .check("edit_file", &dir.path().join("seen.txt"))
+            .is_ok());
+
+        std::fs::write(dir.path().join("missed.txt"), "one\n").unwrap();
+        let out = run_command(
+            "cat missed.txt && false",
+            dir.path(),
+            &ctx.sandbox,
+            &ctx.cancel,
+            None,
+            None,
+            Some(&ctx.file_ledger),
+        )
+        .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(ctx
+            .file_ledger
+            .check("edit_file", &dir.path().join("missed.txt"))
+            .is_err());
+    }
+
     async fn run(args: Value) -> ToolOutput {
         let dir = tempfile::tempdir().unwrap();
         let ctx = make_ctx(dir.path(), &CancellationToken::new());
@@ -1005,7 +1083,16 @@ mod tests {
         let ctx = make_ctx(dir.path(), &CancellationToken::new());
         let store = Some((home.path().to_path_buf(), "s1".to_string()));
         let command = "echo FIRST-ERROR; seq 1 20000; echo LAST-LINE";
-        let out = run_command(command, dir.path(), &ctx.sandbox, &ctx.cancel, None, store).await;
+        let out = run_command(
+            command,
+            dir.path(),
+            &ctx.sandbox,
+            &ctx.cancel,
+            None,
+            store,
+            None,
+        )
+        .await;
         assert!(!out.is_error);
         assert!(
             out.content.starts_with("FIRST-ERROR\n1\n"),
@@ -1040,7 +1127,8 @@ mod tests {
         let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
         let command =
             format!("seq 1 3000; printf 'aws_secret_access_key = %s\n' '{secret}'; seq 1 1000");
-        let out = run_command(&command, dir.path(), &ctx.sandbox, &ctx.cancel, None, store).await;
+        let out = run_command(&command, dir.path(), &ctx.sandbox, &ctx.cancel, None, store, None)
+            .await;
         assert!(!out.is_error);
         let id = out
             .content
