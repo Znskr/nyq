@@ -1361,7 +1361,7 @@ parameters: {}",
                 if crate::profiles::is_ci() {
                     let message = if command
                         .as_deref()
-                        .is_some_and(|c| crate::profiles::ci_command_refused_for_cmd_fallback(c))
+                        .is_some_and(crate::profiles::ci_command_refused_for_cmd_fallback)
                     {
                         "Denied by the prompt-injection boundary: this exact ci_allowed_commands entry cannot be run through the Windows cmd fallback without changing argv quoting. Install bash for Windows or run the exact argv without a shell; nyq refuses the grant rather than executing a different command."
                     } else {

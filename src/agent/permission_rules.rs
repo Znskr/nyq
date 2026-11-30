@@ -515,10 +515,11 @@ fn object_id(expr: &str, cwd: &Path) -> Option<String> {
         .then(|| oid.bytes().all(|b| b.is_ascii_hexdigit()).then_some(oid))?
 }
 
-fn parse_push(
-    words: &[String],
-    cwd: &Path,
-) -> Option<(PathBuf, Option<String>, Option<String>, Vec<String>)> {
+/// A parsed `git push`: canonical repository directory, explicit remote,
+/// explicit refspec, and the normalized (sorted, deduplicated) options.
+type ParsedPush = (PathBuf, Option<String>, Option<String>, Vec<String>);
+
+fn parse_push(words: &[String], cwd: &Path) -> Option<ParsedPush> {
     let mut dir = cwd.to_path_buf();
     let mut i = 1;
     while i < words.len() {
@@ -2338,7 +2339,7 @@ fn hex_encode(text: &str) -> String {
 }
 
 fn hex_decode(hex: &str) -> Option<String> {
-    if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let bytes: Option<Vec<u8>> = hex
