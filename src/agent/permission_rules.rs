@@ -451,6 +451,13 @@ pub fn bash_prefix(cmd: &str) -> Option<String> {
     Some(prefix.join(" "))
 }
 
+/// A `bash_prefix` that would grant `git push` itself; pushes are granted
+/// only through [`git_push_rule`].
+fn is_git_push_prefix(prefix: &str) -> bool {
+    let mut words = prefix.split_whitespace();
+    words.next().is_some_and(|w| program_base(w) == "git") && words.next() == Some("push")
+}
+
 fn git_push_words(cmd: &str) -> Option<Vec<String>> {
     let tokens = crate::command_effect::lex(cmd)?;
     let mut words = Vec::new();
@@ -2432,10 +2439,18 @@ pub fn grant_rule(tool: &str, args: &Value) -> Option<String> {
 pub fn grant_rule_in(tool: &str, args: &Value, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
     if tool == "bash" {
         let cmd = args.get("command").and_then(Value::as_str)?;
-        if git_push_words(cmd).is_some() {
-            return git_push_rule(cmd, cwd);
+        // A push (or any git invocation with leading global options, which
+        // has no plain prefix rule anyway) is granted only as a resolved
+        // `gitpush:` rule, never as a `bash:git push` prefix. Other git
+        // subcommands keep their ordinary prefix rules.
+        if let Some(words) = git_push_words(cmd) {
+            if words[1] == "push" || words[1].starts_with('-') {
+                return git_push_rule(cmd, cwd);
+            }
         }
-        return bash_prefix(cmd).map(|p| format!("bash:{p}"));
+        return bash_prefix(cmd)
+            .filter(|p| !is_git_push_prefix(p))
+            .map(|p| format!("bash:{p}"));
     }
     if tool == "subagent" {
         return Some(format!("subagent:{}", subagent_mode(args)));
