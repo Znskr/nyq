@@ -750,6 +750,7 @@ fn resolve_program(program: &str, cwd: &Path) -> Option<PathBuf> {
 /// The exact argv of a simple shell command as a durable boundary grant,
 /// bound to the workspace root and the executable PATH resolution current
 /// when it is approved.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn bash_exact_rule(cmd: &str) -> Option<String> {
     let cwd = std::env::current_dir().ok()?;
     bash_exact_rule_in(cmd, &cwd)

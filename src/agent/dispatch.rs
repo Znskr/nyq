@@ -1551,7 +1551,7 @@ parameters: {}",
                         .and_then(serde_json::Value::as_str)
                         .and_then(|cmd| {
                             crate::agent::git_push_rule(cmd, &self.cwd)
-                                .or_else(|| crate::agent::bash_exact_rule(cmd))
+                                .or_else(|| crate::agent::bash_exact_rule_in(cmd, &self.cwd))
                         })
                 } else {
                     grant_rule_in(name, &policy_args, &self.cwd, &self.sandbox.writable)
@@ -2463,11 +2463,23 @@ mod tests {
             .unwrap();
         assert_eq!(ran.lock().unwrap().as_slice(), [command]);
         assert_eq!(ui.asked.len(), 1);
+        // The durable action is the exact argv bound to the resolved
+        // executable and to the agent's own workspace (not nyq's cwd).
+        let rule = ui.asked[0].1.as_deref().expect("a durable rule");
+        let (argv, program, workspace) =
+            crate::agent::bash_exact_binding(rule).unwrap_or_else(|| panic!("{:?}", ui.asked));
+        assert_eq!(argv, ["touch", "exact-boundary-marker"]);
+        assert!(
+            std::path::Path::new(&program).is_absolute()
+                && std::path::Path::new(&program)
+                    .file_stem()
+                    .is_some_and(|s| s == "touch"),
+            "{program}"
+        );
+        assert_eq!(workspace, crate::grants::workspace_key(&agent.cwd));
         assert_eq!(
-            ui.asked[0].1.as_deref(),
-            Some(r#"bash:=v2:["touch","exact-boundary-marker"]"#),
-            "{:?}",
-            ui.asked
+            Some(rule.to_string()),
+            crate::agent::bash_exact_rule_in(command, &agent.cwd)
         );
     }
 
