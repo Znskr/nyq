@@ -266,7 +266,8 @@ fn in_installed_skills(path: &str) -> bool {
     };
     // Fully resolved, so a link inside a skill that points elsewhere still asks.
     let skills = crate::config::home().join("skills");
-    crate::winpath::canonicalize(&skills).is_ok_and(|skills| resolved_path(&full).starts_with(skills))
+    crate::winpath::canonicalize(&skills)
+        .is_ok_and(|skills| resolved_path(&full).starts_with(skills))
 }
 
 /// A path as shown to the model and user: always with `/` separators.
@@ -919,7 +920,11 @@ impl Registry {
     fn mcp_selection_key(&self, name: &str) -> Option<(String, String, String)> {
         let entry = self.tools.iter().find(|e| e.spec.name == name)?;
         let (server, tool) = entry.tool.mcp_origin()?;
-        Some((server, tool, crate::agent::json_value_digest(&entry.spec.parameters)))
+        Some((
+            server,
+            tool,
+            crate::agent::json_value_digest(&entry.spec.parameters),
+        ))
     }
 
     #[cfg(test)]
@@ -1065,14 +1070,12 @@ impl Registry {
             .collect();
         self.tools
             .retain(|e| !visible.iter().any(|name| name == &e.spec.name));
-        self.mcp_origins
-            .retain(|_, (owner, _)| owner != server);
+        self.mcp_origins.retain(|_, (owner, _)| owner != server);
         self.selected.retain(|(owner, _, _)| owner != server);
         for entries in self.mcp_conflicts.values_mut() {
             entries.retain(|(owner, _), _| owner != server);
         }
-        self.mcp_conflicts
-            .retain(|_, entries| !entries.is_empty());
+        self.mcp_conflicts.retain(|_, entries| !entries.is_empty());
         let restore: Vec<String> = self
             .mcp_conflicts
             .iter()
@@ -1156,9 +1159,7 @@ impl Registry {
         let mut out: Vec<ToolSpec> = all
             .into_iter()
             .filter(|s| !self.deferred_builtin(&s.name))
-            .filter(|s| {
-                !defer_mcp || !mcp_search::is_mcp(&s.name) || self.mcp_selected(&s.name)
-            })
+            .filter(|s| !defer_mcp || !mcp_search::is_mcp(&s.name) || self.mcp_selected(&s.name))
             .collect();
         if defer_mcp {
             out.extend(mcp_search::meta_specs(&mcp, &self.mcp_origins));

@@ -306,7 +306,8 @@ impl Worktree {
     /// Blocking but quick; also used from the synchronous `/agents stop`.
     pub fn remove(&self) -> Result<()> {
         let git = |args: &[&str]| -> Result<std::process::Output> {
-            let mut cmd = crate::gitrun::std_command(&self.repo, crate::gitrun::RepoPolicy::Required)?;
+            let mut cmd =
+                crate::gitrun::std_command(&self.repo, crate::gitrun::RepoPolicy::Required)?;
             Ok(cmd
                 .args(args)
                 .stdout(Stdio::null())

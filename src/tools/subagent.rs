@@ -750,10 +750,20 @@ async fn drive_child(
     // merges them only after verifying they were persisted, and never treats
     // them as active session grants.
     let mut saved = Vec::new();
-    for rule in agent.permissions.allow.iter().filter(|r| !ctx.permissions.allow.contains(*r)) {
+    for rule in agent
+        .permissions
+        .allow
+        .iter()
+        .filter(|r| !ctx.permissions.allow.contains(*r))
+    {
         saved.push(format!("saved:{rule}"));
     }
-    for rule in agent.permissions.local.iter().filter(|r| !ctx.permissions.local.contains(*r)) {
+    for rule in agent
+        .permissions
+        .local
+        .iter()
+        .filter(|r| !ctx.permissions.local.contains(*r))
+    {
         saved.push(format!("saved-local:{rule}"));
     }
     ctx.granted
@@ -1873,7 +1883,12 @@ mod tests {
         assert!(Subagent.needs_approval(&policy));
         let out = Subagent.run(followup, &ctx).await;
         assert!(!out.is_error, "{}", out.content);
-        let jobs = crate::orchestration::store(&store).unwrap().lock().unwrap().jobs.len();
+        let jobs = crate::orchestration::store(&store)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .jobs
+            .len();
         assert_eq!(jobs, 2);
     }
 
@@ -3396,7 +3411,9 @@ mod tests {
         let out = results(&agent);
         assert!(out[1].contains("denied"), "{out:?}");
         assert!(seen.prompts.lock().unwrap().is_empty());
-        assert!(out.iter().any(|r| r.contains("The user denied this tool call")));
+        assert!(out
+            .iter()
+            .any(|r| r.contains("The user denied this tool call")));
         assert!(!repo.path().join("README.md").exists());
         let read: Vec<String> = crate::taint::labels_for(
             "r",

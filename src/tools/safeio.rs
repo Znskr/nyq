@@ -1888,7 +1888,8 @@ pub(crate) fn open_read_no_symlinks(path: &Path) -> io::Result<File> {
     } else {
         std::env::current_dir()?.join(path)
     };
-    let parents = private_parent_spellings(&absolute.to_string_lossy()).map_err(io::Error::other)?;
+    let parents =
+        private_parent_spellings(&absolute.to_string_lossy()).map_err(io::Error::other)?;
     let mut pins = Vec::with_capacity(parents.len());
     for parent in parents {
         pins.push(open_private_dir(Path::new(&parent))?);

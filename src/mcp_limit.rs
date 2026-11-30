@@ -600,10 +600,8 @@ mod tests {
             let (_socket, _) = listener.accept().await.unwrap();
             std::future::pending::<()>().await;
         });
-        let client = BoundedHttp::with_header_timeout(
-            crate::http::client(),
-            Duration::from_millis(30),
-        );
+        let client =
+            BoundedHttp::with_header_timeout(crate::http::client(), Duration::from_millis(30));
         let result = tokio::time::timeout(
             Duration::from_secs(2),
             client.delete_session(
@@ -616,10 +614,7 @@ mod tests {
         .await
         .expect("the header deadline did not fire");
         let err = result.expect_err("a silent server produced a response");
-        assert!(
-            format!("{err:?}").contains("response headers"),
-            "{err:?}"
-        );
+        assert!(format!("{err:?}").contains("response headers"), "{err:?}");
         task.abort();
     }
 

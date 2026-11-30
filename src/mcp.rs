@@ -912,9 +912,7 @@ impl McpManager {
                 match mcp.connect(&cfg).await {
                     Ok(tools) => {
                         let n = tools.len();
-                        mcp.shared
-                            .live
-                            .push(mcp.install_patch(&cfg.name, tools));
+                        mcp.shared.live.push(mcp.install_patch(&cfg.name, tools));
                         if announce {
                             crate::ui::info(&format!("MCP {}: {n} tools", cfg.name));
                         }
@@ -1156,13 +1154,22 @@ impl McpManager {
                 .map(|(k, v)| {
                     (
                         k.clone(),
-                        if redact_all || sensitive(k) { "<redacted>".into() } else { v.clone() },
+                        if redact_all || sensitive(k) {
+                            "<redacted>".into()
+                        } else {
+                            v.clone()
+                        },
                     )
                 })
                 .collect::<BTreeMap<_, _>>()
         };
         let transport = match &cfg.transport {
-            Transport::Stdio { command, args, env, cwd } => serde_json::json!({
+            Transport::Stdio {
+                command,
+                args,
+                env,
+                cwd,
+            } => serde_json::json!({
                 "type": "stdio",
                 "command": command,
                 "args": args,
@@ -1196,7 +1203,12 @@ impl McpManager {
         crate::agent::json_value_digest(&value)
     }
 
-    fn build_tools(&self, server: &str, trust_digest: &str, listed: Vec<rmcp::model::Tool>) -> Result<Built> {
+    fn build_tools(
+        &self,
+        server: &str,
+        trust_digest: &str,
+        listed: Vec<rmcp::model::Tool>,
+    ) -> Result<Built> {
         let mut tools: Vec<Box<dyn Tool>> = Vec::new();
         let mut seen: HashMap<String, String> = HashMap::new();
         for t in listed {
@@ -1243,7 +1255,13 @@ impl McpManager {
                             ))
                         }
                     };
-                let (tools, names) = match self.build_tools(server, &self.server_trust_digest(server).unwrap_or_else(|| "unknown-server-config".into()), listed) {
+                let (tools, names) = match self.build_tools(
+                    server,
+                    &self
+                        .server_trust_digest(server)
+                        .unwrap_or_else(|| "unknown-server-config".into()),
+                    listed,
+                ) {
                     Ok(t) => t,
                     Err(e) => return crate::ui::error(&format!("{e:#}")),
                 };

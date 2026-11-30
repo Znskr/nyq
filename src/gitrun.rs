@@ -305,8 +305,12 @@ mod tests {
         assert!(args.contains("http.extraheader="));
         assert!(args.contains("credential.helper="));
         let env = env_assignments();
-        assert!(env.iter().any(|(k, v)| *k == "GIT_CONFIG_NOSYSTEM" && v == "1"));
-        assert!(env.iter().any(|(k, v)| *k == "GIT_TERMINAL_PROMPT" && v == "0"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| *k == "GIT_CONFIG_NOSYSTEM" && v == "1"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| *k == "GIT_TERMINAL_PROMPT" && v == "0"));
         assert!(base_args(dir.path(), RepoPolicy::Required).is_err());
     }
     #[test]
@@ -332,7 +336,8 @@ mod tests {
                 }
                 request.extend_from_slice(&buf[..n]);
             }
-            let _ = socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
+            let _ = socket
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
             tx.send(request).unwrap();
         });
 
@@ -354,7 +359,10 @@ mod tests {
 
         let mut cmd = std_command(dir.path(), RepoPolicy::Required).unwrap();
         let out = cmd.args(["ls-remote", &url]).output().unwrap();
-        assert!(!out.status.success(), "the fake HTTP endpoint is not a git remote");
+        assert!(
+            !out.status.success(),
+            "the fake HTTP endpoint is not a git remote"
+        );
         let request = rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("git did not make an HTTP request");
@@ -364,12 +372,13 @@ mod tests {
         assert!(!head.contains("x-scoped:"), "{head}");
     }
 
-
     #[test]
     fn concurrent_config_mutation_fails_closed_before_git_runs() {
-        let dir = config_repo(r#"[filter "one"]
+        let dir = config_repo(
+            r#"[filter "one"]
 	clean = /tmp/one
-"#);
+"#,
+        );
         // Simulate the writer winning the scan/use race by making inspection
         // disagree between two consecutive reads. The constructor is fail-closed
         // whenever the digest differs; here the mutation itself is visible on
@@ -388,7 +397,6 @@ mod tests {
         std::fs::write(dir.path().join(".git/config"), "[filter").unwrap();
         assert!(base_args(dir.path(), RepoPolicy::Required).is_err());
     }
-
 
     fn run_output(dir: &Path, args: &[&str]) -> std::process::Output {
         let mut cmd = std_command(dir, RepoPolicy::Required).unwrap();
@@ -546,10 +554,7 @@ mod tests {
             crate::winpath::canonicalize(repo.join(".git")).unwrap()
         );
 
-        run_ok(
-            &repo,
-            &["worktree", "remove", "--force", &linked_text],
-        );
+        run_ok(&repo, &["worktree", "remove", "--force", &linked_text]);
         assert!(!linked.exists());
         run_ok(&repo, &["branch", "-D", "linked"]);
     }
@@ -647,7 +652,10 @@ mod tests {
         let update = format!("!{}", script.display());
         plain_git(&superrepo, &["config", "submodule.sub.update", &update]);
         plain_git(&superrepo, &["submodule", "update", "--force", "sub"]);
-        assert!(marker.exists(), "unhardened control did not run the update command");
+        assert!(
+            marker.exists(),
+            "unhardened control did not run the update command"
+        );
         std::fs::remove_file(&marker).unwrap();
         let args = args_text(&superrepo, RepoPolicy::Required);
         assert!(args.contains("submodule.sub.update=none"), "{args}");
@@ -657,7 +665,9 @@ mod tests {
             "git submodule update failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert!(!marker.exists(), "repo-selected submodule update command ran");
+        assert!(
+            !marker.exists(),
+            "repo-selected submodule update command ran"
+        );
     }
-
 }

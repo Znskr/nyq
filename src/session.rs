@@ -3282,9 +3282,7 @@ mod tests {
         drop(s);
         let unreadable =
             serde_json::json!({"grants": ["bash:ls"], "taint": {"files": "not a list"}});
-        text.push_str(
-            &serde_json::json!({"type": "permissions", "state": unreadable}).to_string(),
-        );
+        text.push_str(&serde_json::json!({"type": "permissions", "state": unreadable}).to_string());
         text.push('\n');
         std::fs::write(&path, text).unwrap();
         let (s, _, items) = load(dir, &id, Path::new("/w")).unwrap();
@@ -3490,7 +3488,8 @@ mod tests {
             .err()
             .expect("an oversized transcript loaded");
         assert!(
-            err.to_string().contains("exceeds the 64 MiB session transcript limit"),
+            err.to_string()
+                .contains("exceeds the 64 MiB session transcript limit"),
             "{err:#}"
         );
     }

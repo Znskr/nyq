@@ -1196,7 +1196,8 @@ pub fn command(agent: &mut crate::agent::Agent, arg: Option<&str>) {
                     }
                 }
             }
-            match crate::prompt::trust_project_files(&home, &agent.cwd, &agent.hooks.prompt_reviews) {
+            match crate::prompt::trust_project_files(&home, &agent.cwd, &agent.hooks.prompt_reviews)
+            {
                 Ok(paths) => trusted.extend(paths),
                 Err(e) => {
                     crate::ui::error(&format!("{e:#}"));

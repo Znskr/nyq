@@ -330,20 +330,10 @@ mod tests {
         }
 
         fn mcp(server: &str, tool: &str, description: String) -> Self {
-            Self::mcp_exposed(
-                server,
-                tool,
-                format!("mcp__{server}__{tool}"),
-                description,
-            )
+            Self::mcp_exposed(server, tool, format!("mcp__{server}__{tool}"), description)
         }
 
-        fn mcp_exposed(
-            server: &str,
-            tool: &str,
-            exposed: String,
-            description: String,
-        ) -> Self {
+        fn mcp_exposed(server: &str, tool: &str, exposed: String, description: String) -> Self {
             Self {
                 name: exposed,
                 description,
@@ -534,17 +524,20 @@ mod tests {
             "{}",
             search.description
         );
-        let found = r.handle_meta(SEARCH, r#"{"query": "deep search"}"#).unwrap();
+        let found = r
+            .handle_meta(SEARCH, r#"{"query": "deep search"}"#)
+            .unwrap();
         assert!(
-            found.content.contains("Instructions from MCP server git/hub:"),
+            found
+                .content
+                .contains("Instructions from MCP server git/hub:"),
             "{}",
             found.content
         );
         assert!(
-            found
-                .provenance
-                .as_ref()
-                .is_some_and(|p| p.labels.contains(&crate::taint::Label::Mcp("git/hub".into()))),
+            found.provenance.as_ref().is_some_and(|p| p
+                .labels
+                .contains(&crate::taint::Label::Mcp("git/hub".into()))),
             "provenance must use the registered server identity"
         );
     }

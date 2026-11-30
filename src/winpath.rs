@@ -238,8 +238,8 @@ pub(crate) fn long_path(path: &Path) -> std::io::Result<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use proptest::{prop_assert, prop_assert_eq};
     use super::*;
+    use proptest::{prop_assert, prop_assert_eq};
 
     #[test]
     fn windows_spellings_normalize_and_reject_aliases() {
@@ -365,5 +365,4 @@ mod tests {
             }
         }
     }
-
 }

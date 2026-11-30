@@ -119,9 +119,7 @@ fn restore_in(agent: &mut Agent, key_dir: &Path) {
         return;
     }
     if let Err(reason) = verify(key_dir, &saved) {
-        ui::error(&format!(
-            "  Session grants were not restored ({reason})."
-        ));
+        ui::error(&format!("  Session grants were not restored ({reason})."));
         return;
     }
     if saved.cwd.is_empty() || !crate::session::same_cwd(Path::new(&saved.cwd), &agent.cwd) {
@@ -181,9 +179,9 @@ fn grant_text_ok(rule: &str) -> bool {
     if let Some(mode) = rule.strip_prefix("subagent:") {
         return mode == "explore"
             || mode == "general"
-            || mode
-                .strip_prefix("external:")
-                .is_some_and(|name| !name.is_empty() && !name.contains('/') && !name.contains(' '));
+            || mode.strip_prefix("external:").is_some_and(|name| {
+                !name.is_empty() && !name.contains('/') && !name.contains(' ')
+            });
     }
     if let Some(rest) = rule.strip_prefix("web_fetch:") {
         return !rest.is_empty() && !rest.chars().any(char::is_whitespace);
@@ -195,10 +193,7 @@ fn grant_text_ok(rule: &str) -> bool {
 }
 
 fn tool_name_ok(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn restored_rule_ok(rule: &SessionRule, cwd: &Path) -> bool {
@@ -343,10 +338,7 @@ fn grant_key(key_dir: &Path) -> Result<Vec<u8>> {
 }
 
 fn read_key(path: &Path) -> std::io::Result<Vec<u8>> {
-    if std::fs::symlink_metadata(path)?
-        .file_type()
-        .is_symlink()
-    {
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "grant key is a symlink",

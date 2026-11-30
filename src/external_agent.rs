@@ -797,7 +797,6 @@ impl Snapshot {
             complete: self.fs_complete && after.fs_complete,
         }
     }
-
 }
 
 /// Fingerprint the workspace tree without following directory symlinks.
@@ -1195,7 +1194,8 @@ pub(crate) mod tests {
                                         // allow-once normally, or allow-always in the
                                         // protocol-misuse regression test. Anything else
                                         // (including cancellation) is a denial.
-                                        let expected = if include_allow_once { "once" } else { "always" };
+                                        let expected =
+                                            if include_allow_once { "once" } else { "always" };
                                         &*s.option_id.0 == expected
                                     }
                                     _ => false,
@@ -1250,7 +1250,10 @@ pub(crate) mod tests {
     #[test]
     fn launched_agents_get_scrubbed_inherited_env_plus_explicit_entries() {
         let inherited = vec![
-            (std::ffi::OsString::from("PATH"), std::ffi::OsString::from("/bin")),
+            (
+                std::ffi::OsString::from("PATH"),
+                std::ffi::OsString::from("/bin"),
+            ),
             (
                 std::ffi::OsString::from("OPENAI_API_KEY"),
                 std::ffi::OsString::from("dummy-secret"),
@@ -1627,7 +1630,10 @@ pub(crate) mod tests {
         let before = Snapshot::take(plain.path()).await.unwrap();
         std::fs::write(plain.path().join("created.txt"), "outside git").unwrap();
         let changed = before.changed(plain.path()).await;
-        assert!(changed.contains(&plain.path().join("created.txt")), "{changed:?}");
+        assert!(
+            changed.contains(&plain.path().join("created.txt")),
+            "{changed:?}"
+        );
     }
 
     #[cfg(unix)]

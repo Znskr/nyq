@@ -35,7 +35,9 @@ pub fn cost_limit() -> Option<f64> {
     {
         return positive(v);
     }
-    crate::settings::current().max_agent_cost_usd.and_then(positive)
+    crate::settings::current()
+        .max_agent_cost_usd
+        .and_then(positive)
 }
 
 /// `configured` plus the headless default. `source` distinguishes unset from
@@ -45,9 +47,7 @@ fn step_limit_for_mode(
     source: &'static str,
     headless: bool,
 ) -> Option<usize> {
-    configured.or_else(|| {
-        (headless && source == "default").then_some(DEFAULT_HEADLESS_STEP_LIMIT)
-    })
+    configured.or_else(|| (headless && source == "default").then_some(DEFAULT_HEADLESS_STEP_LIMIT))
 }
 
 pub fn step_limit() -> (Option<usize>, &'static str) {
@@ -611,7 +611,13 @@ mod tests {
         const CAP: usize = DEFAULT_HEADLESS_STEP_LIMIT;
         let (tool, _) = probe("mcp__x__go", unknown_fx, false);
         let script = (0..CAP + GRACE_STEPS)
-            .map(|i| reply(vec![call(&i.to_string(), "mcp__x__go", serde_json::json!({}))]))
+            .map(|i| {
+                reply(vec![call(
+                    &i.to_string(),
+                    "mcp__x__go",
+                    serde_json::json!({}),
+                )])
+            })
             .collect();
         let mut agent = scripted(script);
         agent.tools.add(Box::new(tool));

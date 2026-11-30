@@ -763,7 +763,7 @@ impl Agent {
         {
             let projected = project(&self.items, &self.compaction);
             self.taint
-            .sync_with_mcp(projected.as_ref(), &self.cwd, self.tools.mcp_origins());
+                .sync_with_mcp(projected.as_ref(), &self.cwd, self.tools.mcp_origins());
             self.taint.reconcile_context(projected.as_ref());
         }
         let mut prompt = self.compaction_prompt();
@@ -1309,8 +1309,10 @@ mod tests {
             .compact(&mut QuietUi, &CancellationToken::new())
             .await
             .unwrap());
-        assert!(compaction_ledger_labels(&agent, "paraphrased trusted summary")
-            .contains(&"web:evil.example".to_string()));
+        assert!(
+            compaction_ledger_labels(&agent, "paraphrased trusted summary")
+                .contains(&"web:evil.example".to_string())
+        );
 
         let id = agent.session.as_ref().unwrap().id.clone();
         let cwd = agent.cwd.clone();

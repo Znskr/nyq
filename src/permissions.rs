@@ -603,7 +603,7 @@ impl Permissions {
                 perms.deny = r.deny;
                 perms.taint = r.taint;
                 perms.git_file_protocol_allow = r.git_file_protocol_allow;
-            perms.web_redirect_allow = r.web_redirect_allow;
+                perms.web_redirect_allow = r.web_redirect_allow;
             }
             Ok(None) => {}
             Err(e) => warnings.push(format!("ignoring {}: {e}", perms.path.display())),
@@ -672,7 +672,9 @@ impl Permissions {
                     .and_then(Value::as_str)
                     .is_some_and(|cmd| crate::agent::git_push_matches(p, cmd, cwd));
             conditional(p).is_none()
-                && (push_hit || path_rule_matches(p, tool, args, cwd, strict) || matches_with_exact(p, tool, args, strict, exact, cwd))
+                && (push_hit
+                    || path_rule_matches(p, tool, args, cwd, strict)
+                    || matches_with_exact(p, tool, args, strict, exact, cwd))
         };
         if let Some(r) = user.iter().find(hit) {
             return Some(format!("{} {r}", action.as_str()));
@@ -723,7 +725,9 @@ impl Permissions {
                 && (crate::agent::paths_under_git(tool, args, cwd)
                     || crate::agent::paths_under_sink(tool, args, cwd)));
         path_allow
-            || (self.find_with_exact(Action::Allow, tool, args, cwd, exact).is_some()
+            || (self
+                .find_with_exact(Action::Allow, tool, args, cwd, exact)
+                .is_some()
                 && allow_applies(tool, args, cwd, extra))
     }
 
@@ -849,7 +853,9 @@ impl Permissions {
         };
         if exact.is_some()
             || path_allow()
-            || (self.find_with_exact(Action::Allow, tool, args, cwd, mcp_exact).is_some()
+            || (self
+                .find_with_exact(Action::Allow, tool, args, cwd, mcp_exact)
+                .is_some()
                 && allow_applies(tool, args, cwd, extra))
         {
             return Decision::Run;
@@ -1123,7 +1129,14 @@ fn call_keys(tool: &str, args: &Value) -> Vec<String> {
 /// Whether `pattern` covers this call. `strict` selects allow semantics for
 /// `bash:` rules (see [`bash_matches`]); otherwise [`bash_mentions`].
 pub fn matches(pattern: &str, tool: &str, args: &Value, strict: bool) -> bool {
-    matches_with_exact(pattern, tool, args, strict, None, &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
+    matches_with_exact(
+        pattern,
+        tool,
+        args,
+        strict,
+        None,
+        &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+    )
 }
 
 /// [`matches`] with registration-time MCP identity for exact action rules.
@@ -2211,7 +2224,11 @@ mod tests {
         .unwrap();
         assert!(parsed.allow.is_empty(), "{:?}", parsed.allow);
         assert_eq!(parsed.dropped.len(), 4, "{:?}", parsed.dropped);
-        assert!(parsed.dropped.iter().all(|d| d.contains("pre-v3")), "{:?}", parsed.dropped);
+        assert!(
+            parsed.dropped.iter().all(|d| d.contains("pre-v3")),
+            "{:?}",
+            parsed.dropped
+        );
 
         let home = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();

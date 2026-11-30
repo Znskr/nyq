@@ -564,8 +564,7 @@ impl Tool for ReadFile {
         if let Some(msg) = super::SecretRoots::load().reject(p, &path) {
             return ToolOutput::err(format!("read_file: {msg}"));
         }
-        if crate::profiles::is_ci()
-            && crate::git_repo::is_git_credential_metadata_path(&ctx.cwd, p)
+        if crate::profiles::is_ci() && crate::git_repo::is_git_credential_metadata_path(&ctx.cwd, p)
         {
             return ToolOutput::err(
                 "read_file: repository-local git config and credential helper files are unavailable in the CI profile",
@@ -663,7 +662,9 @@ impl Tool for ReadFile {
         let mut output = ToolOutput::ok(out);
         if !real.starts_with(&ctx.cwd) {
             output.provenance = Some(Box::new(crate::taint::Provenance {
-                labels: vec![crate::taint::Label::File(real.to_string_lossy().into_owned())],
+                labels: vec![crate::taint::Label::File(
+                    real.to_string_lossy().into_owned(),
+                )],
                 writes: Vec::new(),
             }));
         }
@@ -934,7 +935,11 @@ impl Tool for WriteFile {
     fn preview(&self, args: &Value, ctx: &ToolCtx) -> Option<String> {
         let p = args.get("path")?.as_str()?;
         let content = args.get("content")?.as_str()?;
-        Some(write_approval_preview(ctx, &resolve(&ctx.cwd, p).ok()?, content))
+        Some(write_approval_preview(
+            ctx,
+            &resolve(&ctx.cwd, p).ok()?,
+            content,
+        ))
     }
 
     async fn run(&self, args: Value, ctx: &ToolCtx) -> ToolOutput {
@@ -3694,17 +3699,25 @@ diff --git a/a.txt b/a.txt
         .unwrap();
         let ctx = ctx(dir.path());
         let tool = super::ReadFile;
-        let out = tool
-            .run(serde_json::json!({"path":"link.txt"}), &ctx)
-            .await;
+        let out = tool.run(serde_json::json!({"path":"link.txt"}), &ctx).await;
         assert!(out.is_error, "{}", out.content);
-        assert!(out.content.contains("symlink") || out.content.contains("loop"), "{}", out.content);
+        assert!(
+            out.content.contains("symlink") || out.content.contains("loop"),
+            "{}",
+            out.content
+        );
 
-        let direct = outside.path().join("target.txt").to_string_lossy().into_owned();
+        let direct = outside
+            .path()
+            .join("target.txt")
+            .to_string_lossy()
+            .into_owned();
         let out = tool.run(serde_json::json!({"path": direct}), &ctx).await;
         assert!(!out.is_error, "{}", out.content);
         let provenance = out.provenance.expect("outside canonical provenance");
-        assert!(provenance.labels.iter().any(|l| matches!(l, crate::taint::Label::File(_))));
+        assert!(provenance
+            .labels
+            .iter()
+            .any(|l| matches!(l, crate::taint::Label::File(_))));
     }
-
 }

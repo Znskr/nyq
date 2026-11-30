@@ -24,14 +24,16 @@ pub use diligence::{describe_effort, effort_setting};
 pub(crate) use journal::is_pure_read;
 #[allow(unused_imports)]
 pub use permission_rules::{
-    bash_exact_binding, bash_exact_matches, bash_exact_matches_in, bash_exact_rule, bash_exact_rule_in, bash_exact_words, exact_action_matches, exact_action_rule, git_push_matches, git_push_rule, bash_matches, bash_matches_in, bash_prefix, grant_rule, grant_rule_in, is_allowed,
-    is_allowed_in, rule_label,
+    bash_exact_binding, bash_exact_matches, bash_exact_matches_in, bash_exact_rule,
+    bash_exact_rule_in, bash_exact_words, bash_matches, bash_matches_in, bash_prefix,
+    exact_action_matches, exact_action_rule, git_push_matches, git_push_rule, grant_rule,
+    grant_rule_in, is_allowed, is_allowed_in, rule_label,
 };
 #[allow(unused_imports)]
 pub(crate) use permission_rules::{
-    builtin_tool, canonical_json, file_grant_ok, file_grant_ok_in, inside, inside_any, is_file_tool, lexical,
-    normalize_url, path_under_git, paths_under_git, paths_under_sink, program_base, resolved,
-    sha256_hex, json_value_digest, subagent_mode, McpGrantContext,
+    builtin_tool, canonical_json, file_grant_ok, file_grant_ok_in, inside, inside_any,
+    is_file_tool, json_value_digest, lexical, normalize_url, path_under_git, paths_under_git,
+    paths_under_sink, program_base, resolved, sha256_hex, subagent_mode, McpGrantContext,
 };
 pub use step::{describe_step_limit, step_limit};
 pub use task::TaskRuntime;
@@ -399,7 +401,7 @@ impl Agent {
         {
             let projected = compact::project(&self.items, &self.compaction);
             self.taint
-            .sync_with_mcp(projected.as_ref(), &self.cwd, self.tools.mcp_origins());
+                .sync_with_mcp(projected.as_ref(), &self.cwd, self.tools.mcp_origins());
             self.taint.reconcile_context(projected.as_ref());
         }
     }

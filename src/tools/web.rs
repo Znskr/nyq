@@ -219,7 +219,10 @@ fn explicit_redirect_pair(from: &Url, to: &Url, pairs: &[String]) -> bool {
         };
         let parse = |text: &str| {
             let url = Url::parse(text.trim()).ok()?;
-            if url.username().is_empty() && url.password().is_none() && matches!(url.scheme(), "http" | "https") {
+            if url.username().is_empty()
+                && url.password().is_none()
+                && matches!(url.scheme(), "http" | "https")
+            {
                 origin_text(&url)
             } else {
                 None
@@ -230,7 +233,9 @@ fn explicit_redirect_pair(from: &Url, to: &Url, pairs: &[String]) -> bool {
 }
 
 fn redirect_origin_allowed(from: &Url, to: &Url, pairs: &[String]) -> bool {
-    to.origin() == from.origin() || same_host_http_upgrade(from, to) || explicit_redirect_pair(from, to, pairs)
+    to.origin() == from.origin()
+        || same_host_http_upgrade(from, to)
+        || explicit_redirect_pair(from, to, pairs)
 }
 
 async fn fetch(raw: &str, allow_loopback: bool, redirect_pairs: &[String]) -> Result<Fetched> {
@@ -866,10 +871,22 @@ mod tests {
     #[test]
     fn redirect_origins_compare_scheme_host_and_port() {
         let a = Url::parse("https://example.com:443/a").unwrap();
-        assert_eq!(a.origin(), Url::parse("https://example.com/b").unwrap().origin());
-        assert_ne!(a.origin(), Url::parse("https://other.example.com/a").unwrap().origin());
-        assert_ne!(a.origin(), Url::parse("http://example.com/a").unwrap().origin());
-        assert_ne!(a.origin(), Url::parse("https://example.com:444/a").unwrap().origin());
+        assert_eq!(
+            a.origin(),
+            Url::parse("https://example.com/b").unwrap().origin()
+        );
+        assert_ne!(
+            a.origin(),
+            Url::parse("https://other.example.com/a").unwrap().origin()
+        );
+        assert_ne!(
+            a.origin(),
+            Url::parse("http://example.com/a").unwrap().origin()
+        );
+        assert_ne!(
+            a.origin(),
+            Url::parse("https://example.com:444/a").unwrap().origin()
+        );
         assert!(same_host_http_upgrade(
             &Url::parse("http://example.com/a").unwrap(),
             &Url::parse("https://example.com/b").unwrap()
@@ -1082,7 +1099,9 @@ mod tests {
 
         let out = run("/private", json!({})).await;
         assert!(
-            out.is_error && out.content.contains("redirect crossed origin") && out.content.contains("10.0.0.1"),
+            out.is_error
+                && out.content.contains("redirect crossed origin")
+                && out.content.contains("10.0.0.1"),
             "{}",
             out.content
         );

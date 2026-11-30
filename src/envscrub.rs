@@ -201,7 +201,10 @@ mod tests {
             vec![
                 ("PATH", "/usr/bin"),
                 ("GIT_DIR", "/tmp/repo/.git"),
-                ("GIT_CONFIG_PARAMETERS", "'http.extraheader=AUTHORIZATION: basic x'"),
+                (
+                    "GIT_CONFIG_PARAMETERS",
+                    "'http.extraheader=AUTHORIZATION: basic x'",
+                ),
                 ("GIT_CONFIG_COUNT", "1"),
                 ("GIT_CONFIG_KEY_0", "http.extraheader"),
                 ("GIT_CONFIG_VALUE_0", "AUTHORIZATION: basic x"),
@@ -217,7 +220,10 @@ mod tests {
             &[],
         );
         assert!(kept.iter().any(|n| n == "PATH"));
-        assert!(kept.iter().any(|n| n == "GIT_DIR"), "ordinary git plumbing stays: {kept:?}");
+        assert!(
+            kept.iter().any(|n| n == "GIT_DIR"),
+            "ordinary git plumbing stays: {kept:?}"
+        );
         for gone in [
             "GIT_CONFIG_PARAMETERS",
             "GIT_CONFIG_COUNT",

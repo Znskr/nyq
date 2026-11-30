@@ -386,7 +386,8 @@ impl Tool for Grep {
             offset.saturating_add(limit).saturating_add(1)
         };
         let found = tokio::task::spawn_blocking(move || {
-            let (hits, excluded) = collect_grep(&root, &re, filter.as_ref(), output, cap, &cancel, &secrets)?;
+            let (hits, excluded) =
+                collect_grep(&root, &re, filter.as_ref(), output, cap, &cancel, &secrets)?;
             let mut text = render_grep(&root, hits, output, offset, limit, context);
             text.push_str(&exclusion_note(excluded));
             Ok::<_, String>(text)
@@ -574,7 +575,10 @@ fn collect_grep(
     if let Some(message) = scan_error {
         return Err(message);
     }
-    Ok((matches, scan_exclusions.load(std::sync::atomic::Ordering::Relaxed)))
+    Ok((
+        matches,
+        scan_exclusions.load(std::sync::atomic::Ordering::Relaxed),
+    ))
 }
 
 enum GrepFile {
@@ -837,7 +841,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".env"), "SHOULD_NOT_LEAK=1\n").unwrap();
         std::fs::write(dir.path().join("ok.txt"), "needle\n").unwrap();
-        let out = run(&Grep, json!({"pattern":"needle|SHOULD_NOT_LEAK"}), dir.path()).await;
+        let out = run(
+            &Grep,
+            json!({"pattern":"needle|SHOULD_NOT_LEAK"}),
+            dir.path(),
+        )
+        .await;
         assert!(out.content.contains("ok.txt"), "{}", out.content);
         assert!(!out.content.contains("SHOULD_NOT_LEAK"), "{}", out.content);
         assert!(out.content.contains("likely-secret"), "{}", out.content);

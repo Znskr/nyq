@@ -40,9 +40,7 @@ fn snapshot_file(path: &Path) -> Before {
     if !meta.is_file() && !meta.file_type().is_symlink() {
         return Before::Unavailable("the original path is not a regular file".into());
     }
-    if meta.file_type().is_symlink()
-        && fs::metadata(path).is_ok_and(|m| !m.is_file())
-    {
+    if meta.file_type().is_symlink() && fs::metadata(path).is_ok_and(|m| !m.is_file()) {
         return Before::Unavailable("the original path is not a regular file".into());
     }
     let mut options = fs::OpenOptions::new();

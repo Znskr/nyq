@@ -74,7 +74,6 @@ fn writes_only_inside_allowed_roots() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "readable");
 }
 
-
 #[test]
 fn credential_stores_are_masked_and_override_restores_them() {
     if !landlock_available() {
@@ -110,12 +109,18 @@ fn credential_stores_are_masked_and_override_restores_them() {
 
     let masked = run(&[]);
     let stdout = String::from_utf8_lossy(&masked.stdout);
-    assert!(stdout.contains("ssh:1") && stdout.contains("nyq:1"), "{stdout}");
+    assert!(
+        stdout.contains("ssh:1") && stdout.contains("nyq:1"),
+        "{stdout}"
+    );
     assert!(!stdout.contains("dummy-ssh") && !stdout.contains("dummy-nyq"));
 
     let exposed = run(&["--expose-credentials"]);
     let stdout = String::from_utf8_lossy(&exposed.stdout);
-    assert!(stdout.contains("ssh:0") && stdout.contains("nyq:0"), "{stdout}");
+    assert!(
+        stdout.contains("ssh:0") && stdout.contains("nyq:0"),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -802,7 +807,11 @@ fn ci_git_credentials_are_sanitized_and_local_git_works() {
     git(&["config", "user.email", "ci@example.test"]);
     git(&["config", "http.extraheader", "AUTHORIZATION: basic secret"]);
     git(&["config", "credential.helper", "store"]);
-    git(&["config", "url.https://user:pass@example.test/.insteadOf", "git@example.test:"]);
+    git(&[
+        "config",
+        "url.https://user:pass@example.test/.insteadOf",
+        "git@example.test:",
+    ]);
     git(&[
         "config",
         "remote.origin.url",
@@ -890,7 +899,11 @@ printf 'log:'; git log --oneline >/dev/null 2>&1; echo $?
         &[work.path(), Path::new("/dev/null")],
         false,
         &[],
-        &["bash", "-c", "git config --local --get http.extraheader; cat .git/credential-helper"],
+        &[
+            "bash",
+            "-c",
+            "git config --local --get http.extraheader; cat .git/credential-helper",
+        ],
         work.path(),
     );
     let stdout = String::from_utf8_lossy(&visible.stdout);

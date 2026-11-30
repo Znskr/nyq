@@ -957,7 +957,6 @@ mod tests {
         assert!(run(json!({"command": ""})).await.is_error);
     }
 
-
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn commands_start_in_a_new_session_without_a_controlling_terminal() {
@@ -1127,8 +1126,16 @@ mod tests {
         let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
         let command =
             format!("seq 1 3000; printf 'aws_secret_access_key = %s\n' '{secret}'; seq 1 1000");
-        let out = run_command(&command, dir.path(), &ctx.sandbox, &ctx.cancel, None, store, None)
-            .await;
+        let out = run_command(
+            &command,
+            dir.path(),
+            &ctx.sandbox,
+            &ctx.cancel,
+            None,
+            store,
+            None,
+        )
+        .await;
         assert!(!out.is_error);
         let id = out
             .content

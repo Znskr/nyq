@@ -618,9 +618,10 @@ fn read_resource(skill: &Skill, rel: &str) -> Result<String, String> {
         }
     }
     // The skill directory itself must still be where discovery found it.
-    let dir = crate::winpath::canonicalize(&skill.dir).map_err(|e| format!("skill {}: {e}", skill.id))?;
-    let root =
-        crate::winpath::canonicalize(&skill.root).map_err(|e| format!("skill {}: {e}", skill.id))?;
+    let dir =
+        crate::winpath::canonicalize(&skill.dir).map_err(|e| format!("skill {}: {e}", skill.id))?;
+    let root = crate::winpath::canonicalize(&skill.root)
+        .map_err(|e| format!("skill {}: {e}", skill.id))?;
     if !dir.starts_with(&root) {
         return Err(format!(
             "skill {}: its directory left its skill root",

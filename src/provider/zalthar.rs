@@ -1228,10 +1228,7 @@ mod tests {
         let api = "https://api.zalthar.com";
         assert!(base_url_ok("https://api.zalthar.com/v1", api));
         assert!(base_url_ok("https://API.ZALTHAR.COM/v1/", api));
-        assert!(base_url_ok(
-            "http://127.0.0.1:9/v1",
-            "http://127.0.0.1:9"
-        ));
+        assert!(base_url_ok("http://127.0.0.1:9/v1", "http://127.0.0.1:9"));
         for bad in [
             "https://api.zalthar.com.evil.example/v1",
             "https://api.zalthar.com@evil.example/v1",
@@ -1262,10 +1259,7 @@ mod tests {
         )
         .unwrap();
         let base = chat_base_url(dir.path());
-        assert!(
-            !base.contains("evil") && !base.contains('@'),
-            "{base}"
-        );
+        assert!(!base.contains("evil") && !base.contains('@'), "{base}");
         if env(MODEL_ENV).filter(|m| model_id_ok(m)).is_none() {
             assert_eq!(default_model(dir.path()), DEFAULT_MODEL);
         }
@@ -1284,13 +1278,12 @@ mod tests {
         )])
         .await;
         let account = exchange(&url, "c", "v").await.unwrap();
-        assert!(
-            !account.base_url.contains("evil"),
-            "{}",
-            account.base_url
-        );
+        assert!(!account.base_url.contains("evil"), "{}", account.base_url);
         assert_eq!(account.default_model, DEFAULT_MODEL);
-        assert_eq!(account.base_url, accepted_base("https://evil.example/v1", &url));
+        assert_eq!(
+            account.base_url,
+            accepted_base("https://evil.example/v1", &url)
+        );
         task.await.unwrap();
     }
 
@@ -1319,7 +1312,10 @@ mod tests {
         login_key_at(dir.path(), "zk-pasted", &api).await.unwrap();
         let stored = stored(dir.path()).unwrap();
         assert_eq!(stored.key, "zk-pasted");
-        assert_eq!(stored.base_url.as_deref(), Some(default_chat_base(&api).as_str()));
+        assert_eq!(
+            stored.base_url.as_deref(),
+            Some(default_chat_base(&api).as_str())
+        );
         assert!(!stored.base_url.unwrap().contains("evil"));
         assert_eq!(
             stored.default_model.as_deref(),

@@ -663,7 +663,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(shown.active.len(), 1);
-        assert_eq!(shown.active[0], crate::winpath::canonicalize(launch.path()).unwrap());
+        assert_eq!(
+            shown.active[0],
+            crate::winpath::canonicalize(launch.path()).unwrap()
+        );
         assert!(!shown
             .active
             .iter()

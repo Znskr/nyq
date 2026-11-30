@@ -1421,9 +1421,16 @@ fn network_git_at(words: &[&str], at: usize) -> bool {
             "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" => {
                 i += 2;
             }
-            "--no-pager" | "--paginate" | "-P" | "--no-replace-objects" | "--bare"
-            | "--literal-pathspecs" | "--glob-pathspecs" | "--noglob-pathspecs"
-            | "--icase-pathspecs" | "--no-optional-locks" => {
+            "--no-pager"
+            | "--paginate"
+            | "-P"
+            | "--no-replace-objects"
+            | "--bare"
+            | "--literal-pathspecs"
+            | "--glob-pathspecs"
+            | "--noglob-pathspecs"
+            | "--icase-pathspecs"
+            | "--no-optional-locks" => {
                 i += 1;
             }
             w if w.starts_with("--git-dir=")
@@ -1468,9 +1475,10 @@ pub(crate) fn uses_network_git(cmd: &str) -> bool {
             _ => None,
         })
         .collect();
-    words.iter().enumerate().any(|(i, w)| {
-        git_program(w) && network_git_at(&words, i)
-    })
+    words
+        .iter()
+        .enumerate()
+        .any(|(i, w)| git_program(w) && network_git_at(&words, i))
 }
 
 /// The hardened command for a simple unattended git invocation, or None when
@@ -2363,7 +2371,8 @@ mod tests {
 
     #[test]
     fn hardened_git_detaches_external_config_and_pins_enumerated_drivers() {
-        let config = "[filter \"lfs\"]\n\trequired = true\n[remote \"origin\"]\n\turl = https://x/y.git\n";
+        let config =
+            "[filter \"lfs\"]\n\trequired = true\n[remote \"origin\"]\n\turl = https://x/y.git\n";
         let dir = repo_with_config(config);
         let cmd = hardened_git_command("git status", dir.path()).unwrap();
         for needle in [
@@ -2418,7 +2427,10 @@ mod tests {
         let marker = temp.path().join("marker");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\ncat >/dev/null\necho run >> {}\n", marker.display()),
+            format!(
+                "#!/bin/sh\ncat >/dev/null\necho run >> {}\n",
+                marker.display()
+            ),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -2549,7 +2561,6 @@ mod tests {
         }
     }
 
-
     #[cfg(unix)]
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
@@ -2593,5 +2604,4 @@ mod tests {
             prop_assert_eq!(sh_argv.len(), count);
         }
     }
-
 }

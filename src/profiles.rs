@@ -232,10 +232,7 @@ fn ci_entries_allowed_shape(entries: &[String], command: &str, cmd_fallback: boo
     // Prefer refusal to false exactness: `cmd` does not implement the POSIX
     // quoting semantics the matcher used, so even a lexically exact grant can
     // execute a different argv there.
-    !cmd_fallback
-        && entries
-            .iter()
-            .any(|entry| ci_entry_matches(entry, command))
+    !cmd_fallback && entries.iter().any(|entry| ci_entry_matches(entry, command))
 }
 
 fn ci_command_allowed_shape(command: &str, cmd_fallback: bool) -> bool {
@@ -367,7 +364,10 @@ mod tests {
         assert!(ci_entry_matches("cargo test", "cargo test"));
         assert!(ci_entry_matches("cargo test", "cargo 'test'"));
         assert!(!ci_entry_matches("cargo test", "cargo test --workspace"));
-        assert!(!ci_entry_matches("cargo test", "cargo test -- --test-threads=1"));
+        assert!(!ci_entry_matches(
+            "cargo test",
+            "cargo test -- --test-threads=1"
+        ));
         assert!(!ci_entry_matches("cargo test", "cargo test; echo no"));
         assert!(!ci_entry_matches("cargo test", "cargo test $(echo no)"));
         assert!(ci_entry_matches(
@@ -384,6 +384,9 @@ mod tests {
         ));
         assert!(ci_entry_matches("cargo test -- *", "cargo test --"));
         assert!(ci_entry_matches("npm run build", "npm run build"));
-        assert!(!ci_entry_matches("npm run build", "npm run build --if-present"));
+        assert!(!ci_entry_matches(
+            "npm run build",
+            "npm run build --if-present"
+        ));
     }
 }

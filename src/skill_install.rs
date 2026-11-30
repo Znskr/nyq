@@ -305,7 +305,6 @@ pub(crate) fn remove_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
-
 fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -357,16 +356,19 @@ fn windows_file_transport_candidate(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.starts_with("file://")
         || lower.starts_with("\\\\")
-        || lower.len() > 2 && lower.as_bytes()[1] == b':' && matches!(lower.as_bytes()[2], b'/' | b'\\')
+        || lower.len() > 2
+            && lower.as_bytes()[1] == b':'
+            && matches!(lower.as_bytes()[2], b'/' | b'\\')
 }
 
 fn file_transport_allowed(path: &Path) -> bool {
     let home = crate::config::home();
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
     let (perms, _) = crate::permissions::Permissions::load(&home, &cwd);
-    perms.git_file_protocol_allow.iter().any(|rule| {
-        canonical_allow_path(rule, &home, &cwd).is_some_and(|p| p == path)
-    })
+    perms
+        .git_file_protocol_allow
+        .iter()
+        .any(|rule| canonical_allow_path(rule, &home, &cwd).is_some_and(|p| p == path))
 }
 
 pub(crate) async fn git_clone(url: &str, into: &Path) -> Result<()> {
@@ -404,7 +406,8 @@ pub(crate) async fn git_clone(url: &str, into: &Path) -> Result<()> {
     } else {
         url.to_string()
     };
-    let mut cmd = crate::gitrun::tokio_command_file(&cwd, crate::gitrun::RepoPolicy::Skip, allow_file)?;
+    let mut cmd =
+        crate::gitrun::tokio_command_file(&cwd, crate::gitrun::RepoPolicy::Skip, allow_file)?;
     cmd.args(["clone", "--depth", "1", "--quiet"])
         .arg(format!(
             "--upload-pack={}",
@@ -1033,10 +1036,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        let encoded = format!(
-            "file://{}/fake/%2e%2e/real/repo",
-            slash_path(t.path())
-        );
+        let encoded = format!("file://{}/fake/%2e%2e/real/repo", slash_path(t.path()));
         assert_eq!(
             canonical_local_git_path(&encoded, t.path()),
             Some(real.canonicalize().unwrap())
@@ -1068,7 +1068,9 @@ mod tests {
         ] {
             assert!(windows_file_transport_candidate(url), "{url}");
         }
-        assert!(!windows_file_transport_candidate("https://example.com/repo.git"));
+        assert!(!windows_file_transport_candidate(
+            "https://example.com/repo.git"
+        ));
     }
 
     fn md(name: &str) -> String {

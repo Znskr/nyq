@@ -371,7 +371,13 @@ mod tests {
         }
     }
 
-    fn isolated(gate: &mut Gate, base: Instant, ms: u64, event: KeyEvent, shield: bool) -> Decision {
+    fn isolated(
+        gate: &mut Gate,
+        base: Instant,
+        ms: u64,
+        event: KeyEvent,
+        shield: bool,
+    ) -> Decision {
         gate.push(at(base, ms, 0), Incoming::Key(event), shield)
     }
 
@@ -390,12 +396,16 @@ mod tests {
             at_ms += 30;
             let decision = isolated(gate, base, at_ms, key(c as char), true);
             if i + 1 == code.len() {
-                assert!(matches!(decision, Decision::Recovery { .. }), "{decision:?}");
+                assert!(
+                    matches!(decision, Decision::Recovery { .. }),
+                    "{decision:?}"
+                );
             } else {
                 assert!(matches!(decision, Decision::Ignore), "{decision:?}");
             }
         }
-        let done_at = base + Duration::from_millis(at_ms) + DELIBERATE_HOLD + Duration::from_millis(1);
+        let done_at =
+            base + Duration::from_millis(at_ms) + DELIBERATE_HOLD + Duration::from_millis(1);
         assert!(matches!(gate.settle(done_at), Some(Effect::Recovered)));
         done_at
     }
@@ -618,21 +628,30 @@ mod tests {
         let wrong = if code.as_bytes()[0] == b'z' { 'y' } else { 'z' };
         let wrong_at = shown + Duration::from_millis(30);
         let decision = gate.push(
-            Stamp { at: wrong_at, pending: 0 },
+            Stamp {
+                at: wrong_at,
+                pending: 0,
+            },
             Incoming::Key(key(wrong)),
             true,
         );
         assert!(matches!(decision, Decision::Ignore));
         let correct_at = wrong_at + Duration::from_millis(30);
         let first = gate.push(
-            Stamp { at: correct_at, pending: 0 },
+            Stamp {
+                at: correct_at,
+                pending: 0,
+            },
             Incoming::Key(key(code.as_bytes()[0] as char)),
             true,
         );
         assert!(matches!(first, Decision::Ignore), "{first:?}");
         let burst_at = correct_at + Duration::from_millis(1);
         let bursted = gate.push(
-            Stamp { at: burst_at, pending: 1 },
+            Stamp {
+                at: burst_at,
+                pending: 1,
+            },
             Incoming::Key(key(code.as_bytes()[1] as char)),
             true,
         );

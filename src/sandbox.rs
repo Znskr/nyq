@@ -909,7 +909,6 @@ fn push_pin(
     }
 }
 
-
 /// Whether a top-level git-metadata name is credential-bearing configuration
 /// or shaped like a credential helper/store. This is deliberately broader
 /// than the exact filenames used by one CI provider: repository-local helper
@@ -1423,18 +1422,14 @@ fn seatbelt_profile_with_credentials(
     // securityd.xpc, securityd.general and securityd.systemkeychain). Deny the
     // family as well as the exact legacy service so a future endpoint cannot
     // re-open the keychain confused-deputy path.
-    s.push_str(
-        "(deny mach-lookup (global-name-regex \"^com\\\\.apple\\\\.securityd\\\\..*\"))\n",
-    );
+    s.push_str("(deny mach-lookup (global-name-regex \"^com\\\\.apple\\\\.securityd\\\\..*\"))\n");
     if !macos_allow_pasteboard {
         // The pasteboard is a user-session credential read and a silent
         // exfiltration handoff. `com.apple.pasteboard.1` is the long-standing
         // service; the family regex covers numbered variants without opening
         // unrelated services. The user-level macos_allow_pasteboard setting
         // omits these denies when a workflow genuinely needs clipboard IPC.
-        s.push_str(
-            "(deny mach-lookup (global-name \"com.apple.pasteboard.1\"))\n",
-        );
+        s.push_str("(deny mach-lookup (global-name \"com.apple.pasteboard.1\"))\n");
         s.push_str(
             "(deny mach-lookup (global-name-regex \"^com\\\\.apple\\\\.pasteboard\\\\..*\"))\n",
         );
@@ -1446,9 +1441,7 @@ fn seatbelt_profile_with_credentials(
     // in an unsandboxed browser. Compilers, git, editors and package managers
     // do not use these services in ordinary CLI operation; the GUI-oriented
     // open/osascript/launchctl helpers are already refused below.
-    s.push_str(
-        "(deny mach-lookup (global-name-regex \"^com\\\\.apple\\\\.lsd\\\\..*\"))\n",
-    );
+    s.push_str("(deny mach-lookup (global-name-regex \"^com\\\\.apple\\\\.lsd\\\\..*\"))\n");
     // launchctl and any other client submit jobs through these bootstrap
     // domains. Normal posix_spawn neither looks them up nor creates a launchd
     // job, so the operation deny does not affect ordinary dev tools.
@@ -2566,9 +2559,7 @@ mod linux {
                     "url" | "pushurl" => Some(ConfigValueKind::Url),
                     _ => None,
                 },
-                "submodule" if subsection.is_some() && name == "url" => {
-                    Some(ConfigValueKind::Url)
-                }
+                "submodule" if subsection.is_some() && name == "url" => Some(ConfigValueKind::Url),
                 "init" if subsection.is_none() && name == "defaultbranch" => {
                     Some(ConfigValueKind::Plain)
                 }
@@ -2651,9 +2642,7 @@ mod linux {
                 if valid_url_scheme(&value[..pos]) {
                     let authority_start = pos + 3;
                     let rest = &value[authority_start..];
-                    let authority_len = rest
-                        .find(['/', '?', '#'])
-                        .unwrap_or(rest.len());
+                    let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
                     let authority = &rest[..authority_len];
                     if let Some(at) = authority.rfind('@') {
                         let stripped = &authority[at + 1..];
@@ -2700,10 +2689,11 @@ mod linux {
         }
 
         fn value_has_userinfo(text: &str) -> bool {
-            static URL_USERINFO: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-                regex::Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s/?#"'`<>@]+@"#)
-                    .expect("valid URL userinfo pattern")
-            });
+            static URL_USERINFO: std::sync::LazyLock<regex::Regex> =
+                std::sync::LazyLock::new(|| {
+                    regex::Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s/?#"'`<>@]+@"#)
+                        .expect("valid URL userinfo pattern")
+                });
             if URL_USERINFO.is_match(text) {
                 return true;
             }
@@ -2821,11 +2811,7 @@ mod linux {
         /// rather than falling back to exposing the original file.
         fn sanitized_git_config(path: &Path) -> Result<Vec<u8>, String> {
             let output = std::process::Command::new("git")
-                .args([
-                    "config",
-                    "--no-includes",
-                    "--file",
-                ])
+                .args(["config", "--no-includes", "--file"])
                 .arg(path)
                 .args(["--null", "--list"])
                 .env_clear()
@@ -3302,7 +3288,10 @@ mod tests {
         assert!(p.contains("(deny network*)"));
         assert!(!p.contains("unix-socket"));
         assert!(p.contains("(deny appleevent-send)"));
-        assert!(p.contains("(deny lsopen)"), "lsopen operation deny missing from {p}");
+        assert!(
+            p.contains("(deny lsopen)"),
+            "lsopen operation deny missing from {p}"
+        );
         assert!(
             p.contains("(deny authorization-right-obtain)\n"),
             "authorization-right-obtain operation deny missing from {p}"
@@ -3378,9 +3367,11 @@ mod tests {
             !pasteboard_allowed.contains("pasteboard"),
             "user pasteboard opt-in must omit the denies: {pasteboard_allowed}"
         );
-        let lsd_rule =
-            r#"(deny mach-lookup (global-name-regex "^com\\.apple\\.lsd\\..*"))"#;
-        assert!(p.contains(lsd_rule), "LaunchServices family deny missing from {p}");
+        let lsd_rule = r#"(deny mach-lookup (global-name-regex "^com\\.apple\\.lsd\\..*"))"#;
+        assert!(
+            p.contains(lsd_rule),
+            "LaunchServices family deny missing from {p}"
+        );
         let lsd = regex::Regex::new(r"^com\.apple\.lsd\..*").unwrap();
         for service in [
             "com.apple.lsd.openurl",
@@ -3389,7 +3380,10 @@ mod tests {
             "com.apple.lsd.modifydb",
             "com.apple.lsd.anything-else",
         ] {
-            assert!(lsd.is_match(service), "{service} should match the lsd family rule");
+            assert!(
+                lsd.is_match(service),
+                "{service} should match the lsd family rule"
+            );
         }
         assert!(!lsd.is_match("com.apple.lsd"));
         assert!(!lsd.is_match("com.apple.coreservices.launchservicesd"));
@@ -3478,7 +3472,8 @@ mod tests {
         assert!(
             networked.contains(r#"(deny mach-lookup (global-name "com.apple.securityd"))"#)
                 && networked.contains(securityd_rule)
-                && networked.contains(r#"(deny mach-lookup (global-name "com.apple.SecurityServer"))"#)
+                && networked
+                    .contains(r#"(deny mach-lookup (global-name "com.apple.SecurityServer"))"#)
                 && networked.contains(r#"(deny mach-lookup (global-name "com.apple.authd"))"#)
                 && networked.contains("(deny authorization-right-obtain)\n"),
             "keychain and authorization IPC stay denied with the network on: {networked}"
@@ -3588,7 +3583,9 @@ mod tests {
         std::fs::write(git.join("credential-helper"), "helper").unwrap();
         let t = git_targets(root.path(), &[root.path().to_path_buf()]);
         assert!(
-            t.unreadable.iter().any(|p| p.ends_with(".git/credential-helper")),
+            t.unreadable
+                .iter()
+                .any(|p| p.ends_with(".git/credential-helper")),
             "{t:?}"
         );
         // The submodule's own config and hooks are protected, not only the

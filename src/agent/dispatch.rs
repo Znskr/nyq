@@ -973,10 +973,8 @@ impl Agent {
                     }
                 }
             } else if let Some(rule) = grant.strip_prefix("saved:") {
-                let (loaded, _) = crate::permissions::Permissions::load(
-                    &crate::config::home(),
-                    &self.cwd,
-                );
+                let (loaded, _) =
+                    crate::permissions::Permissions::load(&crate::config::home(), &self.cwd);
                 if loaded.allow.iter().any(|r| r == rule) {
                     let perms = std::sync::Arc::make_mut(&mut self.permissions);
                     if !perms.allow.iter().any(|r| r == rule) {
@@ -1361,9 +1359,10 @@ parameters: {}",
             if !user_allowed && !ci_allowed {
                 boundary_forced = true;
                 if crate::profiles::is_ci() {
-                    let message = if command.as_deref().is_some_and(|c| {
-                        crate::profiles::ci_command_refused_for_cmd_fallback(c)
-                    }) {
+                    let message = if command
+                        .as_deref()
+                        .is_some_and(|c| crate::profiles::ci_command_refused_for_cmd_fallback(c))
+                    {
                         "Denied by the prompt-injection boundary: this exact ci_allowed_commands entry cannot be run through the Windows cmd fallback without changing argv quoting. Install bash for Windows or run the exact argv without a shell; nyq refuses the grant rather than executing a different command."
                     } else {
                         "Denied by the prompt-injection boundary: untrusted checkout content is in context,                              no person is available in the CI profile, and this side effect is not covered by a                              user-level allow rule or ci_allowed_commands. Workspace-file writes and read-only                              commands remain available; ask the user to allowlist this exact action if it is required."
@@ -2413,11 +2412,7 @@ mod tests {
             .await
             .unwrap();
         agent
-            .turn(
-                Item::user("second"),
-                &mut QuietUi,
-                CancellationToken::new(),
-            )
+            .turn(Item::user("second"), &mut QuietUi, CancellationToken::new())
             .await
             .unwrap();
         crate::profiles::force_is_ci_for_test(None);
@@ -2430,7 +2425,6 @@ mod tests {
             results(&agent)
         );
     }
-
 
     #[tokio::test]
     async fn advertised_but_unused_mcp_schema_does_not_latch_the_boundary() {
@@ -2446,7 +2440,10 @@ mod tests {
             .turn(Item::user("do it"), &mut ui, CancellationToken::new())
             .await
             .unwrap();
-        assert!(ui.person.is_empty(), "schema advertisement forced a boundary");
+        assert!(
+            ui.person.is_empty(),
+            "schema advertisement forced a boundary"
+        );
         assert_eq!(ran.lock().unwrap().as_slice(), ["touch schema-only"]);
     }
 
@@ -3277,7 +3274,14 @@ mod tests {
             .unwrap();
         // Asked once; the second call rides on the grant.
         assert_eq!(ui.asked.len(), 1);
-        assert!(ui.asked[0].0.as_deref().is_some_and(|r| r.contains("mcp__wiki__ask")), "{:?}", ui.asked);
+        assert!(
+            ui.asked[0]
+                .0
+                .as_deref()
+                .is_some_and(|r| r.contains("mcp__wiki__ask")),
+            "{:?}",
+            ui.asked
+        );
         let saved = ui.asked[0].1.as_deref().unwrap_or("");
         assert!(saved.starts_with("exact:v2:"), "{:?}", ui.asked);
         assert_eq!(runs.load(Ordering::SeqCst), 2);
@@ -3334,7 +3338,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ui.asked.len(), 2);
-        assert!(ui.asked.iter().all(|(_, save)| save.as_deref().is_some_and(|r| r.starts_with("exact:v1:mcp:wiki:ask:"))), "{:?}", ui.asked);
+        assert!(
+            ui.asked.iter().all(|(_, save)| save
+                .as_deref()
+                .is_some_and(|r| r.starts_with("exact:v1:mcp:wiki:ask:"))),
+            "{:?}",
+            ui.asked
+        );
         assert_eq!(runs.load(Ordering::SeqCst), 2);
 
         // allow: runs without asking.

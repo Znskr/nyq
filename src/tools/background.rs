@@ -491,12 +491,8 @@ fn trim_output_budget_with_offender(table: &mut Table, limits: Limits, offender:
     let mut exhausted = Vec::new();
     while table.output_bytes() > limits.max_output_bytes {
         let available = |p: &&Proc| !p.buf.is_empty() && !exhausted.contains(&p.id);
-        let offender_index = offender.and_then(|id| {
-            table
-                .procs
-                .iter()
-                .position(|p| p.id == id && available(&p))
-        });
+        let offender_index =
+            offender.and_then(|id| table.procs.iter().position(|p| p.id == id && available(&p)));
         let index = offender_index.or_else(|| {
             table
                 .procs
@@ -1419,11 +1415,7 @@ mod tests {
             ids.push(id);
         }
         let t = table();
-        let entries: Vec<_> = t
-            .procs
-            .iter()
-            .filter(|p| ids.contains(&p.id))
-            .collect();
+        let entries: Vec<_> = t.procs.iter().filter(|p| ids.contains(&p.id)).collect();
         assert_eq!(entries.len(), 24);
         assert!(
             entries.iter().all(|p| p.buf.allocated_bytes() < 1024),
@@ -1913,10 +1905,7 @@ mod retain {
             table.procs.push(p);
         }
         assert!(
-            table
-                .procs
-                .iter()
-                .all(|p| p.buf.allocated_bytes() < 1024),
+            table.procs.iter().all(|p| p.buf.allocated_bytes() < 1024),
             "tiny output must not allocate the whole per-process cap"
         );
         assert!(

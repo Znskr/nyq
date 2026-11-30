@@ -212,23 +212,45 @@ mod terminal_answer_tests {
 
     #[test]
     fn boundary_session_trust_requires_the_full_phrase() {
-        for input in ["trust session", "Trust Session", "  trust session  
-"] {
-            assert_eq!(parse_terminal_answer(input, true, true).unwrap(), Approval::Always);
+        for input in [
+            "trust session",
+            "Trust Session",
+            "  trust session  
+",
+        ] {
+            assert_eq!(
+                parse_terminal_answer(input, true, true).unwrap(),
+                Approval::Always
+            );
         }
         for input in ["a", "always", "t", "trust"] {
             let err = parse_terminal_answer(input, true, true).unwrap_err();
             assert!(err.contains("trust session"), "{err}");
         }
-        assert_eq!(parse_terminal_answer("y", true, true).unwrap(), Approval::Yes);
-        assert_eq!(parse_terminal_answer("s", true, true).unwrap(), Approval::AlwaysSave);
+        assert_eq!(
+            parse_terminal_answer("y", true, true).unwrap(),
+            Approval::Yes
+        );
+        assert_eq!(
+            parse_terminal_answer("s", true, true).unwrap(),
+            Approval::AlwaysSave
+        );
     }
 
     #[test]
     fn non_boundary_always_answer_is_unchanged() {
-        assert_eq!(parse_terminal_answer("a", false, false).unwrap(), Approval::Always);
-        assert_eq!(parse_terminal_answer("always", true, false).unwrap(), Approval::Always);
-        assert_eq!(parse_terminal_answer("trust", true, false).unwrap(), Approval::No);
+        assert_eq!(
+            parse_terminal_answer("a", false, false).unwrap(),
+            Approval::Always
+        );
+        assert_eq!(
+            parse_terminal_answer("always", true, false).unwrap(),
+            Approval::Always
+        );
+        assert_eq!(
+            parse_terminal_answer("trust", true, false).unwrap(),
+            Approval::No
+        );
     }
 }
 

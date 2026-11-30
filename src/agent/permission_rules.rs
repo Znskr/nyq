@@ -451,8 +451,6 @@ pub fn bash_prefix(cmd: &str) -> Option<String> {
     Some(prefix.join(" "))
 }
 
-
-
 fn git_push_words(cmd: &str) -> Option<Vec<String>> {
     let tokens = crate::command_effect::lex(cmd)?;
     let mut words = Vec::new();
@@ -517,7 +515,10 @@ fn object_id(expr: &str, cwd: &Path) -> Option<String> {
         .then(|| oid.bytes().all(|b| b.is_ascii_hexdigit()).then_some(oid))?
 }
 
-fn parse_push(words: &[String], cwd: &Path) -> Option<(PathBuf, Option<String>, Option<String>, Vec<String>)> {
+fn parse_push(
+    words: &[String],
+    cwd: &Path,
+) -> Option<(PathBuf, Option<String>, Option<String>, Vec<String>)> {
     let mut dir = cwd.to_path_buf();
     let mut i = 1;
     while i < words.len() {
@@ -525,13 +526,19 @@ fn parse_push(words: &[String], cwd: &Path) -> Option<(PathBuf, Option<String>, 
             "push" => break,
             "-C" => {
                 let part = words.get(i + 1)?;
-                dir = if Path::new(part).is_absolute() { PathBuf::from(part) } else { dir.join(part) };
+                dir = if Path::new(part).is_absolute() {
+                    PathBuf::from(part)
+                } else {
+                    dir.join(part)
+                };
                 i += 2;
             }
             "--no-pager" | "-P" | "--no-optional-locks" => i += 1,
             // Repository-location overrides are deliberately unsupported rather
             // than loosely matched; no exact grant is created for them.
-            _ if words[i].starts_with("--git-dir") || words[i].starts_with("--work-tree") => return None,
+            _ if words[i].starts_with("--git-dir") || words[i].starts_with("--work-tree") => {
+                return None
+            }
             _ => return None,
         }
     }
@@ -543,10 +550,19 @@ fn parse_push(words: &[String], cwd: &Path) -> Option<(PathBuf, Option<String>, 
     for arg in &words[i + 1..] {
         match arg.as_str() {
             "-f" | "--force" | "--force-if-includes" => {
-                options.push(if arg == "-f" { "--force".into() } else { arg.clone() });
+                options.push(if arg == "-f" {
+                    "--force".into()
+                } else {
+                    arg.clone()
+                });
             }
-            "-u" | "--set-upstream" | "-q" | "--quiet" | "-v" | "--verbose" | "--atomic" | "--no-atomic" | "--ipv4" | "--ipv6" | "--progress" | "--no-progress" => {
-                options.push(if arg == "-u" { "--set-upstream".into() } else { arg.clone() });
+            "-u" | "--set-upstream" | "-q" | "--quiet" | "-v" | "--verbose" | "--atomic"
+            | "--no-atomic" | "--ipv4" | "--ipv6" | "--progress" | "--no-progress" => {
+                options.push(if arg == "-u" {
+                    "--set-upstream".into()
+                } else {
+                    arg.clone()
+                });
             }
             _ if arg.starts_with('-') => return None,
             _ => positional.push(arg.clone()),
@@ -559,7 +575,12 @@ fn parse_push(words: &[String], cwd: &Path) -> Option<(PathBuf, Option<String>, 
     options.dedup();
     let remote = positional.first().cloned();
     let refspec = positional.get(1).cloned();
-    Some((crate::winpath::canonicalize(&dir).ok()?, remote, refspec, options))
+    Some((
+        crate::winpath::canonicalize(&dir).ok()?,
+        remote,
+        refspec,
+        options,
+    ))
 }
 
 fn resolve_push(cmd: &str, cwd: &Path) -> Option<serde_json::Value> {
@@ -600,7 +621,11 @@ fn resolve_push(cmd: &str, cwd: &Path) -> Option<serde_json::Value> {
         if src.is_empty() && dst.is_empty() {
             return None;
         }
-        let oid = if src.is_empty() { String::new() } else { object_id(src, &repo_cwd)? };
+        let oid = if src.is_empty() {
+            String::new()
+        } else {
+            object_id(src, &repo_cwd)?
+        };
         let dest = if !dst.is_empty() {
             dst.to_string()
         } else if src == "HEAD" || src == "@" {
@@ -682,7 +707,11 @@ fn resolve_program_in(program: &str, cwd: &Path, path_entries: &[PathBuf]) -> Op
     }
     let raw = Path::new(program);
     if raw.components().count() > 1 || program.contains('/') || program.contains('\\') {
-        let path = if raw.is_absolute() { raw.to_path_buf() } else { cwd.join(raw) };
+        let path = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            cwd.join(raw)
+        };
         return executable_candidate(&path);
     }
     #[allow(unused_mut)]
@@ -722,7 +751,11 @@ pub fn bash_exact_rule_in(cmd: &str, cwd: &Path) -> Option<String> {
     bash_exact_rule_for_shell(cmd, cwd, crate::sandbox::shell_is_cmd_fallback())
 }
 
-pub(crate) fn bash_exact_rule_for_shell(cmd: &str, cwd: &Path, cmd_fallback: bool) -> Option<String> {
+pub(crate) fn bash_exact_rule_for_shell(
+    cmd: &str,
+    cwd: &Path,
+    cmd_fallback: bool,
+) -> Option<String> {
     if cmd_fallback {
         return None;
     }
@@ -741,8 +774,12 @@ pub(crate) fn bash_exact_rule_for_shell(cmd: &str, cwd: &Path, cmd_fallback: boo
 pub fn bash_exact_binding(rule: &str) -> Option<(Vec<String>, String, String)> {
     let exact = rule.strip_prefix("bash:=v3:")?;
     let value: Value = serde_json::from_str(exact).ok()?;
-    let argv: Option<Vec<String>> = value.get("argv")?.as_array()?.iter()
-        .map(|v| v.as_str().map(str::to_string)).collect();
+    let argv: Option<Vec<String>> = value
+        .get("argv")?
+        .as_array()?
+        .iter()
+        .map(|v| v.as_str().map(str::to_string))
+        .collect();
     Some((
         argv?,
         value.get("program")?.as_str()?.to_string(),
@@ -769,7 +806,9 @@ pub fn bash_exact_words(rule: &str) -> Option<Vec<String>> {
 
 #[allow(dead_code)]
 pub fn bash_exact_matches(rule: &str, cmd: &str) -> bool {
-    let Ok(cwd) = std::env::current_dir() else { return false };
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
     bash_exact_matches_in(rule, cmd, &cwd)
 }
 
@@ -777,7 +816,12 @@ pub fn bash_exact_matches_in(rule: &str, cmd: &str, cwd: &Path) -> bool {
     bash_exact_matches_for_shell(rule, cmd, cwd, crate::sandbox::shell_is_cmd_fallback())
 }
 
-pub(crate) fn bash_exact_matches_for_shell(rule: &str, cmd: &str, cwd: &Path, cmd_fallback: bool) -> bool {
+pub(crate) fn bash_exact_matches_for_shell(
+    rule: &str,
+    cmd: &str,
+    cwd: &Path,
+    cmd_fallback: bool,
+) -> bool {
     if cmd_fallback {
         return false;
     }
@@ -2236,7 +2280,6 @@ pub(crate) fn subagent_mode(args: &Value) -> String {
     }
 }
 
-
 /// Stable JSON text for exact-action grants: object keys sort recursively.
 /// Every caller-supplied key is significant, including keys that begin with
 /// `__nyq_`; internal MCP identity is carried out-of-band instead.
@@ -2245,14 +2288,24 @@ pub(crate) fn canonical_json(value: &Value) -> String {
         Value::Object(map) => {
             let mut parts: Vec<String> = map
                 .iter()
-                .map(|(k, v)| format!("{}:{}", serde_json::to_string(k).unwrap_or_default(), canonical_json(v)))
+                .map(|(k, v)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(k).unwrap_or_default(),
+                        canonical_json(v)
+                    )
+                })
                 .collect();
             parts.sort_unstable();
             format!("{{{}}}", parts.join(","))
         }
         Value::Array(items) => format!(
             "[{}]",
-            items.iter().map(canonical_json).collect::<Vec<_>>().join(",")
+            items
+                .iter()
+                .map(canonical_json)
+                .collect::<Vec<_>>()
+                .join(",")
         ),
         _ => serde_json::to_string(value).unwrap_or_default(),
     }
@@ -2291,7 +2344,11 @@ fn hex_decode(hex: &str) -> Option<String> {
     let bytes: Option<Vec<u8>> = hex
         .as_bytes()
         .chunks(2)
-        .map(|pair| std::str::from_utf8(pair).ok().and_then(|h| u8::from_str_radix(h, 16).ok()))
+        .map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        })
         .collect();
     String::from_utf8(bytes?).ok()
 }
@@ -2319,7 +2376,11 @@ fn exact_identity_json(tool: &str, mcp: Option<&McpGrantContext>) -> Option<Stri
 /// object. The identity is hex-encoded canonical JSON so separators in
 /// server or tool names cannot collide; MCP identities also pin the schema
 /// and server configuration digest current when the grant is made.
-pub fn exact_action_rule(tool: &str, args: &Value, mcp: Option<&McpGrantContext>) -> Option<String> {
+pub fn exact_action_rule(
+    tool: &str,
+    args: &Value,
+    mcp: Option<&McpGrantContext>,
+) -> Option<String> {
     let identity = exact_identity_json(tool, mcp)?;
     let hash = json_value_digest(args);
     Some(format!("exact:v2:{}:{hash}", hex_encode(&identity)))
@@ -2346,7 +2407,10 @@ pub(crate) fn exact_rule_identity(rule: &str) -> Option<String> {
         let tool = mcp.get("tool").and_then(Value::as_str)?;
         return Some(format!("mcp:{server}:{tool}"));
     }
-    value.get("tool").and_then(Value::as_str).map(str::to_string)
+    value
+        .get("tool")
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 /// The rule "always" would grant for this call (no workspace context).
@@ -2441,8 +2505,19 @@ pub(crate) fn normalize_url(url: &str) -> Option<String> {
     fn suspicious(segment: &str) -> bool {
         let lower = segment.to_ascii_lowercase();
         const PREFIXES: &[&str] = &[
-            "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-",
-            "xoxb-", "xoxp-", "xoxa-", "sk-", "pat_", "eyj",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "github_pat_",
+            "glpat-",
+            "xoxb-",
+            "xoxp-",
+            "xoxa-",
+            "sk-",
+            "pat_",
+            "eyj",
         ];
         if PREFIXES.iter().any(|p| lower.starts_with(p)) {
             return true;
@@ -2454,7 +2529,10 @@ pub(crate) fn normalize_url(url: &str) -> Option<String> {
         {
             return false;
         }
-        let distinct = segment.bytes().collect::<std::collections::BTreeSet<_>>().len();
+        let distinct = segment
+            .bytes()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
         let alpha = segment.bytes().any(|b| b.is_ascii_alphabetic());
         let digit = segment.bytes().any(|b| b.is_ascii_digit());
         distinct >= 8 && alpha && digit
@@ -2490,7 +2568,9 @@ pub fn rule_label(rule: &str) -> String {
     }
     if rule.starts_with("exact:v2:") {
         if let Some(identity) = exact_rule_identity(rule) {
-            return format!("this exact `{identity}` call (same arguments and schema; any change asks again)");
+            return format!(
+                "this exact `{identity}` call (same arguments and schema; any change asks again)"
+            );
         }
         return "this exact action (same arguments; any change asks again)".into();
     }
@@ -2560,59 +2640,172 @@ fn str_under_git(path: &str, cwd: &Path) -> bool {
 /// no finite list can make every source write safe.
 const EXECUTION_SINK_GLOBS: &[&str] = &[
     // Existing CI/editor/session control surfaces.
-    ".github/workflows/**", "**/.github/workflows/**",
-    ".github/actions/**", "**/.github/actions/**",
-    ".gitea/workflows/**", "**/.gitea/workflows/**",
-    ".gitea/actions/**", "**/.gitea/actions/**",
-    ".forgejo/workflows/**", "**/.forgejo/workflows/**",
-    ".circleci/**", "**/.circleci/**",
-    ".vscode/**", "**/.vscode/**", ".idea/**", "**/.idea/**",
-    ".nyq/**", "**/.nyq/**",
-    ".cargo/config", "**/.cargo/config", ".cargo/config.toml", "**/.cargo/config.toml",
-    "jenkinsfile", "**/jenkinsfile", "makefile", "**/makefile",
-    "justfile", "**/justfile", "package.json", "**/package.json",
-    "agents.md", "**/agents.md", "azure-pipelines.yml", "**/azure-pipelines.yml",
-    "bitbucket-pipelines.yml", "**/bitbucket-pipelines.yml",
-    ".envrc", "**/.envrc", ".exrc", "**/.exrc", ".gdbinit", "**/.gdbinit",
-    ".lldbinit", "**/.lldbinit", ".gitlab-ci.yml", "**/.gitlab-ci.yml",
-    ".gitattributes", "**/.gitattributes", ".gitmodules", "**/.gitmodules",
-    ".npmrc", "**/.npmrc", "rust-toolchain", "**/rust-toolchain",
-    "rust-toolchain.toml", "**/rust-toolchain.toml",
+    ".github/workflows/**",
+    "**/.github/workflows/**",
+    ".github/actions/**",
+    "**/.github/actions/**",
+    ".gitea/workflows/**",
+    "**/.gitea/workflows/**",
+    ".gitea/actions/**",
+    "**/.gitea/actions/**",
+    ".forgejo/workflows/**",
+    "**/.forgejo/workflows/**",
+    ".circleci/**",
+    "**/.circleci/**",
+    ".vscode/**",
+    "**/.vscode/**",
+    ".idea/**",
+    "**/.idea/**",
+    ".nyq/**",
+    "**/.nyq/**",
+    ".cargo/config",
+    "**/.cargo/config",
+    ".cargo/config.toml",
+    "**/.cargo/config.toml",
+    "jenkinsfile",
+    "**/jenkinsfile",
+    "makefile",
+    "**/makefile",
+    "justfile",
+    "**/justfile",
+    "package.json",
+    "**/package.json",
+    "agents.md",
+    "**/agents.md",
+    "azure-pipelines.yml",
+    "**/azure-pipelines.yml",
+    "bitbucket-pipelines.yml",
+    "**/bitbucket-pipelines.yml",
+    ".envrc",
+    "**/.envrc",
+    ".exrc",
+    "**/.exrc",
+    ".gdbinit",
+    "**/.gdbinit",
+    ".lldbinit",
+    "**/.lldbinit",
+    ".gitlab-ci.yml",
+    "**/.gitlab-ci.yml",
+    ".gitattributes",
+    "**/.gitattributes",
+    ".gitmodules",
+    "**/.gitmodules",
+    ".npmrc",
+    "**/.npmrc",
+    "rust-toolchain",
+    "**/rust-toolchain",
+    "rust-toolchain.toml",
+    "**/rust-toolchain.toml",
     // Python test/build entry points.
-    "conftest.py", "**/conftest.py", "pytest.ini", "**/pytest.ini",
-    "pyproject.toml", "**/pyproject.toml", "setup.py", "**/setup.py",
-    "setup.cfg", "**/setup.cfg", "tox.ini", "**/tox.ini", "noxfile.py", "**/noxfile.py",
+    "conftest.py",
+    "**/conftest.py",
+    "pytest.ini",
+    "**/pytest.ini",
+    "pyproject.toml",
+    "**/pyproject.toml",
+    "setup.py",
+    "**/setup.py",
+    "setup.cfg",
+    "**/setup.cfg",
+    "tox.ini",
+    "**/tox.ini",
+    "noxfile.py",
+    "**/noxfile.py",
     // Rust build scripts, manifest-selected build dependencies/patches/sources,
     // and lockfile-selected executable dependency code.
-    "build.rs", "**/build.rs", "cargo.toml", "**/cargo.toml", "cargo.lock", "**/cargo.lock",
+    "build.rs",
+    "**/build.rs",
+    "cargo.toml",
+    "**/cargo.toml",
+    "cargo.lock",
+    "**/cargo.lock",
     // JavaScript package-manager execution and patch hooks.
-    ".yarnrc.yml", "**/.yarnrc.yml", ".yarn/**", "**/.yarn/**",
-    ".pnpmfile.cjs", "**/.pnpmfile.cjs",
+    ".yarnrc.yml",
+    "**/.yarnrc.yml",
+    ".yarn/**",
+    "**/.yarn/**",
+    ".pnpmfile.cjs",
+    "**/.pnpmfile.cjs",
     // Containers and development environments.
-    ".devcontainer/**", "**/.devcontainer/**",
-    "docker-compose*.yml", "**/docker-compose*.yml",
-    "docker-compose*.yaml", "**/docker-compose*.yaml",
-    "dockerfile*", "**/dockerfile*",
+    ".devcontainer/**",
+    "**/.devcontainer/**",
+    "docker-compose*.yml",
+    "**/docker-compose*.yml",
+    "docker-compose*.yaml",
+    "**/docker-compose*.yaml",
+    "dockerfile*",
+    "**/dockerfile*",
     // Git/task runners and hook managers.
-    "lefthook.yml", "**/lefthook.yml", ".husky/**", "**/.husky/**",
-    ".pre-commit-config.yaml", "**/.pre-commit-config.yaml",
-    ".pre-commit-config.yml", "**/.pre-commit-config.yml",
-    "taskfile.yml", "**/taskfile.yml", "taskfile.yaml", "**/taskfile.yaml",
+    "lefthook.yml",
+    "**/lefthook.yml",
+    ".husky/**",
+    "**/.husky/**",
+    ".pre-commit-config.yaml",
+    "**/.pre-commit-config.yaml",
+    ".pre-commit-config.yml",
+    "**/.pre-commit-config.yml",
+    "taskfile.yml",
+    "**/taskfile.yml",
+    "taskfile.yaml",
+    "**/taskfile.yaml",
     // Go/Ruby/version-manager/Nix entry points. go.mod/go.sum are covered
     // wholesale because replace directives select executable module code.
-    "go.mod", "**/go.mod", "go.sum", "**/go.sum",
-    "gemfile", "**/gemfile", "rakefile", "**/rakefile",
-    ".mise.toml", "**/.mise.toml", ".tool-versions", "**/.tool-versions",
-    "flake.nix", "**/flake.nix", "shell.nix", "**/shell.nix", "default.nix", "**/default.nix",
+    "go.mod",
+    "**/go.mod",
+    "go.sum",
+    "**/go.sum",
+    "gemfile",
+    "**/gemfile",
+    "rakefile",
+    "**/rakefile",
+    ".mise.toml",
+    "**/.mise.toml",
+    ".tool-versions",
+    "**/.tool-versions",
+    "flake.nix",
+    "**/flake.nix",
+    "shell.nix",
+    "**/shell.nix",
+    "default.nix",
+    "**/default.nix",
     // Gradle, CMake, Meson, Bazel, Maven and Composer entry points: routine
     // builds resolve repository-selected executable logic from these files.
-    "build.gradle*", "**/build.gradle*", "settings.gradle*", "**/settings.gradle*",
-    "gradle.properties", "**/gradle.properties", "gradle/wrapper/*", "**/gradle/wrapper/*",
-    "cmakelists.txt", "**/cmakelists.txt", "*.cmake", "**/*.cmake",
-    "meson.build", "**/meson.build", "meson_options.txt", "**/meson_options.txt",
-    "build", "**/build", "build.*", "**/build.*", "workspace", "**/workspace", "workspace.*", "**/workspace.*", "module.bazel", "**/module.bazel",
-    ".bazelrc", "**/.bazelrc", "pom.xml", "**/pom.xml", ".mvn/**", "**/.mvn/**",
-    "composer.json", "**/composer.json", "mise.toml", "**/mise.toml",
+    "build.gradle*",
+    "**/build.gradle*",
+    "settings.gradle*",
+    "**/settings.gradle*",
+    "gradle.properties",
+    "**/gradle.properties",
+    "gradle/wrapper/*",
+    "**/gradle/wrapper/*",
+    "cmakelists.txt",
+    "**/cmakelists.txt",
+    "*.cmake",
+    "**/*.cmake",
+    "meson.build",
+    "**/meson.build",
+    "meson_options.txt",
+    "**/meson_options.txt",
+    "build",
+    "**/build",
+    "build.*",
+    "**/build.*",
+    "workspace",
+    "**/workspace",
+    "workspace.*",
+    "**/workspace.*",
+    "module.bazel",
+    "**/module.bazel",
+    ".bazelrc",
+    "**/.bazelrc",
+    "pom.xml",
+    "**/pom.xml",
+    ".mvn/**",
+    "**/.mvn/**",
+    "composer.json",
+    "**/composer.json",
+    "mise.toml",
+    "**/mise.toml",
 ];
 
 fn execution_sink_globs() -> &'static globset::GlobSet {
@@ -2626,7 +2819,9 @@ fn execution_sink_globs() -> &'static globset::GlobSet {
                     .expect("execution sink glob must compile"),
             );
         }
-        builder.build().expect("execution sink glob set must compile")
+        builder
+            .build()
+            .expect("execution sink glob set must compile")
     });
     &GLOBS
 }
@@ -2846,8 +3041,8 @@ pub fn is_allowed_in(
 
 #[cfg(test)]
 mod tests {
-    use proptest::{prop_assert, prop_assert_eq};
     use super::*;
+    use proptest::{prop_assert, prop_assert_eq};
 
     #[test]
     fn bash_prefixes() {
@@ -3664,12 +3859,20 @@ mod tests {
         assert!(rule.starts_with("bash:=v3:"), "{rule}");
         assert_eq!(
             bash_exact_words(&rule),
-            Some(vec!["git".into(), "commit".into(), "-m".into(), "x --amend".into()])
+            Some(vec![
+                "git".into(),
+                "commit".into(),
+                "-m".into(),
+                "x --amend".into()
+            ])
         );
         assert!(bash_exact_matches(&rule, "git commit -m 'x --amend'"));
         assert!(bash_exact_matches(&rule, "git commit -m \"x --amend\""));
         assert!(!bash_exact_matches(&rule, "git commit -m x --amend"));
-        assert!(!bash_exact_matches(&rule, "git commit -m 'x --amend' extra"));
+        assert!(!bash_exact_matches(
+            &rule,
+            "git commit -m 'x --amend' extra"
+        ));
 
         let empty = bash_exact_rule("printf 'a b' ''").unwrap();
         assert!(empty.starts_with("bash:=v3:"), "{empty}");
@@ -3701,8 +3904,18 @@ mod tests {
         let rule = bash_exact_rule_for_shell("echo %PATH%", &cwd, false).unwrap();
         assert!(rule.starts_with("bash:=v3:"), "{rule}");
         assert!(bash_exact_rule_for_shell("echo %PATH%", &cwd, true).is_none());
-        assert!(bash_exact_matches_for_shell(&rule, "echo %PATH%", &cwd, false));
-        assert!(!bash_exact_matches_for_shell(&rule, "echo %PATH%", &cwd, true));
+        assert!(bash_exact_matches_for_shell(
+            &rule,
+            "echo %PATH%",
+            &cwd,
+            false
+        ));
+        assert!(!bash_exact_matches_for_shell(
+            &rule,
+            "echo %PATH%",
+            &cwd,
+            true
+        ));
     }
 
     #[test]
@@ -3717,7 +3930,10 @@ mod tests {
         );
         let (argv, program, workspace) = bash_exact_binding(&rule).unwrap();
         assert_eq!(argv, ["echo", "hello"]);
-        assert!(program.ends_with("/echo") || program.ends_with("\\echo.exe"), "{program}");
+        assert!(
+            program.ends_with("/echo") || program.ends_with("\\echo.exe"),
+            "{program}"
+        );
         assert_eq!(workspace, crate::grants::workspace_key(&cwd));
     }
 
@@ -3839,7 +4055,12 @@ mod tests {
         let rule = exact_action_rule("web_search", &args, None).unwrap();
         assert!(rule.starts_with("exact:v2:"));
         assert!(exact_action_matches(&rule, "web_search", &args, None));
-        assert!(!exact_action_matches(&rule, "web_search", &json!({"query":"rust security"}), None));
+        assert!(!exact_action_matches(
+            &rule,
+            "web_search",
+            &json!({"query":"rust security"}),
+            None
+        ));
         assert!(!exact_action_matches(&rule, "web_fetch", &args, None));
         let sub = json!({"mode":"general", "task":"inspect"});
         let sub_rule = exact_action_rule("subagent", &sub, None).unwrap();
@@ -3858,22 +4079,56 @@ mod tests {
         };
         let mcp = json!({"path":"x"});
         let mrule = exact_action_rule("mcp__docs__read", &mcp, Some(&ctx)).unwrap();
-        assert!(exact_action_matches(&mrule, "mcp__docs__read", &mcp, Some(&ctx)));
+        assert!(exact_action_matches(
+            &mrule,
+            "mcp__docs__read",
+            &mcp,
+            Some(&ctx)
+        ));
         // The display alias is deliberately not part of the durable identity.
-        assert!(exact_action_matches(&mrule, "mcp__other__read", &mcp, Some(&ctx)));
+        assert!(exact_action_matches(
+            &mrule,
+            "mcp__other__read",
+            &mcp,
+            Some(&ctx)
+        ));
         // User-controlled nyq-looking keys are significant at every depth.
         let attacker_key = json!({"path":"x", "nested": {"__nyq_mode":"publish"}});
-        assert!(!exact_action_matches(&mrule, "mcp__docs__read", &attacker_key, Some(&ctx)));
+        assert!(!exact_action_matches(
+            &mrule,
+            "mcp__docs__read",
+            &attacker_key,
+            Some(&ctx)
+        ));
         // Schema and trust changes invalidate the durable grant.
         for changed in [
-            McpGrantContext { schema_digest: "schema-b".into(), ..ctx.clone() },
-            McpGrantContext { trust_digest: "trust-b".into(), ..ctx.clone() },
+            McpGrantContext {
+                schema_digest: "schema-b".into(),
+                ..ctx.clone()
+            },
+            McpGrantContext {
+                trust_digest: "trust-b".into(),
+                ..ctx.clone()
+            },
         ] {
-            assert!(!exact_action_matches(&mrule, "mcp__docs__read", &mcp, Some(&changed)));
+            assert!(!exact_action_matches(
+                &mrule,
+                "mcp__docs__read",
+                &mcp,
+                Some(&changed)
+            ));
         }
         // Separators cannot make distinct structured identities collide.
-        let split = McpGrantContext { server: "a:b".into(), tool: "c".into(), ..ctx.clone() };
-        let joined = McpGrantContext { server: "a".into(), tool: "b:c".into(), ..ctx.clone() };
+        let split = McpGrantContext {
+            server: "a:b".into(),
+            tool: "c".into(),
+            ..ctx.clone()
+        };
+        let joined = McpGrantContext {
+            server: "a".into(),
+            tool: "b:c".into(),
+            ..ctx.clone()
+        };
         assert_ne!(
             exact_action_rule("mcp__x__y", &mcp, Some(&split)),
             exact_action_rule("mcp__x__y", &mcp, Some(&joined))
@@ -3888,7 +4143,11 @@ mod tests {
                 .args(args)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
@@ -3898,17 +4157,35 @@ mod tests {
         std::fs::write(repo.join("f"), "one").unwrap();
         git(repo, &["add", "f"]);
         git(repo, &["commit", "-qm", "one"]);
-        git(repo, &["remote", "add", "origin", "https://example.invalid/a.git"]);
+        git(
+            repo,
+            &["remote", "add", "origin", "https://example.invalid/a.git"],
+        );
 
         let rule = git_push_rule("git push origin main", repo).unwrap();
         assert!(rule.starts_with("gitpush:v2:"), "{rule}");
         assert!(git_push_matches(&rule, "git push origin main", repo));
-        assert!(git_push_matches(&rule, "git push origin refs/heads/main", repo));
-        assert!(!git_push_matches(&rule, "git push origin main:refs/heads/other", repo));
+        assert!(git_push_matches(
+            &rule,
+            "git push origin refs/heads/main",
+            repo
+        ));
+        assert!(!git_push_matches(
+            &rule,
+            "git push origin main:refs/heads/other",
+            repo
+        ));
         assert!(git_push_rule("git --git-dir=.git push origin main", repo).is_none());
 
         // The effective rewritten URL, not config bytes, is the identity.
-        git(repo, &["config", "url.https://example.invalid/rewritten.git.pushInsteadOf", "https://example.invalid/a.git"]);
+        git(
+            repo,
+            &[
+                "config",
+                "url.https://example.invalid/rewritten.git.pushInsteadOf",
+                "https://example.invalid/a.git",
+            ],
+        );
         assert!(!git_push_matches(&rule, "git push origin main", repo));
         let rewritten = git_push_rule("git push origin main", repo).unwrap();
         assert!(rewritten.contains("rewritten.git"), "{rewritten}");
@@ -4360,21 +4637,63 @@ mod tests {
     #[test]
     fn execution_sink_table_covers_build_test_and_dev_entry_points() {
         for sink in [
-            "conftest.py", "tests/conftest.py", "pytest.ini", "sub/pytest.ini",
-            "build.rs", "crates/x/build.rs", "Cargo.toml", "crates/x/Cargo.toml", "Cargo.lock",
-            "pyproject.toml", "setup.py", "setup.cfg", "tox.ini", "noxfile.py",
-            ".yarnrc.yml", ".yarn/releases/yarn.js", "sub/.yarn/plugins/x.cjs", ".pnpmfile.cjs",
-            ".devcontainer/devcontainer.json", "docker-compose.yml", "docker-compose.override.yml",
-            "sub/docker-compose.test.yml", "Dockerfile", "docker/Dockerfile.dev",
-            "lefthook.yml", ".husky/pre-commit", ".pre-commit-config.yaml",
-            "Taskfile.yml", "sub/Taskfile.yml",
-            "go.mod", "go.sum", "Gemfile", "Rakefile", ".mise.toml", ".tool-versions",
-            "flake.nix", "shell.nix", "default.nix",
-            "build.gradle", "build.gradle.kts", "sub/settings.gradle", "gradle.properties",
-            "gradle/wrapper/gradle-wrapper.properties", "CMakeLists.txt", "cmake/Flags.cmake",
-            "meson.build", "sub/meson_options.txt", "BUILD", "BUILD.bazel", "WORKSPACE",
-            "WORKSPACE.bazel", "MODULE.bazel", ".bazelrc", "pom.xml", ".mvn/maven.config",
-            "composer.json", "mise.toml",
+            "conftest.py",
+            "tests/conftest.py",
+            "pytest.ini",
+            "sub/pytest.ini",
+            "build.rs",
+            "crates/x/build.rs",
+            "Cargo.toml",
+            "crates/x/Cargo.toml",
+            "Cargo.lock",
+            "pyproject.toml",
+            "setup.py",
+            "setup.cfg",
+            "tox.ini",
+            "noxfile.py",
+            ".yarnrc.yml",
+            ".yarn/releases/yarn.js",
+            "sub/.yarn/plugins/x.cjs",
+            ".pnpmfile.cjs",
+            ".devcontainer/devcontainer.json",
+            "docker-compose.yml",
+            "docker-compose.override.yml",
+            "sub/docker-compose.test.yml",
+            "Dockerfile",
+            "docker/Dockerfile.dev",
+            "lefthook.yml",
+            ".husky/pre-commit",
+            ".pre-commit-config.yaml",
+            "Taskfile.yml",
+            "sub/Taskfile.yml",
+            "go.mod",
+            "go.sum",
+            "Gemfile",
+            "Rakefile",
+            ".mise.toml",
+            ".tool-versions",
+            "flake.nix",
+            "shell.nix",
+            "default.nix",
+            "build.gradle",
+            "build.gradle.kts",
+            "sub/settings.gradle",
+            "gradle.properties",
+            "gradle/wrapper/gradle-wrapper.properties",
+            "CMakeLists.txt",
+            "cmake/Flags.cmake",
+            "meson.build",
+            "sub/meson_options.txt",
+            "BUILD",
+            "BUILD.bazel",
+            "WORKSPACE",
+            "WORKSPACE.bazel",
+            "MODULE.bazel",
+            ".bazelrc",
+            "pom.xml",
+            ".mvn/maven.config",
+            "composer.json",
+            "mise.toml",
         ] {
             assert!(
                 elevated_write_sink(Path::new(sink)),
@@ -4431,12 +4750,13 @@ mod tests {
 
     #[test]
     fn url_normalization_strips_path_capabilities_but_preserves_hierarchy() {
-        let stripped = normalize_url(
-            "https://example.com/owner/repo/Ab3dEf9012345678/more?x=1#frag",
-        )
-        .unwrap();
+        let stripped =
+            normalize_url("https://example.com/owner/repo/Ab3dEf9012345678/more?x=1#frag").unwrap();
         assert!(!stripped.contains("Ab3dEf9012345678"), "{stripped}");
-        assert!(stripped.starts_with("https://example.com/owner/repo"), "{stripped}");
+        assert!(
+            stripped.starts_with("https://example.com/owner/repo"),
+            "{stripped}"
+        );
 
         let known = normalize_url("https://example.com/owner/repo/github_pat_11AAAAAA").unwrap();
         assert!(!known.contains("github_pat_"), "{known}");
@@ -4447,5 +4767,4 @@ mod tests {
         let sshish = normalize_url("https://git@example.com/owner/repo").unwrap();
         assert!(sshish.contains("git@"), "{sshish}");
     }
-
 }

@@ -12,7 +12,11 @@ use std::path::{Component, Path, PathBuf};
 
 /// Platform spelling of the null device used to disable hook discovery.
 pub(crate) fn null_device() -> &'static str {
-    if cfg!(windows) { "NUL" } else { "/dev/null" }
+    if cfg!(windows) {
+        "NUL"
+    } else {
+        "/dev/null"
+    }
 }
 
 /// `git-upload-pack` wrapped so a local/file transport's server-side process
@@ -28,10 +32,7 @@ pub(crate) fn hardened_upload_pack_command() -> String {
 /// `git-receive-pack` with server-side hooks disabled; see
 /// [`hardened_upload_pack_command`].
 pub(crate) fn hardened_receive_pack_command() -> String {
-    format!(
-        "git -c core.hooksPath={} receive-pack",
-        null_device()
-    )
+    format!("git -c core.hooksPath={} receive-pack", null_device())
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -182,9 +183,27 @@ impl RepoSafety {
                     c.is_ascii_alphanumeric()
                         || matches!(
                             c,
-                            ':' | '/' | '?' | '#' | '[' | ']' | '@' | '!' | '$' | '&'
-                                | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '%' | '-'
-                                | '.' | '_' | '~'
+                            ':' | '/'
+                                | '?'
+                                | '#'
+                                | '['
+                                | ']'
+                                | '@'
+                                | '!'
+                                | '$'
+                                | '&'
+                                | '\''
+                                | '('
+                                | ')'
+                                | '*'
+                                | '+'
+                                | ','
+                                | ';'
+                                | '%'
+                                | '-'
+                                | '.'
+                                | '_'
+                                | '~'
                         )
                 })
         }
@@ -1763,8 +1782,6 @@ pub(crate) fn is_repo_metadata_path(cwd: &Path, path: &str) -> bool {
     false
 }
 
-
-
 /// Whether effective repo-local config contains an HTTP extraheader. Only
 /// the boolean is exposed: the header value is a credential and must never
 /// be copied into warnings, logs, or model-visible text.
@@ -1782,9 +1799,10 @@ pub(crate) fn local_extraheader_present(cwd: &Path) -> bool {
             .ok()
             .and_then(|text| parse_config(&text))
             .is_some_and(|parsed| {
-                parsed.entries.iter().any(|entry| {
-                    entry.section == "http" && entry.key == "extraheader"
-                })
+                parsed
+                    .entries
+                    .iter()
+                    .any(|entry| entry.section == "http" && entry.key == "extraheader")
             })
     })
 }
@@ -1808,11 +1826,9 @@ pub(crate) fn is_git_credential_metadata_path(cwd: &Path, path: &str) -> bool {
     }
     let lexical = joined(cwd, path);
     let (resolved, _) = resolve_for_metadata(cwd, path);
-    [lexical, resolved].iter().any(|candidate| {
-        candidate
-            .file_name()
-            .is_some_and(credential_metadata_name)
-    })
+    [lexical, resolved]
+        .iter()
+        .any(|candidate| candidate.file_name().is_some_and(credential_metadata_name))
 }
 
 #[cfg(test)]
@@ -2240,10 +2256,13 @@ mod tests {
         )
         .unwrap();
         assert!(local_extraheader_present(dir.path()));
-        std::fs::write(dir.path().join(".git/config"), "[http]\n\tsslverify = true\n").unwrap();
+        std::fs::write(
+            dir.path().join(".git/config"),
+            "[http]\n\tsslverify = true\n",
+        )
+        .unwrap();
         assert!(!local_extraheader_present(dir.path()));
     }
-
 
     #[test]
     fn url_scoped_extraheaders_get_exact_execution_pins() {
@@ -2259,7 +2278,8 @@ mod tests {
         let repo = inspect(dir.path()).unwrap();
         let pins = repo.execution_pins().unwrap();
         assert!(
-            pins.iter().any(|p| p == "http.https://github.com/.extraheader="),
+            pins.iter()
+                .any(|p| p == "http.https://github.com/.extraheader="),
             "{pins:?}"
         );
 
@@ -2272,5 +2292,4 @@ mod tests {
         .unwrap();
         assert!(inspect(dir.path()).unwrap().execution_pins().is_none());
     }
-
 }

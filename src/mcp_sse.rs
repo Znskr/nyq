@@ -176,10 +176,7 @@ mod tests {
     #[test]
     fn a_nested_blob_endpoint_is_rejected_without_calling_origin() {
         let base = reqwest::Url::parse("https://mcp.example/sse").unwrap();
-        let nested = format!(
-            "{}https://mcp.example/messages",
-            "blob:".repeat(128)
-        );
+        let nested = format!("{}https://mcp.example/messages", "blob:".repeat(128));
         let endpoint = reqwest::Url::parse(&nested).expect("a nested blob url should parse");
         assert!(
             !same_http_origin(&base, &endpoint),

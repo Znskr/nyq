@@ -851,7 +851,10 @@ mod tests {
                 && output.contains("[nyq-end-untrusted "),
             "{output}"
         );
-        assert_eq!(messages[2]["content"][1], json!({"type":"text","text":"again"}));
+        assert_eq!(
+            messages[2]["content"][1],
+            json!({"type":"text","text":"again"})
+        );
     }
 
     #[test]

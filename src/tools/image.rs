@@ -83,8 +83,10 @@ impl Vision {
     /// Images in this session's attachment store are always readable.
     fn parked(raw: &str) -> bool {
         let artifacts = crate::config::home().join("artifacts");
-        let (Ok(root), Ok(path)) = (crate::winpath::canonicalize(artifacts), crate::winpath::canonicalize(raw))
-        else {
+        let (Ok(root), Ok(path)) = (
+            crate::winpath::canonicalize(artifacts),
+            crate::winpath::canonicalize(raw),
+        ) else {
             return false;
         };
         path.starts_with(root) && path.parent().is_some_and(|p| p.ends_with("images"))

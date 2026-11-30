@@ -330,8 +330,7 @@ fn write_identity(path: &Path) -> WriteIdentity {
             use std::os::windows::fs::OpenOptionsExt;
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::{
-                GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-                FILE_FLAG_BACKUP_SEMANTICS,
+                GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
             };
             // `MetadataExt`'s by-handle accessors are still unstable. Query the
             // same volume serial/file index through the stable Win32 handle API;

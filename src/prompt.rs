@@ -517,11 +517,7 @@ pub(crate) fn fence(body: &str) -> String {
 /// allowlist because a missed rename would silently reopen injection. The
 /// stored conversation and UI keep the unwrapped result; providers call this
 /// only when building the request.
-pub(crate) fn fence_tool_output(
-    _items: &[crate::types::Item],
-    _id: &str,
-    output: &str,
-) -> String {
+pub(crate) fn fence_tool_output(_items: &[crate::types::Item], _id: &str, output: &str) -> String {
     fence(output)
 }
 
@@ -759,7 +755,10 @@ mod tests {
 
         std::fs::write(&path, "replacement text").unwrap();
         let err = trust_project_files(&home, &cwd, &reviewed).unwrap_err();
-        assert!(err.to_string().contains("changed since it was reviewed"), "{err:#}");
+        assert!(
+            err.to_string().contains("changed since it was reviewed"),
+            "{err:#}"
+        );
         assert!(!crate::hooks::content_is_trusted(
             &home,
             &path,
@@ -947,5 +946,4 @@ mod tests {
             assert!(shown.contains("[nyq-end-untrusted "), "{shown}");
         }
     }
-
 }

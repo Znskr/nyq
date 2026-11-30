@@ -2558,10 +2558,17 @@ mod tests {
         );
         assert_eq!(l("mcp__wiki__ask", json!({})), ["mcp:unknown"]);
         assert_eq!(
-            labels_for_with_mcp("c1", "mcp__wiki__ask", &json!({}), cwd, &index, Some("wiki"))
-                .iter()
-                .map(Label::to_string)
-                .collect::<Vec<_>>(),
+            labels_for_with_mcp(
+                "c1",
+                "mcp__wiki__ask",
+                &json!({}),
+                cwd,
+                &index,
+                Some("wiki")
+            )
+            .iter()
+            .map(Label::to_string)
+            .collect::<Vec<_>>(),
             ["mcp:wiki"]
         );
         assert_eq!(l("ext__lint__run", json!({})), ["ext:lint"]);
