@@ -95,7 +95,8 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     }
     #[cfg(target_os = "macos")]
     if policy.mode != sandbox::Mode::Off && policy.network_enforcement {
-        let _ = sandbox::seatbelt_network_selftest_cached(&policy, &opts.cwd).await;
+        let startup_cwd = std::env::current_dir()?;
+        let _ = sandbox::seatbelt_network_selftest_cached(&policy, &startup_cwd).await;
     }
     let factory: ProviderFactory = {
         let (home, provider, model) = (home.clone(), opts.provider.clone(), opts.model.clone());

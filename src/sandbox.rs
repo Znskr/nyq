@@ -1452,7 +1452,7 @@ pub async fn seatbelt_network_selftest(
     );
     let probe = format!(
         "/usr/bin/python3 -c {}",
-        crate::permissions::shell_single_quote(&py)
+        crate::task::shell_quote(&py)
     );
     let mut command = shell_command(&probe_policy, cwd, &probe).map_err(|e| e.to_string())?;
     let output = match tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await {
@@ -1631,48 +1631,20 @@ fn wrap(
     let over = std::env::var_os("NYQ_SANDBOX_HELPER").map(PathBuf::from);
     let exe = trusted_helper(&current, over.as_deref())?;
     if let Some(cgroup) = containment.filter(|_| policy.network) {
-        // Network authority must not depend on nyq surviving signals from the
-        // confined command. bubblewrap places the helper and command in a
-        // private PID namespace (`--unshare-pid`) and its `--die-with-parent`
-        // supervision makes the namespace leader die with the outer process.
-        // The trusted outer shell joins the cgroup before execing bwrap: after
-        // the namespace is entered a process cannot know its host PID.
-        if std::process::Command::new("bwrap")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_err()
-        {
-            anyhow::bail!(
-                "bwrap is required for PID-isolated network-enabled commands; refusing to run this network-enabled command uncontained"
-            );
+        if std::process::Command::new("bwrap").arg("--version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_err() {
+            anyhow::bail!("bwrap is required for PID-isolated network-enabled commands; refusing to run this network-enabled command uncontained");
         }
-        let helper = linux::helper_args(
-            &exe,
-            &writable_roots(policy, cwd),
-            policy,
-            argv,
-            None,
-        );
+        let helper = linux::helper_args(&exe, &writable_roots(policy, cwd), policy, argv, None);
         let mut wrapped = vec![
-            "bwrap".to_string(),
-            "--dev-bind".into(),
-            "/".into(),
-            "/".into(),
-            "--proc".into(),
-            "/proc".into(),
-            "--unshare-pid".into(),
-            "--die-with-parent".into(),
-            "--".into(),
+            "bwrap".to_string(), "--dev-bind".into(), "/".into(), "/".into(),
+            "--proc".into(), "/proc".into(), "--unshare-pid".into(), "--die-with-parent".into(),
+            "--chdir".into(), cwd.display().to_string(), "--".into(),
         ];
         wrapped.extend(helper);
         let mut outer = vec![
-            "/bin/sh".to_string(),
-            "-c".into(),
-            r#"printf %s $$ > "$1" || exit 126; shift; exec "$@""#.into(),
-            "sh".into(),
-            cgroup.display().to_string(),
+            "/bin/sh".to_string(), "-c".into(),
+            r#"printf %s $$ > "$1/cgroup.procs" || exit 126; shift; exec "$@""#.into(),
+            "sh".into(), cgroup.display().to_string(),
         ];
         outer.extend(wrapped);
         return Ok(outer);
@@ -2649,6 +2621,17 @@ mod linux {
             for entry in read.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if !name.starts_with("nyq-net-") || name.starts_with(&current) {
+                    continue;
+                }
+                // A unit whose owning nyq pid is still alive belongs to a
+                // concurrent process, not to a crashed run. The random session
+                // component already makes pid-reuse collisions improbable.
+                let owner_alive = name
+                    .strip_prefix("nyq-net-")
+                    .and_then(|rest| rest.split('-').next())
+                    .and_then(|pid| pid.parse::<u32>().ok())
+                    .is_some_and(|pid| Path::new("/proc").join(pid.to_string()).exists());
+                if owner_alive {
                     continue;
                 }
                 let path = entry.path();

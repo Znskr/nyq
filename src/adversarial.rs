@@ -249,6 +249,11 @@ async fn contained_revoke(_args: &[String]) -> Result<()> {
     bail!("cgroup containment is Linux-only")
 }
 
+#[cfg(not(target_os = "linux"))]
+async fn contained_kill_nyq(_args: &[String]) -> Result<()> {
+    bail!("cgroup containment is Linux-only")
+}
+
 fn web_scope(args: &[String]) -> Result<()> {
     if args.len() != 2 {
         bail!("usage: nyq __adversarial web-scope RULE URL");
