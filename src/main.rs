@@ -417,9 +417,7 @@ async fn run() -> Result<()> {
     if policy.mode != sandbox::Mode::Off && policy.network_enforcement {
         let probe = sandbox::seatbelt_network_selftest_cached(&policy, &cwd).await;
         if sandbox::apply_seatbelt_network_selftest(&mut policy, &probe) {
-            ui::error(
-                "SECURITY: the macOS Seatbelt network self-test did not prove connect denial; network-follows-trust is disabled for this session.",
-            );
+            ui::error(sandbox::SEATBELT_NETWORK_DEGRADED_WARNING);
         }
     }
     let sandbox = std::sync::Arc::new(policy);

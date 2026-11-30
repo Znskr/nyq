@@ -95,16 +95,20 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         let _ = sandbox::collect_stale_network_containments();
     }
     #[cfg(target_os = "macos")]
-    if policy.mode != sandbox::Mode::Off && policy.network_enforcement {
+    let seatbelt_degraded = if policy.mode != sandbox::Mode::Off && policy.network_enforcement {
         let startup_cwd = std::env::current_dir()?;
         let probe = sandbox::seatbelt_network_selftest_cached(&policy, &startup_cwd).await;
-        let _ = sandbox::apply_seatbelt_network_selftest(&mut policy, &probe);
-    }
+        sandbox::apply_seatbelt_network_selftest(&mut policy, &probe)
+    } else {
+        false
+    };
+    #[cfg(not(target_os = "macos"))]
+    let seatbelt_degraded = false;
     let factory: ProviderFactory = {
         let (home, provider, model) = (home.clone(), opts.provider.clone(), opts.model.clone());
         Arc::new(move || config::provider(&home, provider.as_deref(), model.as_deref()))
     };
-    let state = State::new(home, opts, policy, factory, true);
+    let state = State::new(home, opts, policy, factory, true, seatbelt_degraded);
     let transport = sdk::ByteStreams::new(
         tokio::io::stdout().compat_write(),
         tokio::io::stdin().compat(),
@@ -171,6 +175,8 @@ struct State {
     sessions: Mutex<HashMap<String, Arc<Live>>>,
     /// What the editor can show for MCP elicitation (from `initialize`).
     elicitation: Mutex<Option<acp::ElicitationCapabilities>>,
+    /// macOS Seatbelt network enforcement was found degraded before startup.
+    seatbelt_degraded: bool,
 }
 
 /// One open ACP session.
@@ -200,6 +206,7 @@ impl State {
         policy: sandbox::Policy,
         make_provider: ProviderFactory,
         list_models: bool,
+        seatbelt_degraded: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             home,
@@ -210,6 +217,7 @@ impl State {
             catalog: tokio::sync::OnceCell::new(),
             sessions: Mutex::new(HashMap::new()),
             elicitation: Mutex::new(None),
+            seatbelt_degraded,
         })
     }
 
@@ -664,13 +672,6 @@ async fn open(
         agent.items = items;
     }
 
-    ext.attach(&mut agent.tools);
-    if let Some(s) = &agent.session {
-        ext.set_session(&s.id);
-    }
-    ext.start();
-    let mcp = McpManager::new(state.home.clone());
-    mcp.attach(&mut agent.tools);
     let session_id = acp::SessionId::new(
         agent
             .session
@@ -678,6 +679,17 @@ async fn open(
             .map(|s| s.id.clone())
             .unwrap_or_default(),
     );
+    if state.seatbelt_degraded {
+        crate::ui::error(sandbox::SEATBELT_NETWORK_DEGRADED_WARNING);
+        notice(cx, &session_id, sandbox::SEATBELT_NETWORK_DEGRADED_WARNING);
+    }
+    ext.attach(&mut agent.tools);
+    if let Some(s) = &agent.session {
+        ext.set_session(&s.id);
+    }
+    ext.start();
+    let mcp = McpManager::new(state.home.clone());
+    mcp.attach(&mut agent.tools);
     let elicitation = lock(&state.elicitation).clone();
     if let Some(caps) = elicitation {
         mcp.set_elicitor(Arc::new(Elicit {
@@ -2013,6 +2025,10 @@ mod tests {
     }
 
     fn harness(steps: Vec<Step>) -> Harness {
+        harness_with_seatbelt(steps, false)
+    }
+
+    fn harness_with_seatbelt(steps: Vec<Step>, seatbelt_degraded: bool) -> Harness {
         let home = tempfile::tempdir().unwrap();
         let started = Arc::new(tokio::sync::Notify::new());
         let provider = Scripted {
@@ -2030,7 +2046,14 @@ mod tests {
             mode: sandbox::Mode::Off,
             ..Default::default()
         };
-        let state = State::new(home.path().to_path_buf(), opts, policy, factory, false);
+        let state = State::new(
+            home.path().to_path_buf(),
+            opts,
+            policy,
+            factory,
+            false,
+            seatbelt_degraded,
+        );
         let (client, server) = tokio::io::duplex(1 << 20);
         let st = state.clone();
         tokio::spawn(async move {
@@ -2221,6 +2244,34 @@ mod tests {
         assert!(text.contains("Recovered:"), "{text}");
         assert!(text.contains("may have run"), "{text}");
         assert!(text.contains("bash make deploy"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn seatbelt_degradation_notice_precedes_session_startup() {
+        let h = harness_with_seatbelt(Vec::new(), true);
+        let work = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        as_client(
+            h.client,
+            seen.clone(),
+            async move |cx: ConnectionTo<sdk::Agent>| {
+                cx.send_request(acp::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                cx.send_request(acp::NewSessionRequest::new(work.path().to_path_buf()))
+                    .block_task()
+                    .await?;
+                Ok(())
+            },
+        )
+        .await;
+        let seen = lock(&seen);
+        let first = seen.updates.first().expect("degradation notice");
+        assert_eq!(first["sessionUpdate"], "agent_thought_chunk");
+        assert_eq!(
+            first["content"]["text"].as_str().unwrap().trim_end(),
+            sandbox::SEATBELT_NETWORK_DEGRADED_WARNING
+        );
     }
 
     #[tokio::test]

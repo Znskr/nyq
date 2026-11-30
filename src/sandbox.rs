@@ -137,6 +137,9 @@ pub fn first_notes_only(text: String) -> String {
 /// First argument of the hidden re-exec helper: `nyq __sandbox ...`.
 pub const HELPER_ARG: &str = "__sandbox";
 
+/// Operator warning emitted when the macOS Seatbelt connect-denial probe fails.
+pub const SEATBELT_NETWORK_DEGRADED_WARNING: &str = "SECURITY: the macOS Seatbelt network self-test did not prove connect denial; network-follows-trust is disabled for this session.";
+
 fn temp_roots() -> Vec<PathBuf> {
     let mut v = vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
     if cfg!(target_os = "macos") {
