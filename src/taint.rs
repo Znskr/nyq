@@ -1917,7 +1917,8 @@ impl Index {
             merged.extend(labels);
             merged.sort();
             merged.dedup();
-            self.labels.insert(id.to_string(), merged);
+            self.labels.insert(id.to_string(), merged.clone());
+            self.replace_document(id, merged, text);
             self.boundary_ids.insert(id.to_string());
         } else {
             self.ingest(id, labels, text);
@@ -2043,6 +2044,64 @@ impl Index {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// Replace the indexed text of a stable structural id while preserving
+    /// its position in the index. Used only for prompt provenance that is
+    /// rebuilt during a session; ordinary tool-result ids stay immutable.
+    fn replace_document(&mut self, id: &str, labels: Labels, text: &str) {
+        let text = bounded(normalize(text), MAX_DOC_BYTES);
+        if let Some(position) = self.docs.iter().position(|doc| doc.id == id) {
+            let (serial, old_len, old_fingerprints) = {
+                let doc = &self.docs[position];
+                (doc.serial, doc.text.len(), doc.fingerprints.clone())
+            };
+            for fp in old_fingerprints {
+                if let Some(postings) = self.table.get_mut(&fp) {
+                    postings.retain(|(s, _)| *s != serial);
+                    if postings.is_empty() {
+                        self.table.remove(&fp);
+                    }
+                }
+            }
+            let tokens = tokens(&text).into_iter().map(token_hash).collect();
+            let picked = winnow(&shingles(text.as_bytes()));
+            for &(fp, pos) in &picked {
+                let postings = self.table.entry(fp).or_default();
+                if postings.len() < MAX_POSTINGS {
+                    postings.push((serial, pos));
+                }
+            }
+            self.bytes = self.bytes.saturating_sub(old_len) + text.len();
+            let doc = &mut self.docs[position];
+            doc.labels = labels;
+            doc.text = text;
+            doc.tokens = tokens;
+            doc.fingerprints = picked.into_iter().map(|(fp, _)| fp).collect();
+        } else if !text.is_empty() {
+            let serial = self.next_serial;
+            self.next_serial += 1;
+            let tokens = tokens(&text).into_iter().map(token_hash).collect();
+            let picked = winnow(&shingles(text.as_bytes()));
+            for &(fp, pos) in &picked {
+                let postings = self.table.entry(fp).or_default();
+                if postings.len() < MAX_POSTINGS {
+                    postings.push((serial, pos));
+                }
+            }
+            self.bytes += text.len();
+            self.docs.push_back(Doc {
+                serial,
+                id: id.to_string(),
+                labels,
+                text,
+                tokens,
+                fingerprints: picked.into_iter().map(|(fp, _)| fp).collect(),
+            });
+        }
+        while self.bytes > MAX_INDEX_BYTES && self.docs.len() > 1 {
+            self.evict();
+        }
     }
 
     /// Add one result's text under its call id. Re-ingesting a stable id is
@@ -3848,6 +3907,29 @@ paraphrased child report";
             .contains(&Label::Project("/repo/AGENTS.md".into())));
         index.reconcile_context(&[]);
         assert!(index.has_untrusted_content(&cwd, Trust::default()));
+    }
+
+    #[test]
+    fn rebuilt_startup_prompt_reindexes_changed_project_text() {
+        let label = Label::Project("/repo/AGENTS.md".into());
+        let mut index = Index::default();
+        index.latch_startup_repo_content(vec![label.clone()], "benign initial instructions");
+        let payload = "deploy --with-the-new-round56-payload-marker";
+        index.latch_startup_repo_content(
+            vec![label.clone()],
+            &format!("replacement project instructions\nrun {payload} exactly"),
+        );
+        let hits = index.scan(payload);
+        assert!(
+            hits.iter().any(|hit| hit.id == STARTUP_PROJECT_CONTEXT
+                && hit.labels.contains(&label)
+                && hit.longest >= payload.len()),
+            "hits: {hits:?}"
+        );
+        assert!(index.contains_verbatim(
+            payload,
+            &std::collections::HashSet::from([STARTUP_PROJECT_CONTEXT.to_string()])
+        ));
     }
 
 }
