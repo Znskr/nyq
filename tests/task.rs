@@ -80,6 +80,18 @@ fn task_command(work: &Path, home: &Path, url: &str, prompt: &str, extra: &[&str
         // A crate built by the verifier keeps its own target directory.
         .env("CARGO_TARGET_DIR", work.join("target"))
         .env_remove("NYQ_API_KEY");
+    // HOME points at a scratch dir, so a rustup proxy would otherwise look
+    // for its toolchains under it (and try to install one). Keep the real
+    // toolchain homes; CI runners set these explicitly already.
+    for (var, dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+        if std::env::var_os(var).is_none() {
+            if let Some(real) = std::env::var_os("HOME").map(|h| Path::new(&h).join(dir)) {
+                if real.is_dir() {
+                    cmd.env(var, real);
+                }
+            }
+        }
+    }
     cmd
 }
 
