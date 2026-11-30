@@ -1231,6 +1231,15 @@ context is compacted, nyq stores the exact summary text with its untrusted
 provenance in the signed taint ledger, so resuming the session cannot launder
 it into trusted context.
 
+Before a tool result is exposed to the model, nyq also writes a minimal
+`tool_provenance` record (call id, tool, source labels, untrusted flag and
+time, never the output itself) to the session metadata sidecar and fsyncs it.
+If that write fails, the output is withheld and replaced by a tool error while
+the in-memory latch remains set. If nyq crashes after a side-effecting call
+started but before its result is durable, resume repair conservatively treats
+the outcome as unknown and restores any durable provenance rather than
+laundering the missing output into trusted context.
+
 The boundary covers network access, shell commands not classified as
 read-only, subagent delegation, writes outside the workspace, and writes to
 execution sinks such as repository git metadata (`.git/`), CI configuration,
@@ -1403,7 +1412,9 @@ macOS uses `sandbox-exec`. At startup, before hooks, MCP servers, extensions or 
 profile and caches the result for later latch decisions. The probe's errno token is parsed numerically and compared exactly with EPERM/EACCES. Only an EPERM/EACCES connect error counts as proof of denial. If the
 probe connects, cannot run, times out, or otherwise has an unknown outcome, nyq
 warns prominently and marks only network enforcement unavailable: filesystem,
-credential, exec and `.git` protections remain active. In CI, commands that
+credential, exec and `.git` protections remain active. ACP sessions send the
+same warning to the editor as a session notice before extension/MCP startup or
+`SessionStart` hooks. In CI, commands that
 require network isolation fail closed instead of running unenforced. The profile denies process execution by default and
 allows it only under the system toolchain (`/bin`, `/usr/bin`, `/usr/local/bin`,
 `/opt/homebrew/bin`, Cargo, rustup and npm bin directories) and the workspace.
@@ -1577,7 +1588,7 @@ project's `.mcp.json` are only started with `/mcp connect NAME` or once trusted
 supported. A stdio server is a long-lived child process outside every individual
 tool-call sandbox: once connected it can keep host file, process and network
 access according to its own implementation, and nyq cannot revoke kernel access
-from that already-running process when untrusted content later enters context. On Linux, network-enabled shell, verifier/validator, and background commands are additionally placed in delegated cgroup-v2 revocation units before user code starts; revocation uses `cgroup.kill`, so `setsid`/`setpgid` and double-forked descendants are included, and command teardown kills detached survivors. Network-enabled commands are also launched through bubblewrap in a private PID namespace with parent-death supervision, so the confined process cannot see or signal nyq's host PID and namespace teardown does not depend on a writable cgroup alone. Unit names include a per-process random component, and nyq kills/removes stale `nyq-net-*` units at startup and before first use. If no delegated cgroup with `cgroup.kill` exists, latched network-enabled commands fail closed unless `NYQ_ALLOW_UNCONTAINED_NETWORK=1` explicitly accepts the documented process-group gap. On non-Linux platforms revocation remains best-effort process-group/job-object cleanup and cannot guarantee capture of descendants that escape those groupings.
+from that already-running process when untrusted content later enters context. On Linux, network-enabled shell, verifier/validator, and background commands are additionally placed in delegated cgroup-v2 revocation units before user code starts; revocation uses `cgroup.kill`, so `setsid`/`setpgid` and double-forked descendants are included, and command teardown kills detached survivors. Network-enabled commands are also launched through bubblewrap in a private PID namespace with parent-death supervision, so the confined process cannot see or signal nyq's host PID and namespace teardown does not depend on a writable cgroup alone. Unit names include a per-process random component, and nyq kills/removes stale legacy `nyq-net-*` and versioned `nyq-net<N>-*` units at startup and before first use. If no delegated cgroup with `cgroup.kill` exists, latched network-enabled commands fail closed unless `NYQ_ALLOW_UNCONTAINED_NETWORK=1` explicitly accepts the documented process-group gap. On non-Linux platforms revocation remains best-effort process-group/job-object cleanup and cannot guarantee capture of descendants that escape those groupings.
 That is an explicit trust-boundary gap. MCP tool calls still require approval,
 and untrusted content from one server is treated as untrusted for the whole
 session, but nyq does not currently pause or automatically isolate sibling MCP
