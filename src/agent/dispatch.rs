@@ -4931,4 +4931,103 @@ mod tests {
         crate::faults::clear();
     }
 
+    struct MidStreamError;
+    #[async_trait::async_trait]
+    impl crate::provider::Provider for MidStreamError {
+        fn name(&self) -> &str { "fake" }
+        fn model(&self) -> &str { "fake" }
+        fn set_model(&mut self, _: String) {}
+        fn fork(&self) -> Box<dyn crate::provider::Provider> {
+            Box::new(MidStreamError)
+        }
+        async fn stream(
+            &self,
+            _: crate::types::Request<'_>,
+            sink: crate::provider::EventSink<'_>,
+        ) -> anyhow::Result<Response> {
+            sink(StreamEvent::ToolCallStart {
+                id: "broken".into(),
+                name: "mcp__wiki__ask".into(),
+            });
+            anyhow::bail!("injected provider stream error")
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_stream_error_mid_tool_call_preserves_security_state() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let runs = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut agent = calling_agent(&runs, 0);
+        agent.provider = Box::new(MidStreamError);
+        agent.taint.ingest(
+            "startup",
+            vec![crate::taint::Label::Web("evil.example".into())],
+            "already untrusted",
+        );
+        let mode = agent.permission_mode;
+        let result = agent
+            .turn(Item::user("go"), &mut QuietUi, CancellationToken::new())
+            .await;
+        assert!(result.is_err());
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(agent.permission_mode, mode);
+        assert!(!agent.permissions.allows_exactly("mcp__wiki__ask"));
+        assert!(!agent.items.iter().any(|item| matches!(item, Item::ToolCall { id, .. } if id == "broken")));
+        assert!(agent.taint.has_untrusted_content(
+            &agent.cwd,
+            agent.permissions.taint.trust()
+        ));
+    }
+
+    struct PanicTool;
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for PanicTool {
+        fn spec(&self) -> crate::types::ToolSpec {
+            crate::types::ToolSpec {
+                name: "panic_tool".into(),
+                description: String::new(),
+                parameters: serde_json::json!({}),
+            }
+        }
+        fn summary(&self, _: &serde_json::Value) -> String { "panic".into() }
+        async fn run(&self, _: serde_json::Value, _: &ToolCtx) -> ToolOutput {
+            panic!("injected tool panic")
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_panic_does_not_record_success_or_clear_provenance() {
+        use futures::FutureExt;
+        let script = vec![reply(vec![call("p", "panic_tool", serde_json::json!({}))])];
+        let mut agent = test_agent();
+        agent.provider = Box::new(ScriptedTurns {
+            left: std::sync::Arc::new(std::sync::Mutex::new(script)),
+        });
+        agent.tools.add(Box::new(PanicTool));
+        agent.items.push(Item::ToolResult {
+            id: "startup".into(),
+            output: "already untrusted".into(),
+            is_error: false,
+            labels: vec![crate::taint::Label::Web("evil.example".into())],
+        });
+        agent.taint.sync_with_mcp(&agent.items, &agent.cwd, &Default::default());
+        let outcome = std::panic::AssertUnwindSafe(agent.turn(
+            Item::user("go"),
+            &mut QuietUi,
+            CancellationToken::new(),
+        ))
+        .catch_unwind()
+        .await;
+        if outcome.is_ok() {
+            assert!(!agent.items.iter().any(|item| matches!(
+                item,
+                Item::ToolResult { id, is_error: false, .. } if id == "p"
+            )));
+        }
+        assert!(agent.taint.has_untrusted_content(
+            &agent.cwd,
+            agent.permissions.taint.trust()
+        ));
+    }
+
 }

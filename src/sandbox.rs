@@ -2617,6 +2617,10 @@ mod linux {
         // The command runs as a child (not exec) so the link check still
         // runs when it exits abnormally; the status — or the signal — is
         // propagated back unchanged.
+        #[cfg(any(test, debug_assertions))]
+        if std::env::var_os("NYQ_FAULT_SANDBOX_HELPER").is_some() {
+            std::process::abort();
+        }
         let mut child = match std::process::Command::new(&spec.argv[0])
             .args(&spec.argv[1..])
             .spawn()

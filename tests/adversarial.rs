@@ -1276,3 +1276,30 @@ fn confined_command_cannot_kill_nyq_and_detached_heartbeat_still_dies() {
     let after = std::fs::metadata(&marker).map(|m| m.len()).unwrap_or(0);
     assert_eq!(before, after, "detached heartbeat survived revocation");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_helper_crash_fails_closed_before_user_code() {
+    let dir = repo();
+    let marker = dir.path().join("helper-crash-ran");
+    let script = format!("echo ran > {}", shell_quote(&marker));
+    let out = nyq(
+        &[
+            "__adversarial",
+            "sandbox-run",
+            &dir.path().display().to_string(),
+            &script,
+        ],
+        dir.path(),
+    )
+    .env("NYQ_FAULT_SANDBOX_HELPER", "before-spawn")
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("sandbox unavailable") || cgroup_unavailable(&stderr) {
+        eprintln!("skipping: Linux sandbox unavailable");
+        return;
+    }
+    assert!(!out.status.success(), "helper crash unexpectedly succeeded");
+    assert!(!marker.exists(), "user code ran after the sandbox helper crashed");
+}

@@ -3830,4 +3830,25 @@ mod tests {
         assert_eq!(labels, vec![crate::taint::Label::CrashUnknown]);
     }
 
+    #[test]
+    fn disk_full_permissions_write_does_not_activate_a_grant() {
+        let _guard = crate::faults::lock();
+        crate::faults::clear();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut s = Session::create(dir, Path::new("/w"), "m").unwrap();
+        s.append(&user("hi")).unwrap();
+        crate::faults::arm_ledger_disk_full_for(&s.id, 1);
+        assert!(s
+            .save_permissions(serde_json::json!({"grants": ["bash:ls"], "rules": []}))
+            .is_err());
+        assert!(s.saved_permissions().is_none());
+        let id = s.id.clone();
+        drop(s);
+        crate::faults::clear();
+        let (s, _, _) = load(dir, &id, Path::new("/w")).unwrap();
+        assert!(s.saved_permissions().is_none());
+        crate::faults::clear();
+    }
+
 }
