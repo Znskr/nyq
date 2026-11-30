@@ -501,23 +501,47 @@ pub async fn doctor(
     anyhow::ensure!(passed, "doctor found failing checks");
     Ok(())
 }
-/// Saved sessions: how many, and which need repair (with the command for
-/// each) or are large enough to load slowly.
+/// Saved sessions: how many, which need repair (with the command for each,
+/// a few at a time), and how many are in an older format (one command
+/// migrates them all).
 fn sessions_check(dir: &Path) -> Check {
-    let (count, problems) = crate::session::health(dir);
+    const SHOWN: usize = 3;
+    let health = crate::session::health(dir);
+    let mut parts = Vec::new();
+    if !health.problems.is_empty() {
+        let mut listed = health.problems[..health.problems.len().min(SHOWN)].join("; ");
+        if health.problems.len() > SHOWN {
+            listed.push_str(&format!("; and {} more", health.problems.len() - SHOWN));
+        }
+        parts.push(format!(
+            "{} need attention: {listed}",
+            health.problems.len()
+        ));
+    }
+    if !health.outdated.is_empty() {
+        let mut examples = health.outdated[..health.outdated.len().min(SHOWN)].join(", ");
+        if health.outdated.len() > SHOWN {
+            examples.push_str(", …");
+        }
+        parts.push(format!(
+            "{} in an older format (e.g. {examples}) — run `nyq session migrate --all`",
+            health.outdated.len()
+        ));
+    }
+    let ok = parts.is_empty();
     info(
         "sessions",
-        problems.is_empty(),
-        if problems.is_empty() {
-            format!("{count} saved, all readable")
+        ok,
+        if ok {
+            format!("{} saved, all readable", health.count)
         } else {
-            format!(
-                "{count} saved, {} need attention: {}",
-                problems.len(),
-                problems.join("; ")
-            )
+            format!("{} saved, {}", health.count, parts.join("; "))
         },
-        "repair with the command shown for each session",
+        if health.problems.is_empty() {
+            ""
+        } else {
+            "repair with the command shown for each session"
+        },
     )
 }
 pub async fn models(home: &Path, json: bool) -> Result<()> {
@@ -646,6 +670,49 @@ mod tests {
             "{c:?}"
         );
         assert!(c.line().contains("nyq session recover"));
+    }
+    #[test]
+    fn session_check_summarizes_older_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sessions");
+        let mut ids = Vec::new();
+        for _ in 0..5 {
+            let mut s = crate::session::Session::create(&dir, tmp.path(), "m").unwrap();
+            s.append(&crate::types::Item::user("hi")).unwrap();
+            s.flush().unwrap();
+            ids.push(s.id.clone());
+        }
+        // Strip the format version from four of them, as older nyq wrote them.
+        for id in &ids[..4] {
+            let path = dir.join(format!("{id}.jsonl"));
+            let data = std::fs::read_to_string(&path).unwrap();
+            let (first, rest) = data.split_once('\n').unwrap();
+            let mut header: serde_json::Value = serde_json::from_str(first).unwrap();
+            header.as_object_mut().unwrap().remove("version");
+            std::fs::write(&path, format!("{header}\n{rest}")).unwrap();
+        }
+        let c = sessions_check(&dir);
+        assert!(!c.ok && !c.required, "{c:?}");
+        let line = c.line();
+        assert!(
+            line.starts_with("! sessions: 5 saved, 4 in an older format (e.g. ")
+                && line.ends_with(", …) — run `nyq session migrate --all`"),
+            "{line}"
+        );
+        assert_eq!(
+            ids[..4]
+                .iter()
+                .filter(|id| line.contains(id.as_str()))
+                .count(),
+            3
+        );
+        assert!(
+            !line.contains("migrate <") && !line.contains("ID`"),
+            "{line}"
+        );
+        let report = crate::session::migrate_all(&dir, tmp.path()).unwrap();
+        assert_eq!((report.migrated.len(), report.current), (4, 1));
+        assert_eq!(sessions_check(&dir).detail, "5 saved, all readable");
     }
     #[tokio::test]
     async fn endpoint_probe_accepts_http_errors_as_reachable() {

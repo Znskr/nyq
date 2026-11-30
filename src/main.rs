@@ -1968,12 +1968,41 @@ mod tests {
         assert!(matches!(
             parse(&["nyq", "sessions", "--all", "--limit", "5", "--json"]).command,
             Some(Command::Sessions {
+                list: None,
                 all: true,
                 limit: Some(5),
                 json: true
             })
         ));
         assert!(Cli::try_parse_from(["nyq", "sessions", "--limit", "0"]).is_err());
+        assert!(matches!(
+            parse(&["nyq", "sessions", "list", "--json"]).command,
+            Some(Command::Sessions {
+                list: Some(_),
+                all: false,
+                json: true,
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["nyq", "sessions", "show"]).is_err());
+        assert!(matches!(
+            parse(&["nyq", "session", "migrate", "--all", "--json"]).command,
+            Some(Command::Session {
+                action: Some(SessionCommand::Migrate {
+                    which: None,
+                    all: true,
+                    json: true
+                })
+            })
+        ));
+        assert!(matches!(
+            parse(&["nyq", "session", "migrate", "abc"]).command,
+            Some(Command::Session {
+                action: Some(SessionCommand::Migrate { which: Some(w), all: false, .. })
+            }) if w == "abc"
+        ));
+        assert!(Cli::try_parse_from(["nyq", "session", "migrate"]).is_err());
+        assert!(Cli::try_parse_from(["nyq", "session", "migrate", "abc", "--all"]).is_err());
         assert!(matches!(
             parse(&["nyq", "logout"]).command,
             Some(Command::Logout { provider: None })

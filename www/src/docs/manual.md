@@ -216,7 +216,7 @@ nyq ask -r 3f2a "and now?"  # -r/-c work after `ask` too
 nyq -c                      # continue the last conversation in this directory
 nyq -r 3f2a                 # resume a conversation by id prefix
 nyq resume 3f2a             # same as -r
-nyq sessions                # list this directory's conversations (--all, --limit N, --json)
+nyq sessions                # list this directory's conversations (--all, --limit N, --json; `nyq sessions list` too)
 nyq session 3f2a            # print a transcript summary (same as `session show`; --json)
 nyq session resume 3f2a     # same as -r
 nyq session delete 3f2a     # delete a saved conversation
@@ -1741,6 +1741,11 @@ source is left unchanged, even if its header or final line is damaged.
 header, or supplies a missing header, preserving the conversation. Repeating it
 leaves a current file unchanged. Migration refuses corrupt items; recover those
 first. Both commands accept a unique filename id prefix.
+`nyq session migrate --all` migrates every saved session whose header is from
+an older format (what `nyq doctor` counts), with the same checks for each. A
+session that fails (a corrupt item, or open in another nyq) is left unchanged
+and listed without stopping the rest, and the command then exits non-zero;
+files without a readable header are skipped and named for `recover`.
 
 ## Pull requests and issues
 

@@ -246,8 +246,85 @@ pub fn recover(dir: &Path, which: &str, cwd: &Path) -> Result<(String, usize, us
 
 /// Upgrade the header atomically; refuse malformed bodies rather than losing data.
 pub fn migrate(dir: &Path, which: &str, cwd: &Path) -> Result<bool> {
-    let path = source_path(dir, which, cwd)?;
-    let data = read_private_bytes(&path)?;
+    migrate_path(&source_path(dir, which, cwd)?, cwd)
+}
+
+/// What `nyq session migrate --all` did.
+#[derive(Debug, Default, Serialize)]
+pub struct MigrateAll {
+    /// Sessions upgraded to the current format.
+    pub migrated: Vec<String>,
+    /// Sessions already in the current format (left untouched).
+    pub current: usize,
+    /// Sessions without a readable header: not migrated; `nyq session
+    /// recover ID` salvages them.
+    pub needs_recover: Vec<String>,
+    /// Sessions whose migration failed, with why; each was left unchanged.
+    pub failed: Vec<(String, String)>,
+}
+
+/// Migrate every saved session in `dir` that has a header from an older
+/// format. Each one goes through [`migrate`]'s checks (whole body parsed
+/// first, atomic replace, session lock held), and a failure leaves that file
+/// unchanged and does not stop the others. Files without a readable header
+/// are not touched: they need `nyq session recover`, which keeps the source.
+pub fn migrate_all(dir: &Path, cwd: &Path) -> Result<MigrateAll> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MigrateAll::default()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
+    paths.sort();
+    let mut report = MigrateAll::default();
+    for path in paths {
+        let id = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let header = read_private_bytes(&path).map(|data| {
+            let first = data.split(|b| *b == b'\n').next().unwrap_or_default();
+            serde_json::from_slice::<serde_json::Value>(first)
+                .ok()
+                .filter(|v| {
+                    v["type"] == "session" && serde_json::from_slice::<Header>(first).is_ok()
+                })
+        });
+        match header {
+            Err(e) => report.failed.push((id, format!("{e:#}"))),
+            Ok(None) => report.needs_recover.push(id),
+            Ok(Some(v))
+                if v.get("version").and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(current_version())) =>
+            {
+                report.current += 1
+            }
+            Ok(Some(_)) => match migrate_path(&path, cwd) {
+                Ok(true) => report.migrated.push(id),
+                Ok(false) => report.current += 1,
+                Err(e) => report.failed.push((id, format!("{e:#}"))),
+            },
+        }
+    }
+    Ok(report)
+}
+
+fn migrate_path(path: &Path, cwd: &Path) -> Result<bool> {
+    // A nyq that has this session open holds the lock on its sidecar: refuse
+    // rather than rewrite under it (its appends would go to the old inode).
+    // No sidecar means no nyq has ever opened it for writing in this format,
+    // so none is created here and the directory is left as it was.
+    let _lock = match fs::symlink_metadata(lock_path(path)) {
+        Ok(_) => Some(lock_session(path)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("checking {}", path.display())),
+    };
+    let data = read_private_bytes(path)?;
     let first_end = data
         .iter()
         .position(|b| *b == b'\n')
@@ -301,7 +378,7 @@ pub fn migrate(dir: &Path, which: &str, cwd: &Path) -> Result<bool> {
     if !bytes.ends_with(b"\n") {
         bytes.push(b'\n');
     }
-    write_private(&path, &bytes)?;
+    write_private(path, &bytes)?;
     Ok(true)
 }
 
@@ -1897,12 +1974,24 @@ fn tail_start(items: &[Item]) -> usize {
 
 /// `nyq doctor`: how many sessions are saved, and each one that can't be
 /// resumed as is, with the command that repairs it.
-pub fn health(dir: &Path) -> (usize, Vec<String>) {
+/// What [`health`] found in the sessions directory.
+#[derive(Debug, Default, PartialEq)]
+pub struct Health {
+    /// Saved sessions.
+    pub count: usize,
+    /// Sessions needing repair, each with the command that repairs it.
+    pub problems: Vec<String>,
+    /// Ids of readable sessions in an older format (`nyq session migrate`).
+    pub outdated: Vec<String>,
+}
+
+pub fn health(dir: &Path) -> Health {
     let Ok(entries) = fs::read_dir(dir) else {
-        return (0, Vec::new());
+        return Health::default();
     };
     let mut count = 0;
     let mut problems = Vec::new();
+    let mut outdated = Vec::new();
     for path in entries.flatten().map(|e| e.path()) {
         if path.extension().is_none_or(|x| x != "jsonl") {
             continue;
@@ -1932,16 +2021,23 @@ pub fn health(dir: &Path) -> (usize, Vec<String>) {
             Some("missing or invalid header; run `nyq session recover ID`")
         } else if read_items(&data, &path).is_err() {
             Some("corrupt lines; run `nyq session recover ID`")
-        } else if header.is_some_and(|v| v.get("version").is_none()) {
-            Some("older format; run `nyq session migrate ID`")
         } else {
+            if header.is_some_and(|v| v.get("version").is_none()) {
+                outdated.push(id.clone());
+            }
             None
         };
         if let Some(p) = problem {
             problems.push(format!("{id}: {}", p.replace("ID", &id)));
         }
     }
-    (count, problems)
+    problems.sort();
+    outdated.sort();
+    Health {
+        count,
+        problems,
+        outdated,
+    }
 }
 
 /// Synthetic results for trailing tool calls that never got one, so the next
@@ -2430,7 +2526,7 @@ mod tests {
         // the strict reader (`nyq doctor`) still names the damage.
         assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
         assert!(read_items(bytes.as_bytes(), &path).is_err());
-        let (_, problems) = health(dir);
+        let problems = health(dir).problems;
         assert!(
             problems.iter().any(|p| p.contains("corrupt lines")),
             "{problems:?}"
@@ -2955,7 +3051,7 @@ mod tests {
     fn health_names_the_repair_for_each_broken_session() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        assert_eq!(health(&dir.join("missing")), (0, Vec::new()));
+        assert_eq!(health(&dir.join("missing")), Health::default());
         let mut good = Session::create(dir, Path::new("/w"), "m").unwrap();
         good.append(&user("fine")).unwrap();
         good.flush().unwrap();
@@ -2965,9 +3061,13 @@ mod tests {
         corrupt.extend_from_slice(serde_json::to_string(&user("later")).unwrap().as_bytes());
         corrupt.push(b'\n');
         fs::write(dir.join("corrupt.jsonl"), corrupt).unwrap();
-        let (count, mut problems) = health(dir);
-        problems.sort();
+        let Health {
+            count,
+            problems,
+            outdated,
+        } = health(dir);
         assert_eq!(count, 3);
+        assert!(outdated.is_empty());
         assert_eq!(
             problems,
             [
@@ -2975,6 +3075,82 @@ mod tests {
                 "headless: missing or invalid header; run `nyq session recover headless`",
             ]
         );
+    }
+
+    #[test]
+    fn migrate_all_upgrades_older_sessions_and_reports_the_rest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert_eq!(
+            migrate_all(&dir.join("missing"), Path::new("/w"))
+                .unwrap()
+                .migrated
+                .len(),
+            0
+        );
+        let mut current = Session::create(dir, Path::new("/w"), "m").unwrap();
+        current.append(&user("now")).unwrap();
+        current.flush().unwrap();
+        let current_path = current.path.clone();
+        drop(current);
+        let data = fs::read(&current_path).unwrap();
+        let first_end = data.iter().position(|b| *b == b'\n').unwrap();
+        let mut header: serde_json::Value = serde_json::from_slice(&data[..first_end]).unwrap();
+        header.as_object_mut().unwrap().remove("version");
+        let body = format!("{}\n", serde_json::to_string(&user("old")).unwrap());
+        let older = |id: &str, extra: &str| {
+            let mut h = header.clone();
+            h["id"] = serde_json::json!(id);
+            let bytes = format!("{h}\n{body}{extra}");
+            fs::write(dir.join(format!("{id}.jsonl")), &bytes).unwrap();
+            bytes
+        };
+        older("older-a", "");
+        older("older-b", "");
+        // An older session with a corrupt line, and one open elsewhere: both
+        // fail without stopping the others, and stay byte-for-byte unchanged.
+        let corrupt = older("older-corrupt", "{bad}\n");
+        let busy = older("older-busy", "");
+        let held = lock_session(&dir.join("older-busy.jsonl")).unwrap();
+        // No header at all: left for `recover`, not rewritten with a guess.
+        fs::write(dir.join("headless.jsonl"), &body).unwrap();
+        let current_bytes = fs::read(&current_path).unwrap();
+
+        let report = migrate_all(dir, Path::new("/w")).unwrap();
+        assert_eq!(report.migrated, ["older-a", "older-b"]);
+        assert_eq!(report.current, 1);
+        assert_eq!(report.needs_recover, ["headless"]);
+        let failed: Vec<_> = report.failed.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(failed, ["older-busy", "older-corrupt"]);
+        assert!(report.failed[0].1.contains("already open"), "{report:?}");
+        assert!(report.failed[1].1.contains("corrupt"), "{report:?}");
+        assert_eq!(
+            fs::read(dir.join("older-corrupt.jsonl")).unwrap(),
+            corrupt.as_bytes()
+        );
+        assert_eq!(
+            fs::read(dir.join("older-busy.jsonl")).unwrap(),
+            busy.as_bytes()
+        );
+        assert_eq!(
+            fs::read(dir.join("headless.jsonl")).unwrap(),
+            body.as_bytes()
+        );
+        assert_eq!(fs::read(&current_path).unwrap(), current_bytes);
+        for id in ["older-a", "older-b"] {
+            assert_eq!(load(dir, id, Path::new("/w")).unwrap().2, vec![user("old")]);
+        }
+        assert_eq!(
+            health(dir).outdated,
+            ["older-busy", "older-corrupt"],
+            "migrated sessions are no longer flagged"
+        );
+
+        // Once the other process lets go, a second run finishes the job.
+        drop(held);
+        let again = migrate_all(dir, Path::new("/w")).unwrap();
+        assert_eq!(again.migrated, ["older-busy"]);
+        assert_eq!(again.current, 3);
     }
 
     #[test]

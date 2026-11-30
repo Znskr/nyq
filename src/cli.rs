@@ -160,6 +160,9 @@ pub enum Command {
     },
     /// List saved conversations from this directory (newest first).
     Sessions {
+        /// `nyq sessions list` is the same as `nyq sessions`.
+        #[arg(hide = true, value_parser = ["list"])]
+        list: Option<String>,
         /// Include every directory.
         #[arg(long)]
         all: bool,
@@ -357,9 +360,15 @@ pub enum SessionCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Add the current format version to an older session.
+    /// Add the current format version to an older session (or, with --all,
+    /// to every one that needs it).
     Migrate {
-        which: String,
+        /// Session id, a unique prefix, or `last`; omit with --all.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        which: Option<String>,
+        /// Migrate every saved session in an older format.
+        #[arg(long)]
+        all: bool,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -424,9 +433,9 @@ impl Ctx<'_> {
             Command::Session { action } => return self.session(action).await,
 
             Command::Replay { tape, speed } => record_tape::replay(&tape, speed).await?,
-            Command::Sessions { all, limit, json } => {
-                list_sessions(self.sessions_dir, (!all).then_some(self.cwd), limit, json)?
-            }
+            Command::Sessions {
+                all, limit, json, ..
+            } => list_sessions(self.sessions_dir, (!all).then_some(self.cwd), limit, json)?,
             Command::Workspace { action, json } => {
                 let request = match &action {
                     None | Some(WorkspaceCommand::List) => workspace::CliRequest::List,
@@ -565,7 +574,31 @@ impl Ctx<'_> {
                     println!("Recovered {id}: {kept} items, {skipped} broken lines skipped");
                 }
             }
-            Some(SessionCommand::Migrate { which, json }) => {
+            Some(SessionCommand::Migrate {
+                which: None,
+                all: true,
+                json,
+            }) => {
+                let report = session::migrate_all(self.sessions_dir, self.cwd)?;
+                if json {
+                    println!("{}", serde_json::to_string(&report)?);
+                } else {
+                    for line in migrate_all_lines(&report) {
+                        println!("{line}");
+                    }
+                }
+                if !report.failed.is_empty() {
+                    bail!(
+                        "{} session{} could not be migrated (left unchanged)",
+                        report.failed.len(),
+                        if report.failed.len() == 1 { "" } else { "s" }
+                    );
+                }
+            }
+            Some(SessionCommand::Migrate { which, json, .. }) => {
+                let which = which.ok_or_else(|| {
+                    anyhow::anyhow!("usage: nyq session migrate <ID|last> or --all")
+                })?;
                 let changed = session::migrate(self.sessions_dir, &which, self.cwd)?;
                 if json {
                     println!("{}", serde_json::json!({"migrated": changed}));
@@ -699,6 +732,37 @@ fn extra_dirs(home: &Path, cwd: &Path, cli: &Cli) -> Vec<PathBuf> {
 
 /// `nyq sessions`: this directory's conversations (or every one when `cwd`
 /// is None), newest first.
+/// The human-readable report of `nyq session migrate --all`.
+fn migrate_all_lines(report: &session::MigrateAll) -> Vec<String> {
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let migrated = report.migrated.len();
+    let mut lines = vec![format!(
+        "Migrated {migrated} session{}; {} already current.",
+        plural(migrated),
+        report.current
+    )];
+    if !report.needs_recover.is_empty() {
+        lines.push(format!(
+            "Skipped {} without a readable header (salvage with `nyq session recover ID`): {}",
+            report.needs_recover.len(),
+            report.needs_recover.join(", ")
+        ));
+    }
+    if !report.failed.is_empty() {
+        lines.push(format!(
+            "Could not migrate {} (left unchanged):",
+            report.failed.len()
+        ));
+        lines.extend(
+            report
+                .failed
+                .iter()
+                .map(|(id, why)| format!("  {id}: {why}")),
+        );
+    }
+    lines
+}
+
 fn list_sessions(dir: &Path, cwd: Option<&Path>, limit: Option<u16>, json: bool) -> Result<()> {
     let (mut all, skipped) = session::list_report(dir)?;
     if let Some(warning) = session::skipped_warning(skipped.len()) {
