@@ -2771,6 +2771,36 @@ mod linux {
             }
         }
 
+        /// Linux's per-boot process start time (field 22 of `/proc/pid/stat`).
+        /// Unlike a pid, this cannot be reused by an unrelated later process.
+        fn proc_starttime(pid: u32) -> Option<u64> {
+            let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let close = text.rfind(')')?;
+            text.get(close + 2..)?
+                .split_whitespace()
+                .nth(19)
+                .and_then(|field| field.parse().ok())
+        }
+
+        /// True only when the pid embedded in a versioned unit name is alive
+        /// and has the same start time recorded at unit creation. Older unit
+        /// names and unreadable/mismatched processes are unauthenticated, so
+        /// callers prefer revocation over preserving a possibly reused pid.
+        fn authenticated_owner_alive(name: &str) -> bool {
+            let Some(rest) = name.strip_prefix("nyq-net2-") else {
+                return false;
+            };
+            let mut parts = rest.split('-');
+            let Some(pid) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+                return false;
+            };
+            let Some(start) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
+                return false;
+            };
+            Path::new("/proc").join(pid.to_string()).exists()
+                && proc_starttime(pid) == Some(start)
+        }
+
         /// Kill and remove stale nyq units left by an earlier process. The
         /// random per-process session component prevents a live unit in this
         /// process from being mistaken for a stale one; a SIGKILLed nyq cannot
@@ -2778,22 +2808,22 @@ mod linux {
         pub fn collect_stale() -> usize {
             let Ok(parent) = current_cgroup() else { return 0 };
             let Ok(read) = std::fs::read_dir(&parent) else { return 0 };
-            let current = format!("nyq-net-{}-{}-", std::process::id(), SESSION.as_str());
+            let self_start = proc_starttime(std::process::id()).unwrap_or(0);
+            let current = format!(
+                "nyq-net2-{}-{self_start}-{}-",
+                std::process::id(),
+                SESSION.as_str()
+            );
             let mut cleaned = 0;
             for entry in read.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if !name.starts_with("nyq-net-") || name.starts_with(&current) {
                     continue;
                 }
-                // A unit whose owning nyq pid is still alive belongs to a
-                // concurrent process, not to a crashed run. The random session
-                // component already makes pid-reuse collisions improbable.
-                let owner_alive = name
-                    .strip_prefix("nyq-net-")
-                    .and_then(|rest| rest.split('-').next())
-                    .and_then(|pid| pid.parse::<u32>().ok())
-                    .is_some_and(|pid| Path::new("/proc").join(pid.to_string()).exists());
-                if owner_alive {
+                // A live owner must be authenticated by pid plus per-boot
+                // start time. If pid reuse or an older/unversioned name makes
+                // identity ambiguous, prefer revoking the nyq unit.
+                if authenticated_owner_alive(&name) {
                     continue;
                 }
                 let path = entry.path();
@@ -2814,8 +2844,9 @@ mod linux {
             prune();
             let parent = current_cgroup()?;
             let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let self_start = proc_starttime(std::process::id()).unwrap_or(0);
             let path = parent.join(format!(
-                "nyq-net-{}-{}-{id}",
+                "nyq-net2-{}-{self_start}-{}-{id}",
                 std::process::id(),
                 SESSION.as_str()
             ));
@@ -2862,6 +2893,23 @@ mod linux {
             }
             prune();
             killed
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn owner_authentication_uses_process_start_time() {
+                let pid = std::process::id();
+                let start = proc_starttime(pid).expect("own process start time");
+                let live = format!("nyq-net2-{pid}-{start}-session-1");
+                assert!(authenticated_owner_alive(&live));
+                let wrong_start = format!("nyq-net2-{pid}-{}-session-1", start + 1);
+                assert!(!authenticated_owner_alive(&wrong_start));
+                let unversioned = format!("nyq-net-{pid}-session-1");
+                assert!(!authenticated_owner_alive(&unversioned));
+            }
         }
     }
 
