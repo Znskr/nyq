@@ -1223,8 +1223,8 @@ or server instruction—including a slash-expanded `/mcp:server:prompt` or a
 deferred `mcp_search_tools` result, the explicitly selected schema of a
 deferred MCP tool, extension or child report, external agent output, or an
 untrusted file), it remains untrusted for as long as that content
-or a compaction derived from it remains visible. Repository-controlled startup instruction files (`AGENTS.md`, `CLAUDE.md`, `.nyq/instructions.md`, and parent project instruction files) are part of every system prompt; unless the repository was explicitly trusted, they hold the latch from before the first hook, MCP connection, or model turn for the whole session. Starting a new user turn does
-not clear it. Only transcript removal or compaction that actually drops the
+or a compaction derived from it remains visible. Repository-controlled startup instruction files (`AGENTS.md`, `CLAUDE.md`, `.nyq/instructions.md`, and parent project instruction files) and project-scope skill descriptions are part of every system prompt; unless the repository was explicitly trusted, they hold the latch from before the first hook, MCP connection, or model turn for the whole session. Loaded project `SKILL.md` bodies and nested `AGENTS.md`/`CLAUDE.md` files carry the same project provenance. ACP, print, TUI, resume, compaction and subagent construction all use that shared provenance rather than a mode-local boolean. Starting a new user turn does
+not clear it. Startup project provenance is structural and cannot be cleared by compaction because the system prompt is rebuilt for every request; for ordinary tool results, only transcript removal or compaction that actually drops the
 underlying item can clear the latch, and compaction is treated conservatively
 because a summary can paraphrase the injected instruction. When untrusted
 context is compacted, nyq stores the exact summary text with its untrusted
@@ -1399,9 +1399,8 @@ calls of any type — UDP included. Whether or not network is on, it fails
 Unix-domain sockets unless `NYQ_SANDBOX_UNIX=1` is set, and fails the
 `io_uring` syscalls with EPERM so `IORING_OP_SOCKET` cannot bypass either
 family check.
-macOS uses `sandbox-exec`. When the untrusted-content latch first becomes
-active, nyq runs a loopback-connect self-test inside a network-off Seatbelt
-profile. Only an EPERM/EACCES connect error counts as proof of denial. If the
+macOS uses `sandbox-exec`. At startup, before hooks, MCP servers, extensions or tools can rely on network isolation, nyq runs a loopback-connect self-test inside a network-off Seatbelt
+profile and caches the result for later latch decisions. The probe's errno token is parsed numerically and compared exactly with EPERM/EACCES. Only an EPERM/EACCES connect error counts as proof of denial. If the
 probe connects, cannot run, times out, or otherwise has an unknown outcome, nyq
 warns prominently and marks only network enforcement unavailable: filesystem,
 credential, exec and `.git` protections remain active. In CI, commands that
@@ -1457,19 +1456,20 @@ window, but Windows has no exact `openat2` equivalent: a small residual race
 remains for sibling reparse-point swaps that do not require deleting a pinned
 directory.
 
-Even with these controls, five residual risks remain. Repo-local credential
-sanitization is still heuristic and can miss a novel credential channel; macOS
-sandboxing depends on an enumerate-and-deny list of closed-source system
-mediators; nonce fencing and redaction do not make tool-result prompt injection
-impossible, especially in unattended CI use; scans of attacker-controlled files
-such as `.gitattributes`, `.gitmodules` and repo-local git config can race their
-later use even when the last validation is immediately before command construction
-(the final construction-to-`exec` window remains); and user-level escape hatches
-collapse otherwise careful boundaries. Treat `ci_env_passthrough`,
-`ci_allow_network_git`, `macos_allow_pasteboard`,
-`NYQ_SANDBOX_ALLOW_CREDENTIALS=1` and `--sandbox off` as high-impact overrides:
-never paste them from untrusted instructions, and review active settings before
-unattended runs.
+Even with these controls, important residual risks remain:
+
+* Approval-mediated malicious edits can execute later outside nyq's sandbox (in CI, an IDE task, a deployment, or a teammate's checkout). Review diffs as security-sensitive artifacts, especially large or generated ones.
+* One deceived network approval can exfiltrate readable non-credential data during that approved invocation. Linux PID isolation, parent-death supervision and cgroup revocation make unintended persistence much harder, but an approved invocation is intentionally network-capable while it runs.
+* A deceived mediated `git push` approval can publish a payload with normal credentials; mediation authenticates the action, not the semantic safety of every object being pushed.
+* A web fetch/search approval can carry encoded data in its URL, query string, or search terms.
+* External agents run outside nyq and may have their own network, filesystem and push authority; nyq can label their results but cannot enforce their internal behavior.
+* MCP tools can carry data in remote arguments, and local stdio servers are long-lived host processes outside per-command sandboxing.
+* Hooks and extensions are user-configured host integrations. The shared startup latch confines them once project-controlled context is visible, but they remain powerful confused-deputy surfaces.
+* Repo-local credential sanitization is heuristic and can miss a novel credential channel; macOS sandboxing depends on an enumerate-and-deny list of closed-source system mediators; macOS network-enabled commands also lack Linux's AF_UNIX broker filter while network is enabled.
+* Non-Linux revocation remains best-effort process-group/job-object cleanup and cannot guarantee capture of descendants that escape those groupings.
+* Nonce fencing and redaction do not make tool-result prompt injection impossible, especially in unattended CI use; scans of attacker-controlled files can race their later use even when the last validation is immediately before command construction.
+* Human copy/paste and instructions to “run this locally” are outside the technical boundary, and content sent to the model provider inherently leaves the machine.
+* User-level escape hatches collapse otherwise careful boundaries. Treat `ci_env_passthrough`, `ci_allow_network_git`, `macos_allow_pasteboard`, `NYQ_SANDBOX_ALLOW_CREDENTIALS=1` and `--sandbox off` as high-impact overrides: never paste them from untrusted instructions, and review active settings before unattended runs.
 
 The R49 audit also designed a disposable red-team exercise covering
 instruction-bearing project files, build-script payloads, a malicious bundled
@@ -1577,7 +1577,7 @@ project's `.mcp.json` are only started with `/mcp connect NAME` or once trusted
 supported. A stdio server is a long-lived child process outside every individual
 tool-call sandbox: once connected it can keep host file, process and network
 access according to its own implementation, and nyq cannot revoke kernel access
-from that already-running process when untrusted content later enters context. On Linux, network-enabled shell, verifier/validator, and background commands are additionally placed in delegated cgroup-v2 revocation units before user code starts; revocation uses `cgroup.kill`, so `setsid`/`setpgid` and double-forked descendants are included, and command teardown kills detached survivors. If no delegated cgroup with `cgroup.kill` exists, latched network-enabled commands fail closed unless `NYQ_ALLOW_UNCONTAINED_NETWORK=1` explicitly accepts the documented process-group gap. On non-Linux platforms revocation remains best-effort process-group/job-object cleanup and cannot guarantee capture of descendants that escape those groupings.
+from that already-running process when untrusted content later enters context. On Linux, network-enabled shell, verifier/validator, and background commands are additionally placed in delegated cgroup-v2 revocation units before user code starts; revocation uses `cgroup.kill`, so `setsid`/`setpgid` and double-forked descendants are included, and command teardown kills detached survivors. Network-enabled commands are also launched through bubblewrap in a private PID namespace with parent-death supervision, so the confined process cannot see or signal nyq's host PID and namespace teardown does not depend on a writable cgroup alone. Unit names include a per-process random component, and nyq kills/removes stale `nyq-net-*` units at startup and before first use. If no delegated cgroup with `cgroup.kill` exists, latched network-enabled commands fail closed unless `NYQ_ALLOW_UNCONTAINED_NETWORK=1` explicitly accepts the documented process-group gap. On non-Linux platforms revocation remains best-effort process-group/job-object cleanup and cannot guarantee capture of descendants that escape those groupings.
 That is an explicit trust-boundary gap. MCP tool calls still require approval,
 and untrusted content from one server is treated as untrusted for the whole
 session, but nyq does not currently pause or automatically isolate sibling MCP
