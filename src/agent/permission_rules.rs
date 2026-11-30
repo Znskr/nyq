@@ -679,8 +679,44 @@ pub fn git_push_rule(cmd: &str, cwd: &Path) -> Option<String> {
     resolve_push(cmd, cwd).map(|v| format!("gitpush:v2:{}", canonical_json(&v)))
 }
 
+/// The prefix of current push grants. Only these are honoured: a
+/// `gitpush:v1:` grant hashed the command text with the repo-local config
+/// bytes and the branch name in HEAD, without the repository's location, the
+/// final rewritten push URL or the source commit, so it is weaker than what a
+/// v2 grant binds and is never matched (the user is asked again).
+pub const GIT_PUSH_RULE_PREFIX: &str = "gitpush:v2:";
+
+/// Whether `rule` (a `gitpush:v2:` grant) covers `cmd` run in `cwd`: the push
+/// resolves, right now, to exactly the target the grant was bound to (git
+/// dir, remote and rewritten push URL, source ref and object, destination
+/// ref, force and options). Anything else, including old-format grants and
+/// pushes nyq cannot resolve, does not match.
 pub fn git_push_matches(rule: &str, cmd: &str, cwd: &Path) -> bool {
-    git_push_rule(cmd, cwd).is_some_and(|current| current == rule)
+    rule.starts_with(GIT_PUSH_RULE_PREFIX)
+        && git_push_words(cmd).is_some()
+        && git_push_rule(cmd, cwd).is_some_and(|current| current == rule)
+}
+
+/// Whether `rule` is a well-formed current push grant (a canonical resolved
+/// target), as [`git_push_rule`] writes it.
+pub fn git_push_rule_ok(rule: &str) -> bool {
+    const KEYS: [&str; 8] = [
+        "destination",
+        "force",
+        "gitdir",
+        "options",
+        "remote",
+        "source",
+        "sourceOid",
+        "url",
+    ];
+    rule.strip_prefix(GIT_PUSH_RULE_PREFIX)
+        .and_then(|json| serde_json::from_str::<Value>(json).ok())
+        .is_some_and(|v| {
+            v.as_object()
+                .is_some_and(|o| o.len() == KEYS.len() && KEYS.iter().all(|k| o.contains_key(*k)))
+                && format!("{GIT_PUSH_RULE_PREFIX}{}", canonical_json(&v)) == rule
+        })
 }
 
 /// The exact argv of a simple shell command as a durable boundary grant.
@@ -3012,7 +3048,10 @@ pub fn is_allowed_in(
         return allowed
             .iter()
             .filter_map(|r| r.strip_prefix("bash:"))
-            .any(|p| bash_matches_in(p, cmd, cwd, extra));
+            .any(|p| bash_matches_in(p, cmd, cwd, extra))
+            || allowed
+                .iter()
+                .any(|r| r.starts_with(GIT_PUSH_RULE_PREFIX) && git_push_matches(r, cmd, cwd));
     }
     // Directory-tree grants for paths outside the workspace.
     let tree = || {

@@ -26,8 +26,8 @@ pub(crate) use journal::is_pure_read;
 pub use permission_rules::{
     bash_exact_binding, bash_exact_matches, bash_exact_matches_in, bash_exact_rule,
     bash_exact_rule_in, bash_exact_words, bash_matches, bash_matches_in, bash_prefix,
-    exact_action_matches, exact_action_rule, git_push_matches, git_push_rule, grant_rule,
-    grant_rule_in, is_allowed, is_allowed_in, rule_label,
+    exact_action_matches, exact_action_rule, git_push_matches, git_push_rule, git_push_rule_ok,
+    grant_rule, grant_rule_in, is_allowed, is_allowed_in, rule_label, GIT_PUSH_RULE_PREFIX,
 };
 #[allow(unused_imports)]
 pub(crate) use permission_rules::{

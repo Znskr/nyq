@@ -1543,7 +1543,7 @@ parameters: {}",
             // precisely what makes users disable the boundary, so offer the
             // narrowest durable action first. Shell commands use exact-argv
             // rules (`bash:=…`); MCP tools already scope to the exact exposed
-            // tool, web fetches to their host, and pushes to their exact argv.
+            // tool, web fetches to their host, and pushes to their resolved target.
             let rule = if boundary_forced {
                 if name == "bash" {
                     policy_args

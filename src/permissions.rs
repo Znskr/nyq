@@ -508,6 +508,15 @@ pub(crate) fn migrate_exact_rules(rules: Vec<String>) -> (Vec<String>, Vec<Strin
             ));
             continue;
         }
+        if rule.starts_with("gitpush:") && !crate::agent::git_push_rule_ok(&rule) {
+            // v1 push grants hashed the command and config bytes without the
+            // repository, the rewritten push URL or the source commit: weaker
+            // than a v2 grant, so they are not honoured.
+            dropped.push(format!(
+                "`{rule}`: older push grants were not bound to the resolved push target; approve the push again"
+            ));
+            continue;
+        }
         if !rule.starts_with("bash:=") {
             out.push(rule);
             continue;
@@ -664,7 +673,7 @@ impl Permissions {
         // ask/deny rules also catch the prefix inside chains and wrappers.
         let strict = action == Action::Allow;
         let hit = |p: &&String| {
-            let push_hit = p.starts_with("gitpush:v1:")
+            let push_hit = p.starts_with(crate::agent::GIT_PUSH_RULE_PREFIX)
                 && strict
                 && tool == "bash"
                 && args
@@ -2214,6 +2223,212 @@ mod tests {
         let (p, warnings) = Permissions::load(home.path(), cwd.path());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(p.allow.is_empty() && p.deny.is_empty());
+    }
+
+    /// A git repository with one commit on `main` and remotes `origin` and
+    /// `fork`, for push-grant tests.
+    fn push_repo(dir: &Path) {
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["config", "user.name", "test"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("f"), "one").unwrap();
+        git(&["add", "f"]);
+        git(&["commit", "-qm", "one"]);
+        git(&["branch", "topic"]);
+        git(&["remote", "add", "origin", "https://example.invalid/a.git"]);
+        git(&["remote", "add", "fork", "https://example.invalid/fork.git"]);
+    }
+
+    #[test]
+    fn saved_and_session_push_grants_match_only_their_exact_target() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let other_ws = tempfile::tempdir().unwrap();
+        let (ws, other_ws) = (
+            crate::winpath::canonicalize(ws.path()).unwrap(),
+            crate::winpath::canonicalize(other_ws.path()).unwrap(),
+        );
+        push_repo(&ws);
+        // Same remotes, same branch, same commit content: only the
+        // repository (and so the workspace) differs.
+        push_repo(&other_ws);
+        let push = |cmd: &str| serde_json::json!({ "command": cmd });
+        let none = HashSet::new();
+        let rule = crate::agent::git_push_rule("git push origin main", &ws).unwrap();
+        assert!(rule.starts_with("gitpush:v2:"), "{rule}");
+        assert!(crate::agent::git_push_rule_ok(&rule));
+
+        let mut perms = Permissions {
+            path: user_path(home.path()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            perms.decide(
+                &none,
+                "bash",
+                &push("git push origin main"),
+                &ws,
+                true,
+                Mode::Ask
+            ),
+            Decision::Ask { forced: None }
+        ));
+        perms.save_allow(&rule).unwrap();
+
+        // Reloaded from permissions.json (no warning), the same push runs.
+        let (saved, warnings) = Permissions::load(home.path(), &ws);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(saved.allow, std::slice::from_ref(&rule));
+        let decide = |p: &Permissions, cmd: &str, cwd: &Path| {
+            p.decide(&none, "bash", &push(cmd), cwd, true, Mode::Ask)
+        };
+        assert_eq!(decide(&saved, "git push origin main", &ws), Decision::Run);
+        assert_eq!(
+            decide(&saved, "git push origin refs/heads/main", &ws),
+            Decision::Run,
+            "the same resolved target"
+        );
+        assert!(saved.user_allow_covers("bash", &push("git push origin main"), &ws, &[]));
+        // Another remote, branch, destination, force, or workspace still asks.
+        for cmd in [
+            "git push fork main",
+            "git push origin topic",
+            "git push origin main:refs/heads/other",
+            "git push --force origin main",
+            "git push origin +main",
+            "git push origin main && rm -rf /",
+            "git push origin main; true",
+        ] {
+            assert!(
+                matches!(decide(&saved, cmd, &ws), Decision::Ask { .. }),
+                "{cmd}"
+            );
+        }
+        let (elsewhere, _) = Permissions::load(home.path(), &other_ws);
+        assert_eq!(elsewhere.allow, std::slice::from_ref(&rule));
+        assert!(matches!(
+            decide(&elsewhere, "git push origin main", &other_ws),
+            Decision::Ask { .. }
+        ));
+        // Saved for this workspace only, it applies there and nowhere else.
+        std::fs::remove_file(user_path(home.path())).unwrap();
+        let mut local = Permissions::load(home.path(), &ws).0;
+        crate::grants::save_local(&mut local, &rule).unwrap();
+        let (local, warnings) = Permissions::load(home.path(), &ws);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(decide(&local, "git push origin main", &ws), Decision::Run);
+        let (local_elsewhere, _) = Permissions::load(home.path(), &other_ws);
+        assert!(local_elsewhere.local.is_empty());
+        // A new commit is a different push.
+        std::fs::write(ws.join("f"), "two").unwrap();
+        for args in [&["add", "f"][..], &["commit", "-qm", "two"]] {
+            assert!(std::process::Command::new("git")
+                .current_dir(&ws)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap()
+                .success());
+        }
+        assert!(matches!(
+            decide(&saved, "git push origin main", &ws),
+            Decision::Ask { .. }
+        ));
+
+        // The in-session "always" grant is the same rule, held in memory.
+        let rule = crate::agent::git_push_rule("git push origin main", &ws).unwrap();
+        assert_eq!(
+            crate::agent::grant_rule_in("bash", &push("git push origin main"), &ws, &[]),
+            Some(rule.clone())
+        );
+        let session: HashSet<String> = [rule].into();
+        let empty = Permissions::default();
+        assert_eq!(
+            empty.decide(
+                &session,
+                "bash",
+                &push("git push origin main"),
+                &ws,
+                true,
+                Mode::Ask
+            ),
+            Decision::Run
+        );
+        for (cmd, cwd) in [
+            ("git push fork main", &ws),
+            ("git push origin topic", &ws),
+            ("git push origin main", &other_ws),
+        ] {
+            assert!(
+                matches!(
+                    empty.decide(&session, "bash", &push(cmd), cwd, true, Mode::Ask),
+                    Decision::Ask { .. }
+                ),
+                "{cmd} in {}",
+                cwd.display()
+            );
+        }
+    }
+
+    #[test]
+    fn v1_push_grants_are_dropped_not_honoured() {
+        let ws = tempfile::tempdir().unwrap();
+        push_repo(ws.path());
+        let v1 = format!("gitpush:v1:{}", "ab".repeat(32));
+        let parsed = parse(&serde_json::json!({ "allow": [v1.clone()] }).to_string()).unwrap();
+        assert!(parsed.allow.is_empty(), "{:?}", parsed.allow);
+        assert!(
+            parsed.dropped.len() == 1 && parsed.dropped[0].contains("approve the push again"),
+            "{:?}",
+            parsed.dropped
+        );
+        // Tampered or non-canonical v2 rules are refused the same way.
+        let rule = crate::agent::git_push_rule("git push origin main", ws.path()).unwrap();
+        let tampered = rule.replace("a.git", "evil.git");
+        assert!(!crate::agent::git_push_rule_ok("gitpush:v2:{}"));
+        assert!(!crate::agent::git_push_rule_ok(&format!("{rule} ")));
+        assert!(
+            crate::agent::git_push_rule_ok(&tampered),
+            "still well-formed"
+        );
+        // Even if one reached the matcher, a v1 grant matches nothing.
+        let none = HashSet::new();
+        let p = Permissions {
+            allow: vec![v1.clone()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            p.decide(
+                &none,
+                "bash",
+                &serde_json::json!({ "command": "git push origin main" }),
+                ws.path(),
+                true,
+                Mode::Ask
+            ),
+            Decision::Ask { .. }
+        ));
+        assert!(!crate::agent::is_allowed(
+            &[v1, tampered].into(),
+            "bash",
+            &serde_json::json!({ "command": "git push origin main" }),
+            ws.path()
+        ));
     }
 
     #[test]
