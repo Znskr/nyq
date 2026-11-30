@@ -2797,10 +2797,27 @@ mod linux {
                 .and_then(|field| field.parse().ok())
         }
 
+        /// The legacy (`nyq-net`) or versioned (`nyq-net2`, and later
+        /// `nyq-net<N>`) unit prefix. Matching is deliberately structural: a
+        /// name such as `nyq-network-test` is not a nyq containment unit,
+        /// while a future numeric version is still stale-GC eligible even if
+        /// this build cannot authenticate its owner format.
+        fn unit_prefix(name: &str) -> bool {
+            if name.strip_prefix("nyq-net-").is_some() {
+                return true;
+            }
+            let Some(rest) = name.strip_prefix("nyq-net") else {
+                return false;
+            };
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            digits > 0 && rest.as_bytes().get(digits) == Some(&b'-')
+        }
+
         /// True only when the pid embedded in a versioned unit name is alive
         /// and has the same start time recorded at unit creation. Older unit
-        /// names and unreadable/mismatched processes are unauthenticated, so
-        /// callers prefer revocation over preserving a possibly reused pid.
+        /// names, future versions and unreadable/mismatched processes are
+        /// unauthenticated, so callers prefer revocation over preserving a
+        /// possibly reused pid.
         fn authenticated_owner_alive(name: &str) -> bool {
             let Some(rest) = name.strip_prefix("nyq-net2-") else {
                 return false;
@@ -2812,6 +2829,12 @@ mod linux {
             let Some(start) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
                 return false;
             };
+            let (Some(session), Some(id), None) = (parts.next(), parts.next(), parts.next()) else {
+                return false;
+            };
+            if session.is_empty() || id.parse::<u64>().is_err() {
+                return false;
+            }
             Path::new("/proc").join(pid.to_string()).exists()
                 && proc_starttime(pid) == Some(start)
         }
@@ -2822,7 +2845,11 @@ mod linux {
         /// have retired its units, so even nonempty units are killed first.
         pub fn collect_stale() -> usize {
             let Ok(parent) = current_cgroup() else { return 0 };
-            let Ok(read) = std::fs::read_dir(&parent) else { return 0 };
+            collect_stale_in(&parent)
+        }
+
+        fn collect_stale_in(parent: &Path) -> usize {
+            let Ok(read) = std::fs::read_dir(parent) else { return 0 };
             let self_start = proc_starttime(std::process::id()).unwrap_or(0);
             let current = format!(
                 "nyq-net2-{}-{self_start}-{}-",
@@ -2832,7 +2859,7 @@ mod linux {
             let mut cleaned = 0;
             for entry in read.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if !name.starts_with("nyq-net-") || name.starts_with(&current) {
+                if !unit_prefix(&name) || name.starts_with(&current) {
                     continue;
                 }
                 // A live owner must be authenticated by pid plus per-boot
@@ -2924,6 +2951,68 @@ mod linux {
                 assert!(!authenticated_owner_alive(&wrong_start));
                 let unversioned = format!("nyq-net-{pid}-session-1");
                 assert!(!authenticated_owner_alive(&unversioned));
+                let malformed = format!("nyq-net2-{pid}-{start}-session-1-extra");
+                assert!(!authenticated_owner_alive(&malformed));
+            }
+
+            #[test]
+            fn unit_prefix_covers_legacy_versioned_and_future_names_only() {
+                for name in [
+                    "nyq-net-1-session-1",
+                    "nyq-net2-1-2-session-1",
+                    "nyq-net3-1-2-session-1",
+                    "nyq-net10-anything",
+                ] {
+                    assert!(unit_prefix(name), "{name}");
+                }
+                for name in [
+                    "nyq-network-test",
+                    "nyq-netx-1-2-session-1",
+                    "nyq-net2x-1-2-session-1",
+                    "user-create",
+                    "nyq-net2",
+                ] {
+                    assert!(!unit_prefix(name), "{name}");
+                }
+            }
+
+            #[test]
+            fn stale_gc_matches_versioned_units_across_a_simulated_restart() {
+                let tmp = tempfile::tempdir().unwrap();
+                let unit = |name: &str| {
+                    let path = tmp.path().join(name);
+                    std::fs::create_dir(&path).unwrap();
+                    std::fs::write(path.join("cgroup.procs"), "").unwrap();
+                    std::fs::write(path.join("cgroup.kill"), "").unwrap();
+                    path
+                };
+                // These names belong to a previous nyq process/session: the
+                // current process cannot authenticate them, exactly as after
+                // a restart of the owner.
+                let versioned = unit("nyq-net2-999999-1-oldsession-1");
+                let legacy = unit("nyq-net-999999-oldsession-1");
+                let future = unit("nyq-net9-999999-future-owner-shape");
+                let unrelated = unit("nyq-network-test");
+                let lookalike = unit("nyq-net2x-999999-1-oldsession-1");
+
+                let pid = std::process::id();
+                let start = proc_starttime(pid).expect("own process start time");
+                let live = unit(&format!("nyq-net2-{pid}-{start}-liveession-1"));
+
+                let cleaned = collect_stale_in(tmp.path());
+                assert_eq!(cleaned, 3);
+                for path in [&versioned, &legacy, &future] {
+                    assert_eq!(
+                        std::fs::read_to_string(path.join("cgroup.kill")).unwrap(),
+                        "1"
+                    );
+                }
+                for path in [&unrelated, &lookalike, &live] {
+                    assert_eq!(
+                        std::fs::read_to_string(path.join("cgroup.kill")).unwrap(),
+                        ""
+                    );
+                }
             }
         }
     }
