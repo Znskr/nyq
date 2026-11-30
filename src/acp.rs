@@ -91,7 +91,12 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     let policy = sandbox_policy(&opts)?;
     let factory: ProviderFactory = {
         let (home, provider, model) = (home.clone(), opts.provider.clone(), opts.model.clone());
-        Arc::new(move || config::provider(&home, provider.as_deref(), model.as_deref()))
+        Arc::new(move || {
+            let (notice, result) =
+                config::provider_with_notice(&home, provider.as_deref(), model.as_deref());
+            config::show_notice(notice.as_deref());
+            result
+        })
     };
     let state = State::new(home, opts, policy, factory, true);
     let transport = sdk::ByteStreams::new(

@@ -394,7 +394,10 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    let provider = config::provider(&home, cli.provider.as_deref(), cli.model.as_deref())?;
+    let (notice, provider) =
+        config::provider_with_notice(&home, cli.provider.as_deref(), cli.model.as_deref());
+    config::show_notice(notice.as_deref());
+    let provider = provider?;
     let prepared = workspace::Runtime::prepare(&home, &cwd, &cli.add_dir, cli.no_additional_dirs)?;
     for warning in &prepared.warnings {
         ui::error(warning);

@@ -7,7 +7,9 @@
 //!    `deepseek` | `openai` | `ollama` | `opencode-go` | `opencode` | `xai`
 //!    or a saved compatible provider id)
 //! 2. `NYQ_BASE_URL` set → `openai`
-//! 3. last-model.json (unless explicit model/provider flags or env are set)
+//! 3. last-model.json (unless explicit model/provider flags or env are set;
+//!    a saved ChatGPT or Grok choice, whose sign-ins were removed, is skipped
+//!    with a notice)
 //! 4. `settings.toml` `provider`
 //! 5. `model.json` present → `openai`
 //! 6. a nyq Pro sign-in (`nyq login`, or `ZALTHAR_API_KEY`) → `zalthar`
@@ -197,6 +199,57 @@ pub fn provider(
     provider_flag: Option<&str>,
     model_flag: Option<&str>,
 ) -> Result<Box<dyn Provider>> {
+    provider_with_notice(home, provider_flag, model_flag).1
+}
+
+/// [`provider`], plus a one-line notice for the user when a remembered
+/// choice in last-model.json names a sign-in nyq no longer has (ChatGPT or
+/// Grok) and was skipped. The notice is returned even when no other model is
+/// configured, so the caller can show it before the setup guidance.
+pub fn provider_with_notice(
+    home: &Path,
+    provider_flag: Option<&str>,
+    model_flag: Option<&str>,
+) -> (Option<String>, Result<Box<dyn Provider>>) {
+    let mut stale = None;
+    let result = resolve(home, provider_flag, model_flag, &mut stale);
+    let notice = stale.map(|label| match &result {
+        Ok(p) => format!(
+            "Your saved model ({label}) is no longer available; using {} · {}. nyq Pro is the sign-in: `nyq login`.",
+            p.name(),
+            p.model()
+        ),
+        Err(_) => format!(
+            "Your saved model ({label}) is no longer available. nyq Pro is the sign-in: `nyq login`."
+        ),
+    });
+    (notice, result)
+}
+
+/// Print `notice` to stderr, at most once per process.
+pub fn show_notice(notice: Option<&str>) {
+    static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let Some(notice) = notice {
+        if !SHOWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("{notice}");
+        }
+    }
+}
+
+/// The user-facing name of a removed sign-in provider.
+fn removed_label(provider: &str) -> &'static str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "grok" => "Grok",
+        _ => "ChatGPT",
+    }
+}
+
+fn resolve(
+    home: &Path,
+    provider_flag: Option<&str>,
+    model_flag: Option<&str>,
+    stale: &mut Option<&'static str>,
+) -> Result<Box<dyn Provider>> {
     let settings = user_settings(home)?;
     let model_file: ModelFile = read_json(&home.join("model.json"))?;
     let explicit = provider_flag.is_some()
@@ -208,15 +261,23 @@ pub fn provider(
         let path = home.join("last-model.json");
         if path.exists() {
             let last: LastModel = read_json(&path)?;
-            return crate::models::build(
-                home,
-                &crate::models::ModelChoice {
-                    provider: last.provider,
-                    model: last.model,
-                    ..Default::default()
-                },
-                last.effort,
-            );
+            // A remembered ChatGPT or Grok choice from before those sign-ins
+            // were removed: skip it (and its model) and detect a provider as
+            // if nothing were saved. Explicit choices (flag, environment,
+            // settings.toml) naming a removed provider still fail below.
+            if crate::account::removed_provider(&last.provider) {
+                *stale = Some(removed_label(&last.provider));
+            } else {
+                return crate::models::build(
+                    home,
+                    &crate::models::ModelChoice {
+                        provider: last.provider,
+                        model: last.model,
+                        ..Default::default()
+                    },
+                    last.effort,
+                );
+            }
         }
     }
 
@@ -401,6 +462,117 @@ mod tests {
         assert!(custom::build(home.path(), "work", "", None).is_ok());
         assert!(custom::remove(home.path(), "work").unwrap());
         assert!(crate::models::build(home.path(), &switched, None).is_err());
+    }
+
+    #[test]
+    fn removed_saved_provider_falls_back_to_detection() {
+        let _lock = crate::provider::sse::tests::ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "NYQ_HOME",
+            "NYQ_PROVIDER",
+            "NYQ_BASE_URL",
+            "NYQ_MODEL",
+            "NYQ_API_KEY",
+            "NYQ_ZALTHAR_MODEL",
+            "ZALTHAR_API_KEY",
+            "OPENCODE_API_KEY",
+            "XAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_MODEL",
+            "DEEPSEEK_API_KEY",
+        ];
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(keys.iter().map(|&k| (k, std::env::var_os(k))).collect());
+        for key in keys {
+            std::env::remove_var(key);
+        }
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        std::env::set_var("NYQ_HOME", home);
+        let last = home.join("last-model.json");
+        let saved = r#"{"provider":"codex","model":"gpt-5.6-luna","effort":"high"}"#;
+        std::fs::write(&last, saved).unwrap();
+
+        // Nothing else configured: the notice, then the setup guidance.
+        let (notice, result) = provider_with_notice(home, None, None);
+        let notice = notice.expect("a notice for the skipped saved model");
+        assert!(
+            notice.starts_with("Your saved model (ChatGPT) is no longer available")
+                && notice.contains("`nyq login`")
+                && !notice.contains('\n'),
+            "{notice}"
+        );
+        let err = format!("{:#}", result.err().unwrap());
+        assert!(
+            err.starts_with("no model configured") && err.contains("nyq login"),
+            "{err}"
+        );
+        // The saved file is left alone; picking a model overwrites it.
+        assert_eq!(std::fs::read_to_string(&last).unwrap(), saved);
+
+        // Signed in to nyq Pro: that is used, and the saved model is ignored.
+        // (A stored sign-in, not ZALTHAR_API_KEY: other tests read that
+        // variable without the environment lock.)
+        write_private(
+            &home.join("auth.json"),
+            br#"{"zalthar":{"key":"test-only-key"}}"#,
+        )
+        .unwrap();
+        let (notice, result) = provider_with_notice(home, None, None);
+        let p = result.unwrap();
+        assert_eq!(p.name(), "zalthar");
+        assert_ne!(p.model(), "gpt-5.6-luna");
+        assert_eq!(p.effort(), None);
+        let notice = notice.unwrap();
+        assert!(
+            notice.contains(&format!("using zalthar · {}", p.model())),
+            "{notice}"
+        );
+        assert_eq!(provider(home, None, None).unwrap().name(), "zalthar");
+
+        // Grok gets its own label.
+        std::fs::write(&last, r#"{"provider":"grok","model":"grok-4"}"#).unwrap();
+        let notice = provider_with_notice(home, None, None).0.unwrap();
+        assert!(notice.starts_with("Your saved model (Grok)"), "{notice}");
+
+        // Explicit choices naming a removed provider still fail clearly.
+        std::fs::write(&last, saved).unwrap();
+        let (notice, result) = provider_with_notice(home, Some("codex"), None);
+        assert!(notice.is_none());
+        let err = result.err().unwrap().to_string();
+        assert!(err.starts_with("unknown provider `codex`"), "{err}");
+        std::env::set_var("NYQ_PROVIDER", "codex");
+        let err = provider(home, None, None).err().unwrap().to_string();
+        assert!(err.starts_with("unknown provider `codex`"), "{err}");
+        std::env::remove_var("NYQ_PROVIDER");
+        std::fs::write(home.join("settings.toml"), "provider = \"codex\"\n").unwrap();
+        let err = provider(home, None, None).err().unwrap().to_string();
+        assert!(err.starts_with("unknown provider `codex`"), "{err}");
+        std::fs::remove_file(home.join("settings.toml")).unwrap();
+
+        // Choosing a model replaces the stale entry.
+        let choice = crate::models::ModelChoice {
+            provider: "zalthar".into(),
+            model: "picked".into(),
+            ..Default::default()
+        };
+        crate::models::save_last(home, &choice, None).unwrap();
+        let (notice, result) = provider_with_notice(home, None, None);
+        assert!(notice.is_none());
+        assert_eq!(result.unwrap().model(), "picked");
     }
 
     #[test]

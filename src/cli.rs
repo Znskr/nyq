@@ -438,12 +438,13 @@ impl Ctx<'_> {
             }
             Command::Usage { period, json } => usage::show(self.home, period, json)?,
             Command::Status { json } => {
-                let provider = config::provider(
+                let (notice, provider) = config::provider_with_notice(
                     self.home,
                     self.cli.provider.as_deref(),
                     self.cli.model.as_deref(),
-                )
-                .ok();
+                );
+                config::show_notice(notice.as_deref());
+                let provider = provider.ok();
                 doctor::cli_status(
                     self.home,
                     self.cwd,
@@ -456,12 +457,13 @@ impl Ctx<'_> {
                 account::cli_permissions(self.home, self.cwd, self.permission_mode, json)?
             }
             Command::Doctor { json } => {
-                let provider = config::provider(
+                let (notice, provider) = config::provider_with_notice(
                     self.home,
                     self.cli.provider.as_deref(),
                     self.cli.model.as_deref(),
-                )
-                .ok();
+                );
+                config::show_notice(notice.as_deref());
+                let provider = provider.ok();
                 let facts = doctor::Facts {
                     permission_mode: self.permission_mode,
                     sessions_dir: self.sessions_dir,
@@ -646,11 +648,13 @@ impl Ctx<'_> {
         base: Option<String>,
         context: Vec<String>,
     ) -> Result<()> {
-        let provider = config::provider(
+        let (notice, provider) = config::provider_with_notice(
             self.home,
             self.cli.provider.as_deref(),
             self.cli.model.as_deref(),
-        )?;
+        );
+        config::show_notice(notice.as_deref());
+        let provider = provider?;
         let opts = github::Options {
             context: context.join(" "),
             publish,
