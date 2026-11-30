@@ -110,6 +110,24 @@ mod tests {
     use super::*;
     #[test]
     fn deepseek_is_priced_only_on_its_own_api() {
+        // The catalog falls back to the user's real OpenCode cache under
+        // $HOME, whose live prices would override the official table here.
+        let _lock = crate::provider::sse::tests::ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let user = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", user.path());
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(h) => std::env::set_var("HOME", h),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let _restore = Restore(old_home);
         let home = tempfile::tempdir().unwrap();
         let u = Usage {
             input_tokens: 1_000_000,
