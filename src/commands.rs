@@ -554,6 +554,7 @@ pub async fn run(cmd: &str, args: &[&str], ctx: Ctx<'_>) -> Result<()> {
 
 /// Rebuild the system prompt from the current sandbox and skills.
 pub fn sync_prompt(agent: &mut Agent, skills: &[Skill]) {
+    agent.latch_project_prompt_provenance(&crate::config::home(), skills);
     agent.system = crate::prompt::system(&agent.cwd, &agent.sandbox);
     if !skills.is_empty() {
         agent

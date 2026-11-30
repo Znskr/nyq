@@ -408,7 +408,7 @@ impl Agent {
             }
             outs.extend(self.exec_wave(&prepared[start..], ui, cancel).await);
 
-            for ((id, name, arguments), (mut out, touched, footprint)) in
+            for ((id, name, arguments), (mut out, _touched, footprint)) in
                 calls[i..end].iter().zip(outs)
             {
                 // W9: touched files, the background verifier, the cycle detector.
@@ -442,8 +442,6 @@ impl Agent {
                                  change your approach, or stop and explain the blocker.]"
                         ));
                     }
-                } else if !out.is_error {
-                    self.add_nested_instructions(&touched, &mut out);
                 }
                 images.extend(self.record_result(id, name, out));
             }
@@ -553,6 +551,17 @@ impl Agent {
                 }
                 let text: String = raw.trim().chars().take(NESTED_INSTRUCTIONS_MAX).collect();
                 if !text.is_empty() {
+                    if !crate::prompt::project_repo_trusted()
+                        && !crate::config::workspace_is_profile(&self.cwd)
+                    {
+                        let label = crate::taint::Label::Project(identity.display().to_string());
+                        let provenance = out.provenance.get_or_insert_with(|| {
+                            Box::new(crate::taint::Provenance::default())
+                        });
+                        if !provenance.labels.contains(&label) {
+                            provenance.labels.push(label);
+                        }
+                    }
                     let scope = crate::tools::slash_path(at.strip_prefix(&self.cwd).unwrap_or(&at));
                     out.content.push_str(&crate::prompt::fence(&format!(
                         "\n\n{}\n{text}",
@@ -863,7 +872,7 @@ impl Agent {
                 });
             }
         }
-        for (p, (out, _, footprint)) in prepared.iter().zip(outs.iter_mut()) {
+        for (p, (out, touched, footprint)) in prepared.iter().zip(outs.iter_mut()) {
             if let Prepared::Run(ready) = p {
                 // The files the call kept undo snapshots of were written,
                 // declared or not (a worktree merge's, a shared child's
@@ -876,6 +885,9 @@ impl Agent {
                             fp.writes.push(path);
                         }
                     }
+                }
+                if !out.is_error {
+                    self.add_nested_instructions(&touched, out);
                 }
                 self.settle(ready, out, ui, cancel).await;
             }
@@ -4813,6 +4825,16 @@ mod tests {
         assert!(results[0].contains("Use tabs in sub."), "{}", results[0]);
         assert!(results[0].contains("[nyq-end-untrusted "), "{}", results[0]);
         assert!(!results[1].contains("Instructions"), "{}", results[1]);
+        let trust = agent.permissions.taint.trust();
+        assert!(
+            agent.taint.has_untrusted_content(&agent.cwd, trust),
+            "the injected nested instruction file did not latch provenance"
+        );
+        assert!(agent
+            .taint
+            .untrusted_labels(&agent.cwd, trust)
+            .iter()
+            .any(|l| matches!(l, crate::taint::Label::Project(p) if p.ends_with("AGENTS.md"))));
     }
 
     #[tokio::test]

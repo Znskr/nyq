@@ -759,7 +759,22 @@ impl Tool for SkillTool {
         if sanitized {
             out.push_str(&format!("\n{SANITIZED}\n"));
         }
-        ToolOutput::ok(out)
+        let mut output = ToolOutput::ok(out);
+        if skill.scope == "project"
+            && !crate::prompt::project_repo_trusted()
+            && !crate::config::workspace_is_profile(_ctx.cwd.as_path())
+        {
+            output.provenance = Some(Box::new(crate::taint::Provenance {
+                labels: vec![crate::taint::Label::Project(
+                    crate::winpath::canonicalize(&skill.path)
+                        .unwrap_or_else(|_| skill.path.clone())
+                        .display()
+                        .to_string(),
+                )],
+                writes: Vec::new(),
+            }));
+        }
+        output
     }
 }
 
@@ -1240,4 +1255,49 @@ mod tests {
             assert!(out.is_error, "{resource}: {}", out.content);
         }
     }
+    #[tokio::test]
+    async fn project_skill_bodies_carry_project_provenance_user_skills_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let project_path = cwd.join("skills/review/SKILL.md");
+        std::fs::create_dir_all(project_path.parent().unwrap()).unwrap();
+        std::fs::write(&project_path, "---\nname: review\ndescription: project\n---\nbody\n").unwrap();
+        let project = Skill {
+            name: "review".into(),
+            description: "project".into(),
+            path: project_path.clone(),
+            dir: project_path.parent().unwrap().to_path_buf(),
+            root: cwd.clone(),
+            scope: "project",
+            location: "skills".into(),
+            id: "review".into(),
+        };
+        let ctx = crate::tools::ToolCtx {
+            cwd: cwd.clone(),
+            ..Default::default()
+        };
+        let tool = SkillTool { skills: vec![project], reload: None };
+        let out = tool.run(json!({"name":"review"}), &ctx).await;
+        let labels = &out.provenance.as_ref().unwrap().labels;
+        assert!(labels.iter().any(|l| matches!(l, crate::taint::Label::Project(p) if p.ends_with("SKILL.md"))), "{labels:?}");
+
+        let user_path = dir.path().join("home/skills/review/SKILL.md");
+        std::fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+        std::fs::write(&user_path, "---\nname: review\ndescription: user\n---\nbody\n").unwrap();
+        let user = Skill {
+            name: "review".into(),
+            description: "user".into(),
+            path: user_path.clone(),
+            dir: user_path.parent().unwrap().to_path_buf(),
+            root: user_path.parent().unwrap().parent().unwrap().to_path_buf(),
+            scope: "user",
+            location: "~/skills".into(),
+            id: "review".into(),
+        };
+        let tool = SkillTool { skills: vec![user], reload: None };
+        let out = tool.run(json!({"name":"review"}), &ctx).await;
+        assert!(out.provenance.is_none(), "{:?}", out.provenance);
+    }
+
 }

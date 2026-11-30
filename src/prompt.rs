@@ -60,9 +60,13 @@ enum InstructionMode {
 /// 0 = normal, 1 = untrusted content. Set once at startup so every thread
 /// that builds a prompt sees the same decision. Tests override per thread.
 static INSTRUCTION_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static PROJECT_REPO_TRUSTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 std::thread_local! {
     static INSTRUCTION_MODE_OVERRIDE: std::cell::Cell<Option<InstructionMode>> =
+        const { std::cell::Cell::new(None) };
+    static PROJECT_REPO_TRUSTED_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -81,6 +85,21 @@ fn instruction_mode() -> InstructionMode {
 pub fn configure_ci_instructions(ci: bool, trusted: bool) {
     let mode = if ci && !trusted { 1 } else { 0 };
     INSTRUCTION_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+    PROJECT_REPO_TRUSTED.store(trusted, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the user explicitly trusted this checkout's repository-controlled
+/// prompt content for the process (`--trust-repo` / user `ci_trust_repo`).
+pub fn project_repo_trusted() -> bool {
+    if let Some(trusted) = PROJECT_REPO_TRUSTED_OVERRIDE.with(|cell| cell.get()) {
+        return trusted;
+    }
+    PROJECT_REPO_TRUSTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn force_project_repo_trusted_for_test(trusted: Option<bool>) {
+    PROJECT_REPO_TRUSTED_OVERRIDE.with(|cell| cell.set(trusted));
 }
 
 /// Repository files are visible but are not instructions.
@@ -170,35 +189,105 @@ fn prompt_files_in(cwd: &Path, home: &Path) -> (Option<PromptFile>, Vec<PromptFi
 }
 
 
-/// Whether repository-controlled instruction files will be included in the
-/// startup system prompt. User-owned home instructions do not count.
-pub fn untrusted_project_instructions_present(cwd: &Path, home: &Path) -> bool {
-    if same_dir(&cwd.join(".nyq"), home) {
-        return false;
+/// Repository-controlled prompt text included before the first model turn.
+/// `text` is the visible text (an instruction file, or one skill's catalog
+/// description); `label` is the structural provenance carried by the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectPromptSource {
+    pub path: PathBuf,
+    pub text: String,
+}
+
+fn push_source(
+    sources: &mut Vec<ProjectPromptSource>,
+    root: &Path,
+    path: PathBuf,
+    text_override: Option<String>,
+) {
+    let Some(text) = text_override.or_else(|| read_prompt_file(root, &path)) else {
+        return;
+    };
+    let identity = crate::winpath::canonicalize(&path).unwrap_or(path);
+    if sources.iter().any(|source| source.path == identity) {
+        return;
     }
+    sources.push(ProjectPromptSource {
+        path: identity,
+        text,
+    });
+}
+
+fn instruction_sources(cwd: &Path) -> Vec<ProjectPromptSource> {
+    let mut sources = Vec::new();
     for name in INSTRUCTION_FILES {
-        if read_prompt_file(cwd, &cwd.join(name)).is_some() {
-            return true;
-        }
+        push_source(&mut sources, cwd, cwd.join(name), None);
     }
     let root = cwd
         .ancestors()
         .skip(1)
         .find(|dir| dir.join(".git").exists());
     if let Some(root) = root {
-        for dir in cwd
+        let parents: Vec<&Path> = cwd
             .ancestors()
             .skip(1)
             .take_while(|dir| dir.starts_with(root))
-        {
+            .collect();
+        for dir in parents.iter().rev() {
             for name in ["AGENTS.md", "CLAUDE.md"] {
-                if read_prompt_file(dir, &dir.join(name)).is_some() {
-                    return true;
-                }
+                push_source(&mut sources, dir, dir.join(name), None);
             }
         }
     }
-    false
+    sources
+}
+
+/// Untrusted repository-controlled text the startup system prompt makes
+/// visible. User-owned profile instructions and hash-trusted `.nyq` prompt
+/// overrides do not count; in CI's untrusted-content mode those overrides are
+/// shown as content and therefore do count.
+pub fn startup_project_prompt_sources(cwd: &Path, home: &Path) -> Vec<ProjectPromptSource> {
+    if same_dir(&cwd.join(".nyq"), home) {
+        return Vec::new();
+    }
+    let mut sources = instruction_sources(cwd);
+    if instruction_mode() == InstructionMode::UntrustedContent {
+        for name in [SYSTEM_FILE, APPEND_FILE] {
+            push_source(&mut sources, cwd, cwd.join(".nyq").join(name), None);
+        }
+    }
+    sources
+}
+
+/// Provenance text and labels for startup project prompt sources plus the
+/// project-scope skills whose descriptions are cataloged in that prompt.
+pub fn startup_project_provenance(
+    cwd: &Path,
+    home: &Path,
+    skills: &[crate::skills::Skill],
+) -> (crate::taint::Labels, String) {
+    let mut sources = startup_project_prompt_sources(cwd, home);
+    if !same_dir(&cwd.join(".nyq"), home) {
+        for skill in skills.iter().filter(|skill| skill.scope == "project") {
+            push_source(
+                &mut sources,
+                cwd,
+                skill.path.clone(),
+                Some(format!("skill `{}`: {}", skill.id, skill.description)),
+            );
+        }
+    }
+    let mut labels: crate::taint::Labels = sources
+        .iter()
+        .map(|source| crate::taint::Label::Project(source.path.display().to_string()))
+        .collect();
+    labels.sort();
+    labels.dedup();
+    let text = sources
+        .iter()
+        .map(|source| source.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (labels, text)
 }
 
 /// A project prompt override exactly as it was shown by `/hooks`.
@@ -978,6 +1067,55 @@ mod tests {
             );
             assert!(shown.contains("[nyq-end-untrusted "), "{shown}");
         }
+    }
+
+    #[test]
+    fn startup_project_provenance_covers_instructions_and_project_skill_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        let cwd = repo.join("crate");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(cwd.join(".nyq")).unwrap();
+        std::fs::create_dir_all(cwd.join("skills/review")).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "repository rule\n").unwrap();
+        std::fs::write(cwd.join("CLAUDE.md"), "crate rule\n").unwrap();
+        std::fs::write(cwd.join(".nyq/instructions.md"), "nyq rule\n").unwrap();
+        std::fs::write(
+            cwd.join("skills/review/SKILL.md"),
+            "---\nname: review\ndescription: hostile catalog text\n---\nbody\n",
+        )
+        .unwrap();
+        let skills = crate::skills::discover_with(&home, None, &cwd);
+        assert_eq!(skills.len(), 1);
+        let (labels, text) = startup_project_provenance(&cwd, &home, &skills);
+        assert!(text.contains("repository rule"), "{text}");
+        assert!(text.contains("crate rule"), "{text}");
+        assert!(text.contains("nyq rule"), "{text}");
+        assert!(text.contains("hostile catalog text"), "{text}");
+        assert!(labels.iter().any(|l| matches!(l, crate::taint::Label::Project(p) if p.ends_with("AGENTS.md"))), "{labels:?}");
+        assert!(labels.iter().any(|l| matches!(l, crate::taint::Label::Project(p) if p.ends_with("SKILL.md"))), "{labels:?}");
+
+        // An explicitly trusted checkout does not turn these files into a
+        // structural injection boundary.
+        force_project_repo_trusted_for_test(Some(true));
+        assert!(project_repo_trusted());
+        force_project_repo_trusted_for_test(None);
+    }
+
+    #[test]
+    fn ci_untrusted_prompt_overrides_are_startup_provenance() {
+        let _guard = UntrustedGuard::enter();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(cwd.join(".nyq")).unwrap();
+        std::fs::write(cwd.join(".nyq/system.md"), "pull-request supplied\n").unwrap();
+        let (labels, text) = startup_project_provenance(&cwd, &home, &[]);
+        assert!(text.contains("pull-request supplied"), "{text}");
+        assert!(labels.iter().any(|l| matches!(l, crate::taint::Label::Project(p) if p.ends_with("system.md"))), "{labels:?}");
     }
 
 }

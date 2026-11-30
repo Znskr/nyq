@@ -114,6 +114,19 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// Record the repository-controlled prompt text visible in this agent's
+    /// system prompt as structural untrusted provenance. Every agent entry
+    /// mode calls this before hooks, MCP servers or a provider request can use
+    /// that prompt; compaction cannot remove the provenance because the system
+    /// prompt is rebuilt for every request.
+    pub fn latch_project_prompt_provenance(&mut self, home: &std::path::Path, skills: &[crate::skills::Skill]) {
+        if crate::prompt::project_repo_trusted() {
+            return;
+        }
+        let (labels, text) = crate::prompt::startup_project_provenance(&self.cwd, home, skills);
+        self.taint.latch_startup_repo_content(labels, &text);
+    }
+
     /// Save the model settings in use with the session, so resuming restores
     /// them. Only changes are written.
     pub fn sync_prefs(&mut self) {

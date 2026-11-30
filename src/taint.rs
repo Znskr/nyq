@@ -71,6 +71,8 @@ const MAX_POSTINGS: usize = 64;
 const ORCHESTRATION_MARKER: &str = "[orchestration-result:";
 /// The index key of a child's task text when its delegation was tainted.
 pub const DELEGATED_TASK: &str = "[delegated-task]";
+/// The permanent startup-provenance entry for repository-controlled prompt text.
+pub const STARTUP_PROJECT_CONTEXT: &str = "[startup-project-context]";
 
 /// Where a tool result's text came from.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -92,6 +94,8 @@ pub enum Label {
     Child(String),
     /// An external ACP agent's report or edits, by its configured name.
     External(String),
+    /// Repository-controlled prompt, instruction or project-skill text, by path.
+    Project(String),
     /// Skill text.
     Skill,
 }
@@ -109,6 +113,7 @@ impl Label {
             Label::Ext(_) => "ext",
             Label::Child(_) => "child",
             Label::External(_) => "external",
+            Label::Project(_) => "project",
             Label::Skill => "skill",
         }
     }
@@ -120,7 +125,8 @@ impl Label {
             | Label::Mcp(v)
             | Label::Ext(v)
             | Label::Child(v)
-            | Label::External(v) => Some(v),
+            | Label::External(v)
+            | Label::Project(v) => Some(v),
             Label::User | Label::Exec | Label::Skill => None,
         }
     }
@@ -140,6 +146,7 @@ impl Label {
             ("ext", Some(v)) => Label::Ext(v),
             ("child", Some(v)) => Label::Child(v),
             ("external", Some(v)) => Label::External(v),
+            ("project", Some(v)) => Label::Project(v),
             _ => return None,
         })
     }
@@ -158,7 +165,7 @@ impl Label {
 
 /// The label kinds a rule may name.
 pub const KINDS: &[&str] = &[
-    "user", "file", "exec", "web", "mcp", "ext", "child", "external", "skill",
+    "user", "file", "exec", "web", "mcp", "ext", "child", "external", "project", "skill",
 ];
 
 impl fmt::Display for Label {
@@ -1368,7 +1375,8 @@ impl Trust {
             | Label::Mcp(_)
             | Label::Ext(_)
             | Label::Child(_)
-            | Label::External(_) => true,
+            | Label::External(_)
+            | Label::Project(_) => true,
             Label::File(path) => {
                 if self.workspace_files_untrusted {
                     return true;
@@ -1698,10 +1706,10 @@ pub struct Index {
     script: Option<BTreeSet<Label>>,
     /// A child's tainted delegation (see [`Index::delegate`]).
     delegation: Option<Delegation>,
-    /// Repository instructions are part of every system prompt in this session;
-    /// when they are not explicitly trusted their untrusted visibility cannot be
-    /// removed by transcript compaction, so they hold the latch permanently.
-    startup_repo_untrusted: bool,
+    /// Provenance entries that remain visible for the whole session because
+    /// they are part of every system prompt (startup repository instructions
+    /// and project-skill catalog entries). Compaction cannot drop them.
+    permanent_boundary_ids: HashSet<String>,
     /// Shared latch token captured by background processes this context starts.
     network_latch: std::sync::Arc<std::sync::atomic::AtomicBool>,
     mcp_stdio_warned: std::sync::atomic::AtomicBool,
@@ -1889,16 +1897,33 @@ impl Index {
     /// not latch, and a later user turn never clears content the model can
     /// still see.
     pub fn has_untrusted_content(&self, cwd: &Path, trust: Trust) -> bool {
-        let active = self.startup_repo_untrusted || !self.untrusted_labels(cwd, trust).is_empty();
+        let active = !self.untrusted_labels(cwd, trust).is_empty();
         self.network_latch
             .store(active, std::sync::atomic::Ordering::SeqCst);
         active
     }
 
-    /// Mark repository-supplied startup instructions as visible untrusted
-    /// content for the lifetime of this session.
-    pub fn latch_startup_repo_content(&mut self) {
-        self.startup_repo_untrusted = true;
+    /// Mark repository-supplied startup prompt text as visible untrusted
+    /// content for the lifetime of this session. Unlike an ordinary tool
+    /// result this entry is structural: it survives compaction because the
+    /// system prompt carrying it is rebuilt for every request.
+    pub fn latch_startup_repo_content(&mut self, labels: Labels, text: &str) {
+        if labels.is_empty() {
+            return;
+        }
+        let id = STARTUP_PROJECT_CONTEXT;
+        if self.labels.contains_key(id) {
+            let mut merged = self.labels.get(id).cloned().unwrap_or_default();
+            merged.extend(labels);
+            merged.sort();
+            merged.dedup();
+            self.labels.insert(id.to_string(), merged);
+            self.boundary_ids.insert(id.to_string());
+        } else {
+            self.ingest(id, labels, text);
+        }
+        self.permanent_boundary_ids.insert(id.to_string());
+        self.boundary_ids.insert(id.to_string());
         self.network_latch
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1987,7 +2012,8 @@ impl Index {
         };
         let mut next = HashSet::new();
         for id in &self.boundary_ids {
-            if result_ids.contains(id)
+            if self.permanent_boundary_ids.contains(id)
+                || result_ids.contains(id)
                 || self
                     .input_texts
                     .get(id)
@@ -3812,8 +3838,14 @@ paraphrased child report";
     fn startup_repo_content_holds_the_network_latch() {
         let cwd = std::path::PathBuf::from("/repo");
         let mut index = Index::default();
-        index.latch_startup_repo_content();
+        index.latch_startup_repo_content(
+            vec![Label::Project("/repo/AGENTS.md".into())],
+            "repository instructions",
+        );
         assert!(index.has_untrusted_content(&cwd, Trust::default()));
+        assert!(index
+            .untrusted_labels(&cwd, Trust::default())
+            .contains(&Label::Project("/repo/AGENTS.md".into())));
         index.reconcile_context(&[]);
         assert!(index.has_untrusted_content(&cwd, Trust::default()));
     }

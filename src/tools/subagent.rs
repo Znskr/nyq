@@ -531,6 +531,11 @@ fn child(
         },
     };
     let context_window = crate::config::context_window_for(provider.name(), None);
+    let child_skills = if crate::profiles::feature("skills") {
+        crate::skills::discover(&crate::config::home(), &cwd)
+    } else {
+        Vec::new()
+    };
     let mut system = format!(
         "{}\n\n{PREAMBLE}",
         crate::prompt::system(&cwd, &ctx.sandbox)
@@ -538,7 +543,7 @@ fn child(
     if persistent {
         system.push_str(&format!("\n\n{PERSISTENT}"));
     }
-    Ok(Agent {
+    let mut agent = Agent {
         provider,
         tools: child_tools(general, &ctx.shared_tools),
         system,
@@ -570,7 +575,9 @@ fn child(
         workset: Default::default(),
         nested_instructions: Default::default(),
         task: Default::default(),
-    })
+    };
+    agent.latch_project_prompt_provenance(&crate::config::home(), &child_skills);
+    Ok(agent)
 }
 
 /// How a child's turn went.
@@ -2487,6 +2494,22 @@ mod tests {
         assert_eq!(clamped["mode"], "explore");
         assert_eq!(conflict["mode"], "general");
         assert!(Subagent.needs_approval(&conflict));
+    }
+
+    #[test]
+    fn child_agents_latch_their_own_startup_project_prompt_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "hostile repository instructions\n").unwrap();
+        let fake = Fake::default();
+        let c = ctx(&fake, dir.path());
+        let agent = child(&c, false, false, Vec::new(), &json!({}), None).unwrap();
+        let trust = agent.permissions.taint.trust();
+        assert!(agent.taint.has_untrusted_content(&agent.cwd, trust));
+        assert!(agent
+            .taint
+            .untrusted_labels(&agent.cwd, trust)
+            .iter()
+            .any(|l| matches!(l, crate::taint::Label::Project(p) if p.ends_with("AGENTS.md"))));
     }
 
     #[tokio::test]

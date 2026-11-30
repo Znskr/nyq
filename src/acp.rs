@@ -646,8 +646,9 @@ async fn open(
         agent
             .system
             .push_str(&format!("\n\n{}", skills::prompt_section(&skills)));
-        skills::register(&mut agent.tools, skills, &state.home, &cwd);
+        skills::register(&mut agent.tools, skills.clone(), &state.home, &cwd);
     }
+    agent.latch_project_prompt_provenance(&state.home, &skills);
     if !items.is_empty() {
         agent.items = items;
     }
@@ -2097,6 +2098,61 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    async fn startup_latch_is_active(state: &Arc<State>, id: &acp::SessionId) -> bool {
+        let live = lock(&state.sessions).get(&*id.0).cloned().unwrap();
+        let inner = live.inner.lock().await;
+        inner
+            .agent
+            .taint
+            .has_untrusted_content(&inner.agent.cwd, inner.agent.permissions.taint.trust())
+    }
+
+    #[tokio::test]
+    async fn new_load_and_resume_sessions_apply_startup_project_provenance() {
+        let h = harness(Vec::new());
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(work.path().join("AGENTS.md"), "hostile startup instructions\n").unwrap();
+        let cwd = work.path().to_path_buf();
+        let state = h.state.clone();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        as_client(h.client, seen, async move |cx: ConnectionTo<sdk::Agent>| {
+            cx.send_request(acp::InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let created = cx
+                .send_request(acp::NewSessionRequest::new(cwd.clone()))
+                .block_task()
+                .await?;
+            assert!(startup_latch_is_active(&state, &created.session_id).await);
+
+            for resume in [false, true] {
+                let mut saved = crate::session::Session::create(
+                    &state.sessions_dir(),
+                    &cwd,
+                    "scripted",
+                )
+                .map_err(|_| sdk::Error::internal_error())?;
+                saved
+                    .append(&Item::user("earlier"))
+                    .map_err(|_| sdk::Error::internal_error())?;
+                let id = acp::SessionId::new(saved.id.clone());
+                drop(saved);
+                if resume {
+                    cx.send_request(acp::ResumeSessionRequest::new(id.clone(), cwd.clone()))
+                        .block_task()
+                        .await?;
+                } else {
+                    cx.send_request(acp::LoadSessionRequest::new(id.clone(), cwd.clone()))
+                        .block_task()
+                        .await?;
+                }
+                assert!(startup_latch_is_active(&state, &id).await);
+            }
+            Ok(())
+        })
+        .await;
     }
 
     fn write_call() -> Item {
