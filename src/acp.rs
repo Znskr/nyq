@@ -89,6 +89,10 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
         log_request("start", || format!("nyq {}", env!("CARGO_PKG_VERSION")));
     }
     let policy = sandbox_policy(&opts)?;
+    #[cfg(target_os = "linux")]
+    {
+        let _ = sandbox::collect_stale_network_containments();
+    }
     let factory: ProviderFactory = {
         let (home, provider, model) = (home.clone(), opts.provider.clone(), opts.model.clone());
         Arc::new(move || config::provider(&home, provider.as_deref(), model.as_deref()))

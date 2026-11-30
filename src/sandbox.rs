@@ -1597,6 +1597,53 @@ fn wrap(
     let current = std::env::current_exe()?;
     let over = std::env::var_os("NYQ_SANDBOX_HELPER").map(PathBuf::from);
     let exe = trusted_helper(&current, over.as_deref())?;
+    if let Some(cgroup) = containment.filter(|_| policy.network) {
+        // Network authority must not depend on nyq surviving signals from the
+        // confined command. bubblewrap places the helper and command in a
+        // private PID namespace (`--unshare-pid`) and its `--die-with-parent`
+        // supervision makes the namespace leader die with the outer process.
+        // The trusted outer shell joins the cgroup before execing bwrap: after
+        // the namespace is entered a process cannot know its host PID.
+        if std::process::Command::new("bwrap")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            anyhow::bail!(
+                "bwrap is required for PID-isolated network-enabled commands; refusing to run this network-enabled command uncontained"
+            );
+        }
+        let helper = linux::helper_args(
+            &exe,
+            &writable_roots(policy, cwd),
+            policy,
+            argv,
+            None,
+        );
+        let mut wrapped = vec![
+            "bwrap".to_string(),
+            "--dev-bind".into(),
+            "/".into(),
+            "/".into(),
+            "--proc".into(),
+            "/proc".into(),
+            "--unshare-pid".into(),
+            "--die-with-parent".into(),
+            "--".into(),
+        ];
+        wrapped.extend(helper);
+        let mut outer = vec![
+            "/bin/sh".to_string(),
+            "-c".into(),
+            r#"printf %s $$ > "$1" || exit 126; shift; exec "$@""#.into(),
+            "sh".into(),
+            cgroup.display().to_string(),
+        ];
+        outer.extend(wrapped);
+        return Ok(outer);
+    }
     Ok(linux::helper_args(
         &exe,
         &writable_roots(policy, cwd),
@@ -2150,7 +2197,10 @@ pub fn describe(policy: &Policy) -> String {
 
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::containment::{prepare_network_containment, revoke_network_containments, NetworkContainment};
+pub(crate) use linux::containment::{
+    collect_stale_network_containments, prepare_network_containment, revoke_network_containments,
+    NetworkContainment,
+};
 #[cfg(not(target_os = "linux"))]
 pub(crate) struct NetworkContainment;
 #[cfg(not(target_os = "linux"))]
@@ -2466,6 +2516,9 @@ mod linux {
 
         static ENTRIES: LazyLock<Mutex<Vec<Entry>>> = LazyLock::new(Default::default);
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        static SESSION: LazyLock<String> = LazyLock::new(|| {
+            uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
+        });
 
         /// A live unit. Dropping it kills any descendants still inside; this
         /// deliberately makes network authority coterminous with the command
@@ -2551,15 +2604,44 @@ mod linux {
             let _ = std::fs::write(path.join("cgroup.kill"), "1");
         }
 
+        /// Kill and remove stale nyq units left by an earlier process. The
+        /// random per-process session component prevents a live unit in this
+        /// process from being mistaken for a stale one; a SIGKILLed nyq cannot
+        /// have retired its units, so even nonempty units are killed first.
+        pub fn collect_stale() -> usize {
+            let Ok(parent) = current_cgroup() else { return 0 };
+            let Ok(read) = std::fs::read_dir(&parent) else { return 0 };
+            let current = format!("nyq-net-{}-{}-", std::process::id(), SESSION.as_str());
+            let mut cleaned = 0;
+            for entry in read.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("nyq-net-") || name.starts_with(&current) {
+                    continue;
+                }
+                let path = entry.path();
+                kill_path(&path);
+                if empty(&path) {
+                    let _ = std::fs::remove_dir(&path);
+                }
+                cleaned += 1;
+            }
+            cleaned
+        }
+
         /// Create and register a unit. Failure must close the command path:
         /// without this unit a detached descendant cannot be revoked reliably.
         pub fn prepare(
             latch: Arc<std::sync::atomic::AtomicBool>,
         ) -> std::io::Result<NetworkContainment> {
+            collect_stale();
             prune();
             let parent = current_cgroup()?;
             let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let path = parent.join(format!("nyq-net-{}-{id}", std::process::id()));
+            let path = parent.join(format!(
+                "nyq-net-{}-{}-{id}",
+                std::process::id(),
+                SESSION.as_str()
+            ));
             std::fs::create_dir(&path)?;
             if !path.join("cgroup.kill").exists() {
                 let _ = std::fs::remove_dir(&path);
@@ -2580,7 +2662,10 @@ mod linux {
             })
         }
 
-        pub use self::{prepare as prepare_network_containment, revoke as revoke_network_containments};
+        pub use self::{
+            collect_stale as collect_stale_network_containments, prepare as prepare_network_containment,
+            revoke as revoke_network_containments,
+        };
 
         /// Kill every live unit owned by this trust context. Returns how many
         /// units were signaled, including foreground verifier/validator units

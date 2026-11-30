@@ -887,7 +887,7 @@ impl Agent {
                     }
                 }
                 if !out.is_error {
-                    self.add_nested_instructions(&touched, out);
+                    self.add_nested_instructions(touched, out);
                 }
                 self.settle(ready, out, ui, cancel).await;
             }

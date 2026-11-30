@@ -1049,3 +1049,47 @@ fn exact_granted_script_rewritten_after_the_latch_gets_no_network() {
         "{after_probe}"
     );
 }
+
+
+#[test]
+fn confined_command_cannot_kill_nyq_and_detached_heartbeat_still_dies() {
+    if std::env::consts::OS != "linux" {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let marker = work.path().join("heartbeat");
+    let script = format!(
+        "setsid sh -c 'while :; do printf x >> \"$1\"; sleep 0.05; done' sh '{}' & parent=$PPID; gp=$(awk '/^PPid:/ {{print $2}}' /proc/$parent/status 2>/dev/null); kill -KILL \"$gp\" 2>/dev/null || true; exit 0",
+        marker.display()
+    );
+    let args = vec![
+        "contained-kill-nyq".to_string(),
+        work.path().to_string_lossy().into_owned(),
+        script,
+    ];
+    let out = helper(&args, work.path());
+    if !out.status.success()
+        && (String::from_utf8_lossy(&out.stderr).contains("cgroup.kill is unavailable")
+            || String::from_utf8_lossy(&out.stderr).contains("bwrap is required"))
+    {
+        eprintln!(
+            "skipping containment lifetime test: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "stderr: {} stdout: {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["harness_alive"], true, "{stdout}");
+    assert!(json["killed"].as_u64().unwrap() >= 1, "{stdout}");
+    let before = std::fs::metadata(&marker).map(|m| m.len()).unwrap_or(0);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let after = std::fs::metadata(&marker).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(before, after, "detached heartbeat survived revocation");
+}
