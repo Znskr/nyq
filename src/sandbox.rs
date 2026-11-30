@@ -1494,6 +1494,21 @@ pub async fn seatbelt_network_selftest_cached(
     Ok(SeatbeltNetworkSelftest::Unknown)
 }
 
+/// Apply a cached runtime self-test to a policy before the policy is shared
+/// with hooks or tools. Anything other than proof of denial disables only the
+/// network-enforcement bit; the rest of the sandbox remains intact.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn apply_seatbelt_network_selftest(
+    policy: &mut Policy,
+    result: &Result<SeatbeltNetworkSelftest, String>,
+) -> bool {
+    if matches!(result, Ok(SeatbeltNetworkSelftest::Denied)) || !policy.network_enforcement {
+        return false;
+    }
+    policy.network_enforcement = false;
+    true
+}
+
 /// A shell command running `script` in `cwd`, confined according to the policy.
 pub fn shell_command(
     policy: &Policy,
@@ -4822,6 +4837,27 @@ mod tests {
             _ => 0,
         };
         assert!(count(&without) >= count(&with), "{without:?} {with:?}");
+    }
+
+    #[test]
+    fn failed_seatbelt_selftest_degrades_only_network_enforcement() {
+        for result in [
+            Ok(SeatbeltNetworkSelftest::Connected),
+            Ok(SeatbeltNetworkSelftest::Unknown),
+            Err("probe failed".to_string()),
+        ] {
+            let mut policy = Policy::default();
+            assert!(apply_seatbelt_network_selftest(&mut policy, &result));
+            assert!(!policy.network_enforcement);
+            assert_ne!(policy.mode, Mode::Off);
+            assert!(policy.push_credential_isolation);
+        }
+        let mut policy = Policy::default();
+        assert!(!apply_seatbelt_network_selftest(
+            &mut policy,
+            &Ok(SeatbeltNetworkSelftest::Denied)
+        ));
+        assert!(policy.network_enforcement);
     }
 
     #[test]

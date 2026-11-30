@@ -408,15 +408,20 @@ async fn run() -> Result<()> {
     }
     let mut policy = sandbox_policy(&cli)?;
     policy.writable = prepared.active;
-    let sandbox = std::sync::Arc::new(policy);
     #[cfg(target_os = "linux")]
     {
         let _ = sandbox::collect_stale_network_containments();
     }
     #[cfg(target_os = "macos")]
-    if sandbox.mode != sandbox::Mode::Off && sandbox.network_enforcement {
-        let _ = sandbox::seatbelt_network_selftest_cached(&sandbox, &cwd).await;
+    if policy.mode != sandbox::Mode::Off && policy.network_enforcement {
+        let probe = sandbox::seatbelt_network_selftest_cached(&policy, &cwd).await;
+        if sandbox::apply_seatbelt_network_selftest(&mut policy, &probe) {
+            ui::error(
+                "SECURITY: the macOS Seatbelt network self-test did not prove connect denial; network-follows-trust is disabled for this session.",
+            );
+        }
     }
+    let sandbox = std::sync::Arc::new(policy);
     let mut ws = prepared.runtime;
     let (hooks, hook_warnings) = hooks::Hooks::load(&home, &cwd);
     for w in &hook_warnings {

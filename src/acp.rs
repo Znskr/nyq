@@ -88,7 +88,8 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
             .with_context(|| format!("opening log file {}", path.display()))?;
         log_request("start", || format!("nyq {}", env!("CARGO_PKG_VERSION")));
     }
-    let policy = sandbox_policy(&opts)?;
+    #[allow(unused_mut)]
+    let mut policy = sandbox_policy(&opts)?;
     #[cfg(target_os = "linux")]
     {
         let _ = sandbox::collect_stale_network_containments();
@@ -96,7 +97,8 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     if policy.mode != sandbox::Mode::Off && policy.network_enforcement {
         let startup_cwd = std::env::current_dir()?;
-        let _ = sandbox::seatbelt_network_selftest_cached(&policy, &startup_cwd).await;
+        let probe = sandbox::seatbelt_network_selftest_cached(&policy, &startup_cwd).await;
+        let _ = sandbox::apply_seatbelt_network_selftest(&mut policy, &probe);
     }
     let factory: ProviderFactory = {
         let (home, provider, model) = (home.clone(), opts.provider.clone(), opts.model.clone());
