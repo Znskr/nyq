@@ -1798,7 +1798,7 @@ fn wrap(
     } else {
         git_targets(cwd, &writable)
     };
-    let mut credentials = if policy.expose_credentials && !policy.hide_git_credentials {
+    let mut credentials = if policy.expose_credentials {
         Vec::new()
     } else {
         credential_paths()
@@ -2532,7 +2532,7 @@ mod linux {
         // The `.git` links are recorded here (before the command) and
         // re-checked after it exits; the outer nyq process repeats the
         // check for the kill paths it sees.
-        let mut masks = if spec.expose_credentials && !spec.hide_git_credentials {
+        let mut masks = if spec.expose_credentials {
             Vec::new()
         } else {
             super::credential_paths()
@@ -3607,6 +3607,30 @@ mod linux {
             sanitize_config_listing(&output.stdout)
         }
 
+        /// Create an unpredictable, private temporary directory. Helpers run
+        /// in private PID namespaces, so a pid-based name is both predictable
+        /// and collides across concurrent sandboxes. `create` is atomic: an
+        /// existing path is never reused.
+        pub(super) fn private_tempdir(prefix: &str) -> Result<PathBuf, String> {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            let temp = std::env::temp_dir();
+            for _ in 0..16 {
+                let dir = temp.join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
+                match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => {
+                        // mkdir applies the process umask; restore the exact
+                        // private mode in case that umask removed owner bits.
+                        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                            .map_err(|e| format!("{}: {e}", dir.display()))?;
+                        return Ok(dir);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(format!("{}: {e}", dir.display())),
+                }
+            }
+            Err(format!("could not allocate a unique {prefix} temporary directory"))
+        }
+
         /// Pin `targets.pin` with self-binds, bind every read-only path and
         /// over-mount credential stores with inaccessible empty placeholders,
         /// then drop CAP_SYS_ADMIN from the bounding set so the command
@@ -3656,13 +3680,7 @@ mod linux {
             let staging = if existing.is_empty() {
                 None
             } else {
-                let dir = std::env::temp_dir()
-                    .join(format!("nyq-credential-mask-{}", std::process::id()));
-                std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("{}: {e}", dir.display()))?;
-                Some(dir)
+                Some(private_tempdir("nyq-credential-mask")?)
             };
             let mut masks = Vec::new();
             if let Some(stage) = &staging {
@@ -3759,7 +3777,7 @@ mod linux {
 
         fn probe_once() -> Option<Result<(), String>> {
             let exe = std::env::current_exe().ok()?;
-            let dir = std::env::temp_dir().join(format!("nyq-gitprobe-{}", std::process::id()));
+            let dir = private_tempdir("nyq-gitprobe").ok()?;
             let found = (|| {
                 std::fs::create_dir_all(dir.join(".git/hooks")).ok()?;
                 std::fs::write(dir.join(".git/config"), "").ok()?;
@@ -3819,6 +3837,34 @@ mod linux {
             assert!(parse(&["--bogus".into(), "--".into(), "x".into()]).is_err());
             let exposed = parse(&["--expose-credentials".into(), "--".into(), "x".into()]).unwrap();
             assert!(exposed.expose_credentials);
+        }
+
+        #[test]
+        fn private_tempdirs_are_unique_private_and_not_pid_derived() {
+            use std::os::unix::fs::PermissionsExt;
+            let first = git::private_tempdir("nyq-test-private").unwrap();
+            let second = git::private_tempdir("nyq-test-private").unwrap();
+            assert_ne!(first, second);
+            for dir in [&first, &second] {
+                let name = dir.file_name().unwrap().to_string_lossy();
+                assert!(name.starts_with("nyq-test-private-"), "{name}");
+                assert!(!name.ends_with(&std::process::id().to_string()), "{name}");
+                assert_eq!(
+                    std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+            let parallel: Vec<PathBuf> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| scope.spawn(|| git::private_tempdir("nyq-test-private").unwrap()))
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let unique: std::collections::BTreeSet<_> = parallel.iter().collect();
+            assert_eq!(unique.len(), parallel.len());
+            for dir in [first, second].into_iter().chain(parallel) {
+                let _ = std::fs::remove_dir(dir);
+            }
         }
 
         #[test]

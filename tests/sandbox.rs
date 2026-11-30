@@ -119,6 +119,59 @@ fn credential_stores_are_masked_and_override_restores_them() {
 }
 
 #[test]
+fn expose_credentials_suppresses_home_masks_but_not_repo_git_masks() {
+    if !landlock_available() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+    std::fs::write(home.path().join(".ssh/id_rsa"), "dummy-ssh").unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(work.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "http.extraheader", "AUTHORIZATION: basic secret"]);
+    std::fs::write(work.path().join(".git/credential-helper"), "dummy-helper").unwrap();
+
+    let script = r#"printf 'home:'; cat "$HOME/.ssh/id_rsa" >/dev/null 2>&1; echo $?
+printf 'header:'; git config --local --get http.extraheader >/dev/null 2>&1; echo $?
+printf 'helper:'; cat .git/credential-helper >/dev/null 2>&1; echo $?
+"#;
+    let out = {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_nyq"));
+        c.arg("__sandbox")
+            .args(["--expose-credentials", "--hide-git-credentials"])
+            .arg("--write")
+            .arg("/dev/null")
+            .arg("--write")
+            .arg(work.path())
+            .args(["--", "bash", "-c", script])
+            .current_dir(work.path())
+            .env("HOME", home.path())
+            .env("NYQ_HOME", home.path().join(".nyq"))
+            .output()
+            .unwrap()
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:{stdout}\nstderr:{stderr}");
+    assert!(stdout.contains("home:0"), "{stdout}");
+    assert!(stdout.contains("header:1"), "{stdout}");
+    assert!(stdout.contains("helper:1"), "{stdout}");
+}
+
+#[test]
 fn read_only_mode_blocks_workspace_writes() {
     if !landlock_available() {
         return;

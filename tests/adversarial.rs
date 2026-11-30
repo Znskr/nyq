@@ -927,6 +927,60 @@ fn containment_does_not_resolve_bwrap_from_path() {
     assert!(out.status.success(), "stderr: {stderr}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn concurrent_contained_commands_do_not_collide_on_credential_masks() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+    std::fs::create_dir_all(home.path().join(".nyq")).unwrap();
+    std::fs::write(home.path().join(".ssh/id_rsa"), "dummy-ssh").unwrap();
+    std::fs::write(home.path().join(".nyq/model.json"), "dummy-nyq").unwrap();
+    // The command fails closed if the home store is visible; the sleep gives
+    // the simultaneously launched helpers overlapping protection setup.
+    let script = r#"if test -r "$HOME/.ssh/id_rsa"; then echo home-credential-visible; exit 7; fi
+sleep 0.2
+"#;
+    let mut children = Vec::new();
+    for _ in 0..6 {
+        let mut argv = vec!["__adversarial".to_string()];
+        argv.extend([
+            "contained-revoke".to_string(),
+            work.path().display().to_string(),
+            script.to_string(),
+        ]);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nyq"));
+        cmd.args(argv)
+            .current_dir(work.path())
+            .env("HOME", home.path())
+            .env("NYQ_HOME", home.path().join(".nyq"));
+        children.push(cmd.spawn().unwrap());
+    }
+    let outputs: Vec<_> = children
+        .into_iter()
+        .map(|child| child.wait_with_output().unwrap())
+        .collect();
+    if outputs.iter().any(|out| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        stderr.contains("cgroup.kill is unavailable")
+            || stderr.contains("no cgroup v2 entry")
+            || stderr.contains("no trusted bwrap binary")
+    }) {
+        eprintln!("skipping: cgroup v2 delegation or system bwrap unavailable");
+        return;
+    }
+    for out in &outputs {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "concurrent contained command failed\nstdout:{stdout}\nstderr:{stderr}"
+        );
+        assert!(!stdout.contains("home-credential-visible"), "{stdout}");
+        assert!(!stderr.contains("File exists"), "{stderr}");
+    }
+}
+
 #[test]
 fn external_typed_fallback_validator_gets_no_network_while_latched() {
     if Command::new("python3").arg("--version").output().is_err() {
