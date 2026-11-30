@@ -1413,14 +1413,17 @@ fn classify_seatbelt_probe(output: &std::process::Output) -> SeatbeltNetworkSelf
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    if text.contains("NYQ_PROBE_CONNECTED") {
+    if text.split_whitespace().any(|token| token == "NYQ_PROBE_CONNECTED") {
         return SeatbeltNetworkSelftest::Connected;
     }
-    // Python exposes EPERM as 1 and EACCES as 13. The probe prints the errno
-    // itself so shell exit status, missing bash features and harness errors
-    // cannot masquerade as sandbox denial.
-    if text.contains("NYQ_PROBE_ERRNO 1") || text.contains("NYQ_PROBE_ERRNO 13") {
-        return SeatbeltNetworkSelftest::Denied;
+    // Python exposes EPERM as 1 and EACCES as 13. Parse the probe's integer
+    // token exactly: 10, 130 and similar errnos merely starting with those
+    // digits are not proof of Seatbelt denial.
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        if pair[0] == "NYQ_PROBE_ERRNO" && matches!(pair[1].parse::<i32>(), Ok(1 | 13)) {
+            return SeatbeltNetworkSelftest::Denied;
+        }
     }
     SeatbeltNetworkSelftest::Unknown
 }
@@ -1459,6 +1462,36 @@ pub async fn seatbelt_network_selftest(
     };
     drop(listener);
     Ok(classify_seatbelt_probe(&output))
+}
+
+/// Cached process-wide self-test result. Startup performs the probe before
+/// hooks, MCP servers, extensions or tools can rely on network isolation;
+/// dispatch reuses this result instead of rerunning a network probe at the
+/// trust-boundary warning.
+#[cfg(target_os = "macos")]
+pub async fn seatbelt_network_selftest_cached(
+    policy: &Policy,
+    cwd: &Path,
+) -> Result<SeatbeltNetworkSelftest, String> {
+    static CACHE: std::sync::OnceLock<
+        tokio::sync::Mutex<Option<Result<SeatbeltNetworkSelftest, String>>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    if let Some(result) = cache.lock().await.as_ref() {
+        return result.clone();
+    }
+    let result = seatbelt_network_selftest(policy, cwd).await;
+    *cache.lock().await = Some(result.clone());
+    result
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub async fn seatbelt_network_selftest_cached(
+    _policy: &Policy,
+    _cwd: &Path,
+) -> Result<SeatbeltNetworkSelftest, String> {
+    Ok(SeatbeltNetworkSelftest::Unknown)
 }
 
 /// A shell command running `script` in `cwd`, confined according to the policy.
@@ -4513,6 +4546,14 @@ mod tests {
         );
         assert_eq!(
             classify_seatbelt_probe(&out("python missing\n", 127)),
+            SeatbeltNetworkSelftest::Unknown
+        );
+        assert_eq!(
+            classify_seatbelt_probe(&out("NYQ_PROBE_ERRNO 10\n", 2)),
+            SeatbeltNetworkSelftest::Unknown
+        );
+        assert_eq!(
+            classify_seatbelt_probe(&out("NYQ_PROBE_ERRNO 130\n", 2)),
             SeatbeltNetworkSelftest::Unknown
         );
         assert_eq!(

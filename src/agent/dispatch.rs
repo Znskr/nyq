@@ -1055,7 +1055,7 @@ impl Agent {
         }
         #[cfg(target_os = "macos")]
         if network_enforced && self.taint.take_seatbelt_selftest(true) {
-            match crate::sandbox::seatbelt_network_selftest(&self.sandbox, &self.cwd).await {
+            match crate::sandbox::seatbelt_network_selftest_cached(&self.sandbox, &self.cwd).await {
                 Ok(crate::sandbox::SeatbeltNetworkSelftest::Denied) => {}
                 Ok(crate::sandbox::SeatbeltNetworkSelftest::Connected)
                 | Ok(crate::sandbox::SeatbeltNetworkSelftest::Unknown)

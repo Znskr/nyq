@@ -93,6 +93,10 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
     {
         let _ = sandbox::collect_stale_network_containments();
     }
+    #[cfg(target_os = "macos")]
+    if policy.mode != sandbox::Mode::Off && policy.network_enforcement {
+        let _ = sandbox::seatbelt_network_selftest_cached(&policy, &opts.cwd).await;
+    }
     let factory: ProviderFactory = {
         let (home, provider, model) = (home.clone(), opts.provider.clone(), opts.model.clone());
         Arc::new(move || config::provider(&home, provider.as_deref(), model.as_deref()))

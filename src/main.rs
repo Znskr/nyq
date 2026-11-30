@@ -413,6 +413,10 @@ async fn run() -> Result<()> {
     {
         let _ = sandbox::collect_stale_network_containments();
     }
+    #[cfg(target_os = "macos")]
+    if sandbox.mode != sandbox::Mode::Off && sandbox.network_enforcement {
+        let _ = sandbox::seatbelt_network_selftest_cached(&sandbox, &cwd).await;
+    }
     let mut ws = prepared.runtime;
     let (hooks, hook_warnings) = hooks::Hooks::load(&home, &cwd);
     for w in &hook_warnings {
