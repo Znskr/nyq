@@ -316,7 +316,11 @@ sent in full; the placeholder moves and deletes as one unit.
 
 Switching models keeps the conversation, even across providers, and the last
 choice is remembered (`~/.nyq/last-model.json`) unless flags or `NYQ_*`
-variables say otherwise. `!cmd` runs a shell command yourself. A line that starts
+variables say otherwise. A remembered choice (or `settings.toml` `provider`)
+naming a hosted service whose API key is no longer set, or nyq Pro after
+signing out, gives way to a provider nyq can detect (the nyq Pro sign-in, then
+an API key in the environment) with a one-line notice; if there is none, its
+own missing-key error is shown. `!cmd` runs a shell command yourself. A line that starts
 with `/` but is not a command goes to the model as a prompt when it has more words or
 another `/` in its first word (`/tmp/x.log what is this?`, `/usr/bin/foo`); a lone
 unknown `/word` is reported as an unknown command. With piped input or `-p`, nyq

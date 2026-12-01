@@ -16,6 +16,12 @@
 //! 7. an API key in the environment for a hosted service (OpenCode Go,
 //!    OpenCode Zen, xAI, Anthropic: `ANTHROPIC_API_KEY` or
 //!    `ANTHROPIC_AUTH_TOKEN`, DeepSeek) → that service
+//!
+//! A remembered choice (3, or 4 without explicit flags or env) naming a hosted
+//! service with no key, or nyq Pro without a sign-in, is skipped with a notice
+//! when a later step finds a usable provider; if none does, its own
+//! missing-key error is reported. Endpoint-based choices (`openai`, `ollama`,
+//! compatible providers) are never skipped.
 
 use std::path::{Path, PathBuf};
 
@@ -194,6 +200,8 @@ pub fn unknown_provider(name: &str) -> anyhow::Error {
     )
 }
 
+/// [`provider_with_notice`] without the notice (tests).
+#[cfg(test)]
 pub fn provider(
     home: &Path,
     provider_flag: Option<&str>,
@@ -203,25 +211,40 @@ pub fn provider(
 }
 
 /// [`provider`], plus a one-line notice for the user when a remembered
-/// choice in last-model.json names a sign-in nyq no longer has (ChatGPT or
-/// Grok) and was skipped. The notice is returned even when no other model is
-/// configured, so the caller can show it before the setup guidance.
+/// choice (last-model.json or settings.toml) was skipped: it names a sign-in
+/// nyq no longer has (ChatGPT or Grok), or a hosted service with no API key
+/// while another provider is available. A removed sign-in's notice is
+/// returned even when no other model is configured, so the caller can show
+/// it before the setup guidance.
 pub fn provider_with_notice(
     home: &Path,
     provider_flag: Option<&str>,
     model_flag: Option<&str>,
 ) -> (Option<String>, Result<Box<dyn Provider>>) {
-    let mut stale = None;
-    let result = resolve(home, provider_flag, model_flag, &mut stale);
-    let notice = stale.map(|label| match &result {
-        Ok(p) => format!(
+    let mut skipped = None;
+    let result = resolve(home, provider_flag, model_flag, &mut skipped);
+    let notice = skipped.and_then(|skipped| match (skipped, &result) {
+        (Skipped::Removed(label), Ok(p)) => Some(format!(
             "Your saved model ({label}) is no longer available; using {} · {}. nyq Pro is the sign-in: `nyq login`.",
             p.name(),
             p.model()
-        ),
-        Err(_) => format!(
+        )),
+        (Skipped::Removed(label), Err(_)) => Some(format!(
             "Your saved model ({label}) is no longer available. nyq Pro is the sign-in: `nyq login`."
-        ),
+        )),
+        (Skipped::NoKey(service), Ok(p)) => Some(format!(
+            "Your saved model ({}) {}; using {} · {}. Run `nyq provider NAME` to change the default.",
+            service.title(),
+            if service == Service::Zalthar {
+                "is not signed in"
+            } else {
+                "has no API key set"
+            },
+            provider_label(p.name()),
+            p.model()
+        )),
+        // The saved service's own missing-key error says what to do.
+        (Skipped::NoKey(_), Err(_)) => None,
     });
     (notice, result)
 }
@@ -236,6 +259,15 @@ pub fn show_notice(notice: Option<&str>) {
     }
 }
 
+/// A remembered provider choice that startup skipped.
+#[derive(Clone, Copy)]
+enum Skipped {
+    /// A removed sign-in (ChatGPT or Grok), by its user-facing name.
+    Removed(&'static str),
+    /// A hosted service with no API key (nyq Pro: no sign-in).
+    NoKey(Service),
+}
+
 /// The user-facing name of a removed sign-in provider.
 fn removed_label(provider: &str) -> &'static str {
     match provider.trim().to_ascii_lowercase().as_str() {
@@ -244,12 +276,43 @@ fn removed_label(provider: &str) -> &'static str {
     }
 }
 
+/// How a resolved provider is named in the skipped-choice notice.
+fn provider_label(name: &str) -> &str {
+    match Service::parse(name) {
+        Some(Service::Zalthar) => "nyq Pro",
+        _ => crate::account::title(name),
+    }
+}
+
+/// The hosted service a remembered choice names, when it has no usable
+/// credentials. Endpoint-based providers (`openai`, `ollama`, compatible
+/// providers) are never "missing" one: they may need no key at all.
+fn keyless_service(home: &Path, name: &str) -> Option<Service> {
+    Service::parse(name.trim()).filter(|s| crate::provider::hosted::api_key(home, *s).is_none())
+}
+
+/// The provider a last-model.json entry names.
+fn build_last(home: &Path, last: LastModel) -> Result<Box<dyn Provider>> {
+    crate::models::build(
+        home,
+        &crate::models::ModelChoice {
+            provider: last.provider,
+            model: last.model,
+            ..Default::default()
+        },
+        last.effort,
+    )
+}
+
 fn resolve(
     home: &Path,
     provider_flag: Option<&str>,
     model_flag: Option<&str>,
-    stale: &mut Option<&'static str>,
+    skipped: &mut Option<Skipped>,
 ) -> Result<Box<dyn Provider>> {
+    // A remembered last-model.json choice skipped for lack of credentials,
+    // whose own error is reported when nothing else is configured.
+    let mut keyless_last = None;
     let settings = user_settings(home)?;
     let model_file: ModelFile = read_json(&home.join("model.json"))?;
     let explicit = provider_flag.is_some()
@@ -266,33 +329,65 @@ fn resolve(
             // if nothing were saved. Explicit choices (flag, environment,
             // settings.toml) naming a removed provider still fail below.
             if crate::account::removed_provider(&last.provider) {
-                *stale = Some(removed_label(&last.provider));
+                *skipped = Some(Skipped::Removed(removed_label(&last.provider)));
+            } else if let Some(service) = keyless_service(home, &last.provider) {
+                // A remembered hosted service without a key (say Anthropic
+                // from an older nyq, before `nyq login`): try the rest.
+                *skipped = Some(Skipped::NoKey(service));
+                keyless_last = Some(last);
             } else {
-                return crate::models::build(
-                    home,
-                    &crate::models::ModelChoice {
-                        provider: last.provider,
-                        model: last.model,
-                        ..Default::default()
-                    },
-                    last.effort,
-                );
+                return build_last(home, last);
             }
         }
     }
 
-    let kind = provider_flag
+    let chosen = provider_flag
         .map(str::to_string)
         .or_else(|| env("NYQ_PROVIDER"))
-        .or_else(|| env("NYQ_BASE_URL").map(|_| "openai".into()))
-        .or_else(|| settings.provider.clone())
-        .or_else(|| model_file.base_url.as_ref().map(|_| "openai".into()))
-        .or_else(|| {
-            Service::ALL
-                .into_iter()
-                .find(|s| crate::provider::hosted::api_key(home, *s).is_some())
-                .map(|s| s.id().into())
-        });
+        .or_else(|| env("NYQ_BASE_URL").map(|_| "openai".into()));
+    // settings.toml's provider is a saved choice too: without credentials it
+    // gives way to detection, like last-model.json above (but not when a
+    // model was asked for explicitly, which is meant for it).
+    let saved = settings
+        .provider
+        .clone()
+        .filter(|_| chosen.is_none())
+        .filter(
+            |name| match keyless_service(home, name).filter(|_| !explicit) {
+                Some(service) => {
+                    if skipped.is_none() {
+                        *skipped = Some(Skipped::NoKey(service));
+                    }
+                    false
+                }
+                None => true,
+            },
+        );
+    let detected = || {
+        model_file
+            .base_url
+            .as_ref()
+            .map(|_| "openai".to_string())
+            .or_else(|| {
+                Service::ALL
+                    .into_iter()
+                    .find(|s| crate::provider::hosted::api_key(home, *s).is_some())
+                    .map(|s| s.id().into())
+            })
+    };
+    let kind = chosen.or(saved).or_else(detected).or_else(|| {
+        // Nothing usable: report the skipped settings.toml choice's own
+        // error (last-model.json's is reported below).
+        settings
+            .provider
+            .clone()
+            .filter(|_| keyless_last.is_none() && matches!(skipped, Some(Skipped::NoKey(_))))
+    });
+    if kind.is_none() {
+        if let Some(last) = keyless_last {
+            return build_last(home, last);
+        }
+    }
 
     match kind.as_deref() {
         Some("openai") => {
@@ -573,6 +668,171 @@ mod tests {
         let (notice, result) = provider_with_notice(home, None, None);
         assert!(notice.is_none());
         assert_eq!(result.unwrap().model(), "picked");
+    }
+
+    #[test]
+    fn keyless_saved_provider_falls_back_to_detection() {
+        let _lock = crate::provider::sse::tests::ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "NYQ_HOME",
+            "NYQ_PROVIDER",
+            "NYQ_BASE_URL",
+            "NYQ_MODEL",
+            "NYQ_API_KEY",
+            "NYQ_ZALTHAR_MODEL",
+            "ZALTHAR_API_KEY",
+            "OPENCODE_API_KEY",
+            "XAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_MODEL",
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_MODEL",
+        ];
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(keys.iter().map(|&k| (k, std::env::var_os(k))).collect());
+        for key in keys {
+            std::env::remove_var(key);
+        }
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        std::env::set_var("NYQ_HOME", home);
+        let last = home.join("last-model.json");
+        let settings = home.join("settings.toml");
+        let saved = r#"{"provider":"anthropic","model":"claude-sonnet-4-5"}"#;
+        let anthropic_error = "the Anthropic API needs an API key";
+
+        // Nothing else configured: the saved provider's own error, no notice.
+        for (last_model, settings_provider) in [(true, false), (false, true), (true, true)] {
+            if last_model {
+                std::fs::write(&last, saved).unwrap();
+            }
+            if settings_provider {
+                std::fs::write(&settings, "provider = \"anthropic\"\n").unwrap();
+            }
+            let (notice, result) = provider_with_notice(home, None, None);
+            assert!(notice.is_none(), "{notice:?}");
+            let err = format!("{:#}", result.err().unwrap());
+            assert!(err.starts_with(anthropic_error), "{err}");
+            let _ = std::fs::remove_file(&last);
+            let _ = std::fs::remove_file(&settings);
+        }
+
+        // Signed in to nyq Pro (a stored sign-in, as `nyq login` leaves it):
+        // the saved Anthropic choice, from last-model.json, settings.toml or
+        // both, gives way to it with one notice.
+        write_private(
+            &home.join("auth.json"),
+            br#"{"zalthar":{"key":"test-only-key"}}"#,
+        )
+        .unwrap();
+        for (last_model, settings_provider) in [(true, false), (false, true), (true, true)] {
+            if last_model {
+                std::fs::write(&last, saved).unwrap();
+            }
+            if settings_provider {
+                std::fs::write(&settings, "provider = \"anthropic\"\n").unwrap();
+            }
+            let (notice, result) = provider_with_notice(home, None, None);
+            let p = result.unwrap();
+            assert_eq!(p.name(), "zalthar");
+            assert_eq!(p.model(), crate::provider::zalthar::DEFAULT_MODEL);
+            let notice = notice.expect("a notice for the skipped saved model");
+            assert_eq!(
+                notice,
+                format!(
+                    "Your saved model (Anthropic API) has no API key set; using nyq Pro · {}. Run `nyq provider NAME` to change the default.",
+                    p.model()
+                )
+            );
+            // The saved files are left alone.
+            if last_model {
+                assert_eq!(std::fs::read_to_string(&last).unwrap(), saved);
+            }
+            let _ = std::fs::remove_file(&last);
+            let _ = std::fs::remove_file(&settings);
+        }
+
+        // Other hosted services too; the first detected service is used.
+        std::fs::write(
+            &last,
+            r#"{"provider":"deepseek","model":"deepseek-v4-pro"}"#,
+        )
+        .unwrap();
+        let notice = provider_with_notice(home, None, None).0.unwrap();
+        assert!(
+            notice.starts_with("Your saved model (DeepSeek API) has no API key set; using nyq Pro"),
+            "{notice}"
+        );
+        std::fs::write(&last, r#"{"provider":"xai","model":"grok-4.7"}"#).unwrap();
+        assert_eq!(provider(home, None, None).unwrap().name(), "zalthar");
+
+        // A saved nyq Pro choice without a sign-in gives way to an API key.
+        std::fs::remove_file(home.join("auth.json")).unwrap();
+        std::env::set_var("DEEPSEEK_API_KEY", "test-only-key");
+        std::fs::write(
+            &last,
+            r#"{"provider":"zalthar","model":"nyq-pro/deepseek-flash"}"#,
+        )
+        .unwrap();
+        let (notice, result) = provider_with_notice(home, None, None);
+        assert_eq!(result.unwrap().name(), "deepseek");
+        assert!(notice.unwrap().starts_with(
+            "Your saved model (Zalthar (nyq Pro)) is not signed in; using DeepSeek API · "
+        ),);
+
+        // With its key set, the saved choice is used as before.
+        std::fs::write(&last, r#"{"provider":"deepseek","model":"saved"}"#).unwrap();
+        let (notice, result) = provider_with_notice(home, None, None);
+        assert!(notice.is_none());
+        assert_eq!(result.unwrap().model(), "saved");
+        std::fs::remove_file(&last).unwrap();
+
+        // Explicit choices are not second-guessed: they fail clearly.
+        for (flag, env) in [(Some("anthropic"), None), (None, Some("anthropic"))] {
+            if let Some(env) = env {
+                std::env::set_var("NYQ_PROVIDER", env);
+            }
+            let (notice, result) = provider_with_notice(home, flag, None);
+            assert!(notice.is_none());
+            let err = format!("{:#}", result.err().unwrap());
+            assert!(err.starts_with(anthropic_error), "{err}");
+            std::env::remove_var("NYQ_PROVIDER");
+        }
+        // Nor is a saved provider given an explicit model.
+        std::fs::write(&settings, "provider = \"anthropic\"\n").unwrap();
+        let err = format!(
+            "{:#}",
+            provider(home, None, Some("claude-x")).err().unwrap()
+        );
+        assert!(err.starts_with(anthropic_error), "{err}");
+
+        // Endpoint-based saved choices are never skipped.
+        std::fs::write(&settings, "provider = \"openai\"\n").unwrap();
+        let (notice, result) = provider_with_notice(home, None, None);
+        assert!(notice.is_none());
+        let err = format!("{:#}", result.err().unwrap());
+        assert!(
+            err.starts_with("openai provider needs NYQ_BASE_URL"),
+            "{err}"
+        );
+        std::fs::remove_file(&settings).unwrap();
+        std::fs::write(&last, r#"{"provider":"ollama","model":"local"}"#).unwrap();
+        let (notice, result) = provider_with_notice(home, None, None);
+        assert!(notice.is_none());
+        assert_eq!(result.unwrap().name(), "ollama");
     }
 
     #[test]
