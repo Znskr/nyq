@@ -13,6 +13,11 @@
 //! a pinned directory; Windows has no exact `openat2` equivalent. Bytes land in a temporary file in
 //! the destination directory and replace the target only after they are synced.
 //! An existing target keeps its permission bits and owner.
+//!
+//! Private files and no-symlink reads take absolute paths. On Unix their
+//! trusted prefix (see [`private_dir_and_name`]) is resolved first: the
+//! spelling of `$HOME` or the temp directory, and root-owned links at `/`
+//! such as macOS `/var -> private/var`. No symlink is followed below it.
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -704,19 +709,6 @@ fn create_private_at(dir: &File, name: &std::ffi::OsStr, bytes: &[u8]) -> io::Re
 }
 
 #[cfg(unix)]
-fn open_anchor(absolute: bool) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    opts.open(if absolute {
-        Path::new("/")
-    } else {
-        Path::new(".")
-    })
-}
-
-#[cfg(unix)]
 fn mkdir_private_at(parent: &File, name: &std::ffi::OsStr) -> io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -735,8 +727,17 @@ fn mkdir_private_at(parent: &File, name: &std::ffi::OsStr) -> io::Result<()> {
     }
 }
 
-/// Split `path` into a pinned parent directory and final name, walking every
-/// parent component with `O_NOFOLLOW|O_DIRECTORY` (or `openat2` on Linux).
+/// Split `path` into a pinned parent directory and final name.
+///
+/// The trust boundary is the *trusted prefix*: the spelling of a base
+/// directory established by the environment rather than by a project
+/// (`$HOME` and the system temp directory), and the entries of a root-owned
+/// filesystem root (`/var -> private/var`, `/tmp`, `/etc` on macOS; merged
+/// `/usr` links or `/home -> var/home` on Linux). Symlinks there are chosen by
+/// the administrator or the user's own login environment, so they are
+/// resolved. Every component below the trusted prefix is opened one at a
+/// time with `O_NOFOLLOW|O_DIRECTORY` (or `openat2` on Linux), relative to the
+/// pinned descriptor of the one above it, and a symlink there is refused.
 #[cfg(unix)]
 fn private_dir_and_name(path: &Path, create: bool) -> io::Result<(File, OsString)> {
     let path = if path.is_absolute() {
@@ -744,11 +745,62 @@ fn private_dir_and_name(path: &Path, create: bool) -> io::Result<(File, OsString
     } else {
         normalize(&std::env::current_dir()?.join(path))
     };
+    walk_to_parent(&path, create, 0)
+}
+
+/// Links at the filesystem root followed while resolving one path.
+#[cfg(unix)]
+const MAX_ROOT_LINKS: usize = 40;
+
+#[cfg(unix)]
+fn walk_to_parent(path: &Path, create: bool, hops: usize) -> io::Result<(File, OsString)> {
+    let (mut current, names, mut at_fs_root) = match open_trusted_anchor(path) {
+        Some((dir, rest)) => (dir, rest, false),
+        None => (open_fs_root()?, absolute_names(path)?, true),
+    };
+    let Some((file_name, dirs)) = names.split_last() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing file name",
+        ));
+    };
+    for (index, name) in dirs.iter().enumerate() {
+        match open_subdir(&current, name) {
+            Ok(dir) => current = dir,
+            Err(e) if at_fs_root && is_symlink_at(&current, name) && root_only(&current)? => {
+                // An entry of a root-owned `/` that only root can change.
+                // Resolve it and walk the result from `/` again under the
+                // same rules; nothing below the root level is followed.
+                if hops >= MAX_ROOT_LINKS {
+                    return Err(e);
+                }
+                let mut next = PathBuf::from("/");
+                next.push(readlink_at(&current, name)?);
+                for rest in &dirs[index + 1..] {
+                    next.push(rest);
+                }
+                next.push(file_name);
+                return walk_to_parent(&normalize(&next), create, hops + 1);
+            }
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                mkdir_private_at(&current, name)?;
+                current = open_subdir(&current, name)?;
+            }
+            Err(e) => return Err(e),
+        }
+        at_fs_root = false;
+    }
+    Ok((current, file_name.clone()))
+}
+
+/// The `Normal` components of an absolute, normalized path.
+#[cfg(unix)]
+fn absolute_names(path: &Path) -> io::Result<Vec<OsString>> {
     let mut names = Vec::new();
     for c in path.components() {
         match c {
             Component::RootDir | Component::CurDir => {}
-            Component::Normal(_) => names.push(c.as_os_str()),
+            Component::Normal(name) => names.push(name.to_os_string()),
             Component::ParentDir | Component::Prefix(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -757,24 +809,151 @@ fn private_dir_and_name(path: &Path, create: bool) -> io::Result<(File, OsString
             }
         }
     }
-    let Some(file_name) = names.pop() else {
+    Ok(names)
+}
+
+#[cfg(unix)]
+fn open_fs_root() -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    opts.open("/")
+}
+
+/// Owned by root and not writable by group or others: only root can add,
+/// remove or retarget an entry.
+#[cfg(unix)]
+fn root_only(dir: &File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = dir.metadata()?;
+    Ok(meta.uid() == 0 && meta.mode() & 0o022 == 0)
+}
+
+#[cfg(unix)]
+fn is_symlink_at(dir: &File, name: &std::ffi::OsStr) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+    let Ok(c) = CString::new(name.as_bytes()) else {
+        return false;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `c` is NUL-terminated and `st` is large enough for a `stat`.
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            c.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    // SAFETY: `fstatat` succeeded, so it filled `st`.
+    rc == 0 && unsafe { st.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFLNK
+}
+
+#[cfg(unix)]
+fn readlink_at(dir: &File, name: &std::ffi::OsStr) -> io::Result<PathBuf> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::io::AsRawFd;
+    let c = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: `buf` is writable for `buf.len()` bytes.
+    let n = unsafe {
+        libc::readlinkat(
+            dir.as_raw_fd(),
+            c.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let n = n as usize;
+    if n >= buf.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "missing file name",
+            "symlink target too long",
         ));
-    };
-    let mut current = open_anchor(path.is_absolute())?;
-    for name in names {
-        match open_subdir(&current, name) {
-            Ok(dir) => current = dir,
-            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
-                mkdir_private_at(&current, name)?;
-                current = open_subdir(&current, name)?;
-            }
-            Err(e) => return Err(e),
-        }
     }
-    Ok((current, file_name.to_os_string()))
+    buf.truncate(n);
+    Ok(PathBuf::from(OsString::from_vec(buf)))
+}
+
+/// Base directories whose own spelling is trusted: they come from the
+/// user's login environment, not from a project.
+#[cfg(unix)]
+fn trusted_anchors() -> Vec<PathBuf> {
+    let mut anchors = vec![std::env::temp_dir()];
+    anchors.extend(dirs::home_dir());
+    #[cfg(test)]
+    TEST_ANCHORS.with(|extra| anchors.extend(extra.borrow().iter().cloned()));
+    anchors
+        .into_iter()
+        .filter(|a| a.is_absolute())
+        .map(|a| normalize(&a))
+        // `/` itself is not an anchor: its entries follow the root rule.
+        .filter(|a| a.components().any(|c| matches!(c, Component::Normal(_))))
+        .collect()
+}
+
+#[cfg(all(unix, test))]
+thread_local! {
+    static TEST_ANCHORS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Open the deepest trusted anchor strictly above `path`: its canonical
+/// spelling is resolved once with `realpath`, then opened component by
+/// component without following anything, so a link swapped in after the
+/// resolution is refused rather than followed. Returns the anchor descriptor
+/// and the components of `path` below it.
+#[cfg(unix)]
+fn open_trusted_anchor(path: &Path) -> Option<(File, Vec<OsString>)> {
+    let mut candidates: Vec<PathBuf> = trusted_anchors()
+        .into_iter()
+        .filter(|a| path.starts_with(a) && path != a)
+        .collect();
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.components().count()));
+    for anchor in candidates {
+        let Ok(canon) = fs::canonicalize(&anchor) else {
+            continue;
+        };
+        let Ok(names) = absolute_names(&canon) else {
+            continue;
+        };
+        let Ok(mut dir) = open_fs_root() else {
+            return None;
+        };
+        let mut ok = true;
+        for name in &names {
+            match open_subdir(&dir, name) {
+                Ok(next) => dir = next,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let Ok(rest) = path.strip_prefix(&anchor) else {
+            continue;
+        };
+        let rest: Vec<OsString> = rest
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(name) => Some(name.to_os_string()),
+                _ => None,
+            })
+            .collect();
+        return Some((dir, rest));
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -1735,7 +1914,13 @@ fn open_subdir(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
         )
     };
     if fd < 0 {
-        map_loop(Err(io::Error::last_os_error()))
+        let err = io::Error::last_os_error();
+        // macOS reports a symlink opened with `O_NOFOLLOW|O_DIRECTORY` as
+        // ENOTDIR; name the real reason.
+        if err.raw_os_error() == Some(libc::ENOTDIR) && is_symlink_at(parent, name) {
+            return Err(symlink_refused());
+        }
+        map_loop(Err(err))
     } else {
         // SAFETY: `openat` succeeded and returned a fresh descriptor we own.
         Ok(unsafe { File::from_raw_fd(fd) })
@@ -1845,37 +2030,14 @@ pub(crate) fn open_read_no_symlinks(path: &Path) -> io::Result<File> {
             0,
             RESOLVE_NO_SYMLINKS,
         ) {
-            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {}
+            // A symlink anywhere refuses the fast path; the walk below
+            // still resolves a trusted prefix and refuses the rest.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::ELOOP)) => {}
             other => return map_loop(other),
         }
     }
-    let mut names = Vec::new();
-    for component in absolute.components() {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(name) => names.push(name.to_os_string()),
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "path escapes the sandbox root",
-                ))
-            }
-        }
-    }
-    if names.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "missing file name",
-        ));
-    }
-    let mut dir = open_directory(Path::new("/"))?;
-    for (index, name) in names.iter().enumerate() {
-        if index + 1 == names.len() {
-            return open_read(&dir, name);
-        }
-        dir = open_subdir(&dir, name)?;
-    }
-    unreachable!()
+    let (dir, name) = walk_to_parent(&absolute, false, 0)?;
+    open_read(&dir, &name)
 }
 
 #[cfg(windows)]
@@ -2432,12 +2594,14 @@ fn fstat_at(dir: &File, name: &std::ffi::OsStr, flags: i32) -> io::Result<libc::
 #[cfg(unix)]
 fn map_loop(result: io::Result<File>) -> io::Result<File> {
     match result {
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to follow a symlink",
-        )),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(symlink_refused()),
         other => other,
     }
+}
+
+#[cfg(unix)]
+fn symlink_refused() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "refusing to follow a symlink")
 }
 
 #[cfg(test)]
@@ -2475,6 +2639,118 @@ mod tests {
                 fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
                 0o700
             );
+        }
+    }
+
+    /// A root-owned link at `/` (merged-`/usr` `/bin -> usr/bin` on Linux,
+    /// `/var -> private/var` on macOS) is part of the trusted prefix: files
+    /// reached through it open, while the final component is still never
+    /// followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_level_system_link_is_resolved() {
+        use std::os::unix::fs::MetadataExt;
+        let root = fs::metadata("/").unwrap();
+        if root.uid() != 0 || root.mode() & 0o022 != 0 {
+            return;
+        }
+        let mut found = None;
+        for entry in fs::read_dir("/").unwrap().filter_map(Result::ok) {
+            let link = entry.path();
+            if !fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink())
+                || !fs::metadata(&link).is_ok_and(|m| m.is_dir())
+            {
+                continue;
+            }
+            let Ok(children) = fs::read_dir(&link) else {
+                continue;
+            };
+            let file = children.filter_map(Result::ok).map(|e| e.path()).find(|p| {
+                fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+                    && File::open(p).is_ok()
+                    && fs::canonicalize(p.parent().unwrap())
+                        .is_ok_and(|real| !real.starts_with(&link))
+            });
+            if let Some(file) = file {
+                found = Some(file);
+                break;
+            }
+        }
+        let Some(file) = found else {
+            return;
+        };
+        let opened = open_read_no_symlinks(&file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+        assert!(opened.metadata().unwrap().is_file());
+        open_read_private(&file, false).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+    }
+
+    /// A temp directory reached through a symlinked parent, as macOS
+    /// `/var/folders/.../T` is through `/var`: with that parent as the
+    /// trusted anchor, private writes and reads work, and a symlink planted
+    /// below the anchor is still refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_trusted_prefix_works_but_links_below_it_are_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let linked = dir.path().join("linked");
+        symlink(&real, &linked).unwrap();
+        let target = linked.join("profile/sessions/auth.json");
+
+        // Without the anchor the link is below the temp directory: refused.
+        let err = write_private_atomic(&target, b"secret").unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        TEST_ANCHORS.with(|a| a.borrow_mut().push(linked.clone()));
+        let result = std::panic::catch_unwind(|| {
+            write_private_atomic(&target, b"secret").unwrap();
+            assert_eq!(
+                fs::read(real.join("profile/sessions/auth.json")).unwrap(),
+                b"secret"
+            );
+            let mut text = String::new();
+            open_read_private(&target, false)
+                .unwrap()
+                .read_to_string(&mut text)
+                .unwrap();
+            assert_eq!(text, "secret");
+            let mut text = String::new();
+            open_read_no_symlinks(&target)
+                .unwrap()
+                .read_to_string(&mut text)
+                .unwrap();
+            assert_eq!(text, "secret");
+            let mut log = open_append_private(&linked.join("profile/trace.log"), false).unwrap();
+            log.write_all(b"line\n").unwrap();
+            assert!(create_private_new(&linked.join("profile/key"), b"k").unwrap());
+
+            // Below the anchor nothing is followed.
+            let elsewhere = dir.path().join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            fs::write(elsewhere.join("x.json"), b"outside").unwrap();
+            symlink(&elsewhere, real.join("profile/evil")).unwrap();
+            let evil = linked.join("profile/evil/x.json");
+            for err in [
+                write_private_atomic(&evil, b"secret").unwrap_err(),
+                open_append_private(&evil, false).unwrap_err(),
+                open_read_private(&evil, false).unwrap_err(),
+                open_read_no_symlinks(&evil).unwrap_err(),
+            ] {
+                assert!(err.to_string().contains("symlink"), "{err}");
+            }
+            assert_eq!(fs::read(elsewhere.join("x.json")).unwrap(), b"outside");
+            symlink(
+                real.join("profile/sessions/auth.json"),
+                real.join("profile/alias.json"),
+            )
+            .unwrap();
+            assert!(open_read_private(&linked.join("profile/alias.json"), false).is_err());
+        });
+        TEST_ANCHORS.with(|a| a.borrow_mut().clear());
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
         }
     }
 

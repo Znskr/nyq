@@ -3508,14 +3508,17 @@ mod tests {
 
     #[test]
     fn git_targets_cover_dirs_and_worktrees() {
-        let root = tempfile::tempdir().unwrap();
-        let git = root.path().join(".git");
+        // The sandbox gets the physical cwd; macOS temp paths start at the
+        // `/var -> /private/var` link, so compare canonical spellings.
+        let root_tmp = tempfile::tempdir().unwrap();
+        let root = crate::winpath::canonicalize(root_tmp.path()).unwrap();
+        let git = root.join(".git");
         std::fs::create_dir_all(git.join("hooks")).unwrap();
         std::fs::write(git.join("config"), "").unwrap();
         std::fs::create_dir_all(git.join("info")).unwrap();
-        let roots = &[root.path().to_path_buf()];
+        let roots = std::slice::from_ref(&root);
         let canon = |p: &Path| crate::winpath::canonicalize(p).unwrap();
-        let t = git_targets(root.path(), roots);
+        let t = git_targets(root.as_path(), roots);
         assert!(
             t.required.contains(&(git.join("hooks"), Ensure::Dir)),
             "{t:?}"
@@ -3535,15 +3538,15 @@ mod tests {
         // The repo dir, `.git` and the writable root are pinned so `mv .git`
         // and `mv repo` fail with EBUSY.
         assert!(t.pin.contains(&canon(&git)), "{t:?}");
-        assert!(t.pin.contains(&canon(root.path())), "{t:?}");
+        assert!(t.pin.contains(&canon(root.as_path())), "{t:?}");
 
         // A `.git` file (worktree pointer) is protected itself plus the real
         // gitdir's shared metadata.
         let main = tempfile::tempdir().unwrap();
-        let real_gd = main.path().join("m");
+        let real_gd = crate::winpath::canonicalize(main.path()).unwrap().join("m");
         std::fs::create_dir_all(real_gd.join("hooks")).unwrap();
         std::fs::write(real_gd.join("config"), "").unwrap();
-        let wt = root.path().join("wt");
+        let wt = root.as_path().join("wt");
         std::fs::create_dir(&wt).unwrap();
         std::fs::write(wt.join(".git"), format!("gitdir: {}", real_gd.display())).unwrap();
         let t = git_targets(&wt, roots);
@@ -3562,8 +3565,9 @@ mod tests {
 
     #[test]
     fn git_targets_cover_modules_hookspath_and_worktree_config() {
-        let root = tempfile::tempdir().unwrap();
-        let git = root.path().join(".git");
+        let root_tmp = tempfile::tempdir().unwrap();
+        let root = crate::winpath::canonicalize(root_tmp.path()).unwrap();
+        let git = root.join(".git");
         std::fs::create_dir_all(git.join("hooks")).unwrap();
         let canon = |p: &Path| crate::winpath::canonicalize(p).unwrap();
         // Submodule gitdir under .git/modules, a hooksPath target inside the
@@ -3581,7 +3585,7 @@ mod tests {
         std::fs::create_dir_all(&wt_gd).unwrap();
         std::fs::write(wt_gd.join("commondir"), "../..").unwrap();
         std::fs::write(git.join("credential-helper"), "helper").unwrap();
-        let t = git_targets(root.path(), &[root.path().to_path_buf()]);
+        let t = git_targets(root.as_path(), std::slice::from_ref(&root));
         assert!(
             t.unreadable
                 .iter()
@@ -3603,7 +3607,7 @@ mod tests {
         // (DirAll) so it can be bound read-only.
         assert!(
             t.required
-                .contains(&(root.path().join("custom/hooks"), Ensure::DirAll)),
+                .contains(&(root.as_path().join("custom/hooks"), Ensure::DirAll)),
             "{t:?}"
         );
         // The worktree gitdir keeps its commondir and gets config.worktree.
@@ -3622,12 +3626,13 @@ mod tests {
     fn git_targets_require_info_and_cover_worktree_config() {
         // `.git/info` is required even when it does not exist yet, so a
         // planted `attributes`/`exclude` cannot apply outside the sandbox.
-        let root = tempfile::tempdir().unwrap();
-        let git = root.path().join(".git");
+        let root_tmp = tempfile::tempdir().unwrap();
+        let root = crate::winpath::canonicalize(root_tmp.path()).unwrap();
+        let git = root.join(".git");
         std::fs::create_dir_all(git.join("hooks")).unwrap();
         std::fs::write(git.join("config"), "").unwrap();
         assert!(!git.join("info").exists());
-        let t = git_targets(root.path(), &[root.path().to_path_buf()]);
+        let t = git_targets(root.as_path(), std::slice::from_ref(&root));
         assert!(
             t.required.contains(&(git.join("info"), Ensure::Dir)),
             "{t:?}"
@@ -3636,14 +3641,14 @@ mod tests {
         // An existing config.worktree is bound read-only, and with
         // extensions.worktreeConfig it is required even when missing.
         std::fs::write(git.join("config.worktree"), "[core]\n\tbare = false\n").unwrap();
-        let t = git_targets(root.path(), &[root.path().to_path_buf()]);
+        let t = git_targets(root.as_path(), std::slice::from_ref(&root));
         assert!(t.readonly.contains(&git.join("config.worktree")), "{t:?}");
         std::fs::write(
             git.join("config"),
             "[extensions]\n\tworktreeConfig = true\n",
         )
         .unwrap();
-        let t = git_targets(root.path(), &[root.path().to_path_buf()]);
+        let t = git_targets(root.as_path(), std::slice::from_ref(&root));
         assert!(
             t.required
                 .contains(&(git.join("config.worktree"), Ensure::File)),
@@ -3717,12 +3722,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn link_guard_restores_a_deleted_hooks_symlink() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path().join("repo");
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = crate::winpath::canonicalize(tmp.path()).unwrap();
+        let repo = dir.join("repo");
         let git = repo.join(".git");
         std::fs::create_dir_all(&git).unwrap();
         std::fs::write(git.join("config"), "").unwrap();
-        let hooks_target = dir.path().join("hooks-target");
+        let hooks_target = dir.join("hooks-target");
         std::fs::create_dir(&hooks_target).unwrap();
         std::os::unix::fs::symlink(&hooks_target, git.join("hooks")).unwrap();
         let policy = Policy {
@@ -3974,7 +3980,13 @@ mod tests {
             paths.contains(&effective.join(".ssh")),
             "missing link spelling"
         );
-        assert!(paths.contains(&target), "missing canonical .ssh target");
+        // Canonical: on macOS the temp directory itself sits under the
+        // `/var -> /private/var` link.
+        let real_target = crate::winpath::canonicalize(&target).unwrap();
+        assert!(
+            paths.contains(&real_target),
+            "missing canonical .ssh target"
+        );
         assert!(
             paths.contains(&passwd.join(".aws")),
             "missing passwd-home store"
