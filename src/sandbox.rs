@@ -1326,9 +1326,10 @@ fn wrap(_policy: &Policy, _cwd: &Path, _argv: Vec<String>) -> anyhow::Result<Vec
 /// `git.required`/`git.readonly` list the `.git` paths that stay read-only
 /// and `git.pin` the directories that must not be moved aside; deny rules
 /// come last because Seatbelt lets later rules win.
-/// (Test helper: production builds the profile with the live credential
-/// list through [`seatbelt_profile_with_credentials`].)
-#[cfg(test)]
+/// Production builds the profile with the live credential list through
+/// [`seatbelt_profile_with_credentials`]; this form is for tests, and it keeps
+/// the Seatbelt builder compiled (and linted) on every platform.
+#[allow(dead_code)]
 fn seatbelt_profile(
     roots: &[PathBuf],
     network: bool,
