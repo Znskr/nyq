@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.0.3
+
+nyq 0.0.3 fixes startup after `nyq login` for profiles that remembered another
+provider from an older nyq.
+
+### Models
+
+- **Signing in makes nyq Pro the default.** A successful `nyq login` (browser
+  or `--api-key`), `/login` or setup sign-in saves nyq Pro as the default
+  provider, as `nyq provider zalthar` does (`settings.toml` `provider` and
+  `last-model.json`), and says so; `/login` also switches the running session.
+  When `NYQ_PROVIDER` or `NYQ_BASE_URL` overrides it, the sign-in says that
+  too. A failed sign-in changes nothing.
+- **A remembered provider without a key no longer blocks startup.** A
+  `last-model.json` or `settings.toml` choice naming a hosted service whose API
+  key is not set (for example Anthropic without `ANTHROPIC_API_KEY`), or nyq
+  Pro without a sign-in, gives way to the provider nyq detects (the nyq Pro
+  sign-in, then API keys in the environment) with a one-line notice; with
+  nothing else configured its own missing-key error is shown as before.
+  `--provider`, `NYQ_PROVIDER`, `--model` and endpoint-based providers
+  (`openai`, `ollama`, compatible providers) are never skipped. `nyq status`,
+  `nyq doctor`, `nyq setup` and `nyq provider` report the same provider as
+  startup.
+- `nyq login --api-key` no longer prints the plan and usage lines twice.
+
 ## v0.0.2
 
 nyq 0.0.2 adds typed tasks that finish only when a validator accepts the result,
