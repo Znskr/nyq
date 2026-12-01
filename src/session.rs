@@ -1711,6 +1711,14 @@ pub fn load(dir: &Path, which: &str, cwd: &Path) -> Result<(Session, Meta, Vec<I
 
     let mut file = crate::tools::safeio::open_read_private(&meta.path, true)
         .with_context(|| format!("opening {}", meta.path.display()))?;
+    // This descriptor is kept for appending, so it gets the same 0600 as a
+    // transcript opened by `open_append_private`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("securing {}", meta.path.display()))?;
+    }
     let lock = lock_session(&meta.path)?;
     let mut data = read_transcript_capped(&mut file, &meta.path)?;
     let mut parsed = parse_items(&data);
@@ -2965,8 +2973,8 @@ mod tests {
             fs::metadata(&s.path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        let path = s.path.clone();
         drop(s);
-        let path = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
         let mut perms = fs::metadata(&path).unwrap().permissions();
         perms.set_mode(0o644);
         fs::set_permissions(&path, perms).unwrap();

@@ -528,6 +528,17 @@ mod tests {
         }
     }
 
+    /// A temp directory with a short path. The menu renders full skill paths
+    /// at 80 columns, and macOS's per-user `$TMPDIR` alone is ~50 characters.
+    fn short_tempdir() -> tempfile::TempDir {
+        let base = std::path::Path::new("/tmp");
+        if cfg!(unix) && base.is_dir() {
+            tempfile::tempdir_in(base).unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        }
+    }
+
     fn menu_in(t: &std::path::Path) -> SkillsMenu {
         let (cwd, home) = (t.join("proj"), t.join("home"));
         for (root, name, desc) in [
@@ -578,7 +589,7 @@ mod tests {
 
     #[test]
     fn groups_filters_runs_and_inserts() {
-        let t = tempfile::tempdir().unwrap();
+        let t = short_tempdir();
         let mut m = menu_in(t.path());
         assert_eq!(m.groups, ["nyq", "Agents", "Claude Code"]);
         assert_eq!(ids(&m)[0], "pdf");
@@ -629,7 +640,7 @@ mod tests {
 
     #[test]
     fn tabs_count_filtered_rows_and_render_at_80_columns() {
-        let t = tempfile::tempdir().unwrap();
+        let t = short_tempdir();
         let mut m = menu_in(t.path());
         typed(&mut m, "review");
         let out = m.render(80, 40);
@@ -672,7 +683,7 @@ mod tests {
 
     #[test]
     fn removes_only_managed_skills_after_confirming() {
-        let t = tempfile::tempdir().unwrap();
+        let t = short_tempdir();
         let mut m = menu_in(t.path());
         typed(&mut m, "pull");
         assert_eq!(ids(&m), ["review"]);
@@ -700,7 +711,7 @@ mod tests {
 
     #[test]
     fn copies_into_nyq_and_asks_before_replacing() {
-        let t = tempfile::tempdir().unwrap();
+        let t = short_tempdir();
         let mut m = menu_in(t.path());
         typed(&mut m, "pdf");
         m.on_key(ctrl('o'), |_| false);
@@ -736,7 +747,7 @@ mod tests {
 
     #[test]
     fn installs_from_the_input_line() {
-        let t = tempfile::tempdir().unwrap();
+        let t = short_tempdir();
         let mut m = menu_in(t.path());
         m.on_key(ctrl('n'), |_| false);
         typed(&mut m, "owner/repo x");
@@ -777,7 +788,7 @@ mod tests {
         assert!(plain_lines(&[])
             .iter()
             .any(|l| l.contains("/skills install SOURCE")));
-        let t = tempfile::tempdir().unwrap();
+        let t = short_tempdir();
         let m = menu_in(t.path());
         let lines = plain_lines(&m.entries);
         assert_eq!(lines[0], "nyq (2)");

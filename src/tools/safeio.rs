@@ -1952,7 +1952,9 @@ fn open_read(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
         libc::openat(
             parent.as_raw_fd(),
             c.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            // Non-blocking like the `openat2` path, so opening a FIFO
+            // without a writer returns and the caller can reject it.
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {

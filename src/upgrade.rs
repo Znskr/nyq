@@ -1214,14 +1214,26 @@ mod tests {
         let staging = tmp.path().join("staging");
         let pkg = staging.join("pkg");
         std::fs::create_dir_all(&pkg).unwrap();
-        let machine = match std::env::consts::ARCH {
-            "x86_64" => 0x3e,
-            "aarch64" => 0xb7,
-            other => panic!("test needs an ELF machine number for {other}"),
-        };
         // This is only a header, not a runnable program. Installation must
         // therefore succeed precisely because the updater does not execute it.
-        let mut fake = elf64(machine);
+        // The header matches this host's executable format.
+        let mut fake = if cfg!(target_os = "macos") {
+            let cpu: u32 = match std::env::consts::ARCH {
+                "x86_64" => 0x0100_0007,
+                "aarch64" => 0x0100_000c,
+                other => panic!("test needs a Mach-O CPU type for {other}"),
+            };
+            let mut macho = vec![0u8; 32];
+            macho[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+            macho[4..8].copy_from_slice(&cpu.to_le_bytes());
+            macho
+        } else {
+            elf64(match std::env::consts::ARCH {
+                "x86_64" => 0x3e,
+                "aarch64" => 0xb7,
+                other => panic!("test needs an ELF machine number for {other}"),
+            })
+        };
         fake.resize(4096, 0);
         std::fs::write(pkg.join("nyq"), &fake).unwrap();
         let archive = tmp.path().join("nyq-test.tar.gz");

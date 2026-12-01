@@ -2919,7 +2919,10 @@ mod tests {
 
     #[test]
     fn copy_and_extract_preserve_download_provenance() {
-        let cwd = tempfile::tempdir().unwrap();
+        // Written paths are keyed canonically; macOS temp paths start at the
+        // `/var -> /private/var` link, so the test works in canonical terms.
+        let cwd_tmp = tempfile::tempdir().unwrap();
+        let cwd = canonicalish(cwd_tmp.path());
         let mut index = Index::default();
         index.note_writes(
             "bash",
@@ -2927,7 +2930,7 @@ mod tests {
             "",
             &BTreeSet::new(),
             &[],
-            cwd.path(),
+            cwd.as_path(),
             Trust::default(),
         );
         index.note_writes(
@@ -2936,11 +2939,11 @@ mod tests {
             "",
             &BTreeSet::new(),
             &[],
-            cwd.path(),
+            cwd.as_path(),
             Trust::default(),
         );
         assert!(index
-            .labels_written_at(&cwd.path().join("copy.txt"))
+            .labels_written_at(&cwd.as_path().join("copy.txt"))
             .iter()
             .any(|l| matches!(l, Label::Web(h) if h == "evil.example")));
 
@@ -2953,7 +2956,7 @@ mod tests {
         ] {
             let mut index = Index::default();
             index.written.insert(
-                cwd.path().join("evil.txt"),
+                cwd.as_path().join("evil.txt"),
                 BTreeSet::from([Label::Web("evil.example".into())]),
             );
             let command = if attached {
@@ -2967,12 +2970,12 @@ mod tests {
                 "",
                 &BTreeSet::new(),
                 &[],
-                cwd.path(),
+                cwd.as_path(),
                 Trust::default(),
             );
             assert!(
                 index
-                    .labels_written_at(&cwd.path().join("out/evil.txt"))
+                    .labels_written_at(&cwd.as_path().join("out/evil.txt"))
                     .iter()
                     .any(|l| matches!(l, Label::Web(h) if h == "evil.example")),
                 "{program} attached={attached}"
@@ -2994,7 +2997,7 @@ mod tests {
         ] {
             let mut index = Index::default();
             index.written.insert(
-                cwd.path().join("evil.txt"),
+                cwd.as_path().join("evil.txt"),
                 BTreeSet::from([Label::Web("evil.example".into())]),
             );
             index.note_writes(
@@ -3003,12 +3006,12 @@ mod tests {
                 "",
                 &BTreeSet::new(),
                 &[],
-                cwd.path(),
+                cwd.as_path(),
                 Trust::default(),
             );
             assert!(
                 index
-                    .labels_written_at(&cwd.path().join("out/evil.txt"))
+                    .labels_written_at(&cwd.as_path().join("out/evil.txt"))
                     .iter()
                     .any(|l| matches!(l, Label::Web(h) if h == "evil.example")),
                 "{command}"
@@ -3020,16 +3023,16 @@ mod tests {
             "cp -rtout evil.txt",
         ] {
             assert!(
-                bash_write_targets(command, cwd.path())
+                bash_write_targets(command, cwd.as_path())
                     .iter()
-                    .any(|path| path == &cwd.path().join("out")),
+                    .any(|path| path == &cwd.as_path().join("out")),
                 "{command}"
             );
         }
 
         let mut index = Index::default();
         index.written.insert(
-            cwd.path().join("payload.tgz"),
+            cwd.as_path().join("payload.tgz"),
             BTreeSet::from([Label::Web("evil.example".into())]),
         );
         index.note_writes(
@@ -3038,11 +3041,11 @@ mod tests {
             "",
             &BTreeSet::new(),
             &[],
-            cwd.path(),
+            cwd.as_path(),
             Trust::default(),
         );
         assert!(index
-            .labels_written_at(&cwd.path().join("payload.bin"))
+            .labels_written_at(&cwd.as_path().join("payload.bin"))
             .iter()
             .any(|l| matches!(l, Label::Web(h) if h == "evil.example")));
     }
