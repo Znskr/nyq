@@ -671,18 +671,19 @@ pub async fn cli_login(home: &Path, name: Option<&str>, opts: &LoginOpts) -> Res
     let msg = if opts.api_key {
         eprintln!("{} and press Enter:", crate::login::key_prompt());
         let key = crate::login::read_secret()?;
+        // Already lists the plan from the whoami check.
         crate::provider::zalthar::login_key(home, &key).await?
     } else {
         let no_browser = opts.no_browser;
-        crate::provider::zalthar::login(home, move |url: &str| {
+        let msg = crate::provider::zalthar::login(home, move |url: &str| {
             eprintln!("{}", crate::login::sign_in_prompt(url));
             if !no_browser {
                 crate::login::open_browser(url);
             }
         })
-        .await?
+        .await?;
+        crate::provider::zalthar::with_plan_lines(home, msg).await
     };
-    let msg = crate::provider::zalthar::with_plan_lines(home, msg).await;
     Ok(format!("{msg}\n{}", signed_in_default(home).0))
 }
 
