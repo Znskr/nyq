@@ -62,7 +62,9 @@ pastes a key instead: it is checked against
 `GET {api}/api/cli/whoami` and refused keys are not saved. The sign-in stores a
 Zalthar API key plus the org, endpoint and default-model details in
 `~/.nyq/auth.json` (mode 0600); `nyq logout` removes them, and
-`ZALTHAR_API_KEY` stands in when it is set. Chat goes to
+`ZALTHAR_API_KEY` stands in when it is set. A successful sign-in also makes nyq
+Pro the default provider (as `nyq provider zalthar` would); a `NYQ_PROVIDER` or
+`NYQ_BASE_URL` still overrides it, and the sign-in says so. Chat goes to
 `https://api.zalthar.com/v1`, an OpenAI-compatible gateway
 (`NYQ_ZALTHAR_BASE_URL` overrides it; `NYQ_ZALTHAR_APP_URL` and
 `NYQ_ZALTHAR_API_URL` retarget the sign-in itself). The default model is

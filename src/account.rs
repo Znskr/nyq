@@ -250,10 +250,7 @@ pub fn set_default_provider(home: &Path, name: &str) -> Result<(String, Option<M
     let id = resolve(home, name)?;
     let id = id.as_str();
     let model = persist_default(home, id)?;
-    // Keep the settings in effect in step, so a later settings save keeps it.
-    let mut current = crate::settings::current();
-    current.extra.insert("provider".into(), json!(id));
-    crate::settings::install(current);
+    install_default(id);
     let mut msg = format!("Default provider: {} ({id})", title(id));
     if let Some(m) = &model {
         msg.push_str(&format!(" · {m}"));
@@ -284,11 +281,71 @@ pub fn set_default_provider(home: &Path, name: &str) -> Result<(String, Option<M
     Ok((msg, choice))
 }
 
-/// What a plain `nyq` would start with.
+/// Keep the settings in effect in step with a new default provider, so a
+/// later settings save keeps it.
+fn install_default(id: &str) {
+    let mut current = crate::settings::current();
+    current.extra.insert("provider".into(), json!(id));
+    crate::settings::install(current);
+}
+
+/// After a successful sign-in (`nyq login`, `/login`): make nyq Pro the
+/// default, as `nyq provider zalthar` does, so a provider remembered from
+/// before (last-model.json, settings.toml) does not shadow the new sign-in.
+/// Returns the line for the sign-in message and the model to switch to.
+/// Failing to save is reported in the line; the sign-in itself stands.
+pub(crate) fn signed_in_default(home: &Path) -> (String, Option<ModelChoice>) {
+    match default_to_nyq_pro(home) {
+        Ok(result) => {
+            install_default("zalthar");
+            result
+        }
+        Err(e) => (
+            format!(
+                "Could not make nyq Pro your default model ({e:#}); run `nyq provider zalthar`."
+            ),
+            None,
+        ),
+    }
+}
+
+/// Save nyq Pro as the default provider (settings.toml and last-model.json).
+/// Returns the message, with a note when the environment overrides it, and
+/// the model to switch to.
+fn default_to_nyq_pro(home: &Path) -> Result<(String, Option<ModelChoice>)> {
+    let model = persist_default(home, "zalthar")?;
+    let mut msg = "nyq Pro is now your default model.".to_string();
+    let env = |var: &str| std::env::var(var).ok().filter(|v| !v.trim().is_empty());
+    match env("NYQ_PROVIDER") {
+        Some(name) if canonical(&name) != Some("zalthar") => msg.push_str(&format!(
+            "\nNote: NYQ_PROVIDER={name} is set and overrides it; unset it to use nyq Pro."
+        )),
+        Some(_) => {}
+        None if env("NYQ_BASE_URL").is_some() => {
+            msg.push_str("\nNote: NYQ_BASE_URL is set and overrides it; unset it to use nyq Pro.")
+        }
+        None => {}
+    }
+    let choice = model.map(|model| ModelChoice {
+        provider: "zalthar".into(),
+        model,
+        ..Default::default()
+    });
+    Ok((msg, choice))
+}
+
+/// What a plain `nyq` would start with (and, on the next line, why a saved
+/// choice was skipped).
 fn default_summary(home: &Path) -> String {
-    match config::provider(home, None, None) {
-        Ok(p) => format!("{} · {}", p.name(), p.model()),
-        Err(e) => format!(
+    match config::provider_with_notice(home, None, None) {
+        (notice, Ok(p)) => {
+            let mut line = format!("{} · {}", p.name(), p.model());
+            if let Some(notice) = notice {
+                line.push_str(&format!("\n             {notice}"));
+            }
+            line
+        }
+        (_, Err(e)) => format!(
             "not ready: {}",
             format!("{e:#}").lines().next().unwrap_or_default()
         ),
@@ -625,7 +682,8 @@ pub async fn cli_login(home: &Path, name: Option<&str>, opts: &LoginOpts) -> Res
         })
         .await?
     };
-    Ok(crate::provider::zalthar::with_plan_lines(home, msg).await)
+    let msg = crate::provider::zalthar::with_plan_lines(home, msg).await;
+    Ok(format!("{msg}\n{}", signed_in_default(home).0))
 }
 
 /// `nyq setup` → Connections: sign in to nyq Pro, replace a compatible
@@ -720,14 +778,14 @@ pub async fn cli_setup(home: &Path) -> Result<()> {
 pub async fn slash(cmd: &str, args: &[&str], agent: &mut Agent, tui: &Tui) -> Result<()> {
     let home = config::home();
     match cmd {
-        "/login" => tui_login(&home, tui, args.first().copied()).await,
+        "/login" => tui_login(&home, agent, tui, args.first().copied()).await,
         "/logout" => tui_logout(&home, args.first().copied()).await,
         _ => tui_setup(&home, agent, tui).await,
     }
 }
 
 /// `/login [zalthar]`: the nyq Pro browser sign-in, the only sign-in.
-async fn tui_login(home: &Path, tui: &Tui, name: Option<&str>) -> Result<()> {
+async fn tui_login(home: &Path, agent: &mut Agent, tui: &Tui, name: Option<&str>) -> Result<()> {
     if let Some(name) = name.filter(|n| !crate::login::is_nyq_pro(n)) {
         return Err(crate::login::only_nyq_pro(name));
     }
@@ -745,7 +803,11 @@ async fn tui_login(home: &Path, tui: &Tui, name: Option<&str>) -> Result<()> {
     match result {
         Some(r) => {
             let msg = crate::provider::zalthar::with_plan_lines(home, r?).await;
-            ui::info(&format!("{msg} Pick a model with /model."));
+            let (default, choice) = signed_in_default(home);
+            ui::info(&format!("{msg}\n{default} Pick another with /model."));
+            if let Some(choice) = choice {
+                crate::switch_model(home, agent, &choice);
+            }
         }
         None => ui::info("Sign-in cancelled."),
     }
@@ -787,7 +849,7 @@ async fn tui_setup(home: &Path, agent: &mut Agent, tui: &Tui) -> Result<()> {
             return Ok(());
         };
         let result = match choice {
-            0 => tui_connections(home, tui).await,
+            0 => tui_connections(home, agent, tui).await,
             1 => tui_provider(home, agent, tui).await,
             2 => {
                 tui.open_models();
@@ -804,7 +866,7 @@ async fn tui_setup(home: &Path, agent: &mut Agent, tui: &Tui) -> Result<()> {
     }
 }
 
-async fn tui_connections(home: &Path, tui: &Tui) -> Result<()> {
+async fn tui_connections(home: &Path, agent: &mut Agent, tui: &Tui) -> Result<()> {
     let ids = provider_ids(home)?;
     let mut options = labels(home, &ids);
     options.push("Add compatible provider".into());
@@ -859,7 +921,7 @@ async fn tui_connections(home: &Path, tui: &Tui) -> Result<()> {
         return Ok(());
     }
     if !stored_by_nyq(home, id) {
-        return tui_login(home, tui, None).await;
+        return tui_login(home, agent, tui, None).await;
     }
     match tui
         .pick(
@@ -869,7 +931,7 @@ async fn tui_connections(home: &Path, tui: &Tui) -> Result<()> {
         )
         .await
     {
-        Some(0) => tui_login(home, tui, None).await,
+        Some(0) => tui_login(home, agent, tui, None).await,
         Some(_) => tui_logout(home, Some(id)).await,
         None => Ok(()),
     }
@@ -1151,6 +1213,145 @@ mod tests {
             .unwrap()
             .contains("No key stored"));
         assert!(sign_out(home, "missing").await.is_err());
+    }
+
+    #[test]
+    fn sign_in_makes_nyq_pro_the_default() {
+        let _lock = crate::provider::sse::tests::ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "NYQ_HOME",
+            "NYQ_PROVIDER",
+            "NYQ_BASE_URL",
+            "NYQ_MODEL",
+            "NYQ_ZALTHAR_MODEL",
+            "ZALTHAR_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+        ];
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(keys.iter().map(|&k| (k, std::env::var_os(k))).collect());
+        for key in keys {
+            std::env::remove_var(key);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::env::set_var("NYQ_HOME", home);
+        // An older nyq's remembered Anthropic choice, then a sign-in.
+        std::fs::write(
+            home.join("settings.toml"),
+            "provider = \"anthropic\"\nsound = \"max\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("last-model.json"),
+            r#"{"provider":"anthropic","model":"claude-sonnet-4-5"}"#,
+        )
+        .unwrap();
+        crate::config::write_private(
+            &home.join("auth.json"),
+            br#"{"zalthar":{"key":"test-only-key","default_model":"nyq-pro/plan-model"}}"#,
+        )
+        .unwrap();
+        let (msg, choice) = default_to_nyq_pro(home).unwrap();
+        assert_eq!(msg, "nyq Pro is now your default model.");
+        let choice = choice.unwrap();
+        assert_eq!(
+            (choice.provider.as_str(), choice.model.as_str()),
+            ("zalthar", "nyq-pro/plan-model")
+        );
+        let settings = read_settings(home);
+        assert_eq!(
+            (settings["provider"].as_str(), settings["sound"].as_str()),
+            (Some("zalthar"), Some("max"))
+        );
+        let last: Value =
+            serde_json::from_slice(&std::fs::read(home.join("last-model.json")).unwrap()).unwrap();
+        assert_eq!(
+            (last["provider"].as_str(), last["model"].as_str()),
+            (Some("zalthar"), Some("nyq-pro/plan-model"))
+        );
+        // A plain `nyq` now starts on nyq Pro, with nothing skipped.
+        let (notice, p) = config::provider_with_notice(home, None, None);
+        assert!(notice.is_none(), "{notice:?}");
+        let p = p.unwrap();
+        assert_eq!((p.name(), p.model()), ("zalthar", "nyq-pro/plan-model"));
+        assert_eq!(default_summary(home), "zalthar · nyq-pro/plan-model");
+
+        // An environment override is saved past, with a hint.
+        std::env::set_var("NYQ_PROVIDER", "anthropic");
+        let msg = default_to_nyq_pro(home).unwrap().0;
+        assert_eq!(
+            msg,
+            "nyq Pro is now your default model.\nNote: NYQ_PROVIDER=anthropic is set and overrides it; unset it to use nyq Pro."
+        );
+        std::env::set_var("NYQ_PROVIDER", "nyq-pro");
+        assert_eq!(
+            default_to_nyq_pro(home).unwrap().0,
+            "nyq Pro is now your default model."
+        );
+        std::env::remove_var("NYQ_PROVIDER");
+        std::env::set_var("NYQ_BASE_URL", "http://localhost:1/v1");
+        assert!(default_to_nyq_pro(home)
+            .unwrap()
+            .0
+            .ends_with("\nNote: NYQ_BASE_URL is set and overrides it; unset it to use nyq Pro."));
+    }
+
+    #[test]
+    fn default_summary_shows_a_skipped_choice() {
+        let _lock = crate::provider::sse::tests::ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "NYQ_PROVIDER",
+            "NYQ_BASE_URL",
+            "NYQ_MODEL",
+            "NYQ_ZALTHAR_MODEL",
+            "ZALTHAR_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+        ];
+        let saved: Vec<_> = keys.iter().map(|&k| (k, std::env::var_os(k))).collect();
+        for key in keys {
+            std::env::remove_var(key);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(home.join("settings.toml"), "provider = \"anthropic\"\n").unwrap();
+        let not_ready = default_summary(home);
+        crate::config::write_private(
+            &home.join("auth.json"),
+            br#"{"zalthar":{"key":"test-only-key"}}"#,
+        )
+        .unwrap();
+        let summary = default_summary(home);
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        assert!(
+            not_ready.starts_with("not ready: the Anthropic API needs an API key"),
+            "{not_ready}"
+        );
+        let model = crate::provider::zalthar::DEFAULT_MODEL;
+        assert_eq!(
+            summary,
+            format!("zalthar · {model}\n             Your saved model (Anthropic API) has no API key set; using nyq Pro · {model}. Run `nyq provider NAME` to change the default.")
+        );
     }
 
     #[test]
