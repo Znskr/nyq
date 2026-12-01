@@ -2012,8 +2012,6 @@ fn openat2(
 
 #[cfg(unix)]
 pub(crate) fn open_read_no_symlinks(path: &Path) -> io::Result<File> {
-    use std::os::unix::ffi::OsStrExt;
-
     crate::winpath::validate_path(path)?;
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -2023,6 +2021,7 @@ pub(crate) fn open_read_no_symlinks(path: &Path) -> io::Result<File> {
     let absolute = normalize(&absolute);
     #[cfg(target_os = "linux")]
     {
+        use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(absolute.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
         match openat2(
