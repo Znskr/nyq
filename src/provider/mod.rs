@@ -113,23 +113,120 @@ pub fn listed_fast(provider: &str, model: &str) -> bool {
     listing(provider).is_some_and(|l| l.fast.iter().any(|m| m == model))
 }
 
+// Test-only override so provider timeout integration tests can use
+// millisecond deadlines without changing process-wide settings.
+#[cfg(test)]
+tokio::task_local! {
+    pub static REQUEST_TIMEOUT_OVERRIDE: Duration;
+}
+
+/// One extra second of header deadline per this many request bytes. At the
+/// rough wire density of a few thousand tokens, this lets the deadline track
+/// prefill cost without letting tiny control-shaped requests scale at all.
+const REQUEST_TIMEOUT_SCALE_BYTES: u64 = 8 * 1024;
+
+/// The configured base response-header deadline for model requests. Tests
+/// override the task-local value; users override the setting with
+/// `NYQ_REQUEST_TIMEOUT_SECS` (or the shorter alias `NYQ_REQUEST_TIMEOUT`).
+fn configured_request_timeout() -> Duration {
+    #[cfg(test)]
+    if let Ok(timeout) = REQUEST_TIMEOUT_OVERRIDE.try_with(|timeout| *timeout) {
+        return timeout;
+    }
+    for name in ["NYQ_REQUEST_TIMEOUT_SECS", "NYQ_REQUEST_TIMEOUT"] {
+        if let Some(secs) = std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+        {
+            return Duration::from_secs(secs);
+        }
+    }
+    let configured = crate::settings::current().request_timeout_secs;
+    Duration::from_secs(if configured == 0 {
+        crate::settings::DEFAULT_REQUEST_TIMEOUT_SECS
+    } else {
+        configured
+    })
+}
+
+/// `base` plus a bounded prompt-size allowance. The addition is capped at
+/// three times the base (a default maximum of twenty minutes) so malformed or
+/// image-heavy requests cannot keep a turn waiting for days; raising the base
+/// raises that ceiling too.
+fn scaled_request_timeout(base: Duration, body_bytes: usize) -> Duration {
+    let bytes = u64::try_from(body_bytes).unwrap_or(u64::MAX);
+    let extra = (bytes / REQUEST_TIMEOUT_SCALE_BYTES).min(base.as_secs().saturating_mul(3));
+    base.saturating_add(Duration::from_secs(extra))
+}
+
+/// The response-header deadline for one serialized model request body.
+pub(crate) fn model_request_timeout(body_bytes: usize) -> Duration {
+    scaled_request_timeout(configured_request_timeout(), body_bytes)
+}
+
+/// Put a JSON model request body on `request` once, returning its scaled
+/// header deadline with it. Serializing here lets every provider size the
+/// deadline from the exact bytes sent rather than estimating prompt tokens.
+pub(crate) fn json_request(
+    request: reqwest::RequestBuilder,
+    body: &serde_json::Value,
+) -> anyhow::Result<(reqwest::RequestBuilder, Duration)> {
+    let bytes = serde_json::to_vec(body)?;
+    let timeout = model_request_timeout(bytes.len());
+    Ok((
+        request
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes),
+        timeout,
+    ))
+}
+
 /// Retries after the first attempt.
 const RETRIES: u32 = 3;
-/// Longest wait between attempts, including a server's `Retry-After`.
+/// Longest exponential backoff wait between attempts. A server's
+/// `Retry-After` is separate and is honored up to [`GIVE_UP_AFTER`].
 const MAX_DELAY: Duration = Duration::from_secs(8);
 /// A `Retry-After` longer than this is a quota window, not a blip: no retry.
 const GIVE_UP_AFTER: Duration = Duration::from_secs(60);
 const BACKOFF: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1_000 });
 
+/// Equal jitter: half to all of the nominal backoff. It keeps benchmark or
+/// multi-agent fleets from retrying a busy endpoint in lockstep while keeping
+/// a useful minimum spacing; an explicit `Retry-After` is left exact.
+fn jittered(delay: Duration) -> Duration {
+    if delay.is_zero() {
+        return delay;
+    }
+    let fraction = 0.5 + (uuid::Uuid::new_v4().as_u128() % 512) as f64 / 1024.0;
+    delay.mul_f64(fraction)
+}
+
+fn backoff(attempt: u32) -> Duration {
+    jittered((BACKOFF * 2u32.pow(attempt)).min(MAX_DELAY))
+}
+
 /// How long to wait before retrying after `error` (attempt 0 = first
 /// retry), or None when retrying cannot help: rate limits, server errors
-/// (500/502/503/504, Anthropic's 529 overload), and connection failures
-/// or timeouts are transient.
+/// (500/502/503/504, Anthropic's 529 overload), connection failures or
+/// resets, response-header timeouts, empty replies, and pre-output stream
+/// stalls are transient.
 fn retry_delay(error: &anyhow::Error, attempt: u32) -> Option<Duration> {
-    let backoff = (BACKOFF * 2u32.pow(attempt)).min(MAX_DELAY);
+    let backoff = backoff(attempt);
     error.chain().find_map(|cause| {
-        if cause.downcast_ref::<sse::EmptyStream>().is_some() {
+        if cause.downcast_ref::<sse::EmptyStream>().is_some()
+            || cause.downcast_ref::<sse::IncompleteStream>().is_some()
+            || cause.downcast_ref::<crate::http::HeaderTimeout>().is_some()
+        {
             return Some(Some(backoff));
+        }
+        if let Some(e) = cause.downcast_ref::<sse::StreamError>() {
+            return match e {
+                sse::StreamError::Idle { .. } => Some(Some(backoff)),
+                // The reqwest error is this error's source; classify it there.
+                sse::StreamError::Transport(_) => None,
+                _ => Some(None),
+            };
         }
         if let Some(e) = cause.downcast_ref::<sse::HttpError>() {
             // A plan quota window's reset is known: do not retry into it.
@@ -141,12 +238,17 @@ fn retry_delay(error: &anyhow::Error, attempt: u32) -> Option<Duration> {
             }
             return Some(match e.retry_after {
                 Some(after) if after > GIVE_UP_AFTER => None,
-                Some(after) => Some(after.min(MAX_DELAY)),
+                Some(after) => Some(after),
                 None => Some(backoff),
             });
         }
-        let e = cause.downcast_ref::<reqwest::Error>()?;
-        Some((e.is_connect() || e.is_timeout()).then_some(backoff))
+        if let Some(e) = cause.downcast_ref::<reqwest::Error>() {
+            return Some(
+                (e.is_connect() || e.is_timeout() || e.is_request() || e.is_body())
+                    .then_some(backoff),
+            );
+        }
+        None
     })?
 }
 
@@ -170,6 +272,12 @@ pub async fn stream_with_retry(
         };
         let error = match result {
             Err(e) if !produced && attempt < RETRIES => e,
+            Err(e) if !produced && attempt > 0 => {
+                return Err(e.context(format!(
+                    "model request failed after {} attempts ({attempt} retries)",
+                    attempt + 1
+                )))
+            }
             result => return result,
         };
         let Some(delay) = retry_delay(&error, attempt) else {
@@ -292,7 +400,12 @@ mod tests {
             (503, "", "d"),
         ])
         .await;
-        assert!(result.unwrap_err().to_string().contains("HTTP 503"));
+        let error = result.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("after 4 attempts (3 retries)") && text.contains("HTTP 503"),
+            "{text}"
+        );
         assert_eq!((events.len(), seen), (3, 4));
     }
 
@@ -324,5 +437,357 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert_eq!(events.len(), 3, "{events:?}");
+    }
+
+    #[test]
+    fn request_timeout_scales_with_the_wire_size_and_is_capped() {
+        let base = Duration::from_secs(crate::settings::DEFAULT_REQUEST_TIMEOUT_SECS);
+        assert_eq!(scaled_request_timeout(base, 0), base);
+        assert_eq!(
+            scaled_request_timeout(base, REQUEST_TIMEOUT_SCALE_BYTES as usize),
+            base + Duration::from_secs(1)
+        );
+        // 2 MiB, roughly a half-million-token prompt, adds about four minutes.
+        assert_eq!(
+            scaled_request_timeout(base, 2 * 1024 * 1024),
+            base + Duration::from_secs(256)
+        );
+        // The prompt-size allowance never exceeds three times the base.
+        assert_eq!(scaled_request_timeout(base, 64 * 1024 * 1024), base * 4);
+    }
+
+    #[test]
+    fn request_timeout_env_names_override_the_setting() {
+        let _lock = sse::tests::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: Vec<_> = ["NYQ_REQUEST_TIMEOUT_SECS", "NYQ_REQUEST_TIMEOUT"]
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
+        std::env::remove_var("NYQ_REQUEST_TIMEOUT");
+        std::env::set_var("NYQ_REQUEST_TIMEOUT_SECS", "7");
+        assert_eq!(configured_request_timeout(), Duration::from_secs(7));
+        std::env::remove_var("NYQ_REQUEST_TIMEOUT_SECS");
+        std::env::set_var("NYQ_REQUEST_TIMEOUT", "9");
+        assert_eq!(configured_request_timeout(), Duration::from_secs(9));
+        std::env::set_var("NYQ_REQUEST_TIMEOUT", "not-a-number");
+        assert_eq!(
+            configured_request_timeout(),
+            Duration::from_secs(crate::settings::DEFAULT_REQUEST_TIMEOUT_SECS)
+        );
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+
+    enum Plan {
+        Respond {
+            status: u16,
+            headers: String,
+            body: String,
+            header_delay: Duration,
+        },
+        Hold {
+            send_headers: bool,
+            hold: Duration,
+        },
+        CloseAfterRequest,
+        CloseAfterHeaders,
+    }
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
+        use tokio::io::AsyncReadExt;
+
+        let mut bytes = Vec::new();
+        let mut buf = [0; 4096];
+        loop {
+            if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header = String::from_utf8_lossy(&bytes[..end]);
+                let length = header
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':')
+                            .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                            .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if bytes.len() >= end + 4 + length {
+                    return String::from_utf8(bytes).ok();
+                }
+            }
+            let n = socket.read(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    /// A scripted local server whose connections are handled concurrently: a
+    /// first request may stay stuck while the retried second one is answered.
+    async fn scripted_server(
+        plans: Vec<Plan>,
+    ) -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            for plan in plans {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let Some(request) = read_request(&mut socket).await else {
+                        return;
+                    };
+                    let _ = tx.send(request);
+                    match plan {
+                        Plan::Respond {
+                            status,
+                            headers,
+                            body,
+                            header_delay,
+                        } => {
+                            tokio::time::sleep(header_delay).await;
+                            let head = format!(
+                                "HTTP/1.1 {status} Test\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = socket.write_all(head.as_bytes()).await;
+                            let _ = socket.write_all(body.as_bytes()).await;
+                        }
+                        Plan::Hold { send_headers, hold } => {
+                            if send_headers {
+                                let _ = socket
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                            tokio::time::sleep(hold).await;
+                        }
+                        Plan::CloseAfterRequest => {}
+                        Plan::CloseAfterHeaders => {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    }
+                });
+            }
+            // Keep the listen socket open for the life of the test. Dropping
+            // it as soon as the planned connections are accepted turns any
+            // extra or delayed retry into a misleading connection-refused.
+            std::future::pending::<()>().await;
+        });
+        (url, rx, task)
+    }
+
+    fn request<'a>() -> Request<'a> {
+        Request {
+            system: "",
+            items: &[],
+            tools: &[],
+        }
+    }
+
+    fn request_count(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> usize {
+        let mut count = 0;
+        while rx.try_recv().is_ok() {
+            count += 1;
+        }
+        count
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_headers_within_the_configured_limit_succeed() {
+        let (url, mut requests, task) = scripted_server(vec![Plan::Respond {
+            status: 200,
+            headers: String::new(),
+            body: OK.into(),
+            header_delay: Duration::from_millis(80),
+        }])
+        .await;
+        let provider = OpenAiProvider::new(url, None, "m".into());
+        let mut events = Vec::new();
+        let mut sink = |e| events.push(e);
+        let call = stream_with_retry(&provider, request(), &mut sink);
+        let result = REQUEST_TIMEOUT_OVERRIDE
+            .scope(Duration::from_millis(250), call)
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(request_count(&mut requests), 1);
+        assert_eq!(events, vec![StreamEvent::Text("hi".into())]);
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_header_timeout_is_retried() {
+        let (url, mut requests, task) = scripted_server(vec![
+            Plan::Hold {
+                send_headers: false,
+                hold: Duration::from_secs(30),
+            },
+            Plan::Respond {
+                status: 200,
+                headers: String::new(),
+                body: OK.into(),
+                header_delay: Duration::ZERO,
+            },
+        ])
+        .await;
+        let provider = OpenAiProvider::new(url, None, "m".into());
+        let mut events = Vec::new();
+        let mut sink = |e| events.push(e);
+        let call = stream_with_retry(&provider, request(), &mut sink);
+        let result = REQUEST_TIMEOUT_OVERRIDE
+            .scope(Duration::from_millis(50), call)
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(request_count(&mut requests), 2);
+        assert!(
+            matches!(&events[0], StreamEvent::Retrying(reason) if reason.contains("response headers")),
+            "{events:?}"
+        );
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn header_timeout_retries_are_bounded_and_reported_clearly() {
+        let plans = (0..4)
+            .map(|_| Plan::Hold {
+                send_headers: false,
+                hold: Duration::from_secs(30),
+            })
+            .collect();
+        let (url, mut requests, task) = scripted_server(plans).await;
+        let provider = OpenAiProvider::new(url, None, "m".into());
+        let mut sink = |_| {};
+        let call = stream_with_retry(&provider, request(), &mut sink);
+        let result = REQUEST_TIMEOUT_OVERRIDE
+            .scope(Duration::from_millis(50), call)
+            .await;
+        let text = format!("{:#}", result.unwrap_err());
+        assert!(
+            text.contains("after 4 attempts (3 retries)") && text.contains("response headers"),
+            "{text}"
+        );
+        assert_eq!(request_count(&mut requests), 4);
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retry_after_is_honored_exactly() {
+        let (url, _requests, task) = server_with_headers(vec![
+            (503, "Retry-After: 1\r\n".into(), "busy".into()),
+            (200, String::new(), OK.into()),
+        ])
+        .await;
+        let provider = OpenAiProvider::new(url, None, "m".into());
+        let mut events = Vec::new();
+        let started = tokio::time::Instant::now();
+        let result = stream_with_retry(&provider, request(), &mut |e| events.push(e)).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert!(
+            matches!(&events[0], StreamEvent::Retrying(reason) if reason.starts_with("Retrying in 1s")),
+            "{events:?}"
+        );
+        task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stream_idle_before_output_is_retried() {
+        let (url, mut requests, task) = scripted_server(vec![
+            Plan::Hold {
+                send_headers: true,
+                hold: Duration::from_secs(3600),
+            },
+            Plan::Respond {
+                status: 200,
+                headers: String::new(),
+                body: OK.into(),
+                header_delay: Duration::ZERO,
+            },
+        ])
+        .await;
+        let provider = OpenAiProvider::new(url, None, "m".into());
+        let limits = crate::settings::ProviderStreamLimits {
+            idle_timeout_secs: 1,
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        let mut sink = |e| events.push(e);
+        let call = stream_with_retry(&provider, request(), &mut sink);
+        let call = sse::STREAM_LIMITS_OVERRIDE.scope(limits, call);
+        let result = REQUEST_TIMEOUT_OVERRIDE
+            .scope(Duration::from_millis(250), call)
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(request_count(&mut requests), 2);
+        assert!(
+            matches!(&events[0], StreamEvent::Retrying(reason) if reason.contains("no bytes")),
+            "{events:?}"
+        );
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connection_closed_midstream_before_output_is_retried() {
+        let (url, mut requests, task) = scripted_server(vec![
+            Plan::CloseAfterHeaders,
+            Plan::Respond {
+                status: 200,
+                headers: String::new(),
+                body: OK.into(),
+                header_delay: Duration::ZERO,
+            },
+        ])
+        .await;
+        let provider = OpenAiProvider::new(url, None, "m".into());
+        let mut events = Vec::new();
+        let result = stream_with_retry(&provider, request(), &mut |e| events.push(e)).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(request_count(&mut requests), 2);
+        assert!(
+            events.iter().any(|e| matches!(e, StreamEvent::Retrying(_))),
+            "{events:?}"
+        );
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connection_closed_before_headers_is_retried() {
+        let (url, mut requests, task) = scripted_server(vec![
+            Plan::CloseAfterRequest,
+            Plan::Respond {
+                status: 200,
+                headers: String::new(),
+                body: OK.into(),
+                header_delay: Duration::ZERO,
+            },
+        ])
+        .await;
+        let provider = OpenAiProvider::new(url, None, "m".into());
+        let mut events = Vec::new();
+        let result = stream_with_retry(&provider, request(), &mut |e| events.push(e)).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(request_count(&mut requests), 2);
+        assert!(
+            events.iter().any(|e| matches!(e, StreamEvent::Retrying(_))),
+            "{events:?}"
+        );
+        task.abort();
     }
 }

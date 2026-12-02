@@ -361,7 +361,7 @@ pub async fn read_stream_opts(
     // `message_stop` still ends the stream.
     let mut terminal = false;
     while let Some(event) = events.next().await {
-        let event = event?;
+        let event = event.map_err(sse::event_error)?;
         let data: Value = serde_json::from_str(&event.data)?;
         let kind = data["type"].as_str().unwrap_or(&event.event);
         let index = data["index"].as_u64().unwrap_or(0);
@@ -500,7 +500,12 @@ pub async fn read_stream_opts(
             _ => {}
         }
     }
-    anyhow::ensure!(completed, "{label} stream ended before message_stop");
+    if !completed {
+        return Err(sse::IncompleteStream {
+            message: format!("{label} stream ended before message_stop"),
+        }
+        .into());
+    }
     if opts.empty_fails && blocks.is_empty() {
         return Err(sse::EmptyStream {
             message: format!("{label} returned an empty response"),
@@ -572,17 +577,20 @@ impl Provider for AnthropicProvider {
         let client = crate::http::no_redirect_builder()
             .build()
             .context("creating Messages client")?;
-        let request = client
-            .post(format!("{}/messages", self.base_url.trim_end_matches('/')))
-            .header("anthropic-version", VERSION)
-            .header("accept", "text/event-stream")
-            .json(&self.body(req));
+        let body = self.body(req);
+        let (request, header_timeout) = super::json_request(
+            client
+                .post(format!("{}/messages", self.base_url.trim_end_matches('/')))
+                .header("anthropic-version", VERSION)
+                .header("accept", "text/event-stream"),
+            &body,
+        )?;
         let mut request = authorize(request, self.api_key.as_deref(), self.bearer);
         for (k, v) in &self.headers {
             request = request.header(k, v);
         }
         read_stream(
-            crate::http::send_with_header_timeout(request, crate::http::HEADER_TIMEOUT)
+            crate::http::send_with_header_timeout(request, header_timeout)
                 .await
                 .context("sending request")?,
             &self.label,

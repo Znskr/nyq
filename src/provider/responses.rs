@@ -99,7 +99,7 @@ pub async fn read_stream(
     let mut completed = false;
     let mut searches = HashSet::new();
     while let Some(event) = events.next().await {
-        let event = event?;
+        let event = event.map_err(sse::event_error)?;
         if event.data.trim() == "[DONE]" {
             break;
         }
@@ -175,7 +175,12 @@ pub async fn read_stream(
             _ => {}
         }
     }
-    anyhow::ensure!(completed, "{label} stream ended before response.completed");
+    if !completed {
+        return Err(sse::IncompleteStream {
+            message: format!("{label} stream ended before response.completed"),
+        }
+        .into());
+    }
     response.items = items.into_values().collect();
     Ok(response)
 }
@@ -228,18 +233,19 @@ pub struct ResponsesProvider {
 impl ResponsesProvider {
     pub async fn send(&self, req: Request<'_>, on_event: EventSink<'_>) -> Result<Response> {
         let body = body(&self.model, self.effort.as_deref(), req);
-        let mut request = crate::http::authed_client()
-            .post(format!("{}/responses", self.base_url.trim_end_matches('/')))
-            .header("accept", "text/event-stream")
-            .json(&body);
+        let (mut request, header_timeout) = super::json_request(
+            crate::http::authed_client()
+                .post(format!("{}/responses", self.base_url.trim_end_matches('/')))
+                .header("accept", "text/event-stream"),
+            &body,
+        )?;
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key);
         }
         for (k, v) in &self.headers {
             request = request.header(k, v);
         }
-        let response =
-            crate::http::send_with_header_timeout(request, crate::http::HEADER_TIMEOUT).await?;
+        let response = crate::http::send_with_header_timeout(request, header_timeout).await?;
         read_stream(response, &self.label, on_event).await
     }
 }
