@@ -5,6 +5,23 @@
 nyq 0.0.3 fixes startup after `nyq login` for profiles that remembered another
 provider from an older nyq.
 
+
+### Agent efficiency
+
+- **Leaner verification rounds.** Headless bug-fix guidance now asks for a cheap,
+  focused reproduction and one environment attempt, discouraging upstream answer
+  hunting and one-lookup-at-a-time exploration. Verify and review notes are
+  narrower: they reuse evidence already collected, avoid repeating passing tests,
+  and the high-effort self-review is proportional to production-code changes
+  rather than regression-test size.
+- **Earlier off-task steering.** Drift detection now intervenes after 8 quiet
+  tool rounds instead of 15, and repeated environment setup exhausts its grace
+  after 4 calls instead of 8.
+- **Cache-stable prompt-injection boundaries.** Tool-result and project-
+  instruction boundary nonces are stable within a process (keyed by a random
+  per-process secret) instead of changing on every request, preserving provider
+  prompt-cache prefixes without making the boundary predictable to content.
+
 ### Models
 
 - **Signing in makes nyq Pro the default.** A successful `nyq login` (browser

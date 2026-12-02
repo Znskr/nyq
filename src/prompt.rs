@@ -487,8 +487,25 @@ Relative paths still resolve from the working directory. Project instructions co
     s
 }
 
-fn marker_nonce() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
+fn boundary_secret() -> &'static str {
+    static SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SECRET.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
+}
+
+/// A boundary nonce stable for one marker identity in this process. It is
+/// keyed by a per-process secret so content cannot precompute it, while repeated
+/// requests keep byte-identical fences and the provider cache prefix survives.
+fn marker_nonce(identity: &str) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(boundary_secret().as_bytes());
+    h.update([0]);
+    h.update(identity.as_bytes());
+    h.finalize()
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Drop an exact copy of `marker` from `body`. The marker carries a nonce
@@ -504,8 +521,13 @@ fn without_marker(body: &str, marker: &str) -> String {
 
 /// Wrap `body` so a later line cannot forge the closing marker. Each call
 /// uses a fresh nonce.
+/// Wrap one dynamically produced untrusted body. This is for text stored in
+/// the transcript; provider-boundary tool results use a stable keyed nonce.
 pub(crate) fn fence(body: &str) -> String {
-    let nonce = marker_nonce();
+    fence_with_nonce(body, &uuid::Uuid::new_v4().simple().to_string())
+}
+
+fn fence_with_nonce(body: &str, nonce: &str) -> String {
     let end = format!("[nyq-end-untrusted {nonce}]");
     let body = without_marker(body, &end);
     format!("[nyq-untrusted {nonce}]\n{body}\n{end}")
@@ -517,15 +539,15 @@ pub(crate) fn fence(body: &str) -> String {
 /// allowlist because a missed rename would silently reopen injection. The
 /// stored conversation and UI keep the unwrapped result; providers call this
 /// only when building the request.
-pub(crate) fn fence_tool_output(_items: &[crate::types::Item], _id: &str, output: &str) -> String {
-    fence(output)
+pub(crate) fn fence_tool_output(_items: &[crate::types::Item], id: &str, output: &str) -> String {
+    fence_with_nonce(output, &marker_nonce(&format!("tool-result:{id}")))
 }
 
 fn instruction_section(label: &str, path: &str, text: &str, source: &str) -> String {
     let content = instruction_mode() == InstructionMode::UntrustedContent && source == "project";
     let hash = crate::hooks::content_hash(text.as_bytes());
     let path = serde_json::to_string(path).unwrap_or_else(|_| "\"unknown\"".into());
-    let nonce = marker_nonce();
+    let nonce = marker_nonce(&format!("project-instruction:{path}:{hash}"));
     let end = format!("[nyq-end-project-instruction {nonce}]");
     let text = without_marker(text, &end);
     let role = if content { "content" } else { "instruction" };
@@ -944,6 +966,11 @@ mod tests {
                 "{shown}"
             );
             assert!(shown.contains("[nyq-end-untrusted "), "{shown}");
+            assert_eq!(shown, fence_tool_output(&items, id, "attacker controlled"));
         }
+        assert_ne!(
+            fence_tool_output(&items, "g", "same"),
+            fence_tool_output(&items, "a", "same")
+        );
     }
 }

@@ -423,11 +423,38 @@ fn added_file_lines(path: &Path) -> usize {
         + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"))
 }
 
+fn is_test_path(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    let file = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    file.starts_with("test_")
+        || file.ends_with("_test.py")
+        || file.ends_with("_test.rs")
+        || file.ends_with("_test.go")
+        || file.ends_with(".test.js")
+        || file.ends_with(".test.ts")
+        || p.components().any(|c| {
+            matches!(
+                c.as_os_str()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "test" | "tests" | "testing" | "spec" | "specs" | "__tests__"
+            )
+        })
+}
+
 fn change_summary(cwd: &Path) -> Option<ChangeSummary> {
     let entries = source_status_entries(cwd)?;
     let numstat = diff_numstat(cwd);
     let mut summary = ChangeSummary::default();
     for (status, path) in entries {
+        if is_test_path(&path) {
+            continue;
+        }
         let lines = if status.starts_with('R') || status.starts_with('C') {
             usize::MAX / 4
         } else if status == "??" && !numstat.contains_key(&path) {
@@ -442,29 +469,27 @@ fn change_summary(cwd: &Path) -> Option<ChangeSummary> {
 }
 
 pub(crate) const APPROACH_NOTE: &str = "[Approach] This reads like a problem to fix in the code. Before editing, \
-reproduce it: a small script or test that shows the wrong behaviour, run to confirm it fails. Work out the correct \
-behaviour from the code, its tests and docs, not only from the report's example, and try a few variants of the \
-input. If the project cannot be imported or its tests cannot run, set up its environment first (a virtualenv, or \
-`python -m ensurepip`, with the configured package index) rather than stubbing parts out. Fix the cause where the \
-wrong value is produced, not only where it shows up. Work from the code here: looking elsewhere for a ready-made \
-fix costs time.";
+reproduce it cheaply: a small script or narrow test that shows the wrong behaviour. Work out the correct behaviour \
+from the code, its tests and docs, not only from the report's example. Batch related searches and reads instead of \
+taking one lookup per step. If the project cannot run, make one focused environment attempt (a virtualenv or \
+`python -m ensurepip` with the configured package index); if that does not work, use the strongest local check \
+available and say what could not run. Fix the cause where the wrong value is produced, not only where it shows up. \
+Work from the code here: do not download releases or search other trees for a ready-made fix.";
 
 pub(crate) const VERIFY_NOTE: &str = "[Verify] You changed code and nothing has run it since the last change. \
-Before your final answer, run your reproduction and the existing tests closest to the change (the test modules for \
-the files you edited; a narrow selection with a timeout, so a slow suite does not stall you). If a test fails, fix \
-the cause instead of deselecting the test or explaining it away. If running anything is truly impossible here, say \
-exactly what was not run.";
+Run your reproduction or the narrowest existing tests for the files you edited, with a timeout. If a test fails, \
+fix the cause instead of deselecting or explaining it away. Do not broaden this into a full environment rebuild. \
+If running anything is truly impossible here, say exactly what was not run.";
 
 pub(crate) const FAILED_NOTE: &str = "[Verify] The last run after your change reported failures (see its output \
-above). Find out whether your change caused them, fix the cause and run the tests again. Only a failure that also \
+above). Decide from that output whether your change caused them; fix caused failures and rerun the narrow test. \
+Use the evidence already collected where possible rather than restarting verification. Only a failure that also \
 happens on the original code may stay, and your answer must say so.";
 
-pub(crate) const REVIEW_NOTE: &str = "[Review] Before your final answer, review your diff (`git diff`). Is the fix \
-at the source of the problem rather than where it shows up? Do other call sites, subclasses or overrides of what \
-you changed need the same change? Which inputs and edge cases does it handle (empty or missing values, other forms \
-of the same input)? Does code you now call have preconditions you must meet? Is existing behaviour kept where it \
-should be? Fix what you find and rerun the related tests. Then answer, stating exactly what you ran and what \
-passed.";
+pub(crate) const REVIEW_NOTE: &str = "[Review] Before your final answer, do one focused review of `git diff`: \
+source versus symptom, other call sites that obviously need the same change, edge cases, preconditions, and \
+compatibility. Do not reopen settled exploration or repeat passing tests; only act on a concrete problem you find. \
+Then answer briefly, stating exactly what you ran and what passed.";
 
 impl Agent {
     /// Start of a turn: the effort in use, the git baseline, and the approach

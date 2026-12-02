@@ -27,13 +27,13 @@ use crate::tools::{Concurrency, ToolOutput};
 use crate::types::Item;
 
 /// Consecutive tool rounds without a workspace write before a steer.
-pub(crate) const QUIET_ROUNDS: usize = 15;
+pub(crate) const QUIET_ROUNDS: usize = 8;
 /// Off-site calls those rounds must include (and at least a third of them).
-const MIN_OFFSITE: usize = 5;
+const MIN_OFFSITE: usize = 4;
 /// Steers per turn.
 const MAX_STEERS: usize = 3;
 /// Environment setup calls tolerated before they count as an install loop.
-const SETUP_GRACE: usize = 8;
+const SETUP_GRACE: usize = 4;
 
 /// Per-turn drift state (reset at the start of each turn).
 #[derive(Default)]
@@ -572,7 +572,7 @@ mod tests {
 
     #[test]
     fn the_steer_names_the_workspace_and_asks_for_an_edit() {
-        let note = steer_note(15, 9, Path::new("/w"));
+        let note = steer_note(8, 5, Path::new("/w"));
         assert!(
             note.starts_with("[Steer]")
                 && note.contains("(/w)")
