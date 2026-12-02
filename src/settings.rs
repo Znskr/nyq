@@ -294,6 +294,10 @@ pub struct Settings {
     pub classifier_model: Option<String>,
     /// Default sandbox when `--sandbox` isn't given: workspace-write, read-only or off.
     pub sandbox: String,
+    /// Let sandboxed commands write the real shared toolchain caches instead of
+    /// per-workspace private caches. This weakens cross-project cache isolation;
+    /// a project settings file cannot set it.
+    pub sandbox_shared_caches: bool,
     /// Refuse edits to files not read this session, or changed on disk since.
     pub read_before_edit: bool,
     /// Compact automatically at this share of the context window (percent; 0 = never).
@@ -418,6 +422,7 @@ impl Default for Settings {
             permission_mode: "ask".into(),
             classifier_model: None,
             sandbox: "workspace-write".into(),
+            sandbox_shared_caches: false,
             read_before_edit: true,
             auto_compact: 80,
             // Elsewhere the bell is the only sound, so it stays opt-in.
@@ -1575,6 +1580,32 @@ mod tests {
         assert!(s.ci_trust_repo);
         assert_eq!(s.ci_env_passthrough, ["GITHUB_TOKEN"]);
         assert!(s.ci_allow_network_git);
+    }
+
+    #[test]
+    fn shared_caches_opt_in_is_user_only() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cwd.path().join(".nyq")).unwrap();
+        std::fs::write(
+            cwd.path().join(".nyq/settings.toml"),
+            "sandbox_shared_caches = true\n",
+        )
+        .unwrap();
+        let (s, warnings) = load_layered(home.path(), cwd.path());
+        assert!(!s.sandbox_shared_caches);
+        assert!(
+            warnings.iter().any(|w| w.contains("sandbox_shared_caches")),
+            "{warnings:?}"
+        );
+
+        std::fs::write(
+            file::user_path(home.path()),
+            "sandbox_shared_caches = true\n",
+        )
+        .unwrap();
+        let (s, _) = load_layered(home.path(), cwd.path());
+        assert!(s.sandbox_shared_caches);
     }
 
     #[test]

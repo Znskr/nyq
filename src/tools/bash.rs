@@ -176,6 +176,105 @@ impl Tool for Bash {
     }
 }
 
+fn trim_path_token(token: &str) -> &str {
+    token.trim_matches(|c| {
+        matches!(
+            c,
+            '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | ':'
+        )
+    })
+}
+
+fn writable_or_scratch(
+    path: &std::path::Path,
+    cwd: &std::path::Path,
+    sandbox: &crate::sandbox::Policy,
+) -> bool {
+    path.starts_with(cwd)
+        || sandbox.writable.iter().any(|root| path.starts_with(root))
+        || path.starts_with("/tmp")
+        || path.starts_with("/var/tmp")
+        || path.starts_with("/private/tmp")
+        || path.starts_with("/private/var/tmp")
+}
+
+fn credential_shaped(path: &std::path::Path) -> bool {
+    let text = path.to_string_lossy();
+    text.contains("/.ssh")
+        || text.contains("/.aws")
+        || text.contains("/.gnupg")
+        || text.contains("/.nyq")
+        || text.ends_with("/.npmrc")
+        || text.ends_with("/.pypirc")
+        || text.ends_with("/.netrc")
+        || text.ends_with("/credentials")
+        || text.ends_with("/credentials.toml")
+        || text.ends_with("/gradle.properties")
+        || text.ends_with("/settings.xml")
+        || text.ends_with("/settings-security.xml")
+}
+
+/// Best-effort extraction of the path named by a failed tool. Tools report
+/// the failing path either on the permission-error line itself or a few
+/// lines above it (notably cargo's `Caused by:` format).
+fn denied_path(
+    content: &str,
+    cwd: &std::path::Path,
+    sandbox: &crate::sandbox::Policy,
+) -> Option<std::path::PathBuf> {
+    use std::path::Path;
+    let re = regex::Regex::new(r#"/[^\s'"`]+"#).ok()?;
+    let lines: Vec<&str> = content.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let permission = [
+            "Permission denied",
+            "Read-only file system",
+            "Operation not permitted",
+        ]
+        .iter()
+        .any(|needle| line.contains(needle));
+        if !permission {
+            continue;
+        }
+        let first = i.saturating_sub(4);
+        for j in (first..=i).rev() {
+            let matches: Vec<_> = re.find_iter(lines[j]).collect();
+            for m in matches.iter().rev() {
+                let raw = trim_path_token(m.as_str());
+                if raw.len() <= 1 {
+                    continue;
+                }
+                let path = Path::new(raw);
+                if !writable_or_scratch(path, cwd, sandbox) {
+                    return Some(path.to_path_buf());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sandbox_hint(content: &str, cwd: &std::path::Path, sandbox: &crate::sandbox::Policy) -> String {
+    if let Some(path) = denied_path(content, cwd, sandbox) {
+        if credential_shaped(&path) {
+            return format!(
+                "(The sandbox blocked `{}`: credential stores stay read-masked and unwritable even when a cache directory is writable.)",
+                path.display()
+            );
+        }
+        let cache = if sandbox.shared_caches {
+            "`sandbox_shared_caches` is already on"
+        } else {
+            "set `sandbox_shared_caches = true` in `~/.nyq/settings.toml` only if you accept sharing mutable toolchain caches across projects"
+        };
+        return format!(
+            "(Sandbox blocked the write to `{}` outside the workspace. For a toolchain cache, {cache}; otherwise use a reviewed `--add-dir` or `--sandbox off` (`--allow-network` for network).)",
+            path.display()
+        );
+    }
+    "(Sandbox blocked a write outside the workspace or network access. Toolchain cache writes normally go to a per-workspace cache; use `sandbox_shared_caches = true` only for shared-cache risk, `--add-dir`/`--sandbox off` for reviewed paths, or `--allow-network` for network.)".to_string()
+}
+
 /// Run a shell command, draining output into a bounded tail while it arrives.
 /// `timeout` of `None` waits until the command exits or `cancel` fires.
 pub(crate) async fn run_shell(
@@ -327,7 +426,8 @@ async fn run_command(
         && sandbox.mode != crate::sandbox::Mode::Off
         && denied.iter().any(|d| content.contains(d))
     {
-        push_line(&mut content, "(The sandbox blocks writes outside the workspace and, unless allowed, network access. If this command needs that, ask the user to rerun nyq with --sandbox off or --allow-network.)");
+        let hint = sandbox_hint(&content, cwd, sandbox);
+        push_line(&mut content, &hint);
     }
     for warning in &link_warnings {
         push_line(&mut content, warning);
@@ -880,6 +980,33 @@ mod tests {
     use super::*;
     use std::time::Instant;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn sandbox_hint_names_the_denied_path_and_cache_setting() {
+        let cwd = std::path::Path::new("/work/project");
+        let sandbox = crate::sandbox::Policy {
+            mode: crate::sandbox::Mode::WorkspaceWrite,
+            ..Default::default()
+        };
+        let output = "error: failed to create directory `/home/u/.cache/pip/wheels/ab`\n\nCaused by:\n  Permission denied (os error 13)";
+        let hint = sandbox_hint(output, cwd, &sandbox);
+        assert!(hint.contains("/home/u/.cache/pip/wheels/ab"), "{hint}");
+        assert!(hint.contains("sandbox_shared_caches = true"), "{hint}");
+        assert!(hint.contains("--add-dir"), "{hint}");
+    }
+
+    #[test]
+    fn sandbox_hint_does_not_recommend_cache_writes_for_credentials() {
+        let cwd = std::path::Path::new("/work/project");
+        let sandbox = crate::sandbox::Policy {
+            mode: crate::sandbox::Mode::WorkspaceWrite,
+            ..Default::default()
+        };
+        let hint = sandbox_hint("open /home/u/.npmrc: Permission denied", cwd, &sandbox);
+        assert!(hint.contains("/home/u/.npmrc"), "{hint}");
+        assert!(hint.contains("credential"), "{hint}");
+        assert!(!hint.contains("sandbox_shared_caches = true"), "{hint}");
+    }
 
     fn make_ctx(dir: &std::path::Path, cancel: &CancellationToken) -> ToolCtx {
         // Sandbox enforcement is covered by tests/sandbox.rs, which can

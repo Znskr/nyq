@@ -1367,6 +1367,62 @@ not. With the network off, `trustd` is denied as well. With `--allow-network`,
 certificate checks work, while keychain reads and the `security` tool stay
 denied. `open`, `osascript` and keychain-backed git credentials therefore do
 not work inside the sandbox.
+
+Toolchain caches are handled separately from the rest of the home directory.
+In `workspace-write`, nyq points cache variables at a private per-workspace
+cache root instead of the shared home cache: `XDG_CACHE_HOME`, `CARGO_HOME`,
+`npm_config_cache`/`NPM_CONFIG_CACHE`, the current and legacy pnpm cache/store
+variables, `YARN_CACHE_FOLDER`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `GOCACHE`,
+`GOMODCACHE`, `GRADLE_USER_HOME`, `SCCACHE_DIR`, `CCACHE_DIR`,
+`PRE_COMMIT_HOME`, `HOMEBREW_CACHE`, `HOMEBREW_LOGS` and `HOMEBREW_TEMP`.
+`MAVEN_ARGS` also gains `-Dmaven.repo.local=` for Maven 3.9 and newer. Because
+sccache's client/daemon protocol uses loopback TCP, a `RUSTC_WRAPPER` naming
+sccache is removed for networkless sandboxed commands with a one-line note;
+`SCCACHE_DIR` is still redirected, and `--allow-network` keeps the wrapper
+when loopback daemon IPC is acceptable. The root honors `XDG_STATE_HOME` when
+set; otherwise it is `~/.local/state/nyq/sandbox-cache/<workspace-hash>` on
+Linux and `~/Library/Caches/nyq/sandbox-cache/<workspace-hash>` on macOS. It
+is mode 0700 and keyed by the canonical workspace path; it is not project
+content.
+
+The private cache is seeded with a read-through snapshot of selected existing
+cache trees (Cargo `registry` and `git`, npm `_cacache`, the pnpm store, Go
+modules, Gradle cache/wrapper/JDK trees, Maven's repository, and the matching
+XDG cache subtrees). Files are copy-on-write clones where the filesystem
+supports them (`clonefile` on APFS, `FICLONE` on Linux), small metadata files
+are copied, and large files fall back to symlinks. Hard links are never used:
+a hard-linked cache file could be rewritten in place and poison the shared
+cache. A symlinked large artifact remains readable, while an in-place rewrite
+through it fails closed because its target is outside the writable roots.
+Cache formats that replace entries atomically then write the replacement in
+the private tree. This keeps warm caches useful without making global cache
+entries mutable. Package-manager credential and configuration files such as
+`~/.cargo/credentials.toml`, `~/.npmrc`, `~/.pypirc`,
+`~/.gradle/gradle.properties` and Maven `settings.xml` are not seeded; they
+remain read-masked and unwritable. Toolchain installation state is not cache:
+rustup toolchains, Cargo-installed binaries, the Homebrew prefix and
+Homebrew's cellar are still not writable.
+
+A user who accepts cross-project cache poisoning can opt into the real shared
+caches with this line in the user settings file (`~/.nyq/settings.toml`, not a
+project `.nyq/settings.toml`):
+
+```toml
+sandbox_shared_caches = true
+```
+
+Even then nyq grants only cache-shaped trees, not whole toolchain homes:
+Cargo's registry/git trees and exact root cache bookkeeping files rather than
+all of `CARGO_HOME`, and Gradle's caches/wrapper/JDK trees rather than all of
+`GRADLE_USER_HOME`. Package credential files stay unwritable. Do not enable
+this for untrusted repositories; a build script in one project can otherwise
+plant cache entries later builds of other projects may trust. When a command
+still fails because it writes elsewhere, the bash tool result names the denied
+path when it can be identified and the relevant override (`--add-dir`,
+`--sandbox off`, `--allow-network`, or this setting for a shared toolchain
+cache). Windows has no shell sandbox; commands there already run unconfined,
+so no cache redirection is needed or applied.
+
 On both, `.git/hooks`, `.git/config` and `.git/info` are made read-only inside
 the sandbox while the rest of `.git` stays writable, so `git commit` still works
 but a sandboxed command cannot plant hooks or Git config that would run later
@@ -1413,7 +1469,7 @@ such as `.gitattributes`, `.gitmodules` and repo-local git config can race their
 later use even when the last validation is immediately before command construction
 (the final construction-to-`exec` window remains); and user-level escape hatches
 collapse otherwise careful boundaries. Treat `ci_env_passthrough`,
-`ci_allow_network_git`, `macos_allow_pasteboard`,
+`ci_allow_network_git`, `macos_allow_pasteboard`, `sandbox_shared_caches`,
 `NYQ_SANDBOX_ALLOW_CREDENTIALS=1` and `--sandbox off` as high-impact overrides:
 never paste them from untrusted instructions, and review active settings before
 unattended runs.
