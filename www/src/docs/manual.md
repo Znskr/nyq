@@ -1210,9 +1210,29 @@ bypass it. Subagents and background children inherit the parent's latch even
 when their task does not copy untrusted text verbatim.
 
 Ordinary workspace-local writes and read-only shell commands can still run
-unattended. ACP sessions still send a real permission request in yolo mode for
-these calls, with allow-once and reject only; print/headless mode denies them
-unless `--prompt-permissions` can reach a terminal. Approval is scoped to the
+unattended. Files in the workspace you launched nyq in are trusted by default;
+listing directories (including parent directories) never taints, while files
+outside the workspace and files nyq knows were written from untrusted content
+still do. Normal development commands do not become web taint merely because
+they may use the network: tests, builds, package installs from configured
+indexes, and workspace `git fetch`/`pull`/`push` operations carry only `exec`
+provenance. `web:<host>` is for attacker-controlled remote content entering
+context or a file: `web_fetch`/`web_search`, MCP/extension/external content,
+a direct `curl`/`wget` response written to stdout, remote text displayed by
+API clients such as `gh pr view`, and explicit downloads. `web:net` now means
+only that such remote content was downloaded without a parseable host; it no
+longer means “this command can use the network”. Other indirect network
+output (for example a Python script that chooses to fetch and print a page) is
+a documented residual detection gap, not a reason to taint every shell command.
+
+Explicit `yolo` is a full-trust decision for the structural boundary: outside
+the CI profile it is not blocked merely because untrusted content is present.
+Deny rules, conditional taint rules, and the separate mandatory-person rule
+for an external-agent task that itself copies untrusted content still apply.
+In `ask` and `auto` the boundary is unchanged. ACP/print sessions in those
+modes send a real permission request; print/headless mode denies them unless
+`--prompt-permissions` can reach a terminal, printing the long explanation and
+escape hatch once rather than flooding stderr on every later denial. Approval is scoped to the
 one pending action: it never covers queued follow-ups, steering input, later
 turns or background tasks. The mandatory-person prompt offers narrow durable approval first when the
 action can be scoped: exact shell argv (`bash:=v3:<JSON binding>`), an exact MCP
@@ -1224,14 +1244,18 @@ only when you type the full phrase `trust session`; `a`, `always`, `t` and
 `trust` are rejected there with a corrective message. Saving that rule is a person-approved
 user-level grant and continues to apply while untrusted context is present.
 Choosing `Always` remains the separate, visibly labelled broad decision to
-trust all untrusted context for the rest of the session. In the CI profile boundary side effects fail closed unless your own
-explicit allow rule covers the exact action or the command is in user-level
-`ci_allowed_commands`. The boundary is a user-level setting only:
+trust all untrusted context for the rest of the session. In the CI profile boundary side effects still fail closed even though the
+profile uses headless yolo: there is no person present and the checkout is
+untrusted by definition. They run only when your own explicit allow rule covers
+the exact action or the command is in user-level `ci_allowed_commands`. The boundary is a user-level setting only:
 `"taint": {"context_boundary": false}` in `~/.nyq/permissions.json` disables
 it for people who explicitly accept that risk. A project `.nyq/permissions.json`
 cannot enable, disable, or otherwise control it.
 
-Taint follows work that is handed on. A `subagent` call has the `exec`, `net`
+Taint follows work that is handed on, but a child is not untrusted merely
+because it is a child. An untainted child report is trusted; a child that saw
+or inherited web/MCP/extension/external content propagates those original
+labels with its report and with files it wrote. A `subagent` call has the `exec`, `net`
 and `write` effects; when its task copies untrusted text, the child starts out
 knowing that, so its own calls that copy the task are tainted the same way, and
 its classifier sees the task as evidence and your request to the parent as the

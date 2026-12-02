@@ -265,6 +265,46 @@ fn session_items(home: &std::path::Path) -> Vec<Value> {
 }
 
 #[test]
+fn headless_yolo_workspace_reads_and_local_commands_do_not_hit_the_boundary() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("notes.txt"), "project notes\n").unwrap();
+    std::fs::write(work.path().join("check.py"), "print('tests pass')\n").unwrap();
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(work.path())
+        .output()
+        .unwrap();
+
+    // The multiline quoting here defeated the shell provenance parser in the
+    // regression: the command was conservatively treated as network output,
+    // after which every test run was denied even in explicit yolo mode.
+    let python_probe = "python3 -c \"import sys\\nprint('local only', sys.version_info[0])\"";
+    let (url, seen) = fake_server(vec![
+        vec![tool_call("read_file", json!({"path": "notes.txt"}))],
+        vec![tool_call("bash", json!({"command": python_probe}))],
+        vec![tool_call("bash", json!({"command": "python3 check.py"}))],
+        vec![delta(json!({"content": "Read, probed, and tested."}))],
+    ]);
+    let mut command = print_command(work.path(), home.path(), &url);
+    command.env("NYQ_CONTEXT_WINDOW", "100000");
+    let out = command
+        .arg("read the project, probe python, then run the tests")
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("Prompt-injection boundary"), "{stderr}");
+    assert!(!stderr.contains("needs a person's approval"), "{stderr}");
+    let bodies = serde_json::to_string(&*seen.lock().unwrap()).unwrap();
+    assert!(
+        !bodies.contains("Denied by the prompt-injection boundary"),
+        "{bodies}"
+    );
+    assert!(bodies.contains("tests pass"), "{bodies}");
+}
+
+#[test]
 fn auto_compaction_and_resume_discard_earlier_tool_output() {
     let work = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();

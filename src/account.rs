@@ -1230,6 +1230,9 @@ mod tests {
             "ZALTHAR_API_KEY",
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
+            "DEEPSEEK_API_KEY",
+            "OPENCODE_API_KEY",
+            "XAI_API_KEY",
         ];
         struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
         impl Drop for Restore {
@@ -1323,6 +1326,9 @@ mod tests {
             "ZALTHAR_API_KEY",
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
+            "DEEPSEEK_API_KEY",
+            "OPENCODE_API_KEY",
+            "XAI_API_KEY",
         ];
         let saved: Vec<_> = keys.iter().map(|&k| (k, std::env::var_os(k))).collect();
         for key in keys {

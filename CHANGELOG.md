@@ -83,7 +83,17 @@ graph, scripts). Old sessions, settings and permission files keep loading.
   server, child, exec). `ask`/`deny` rules can be conditional, such as
   `"deny": ["exec when tainted-by:web"]`, and apply in every mode. The
   classifier now reviews every tool, not only `bash`. `"taint": {"mode":
-  "strict"}` turns on built-in rules. Taint follows a delegated task into the
+  "strict"}` turns on built-in rules. Workspace files remain trusted by
+  default, directory listings never taint, and ordinary local development
+  commands (tests, builds, package installs, workspace git operations) no
+  longer become `web:net` merely because they may use the network. `web:net`
+  is reserved for downloaded remote content without a parseable host; direct
+  `curl`/`wget` output to stdout and remote text displayed by clients such as
+  `gh pr view` are web provenance. Child reports are trusted when the child
+  was untainted and propagate the child's original labels when it was not.
+  Explicit yolo trusts the structural prompt-injection boundary outside the
+  fail-closed CI profile; deny rules, conditional taint rules, and tainted
+  external-agent tasks still require their configured/person approval. Taint follows a delegated task into the
   subagent (and across a named child's later messages and resumes), sticks to
   every later call of a script that read untrusted content, and stays on a
   script's result. An external agent's report and the files it changed (found
