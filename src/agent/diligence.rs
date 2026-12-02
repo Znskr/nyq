@@ -226,7 +226,17 @@ pub fn run_failed(out: &ToolOutput) -> bool {
     while !text.is_char_boundary(start) {
         start += 1;
     }
-    out.is_error || FAILED.is_match(&text[start..])
+    let nonzero_exit = text[start..].lines().any(|line| {
+        line.strip_prefix("exit code ")
+            .and_then(|rest| {
+                rest.split(|c: char| !c.is_ascii_digit() && c != '-')
+                    .next()
+                    .and_then(|n| n.parse::<i32>().ok())
+            })
+            .is_some_and(|code| code != 0)
+            || line.starts_with("killed by signal ")
+    });
+    out.is_error || nonzero_exit || FAILED.is_match(&text[start..])
 }
 
 /// A request that reads like something to fix.
@@ -681,6 +691,8 @@ mod tests {
             "Traceback (most recent call last):\n  File \"x\"\nValueError: boom"
         )));
         assert!(run_failed(&ToolOutput::err("exit code 1")));
+        assert!(run_failed(&ok("compile error\nexit code 2")));
+        assert!(!run_failed(&ok("done\nexit code 0")));
         assert!(!run_failed(&ok("==== 12 passed in 3.1s ====")));
         assert!(!run_failed(&ok("Ran 31 tests in 0.2s\n\nOK (skipped=1)")));
         assert!(!run_failed(&ok("0 failed")));
