@@ -150,14 +150,26 @@ conversation; when the new model belongs to a different provider and context exi
 nyq prints a visible notice that the retained context will be sent to that provider on
 the next request. Use `/new` first if it must not leave the original provider.
 
-A request that fails before anything was streamed (HTTP 429, 500, 502, 503, 504,
-Anthropic's 529 overload, the same errors reported inside the stream, or a
-connection error or timeout) is retried up to three times with backoff,
-honoring the server's `Retry-After` up to 8 seconds; the status line shows
-`Retrying in Ns`. A `Retry-After` over a minute (a spent quota) is reported at
-once, and Zalthar's `plan_quota_exceeded` 429 is never retried: the message
-says when the plan window resets. Errors with a JSON body read like
-`API access denied · HTTP 403 · Provider: X · code: message`.
+Model requests (chat completions, Responses and Messages streams) wait much
+longer for their first response byte than small control calls because a busy
+endpoint may queue a request before prefill: the base header deadline is
+`request_timeout_secs` in settings.toml (default 300 seconds, or
+`NYQ_REQUEST_TIMEOUT_SECS`; `NYQ_REQUEST_TIMEOUT` is also accepted). It grows
+by one second per 8 KiB of serialized request body, capped at four times the
+base, so very large prompts get proportionally more time without making a
+turn unbounded. Model listings, sign-in/whoami calls and update checks keep
+their own short timeouts.
+
+A request that fails before anything was streamed (HTTP 429, 500, 502, 503,
+504, Anthropic's 529 overload, the same errors reported inside the stream, a
+connection error or reset, a response-header timeout, or a stream that goes
+idle before producing output) is retried up to three times with exponential
+backoff and jitter. The server's `Retry-After` is honored exactly up to one
+minute; the status line shows `Retrying in Ns`. A `Retry-After` over a minute
+(a spent quota) is reported at once, and Zalthar's `plan_quota_exceeded` 429
+is never retried: the message says when the plan window resets. If the retries
+are exhausted the error says how many attempts were made. Errors with a JSON
+body read like `API access denied · HTTP 403 · Provider: X · code: message`.
 
 ### Add a compatible provider (no config editing)
 
@@ -1878,6 +1890,7 @@ compares two result files.
 | `NYQ_PERMISSION_MODE=ask\|auto\|yolo` | default permission mode, below `--permission-mode`/`--yolo` and above settings (also applies to `-p`) |
 | `NYQ_DEBUG=1` | like `--debug`: developer-only features (the `/tools` menu) for this run |
 | `NYQ_MAX_OUTPUT_TOKENS=N` | per-request output cap (`max_tokens`) for the DeepSeek and Anthropic wires; also `max_output_tokens` in settings.toml. Default: the endpoint's listing or catalog value, else 256k on `api.deepseek.com` and 32k elsewhere |
+| `NYQ_REQUEST_TIMEOUT_SECS=N` | base response-header deadline for model requests in seconds (default 300; large serialized requests extend it proportionally, up to 4×). Also `request_timeout_secs` in settings.toml; `NYQ_REQUEST_TIMEOUT` is accepted as an alias. Control calls keep their short timeouts |
 | `NYQ_AGENT_EFFORT=low\|medium\|high` | how much nyq checks its own code changes (see "Agent effort"); also `agent_effort` in settings.toml. Default: medium for `-p`, low interactively |
 | `NYQ_MAX_AGENT_STEPS=N` | cap on model requests per turn (interactive default unlimited; headless/print default 200; 0 is unlimited; also `max_agent_steps` in settings.toml). At 80% the model is told to make its best edit; after the cap it gets 3 steps to finish, then nyq stops with a notice |
 | `NYQ_MAX_AGENT_COST_USD=X` | priced cost ceiling per turn (default unlimited; 0 is unlimited; also `max_agent_cost_usd` in settings.toml). Unknown provider/model pricing cannot enforce it |
@@ -1925,4 +1938,6 @@ bounds one tool call's arguments (8 MiB) and `max_tool_arguments_total_bytes` bo
 every call in the response (32 MiB). `max_items` bounds content blocks, output items,
 and tool calls (1024). `idle_timeout_secs` ends a stream that sends no bytes for 3
 minutes; `total_timeout_secs` ends it after one hour. A zero value keeps that field's
-default. Hitting a cap ends the turn with an error.
+default. An idle stall before any output is a retryable transport failure; once
+output has streamed, or when a byte/item/total cap is hit, the turn ends with an
+error rather than risking duplicated output.
