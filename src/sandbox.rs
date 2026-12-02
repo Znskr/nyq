@@ -160,6 +160,15 @@ fn print_note_once(line: &str) {
     }
 }
 
+/// The private per-workspace toolchain cache could not be created: say so once
+/// and run without it (global caches stay read-only).
+fn warn_cache_unavailable(root: &Path, err: &std::io::Error) {
+    print_note_once(&format!(
+        "nyq: sandbox toolchain cache unavailable ({}: {err}); commands run without it, and writes to shared caches stay blocked",
+        root.display()
+    ));
+}
+
 /// First argument of the hidden re-exec helper: `nyq __sandbox ...`.
 pub const HELPER_ARG: &str = "__sandbox";
 
@@ -1307,11 +1316,16 @@ pub fn shell_command(
                 adjusted.writable.push(file);
             }
         } else if let Some(plan) = cache::plan(&adjusted, cwd) {
-            plan.prepare().map_err(|e| {
-                anyhow::anyhow!("preparing the sandbox cache {}: {e}", plan.root.display())
-            })?;
-            adjusted.writable.push(plan.root.clone());
-            cache_plan = Some(plan);
+            // A read-only or missing home (containers, CI images) must not
+            // break every sandboxed command: without the private cache the
+            // command runs as before, with global caches unwritable.
+            match plan.prepare() {
+                Ok(()) => {
+                    adjusted.writable.push(plan.root.clone());
+                    cache_plan = Some(plan);
+                }
+                Err(e) => warn_cache_unavailable(&plan.root, &e),
+            }
         }
     }
     let policy = &adjusted;

@@ -1271,3 +1271,52 @@ printf 'log:'; git log --oneline >/dev/null 2>&1; echo $?
     assert!(stdout.contains("AUTHORIZATION: basic secret"), "{stdout}");
     assert!(stdout.contains("dummy-helper"), "{stdout}");
 }
+
+#[test]
+fn an_unusable_cache_root_does_not_break_sandboxed_commands() {
+    if !landlock_available() {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let nyq_home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // A regular file where the state directory should be: the private cache
+    // root cannot be created.
+    let blocked = home.path().join("state-is-a-file");
+    std::fs::write(&blocked, "").unwrap();
+
+    let args = serde_json::json!({"command": "echo still-runs"}).to_string();
+    let call = delta(
+        json!({"tool_calls": [{"index": 0, "id": "run", "type": "function",
+        "function": {"name": "bash", "arguments": args}}]}),
+    );
+    let (url, seen) = fake_model_server(vec![vec![call], vec![delta(json!({"content": "done"}))]]);
+    let out = Command::new(env!("CARGO_BIN_EXE_nyq"))
+        .args([
+            "--print",
+            "--yolo",
+            "--sandbox",
+            "workspace-write",
+            "run it",
+        ])
+        .current_dir(work.path())
+        .env("NYQ_HOME", nyq_home.path())
+        .env("HOME", home.path())
+        .env("XDG_STATE_HOME", &blocked)
+        .env("NYQ_BASE_URL", &url)
+        .env("NYQ_MODEL", "fake-model")
+        .env_remove("NYQ_API_KEY")
+        .env_remove("NYQ_PROVIDER")
+        .env_remove("XDG_CACHE_HOME")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains("sandbox toolchain cache unavailable"),
+        "{stderr}"
+    );
+    let bodies = seen.lock().unwrap();
+    let tool_result = bodies[1]["messages"].to_string();
+    assert!(tool_result.contains("still-runs"), "{tool_result}");
+}
