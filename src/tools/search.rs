@@ -347,9 +347,9 @@ impl Tool for Grep {
             .and_then(Value::as_str)
             .unwrap_or("content")
         {
-            "content" => Output::Content,
-            "files" => Output::Files,
-            "count" => Output::Count,
+            "content" | "output" | "lines" | "matches" | "matching_lines" => Output::Content,
+            "files" | "paths" | "files_with_matches" | "files-with-matches" => Output::Files,
+            "count" | "counts" | "count_matches" => Output::Count,
             other => {
                 return ToolOutput::err(format!(
                     "grep: output must be \"content\", \"files\" or \"count\", got {other:?}."

@@ -430,8 +430,13 @@ impl Agent {
                     &out,
                     footprint.as_ref().map(Footprint::ran),
                 );
-                // A cancelled call did not fail: no repeat nudge for it.
-                if out.is_error && !cancel.is_cancelled() {
+                // A cancelled call did not fail: no repeat nudge for it. For
+                // shell commands, a completed non-zero/test-failing run is
+                // not a tool error, but repeating that exact outcome is still
+                // a failure loop worth interrupting.
+                let failed_outcome =
+                    out.is_error || (name == "bash" && crate::agent::diligence::run_failed(&out));
+                if failed_outcome && !cancel.is_cancelled() {
                     let n = failures
                         .entry((name.clone(), arguments.clone()))
                         .or_default();
@@ -1000,6 +1005,74 @@ impl Agent {
         }
     }
 
+    /// Canonicalize harmless argument spellings models commonly use before
+    /// schema validation, hooks, permission matching and execution all see the
+    /// same call. This accepts aliases only when the canonical key is absent; it
+    /// never merges or overrides two spellings.
+    fn normalize_builtin_args(name: &str, args: &mut Value) {
+        let Some(map) = args.as_object_mut() else {
+            return;
+        };
+        let alias =
+            |map: &mut serde_json::Map<String, Value>, canonical: &str, aliases: &[&str]| {
+                if map.contains_key(canonical) {
+                    return;
+                }
+                for old in aliases {
+                    if let Some(v) = map.remove(*old) {
+                        map.insert(canonical.to_string(), v);
+                        break;
+                    }
+                }
+            };
+        match name {
+            "read_file" | "write_file" | "edit_file" | "multi_edit" | "edit_range" | "list_dir"
+            | "glob" | "grep" => {
+                alias(map, "path", &["file_path", "filename", "file"]);
+            }
+            _ => {}
+        }
+        match name {
+            "read_file" => {
+                alias(map, "offset", &["start_line", "line_offset", "start"]);
+                alias(map, "limit", &["max_lines", "num_lines", "lines"]);
+            }
+            "bash" => {
+                alias(map, "timeout_secs", &["timeout", "timeout_seconds"]);
+            }
+            "grep" => {
+                if let Some(output) = map
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                {
+                    let canonical = match output.as_str() {
+                        "output" | "lines" | "matches" | "matching_lines" => Some("content"),
+                        "paths" | "files_with_matches" | "files-with-matches" => Some("files"),
+                        "counts" | "count_matches" => Some("count"),
+                        _ => None,
+                    };
+                    if let Some(canonical) = canonical {
+                        map.insert("output".into(), Value::String(canonical.into()));
+                    }
+                }
+            }
+            "glob" => {
+                if let Some(mode) = map.get("mode").and_then(Value::as_str).map(str::to_string) {
+                    let canonical = match mode.as_str() {
+                        "paths" | "files" => Some("list"),
+                        "total" => Some("count"),
+                        _ => None,
+                    };
+                    if let Some(canonical) = canonical {
+                        map.insert("mode".into(), Value::String(canonical.into()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Hooks, permissions and approval for one call. `Done` carries the
     /// result of a call that was answered without running (denied, blocked,
     /// a question for the user, MCP tool search).
@@ -1094,7 +1167,8 @@ impl Agent {
         }
 
         let session_id = ctx.session_id.clone();
-        let mut arguments = std::borrow::Cow::Borrowed(arguments);
+        Self::normalize_builtin_args(name, &mut args);
+        let mut arguments: std::borrow::Cow<str> = std::borrow::Cow::Owned(args.to_string());
         match self
             .hooks
             .pre_tool_use(name, &args, &self.cwd, session_id.as_deref(), cancel)
@@ -1749,6 +1823,27 @@ mod tests {
     use super::*;
     use crate::agent::test_support::*;
     use crate::types::{Response, StreamEvent, Usage};
+
+    #[test]
+    fn builtin_argument_aliases_are_canonicalized_without_overriding() {
+        let mut args = serde_json::json!({"file_path":"src/main.rs","start_line":4,"max_lines":8});
+        Agent::normalize_builtin_args("read_file", &mut args);
+        assert_eq!(args["path"], "src/main.rs");
+        assert_eq!(args["offset"], 4);
+        assert_eq!(args["limit"], 8);
+
+        let mut args = serde_json::json!({"path":"a.rs","file_path":"ignored.rs"});
+        Agent::normalize_builtin_args("edit_file", &mut args);
+        assert_eq!(args["path"], "a.rs");
+        assert_eq!(args["file_path"], "ignored.rs");
+
+        let mut args = serde_json::json!({"output":"output"});
+        Agent::normalize_builtin_args("grep", &mut args);
+        assert_eq!(args["output"], "content");
+        let mut args = serde_json::json!({"timeout":30});
+        Agent::normalize_builtin_args("bash", &mut args);
+        assert_eq!(args["timeout_secs"], 30);
+    }
 
     /// Answers approvals with `answer`, recording (rule, save_rule) per request.
     struct ScriptUi {
