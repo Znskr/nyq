@@ -531,7 +531,7 @@ commands—its conservative command prefix is listed in your own settings:
 ci_allowed_commands = ["cargo test", "cargo build", "npm run build"]
 ```
 
-Entries match the exact argv after shell quote removal, and are also bound to the workspace and the executable the PATH lookup resolved at approval time. `cargo test` allows
+Entries match the exact argv after shell quote removal, and are also bound to the workspace and the executable the PATH lookup resolved at approval time. Leading shell `NAME=value` assignments are part of the exact argv but are skipped when the executable is resolved. `cargo test` allows
 only `cargo test`: it does not allow unlisted flags, extra operands, or
 anything after `--`. To broaden an entry deliberately, write `*` yourself. A
 `*` inside a word matches text within that one argv word (for example
@@ -973,8 +973,11 @@ returns that text file of the skill completely; paths that leave the skill direc
 hidden files, links pointing out of it and binary files are refused. Long content comes
 in parts of `skill_chunk_bytes` (32 KiB), each ending with a
 `<context_limit name="skill_chunk_bytes" ... next_offset="N" />` marker; the model
-continues with `offset`. General file reads are opened without following
-symlinks and are read from that same descriptor; outside-workspace content is
+continues with `offset`. General file reads are read from the exact descriptor
+they open. Inside the workspace and added workspace directories, Linux follows
+symlinks only while their resolution stays inside that root and refuses links
+that leave it; other platforms refuse symlinks in these reads. Explicitly
+approved outside-workspace reads never follow symlinks, and outside content is
 labelled by its canonical target. Skill text is untrusted: control characters, zero-width,
 bidi-override and tag characters, which can hide instructions from a reader, are
 removed from instructions, resources and descriptions, and the model is told

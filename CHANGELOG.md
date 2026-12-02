@@ -24,6 +24,12 @@ provider from an older nyq.
   `nyq doctor`, `nyq setup` and `nyq provider` report the same provider as
   startup.
 - `nyq login --api-key` no longer prints the plan and usage lines twice.
+- `read_file` follows symlinks whose target stays inside the workspace (or an
+  added workspace directory) on Linux, matching workspace writes; links that
+  leave the workspace are still refused.
+- Exact shell approvals (`bash:=v3`) now work as session grants, including
+  commands with leading `NAME=value` environment assignments, and the approval
+  menu shows the exact argv instead of the encoded rule.
 - **Slow and overloaded endpoints no longer lose a turn.** Model requests now
   wait minutes, not 30 seconds, for response headers (`request_timeout_secs`,
   default 300, or `NYQ_REQUEST_TIMEOUT_SECS`; large prompts extend it
