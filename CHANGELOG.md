@@ -22,6 +22,23 @@ provider from an older nyq.
   per-process secret) instead of changing on every request, preserving provider
   prompt-cache prefixes without making the boundary predictable to content.
 
+### Safety
+
+- **Toolchain caches work inside the shell sandbox without opening shared
+  caches.** `workspace-write` shell commands now receive per-workspace cache
+  locations for Cargo, npm/pnpm/Yarn, pip/uv, Go, Gradle/Maven, pre-commit,
+  ccache/sccache, Homebrew cache files and `XDG_CACHE_HOME` in general. A
+  networkless sandbox removes a sccache `RUSTC_WRAPPER` with a one-line note
+  because sccache's daemon needs loopback TCP; `--allow-network` keeps it.
+  Existing cache data is seeded read-through with copy-on-write clones where
+  available, copies for small metadata, and fail-closed symlinks for large
+  immutable artifacts; new writes stay private to the workspace rather than
+  poisoning caches other projects trust. Package-manager credential files are
+  included in the credential masks and are never seeded. The user-only
+  `sandbox_shared_caches = true` setting is an explicit shared-cache opt-in,
+  and sandbox write errors now name the denied path and the relevant override
+  when it can be identified.
+
 ### Models
 
 - **Signing in makes nyq Pro the default.** A successful `nyq login` (browser
