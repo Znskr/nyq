@@ -1377,6 +1377,37 @@ pub fn remove_beneath(root: &Path, rel: &Path) -> io::Result<()> {
     }
 }
 
+/// Open a regular file underneath `root` for reading. Symlink policy matches
+/// [`read_beneath`]; the returned descriptor is the exact opened file.
+pub fn open_read_beneath(root: &Path, rel: &Path) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        match open_read_resolving(root, rel) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {}
+            Err(e) => return Err(explain_beneath(e)),
+            Ok(file) => return Ok(file),
+        }
+    }
+    #[cfg(unix)]
+    {
+        let (dir, name) = descend(root, rel, false)?;
+        open_read(&dir, &name)
+    }
+    #[cfg(not(unix))]
+    {
+        let (parent, name) = walk_beneath(root, rel, false)?;
+        let path = parent.join(name);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to follow a symlink",
+            ));
+        }
+        open_read_no_symlinks(&path)
+    }
+}
+
 /// Replace `to` with `from`, including when `to` already exists.
 #[cfg(not(unix))]
 fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
@@ -2206,20 +2237,18 @@ fn resolved_rel(root: &Path, rel: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_resolving(root: &Path, rel: &Path, max: u64) -> io::Result<Vec<u8>> {
-    match read_at(root, rel, max) {
+fn open_read_resolving(root: &Path, rel: &Path) -> io::Result<File> {
+    match open_read_at(root, rel) {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-            read_at(root, &resolved_rel(root, rel)?, max)
+            open_read_at(root, &resolved_rel(root, rel)?)
         }
         other => other,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn read_at(root: &Path, rel: &Path, max: u64) -> io::Result<Vec<u8>> {
-    let root_fd = open_directory(root)?;
-    let path = rel_cstr(rel)?;
-    let file = open_raw(&root_fd, &path, libc::O_RDONLY | libc::O_CLOEXEC)?;
+fn read_resolving(root: &Path, rel: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let file = open_read_resolving(root, rel)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2229,6 +2258,13 @@ fn read_at(root: &Path, rel: &Path, max: u64) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     file.take(max.saturating_add(1)).read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+#[cfg(target_os = "linux")]
+fn open_read_at(root: &Path, rel: &Path) -> io::Result<File> {
+    let root_fd = open_directory(root)?;
+    let path = rel_cstr(rel)?;
+    open_raw(&root_fd, &path, libc::O_RDONLY | libc::O_CLOEXEC)
 }
 
 #[cfg(target_os = "linux")]

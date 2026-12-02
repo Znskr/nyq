@@ -294,36 +294,7 @@ impl FileLedger {
 
 /// Open a regular file. Directories and devices are rejected before any byte
 /// is copied (so `/dev/zero` cannot grow without bound).
-fn open_regular(path: &Path) -> Result<fs::File, ToolOutput> {
-    if let Err(e) = crate::winpath::validate_path(path) {
-        return Err(ToolOutput::err(format!("read_file: invalid path: {e}")));
-    }
-    // Windows refuses to open a directory at all, so name the problem first.
-    if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
-        return Err(ToolOutput::err(format!(
-            "read_file: {} is a directory (use list_dir).",
-            display_path(path)
-        )));
-    }
-    // Open once without following symlinks and read from exactly that fd.
-    // This closes the approval/classification-to-read swap race and means a
-    // workspace symlink cannot silently turn an inside-looking read into
-    // outside-workspace content.
-    let file = match crate::tools::safeio::open_read_no_symlinks(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ToolOutput::err(format!(
-                "read_file: file not found: {}",
-                display_path(path)
-            )));
-        }
-        Err(e) => {
-            return Err(ToolOutput::err(format!(
-                "read_file: {e}: {}",
-                display_path(path)
-            )))
-        }
-    };
+fn check_regular_file(path: &Path, file: fs::File) -> Result<fs::File, ToolOutput> {
     let meta = match file.metadata() {
         Ok(m) => m,
         Err(e) => {
@@ -346,6 +317,72 @@ fn open_regular(path: &Path) -> Result<fs::File, ToolOutput> {
         )));
     }
     Ok(file)
+}
+
+fn open_regular_error(path: &Path, e: std::io::Error) -> ToolOutput {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        ToolOutput::err(format!("read_file: file not found: {}", display_path(path)))
+    } else {
+        ToolOutput::err(format!("read_file: {e}: {}", display_path(path)))
+    }
+}
+
+fn open_regular(path: &Path) -> Result<fs::File, ToolOutput> {
+    if let Err(e) = crate::winpath::validate_path(path) {
+        return Err(ToolOutput::err(format!("read_file: invalid path: {e}")));
+    }
+    // Windows refuses to open a directory at all, so name the problem first.
+    if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(ToolOutput::err(format!(
+            "read_file: {} is a directory (use list_dir).",
+            display_path(path)
+        )));
+    }
+    // Open once without following symlinks and read from exactly that fd.
+    // This closes the approval/classification-to-read swap race and means a
+    // workspace symlink cannot silently turn an inside-looking read into
+    // outside-workspace content.
+    let file = match crate::tools::safeio::open_read_no_symlinks(path) {
+        Ok(f) => f,
+        Err(e) => return Err(open_regular_error(path, e)),
+    };
+    check_regular_file(path, file)
+}
+
+/// Open a workspace read through the same confined symlink rules as workspace
+/// writes: on Linux, links that stay inside the workspace resolve; links that
+/// leave it fail closed. Paths outside every writable root keep the stricter
+/// no-symlink read used for explicitly approved outside reads.
+fn open_regular_rooted(
+    ctx: &ToolCtx,
+    user_path: &str,
+    path: &Path,
+) -> Result<fs::File, ToolOutput> {
+    if let Err(e) = crate::winpath::validate_path(path) {
+        return Err(ToolOutput::err(format!("read_file: invalid path: {e}")));
+    }
+    if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(ToolOutput::err(format!(
+            "read_file: {} is a directory (use list_dir).",
+            display_path(path)
+        )));
+    }
+    let rooted = write_root(ctx, user_path, path).and_then(|root| {
+        relative_in(root, user_path, path)
+            .ok()
+            .map(|rel| (root, rel))
+    });
+    let file = match rooted {
+        Some((root, rel)) => match super::safeio::open_read_beneath(root, &rel) {
+            Ok(f) => f,
+            Err(e) => return Err(open_regular_error(path, e)),
+        },
+        None => match super::safeio::open_read_no_symlinks(path) {
+            Ok(f) => f,
+            Err(e) => return Err(open_regular_error(path, e)),
+        },
+    };
+    check_regular_file(path, file)
 }
 
 enum ScanLine {
@@ -580,7 +617,7 @@ impl Tool for ReadFile {
         if limit < 1 {
             return ToolOutput::err(format!("read_file: limit must be at least 1, got {limit}."));
         }
-        let file = match open_regular(&path) {
+        let file = match open_regular_rooted(ctx, p, &path) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -3683,6 +3720,23 @@ diff --git a/a.txt b/a.txt
             std::env::set_var("NYQ_HOME", v);
         } else {
             std::env::remove_var("NYQ_HOME");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_file_follows_symlinks_that_stay_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("real.txt"), "inside\n").unwrap();
+        std::os::unix::fs::symlink("real.txt", dir.path().join("link.txt")).unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/page.txt"), "page\n").unwrap();
+        std::os::unix::fs::symlink("docs", dir.path().join("docs-link")).unwrap();
+
+        let ctx = ctx(dir.path());
+        for path in ["link.txt", "docs-link/page.txt"] {
+            let out = run_ctx(&ReadFile, json!({"path": path}), &ctx);
+            assert!(!out.is_error, "{path}: {}", out.content);
         }
     }
 
