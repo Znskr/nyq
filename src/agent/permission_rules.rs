@@ -737,6 +737,24 @@ fn bash_static_argv(cmd: &str) -> Option<Vec<String>> {
     (!words.is_empty()).then_some(words)
 }
 
+fn shell_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Index of the executable in a simple shell command, skipping leading
+/// `NAME=value` environment assignments. The assignments remain part of the
+/// exact argv a grant covers; only PATH resolution needs the real program.
+fn exact_program_index(words: &[String]) -> Option<usize> {
+    words.iter().position(|w| !shell_assignment(w))
+}
+
 fn executable_candidate(path: &Path) -> Option<PathBuf> {
     if path.is_file() {
         crate::winpath::canonicalize(path).ok()
@@ -805,7 +823,8 @@ pub(crate) fn bash_exact_rule_for_shell(
         return None;
     }
     let words = bash_static_argv(cmd)?;
-    let program = resolve_program(&words[0], cwd)?;
+    let program_index = exact_program_index(&words)?;
+    let program = resolve_program(&words[program_index], cwd)?;
     let value = serde_json::json!({
         "argv": words,
         "program": program.to_string_lossy(),
@@ -882,7 +901,10 @@ pub(crate) fn bash_exact_matches_for_shell(
     if words != want {
         return false;
     }
-    resolve_program(&words[0], cwd).is_some_and(|p| p.to_string_lossy() == program)
+    let Some(program_index) = exact_program_index(&words) else {
+        return false;
+    };
+    resolve_program(&words[program_index], cwd).is_some_and(|p| p.to_string_lossy() == program)
 }
 
 /// Whether `cmd` is covered by a granted prefix: same leading words, no
@@ -2604,8 +2626,38 @@ pub(crate) fn normalize_url(url: &str) -> Option<String> {
     Some(u.to_string())
 }
 
+fn shell_display_word(word: &str) -> String {
+    if !word.is_empty()
+        && word.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '@' | '%' | '+' | ',')
+        })
+    {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+fn shell_display(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|w| shell_display_word(w))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// How a rule reads in the approval menu.
 pub fn rule_label(rule: &str) -> String {
+    if rule.starts_with("bash:=") {
+        if let Some(words) = bash_exact_words(rule) {
+            return format!(
+                "`{}` exactly (same argv, workspace and executable; any change asks again)",
+                shell_display(&words)
+            );
+        }
+        return "this exact shell command (same argv, workspace and executable; any change asks again)".into();
+    }
     if let Some(p) = rule.strip_prefix("bash:") {
         let words: Vec<&str> = p.split_whitespace().collect();
         let base = words.first().map(|w| program_base(w)).unwrap_or("");
@@ -3045,13 +3097,16 @@ pub fn is_allowed_in(
 ) -> bool {
     if tool == "bash" {
         let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
-        return allowed
+        return allowed.iter().any(|r| {
+            if r.starts_with("bash:=") {
+                bash_exact_matches_in(r, cmd, cwd)
+            } else {
+                r.strip_prefix("bash:")
+                    .is_some_and(|p| bash_matches_in(p, cmd, cwd, extra))
+            }
+        }) || allowed
             .iter()
-            .filter_map(|r| r.strip_prefix("bash:"))
-            .any(|p| bash_matches_in(p, cmd, cwd, extra))
-            || allowed
-                .iter()
-                .any(|r| r.starts_with(GIT_PUSH_RULE_PREFIX) && git_push_matches(r, cmd, cwd));
+            .any(|r| r.starts_with(GIT_PUSH_RULE_PREFIX) && git_push_matches(r, cmd, cwd));
     }
     // Directory-tree grants for paths outside the workspace.
     let tree = || {
@@ -3955,6 +4010,20 @@ mod tests {
     }
 
     #[test]
+    fn exact_bash_rules_skip_leading_environment_assignments_for_resolution() {
+        let cwd = std::env::current_dir().unwrap();
+        let rule = bash_exact_rule_in("NYQ_TEST=1 echo hello", &cwd).unwrap();
+        assert!(bash_exact_matches_in(&rule, "NYQ_TEST=1 echo hello", &cwd));
+        assert!(bash_exact_matches_in(
+            &rule,
+            "NYQ_TEST='1' echo hello",
+            &cwd
+        ));
+        assert!(!bash_exact_matches_in(&rule, "NYQ_TEST=2 echo hello", &cwd));
+        assert!(bash_exact_rule_in("NYQ_TEST=1", &cwd).is_none());
+    }
+
+    #[test]
     fn exact_bash_rules_never_apply_through_cmd_fallback() {
         let cwd = std::env::current_dir().unwrap();
         let rule = bash_exact_rule_for_shell("echo %PATH%", &cwd, false).unwrap();
@@ -4324,6 +4393,30 @@ mod tests {
                 prop_assert!(!bash_exact_matches_in(&rule, &changed_command, &cwd));
             }
         }
+    }
+
+    #[test]
+    fn exact_bash_rules_act_as_session_grants() {
+        let cwd = std::env::current_dir().unwrap();
+        let rule = bash_exact_rule_in("echo exact-grant", &cwd).unwrap();
+        let allowed: HashSet<String> = [rule].into_iter().collect();
+        assert!(is_allowed(
+            &allowed,
+            "bash",
+            &serde_json::json!({"command": "echo exact-grant"}),
+            &cwd
+        ));
+        assert!(!is_allowed(
+            &allowed,
+            "bash",
+            &serde_json::json!({"command": "echo exact-grant again"}),
+            &cwd
+        ));
+        let rule = bash_exact_rule_in("echo exact-grant", &cwd).unwrap();
+        assert_eq!(
+            rule_label(&rule),
+            "`echo exact-grant` exactly (same argv, workspace and executable; any change asks again)"
+        );
     }
 
     #[test]
