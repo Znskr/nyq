@@ -821,7 +821,7 @@ to make its best edit now, gives it 3 more steps after the cap to finish, then s
 with a notice instead of an error. `max_agent_cost_usd` /
 `NYQ_MAX_AGENT_COST_USD` optionally caps the priced cost of one turn; when the ceiling
 is crossed nyq keeps the response but stops before further tool side effects. Cost
-enforcement needs known pricing for the active provider/model. If 15 tool rounds in a row change nothing in the
+enforcement needs known pricing for the active provider/model. If 8 tool rounds in a row change nothing in the
 workspace while enough of their calls fetch upstream code or patches, read other
 trees or dependency installations for a ready-made answer, or repeat environment
 setup without leading to a test or other code run, nyq steers the model back to
@@ -835,9 +835,10 @@ diff you didn't see.
 **Agent effort.** `agent_effort` (`low`, `medium`, `high`; `NYQ_AGENT_EFFORT` overrides
 it) sets how much nyq checks its own code changes. Unset, headless runs (`-p`) use
 `medium` and interactive turns `low`, which adds nothing. At `medium`, a request that reads
-like a bug to fix gets one short note after it (reproduce the problem first, work out the
-expected behaviour from the code, set up the project's environment if it cannot run, fix
-the cause, work from the workspace); and when the model is about to answer after changing
+like a bug to fix gets one short note after it (reproduce the problem cheaply, work out the
+expected behaviour from the code, batch related investigation, make one focused environment
+attempt if the project cannot run, fix the cause, and work from the workspace rather than
+hunting upstream for a ready-made answer); and when the model is about to answer after changing
 code, it is sent back once if nothing has run the changed code since the last change
 (a shell command that runs tests, a script or `python -c`; reading, editing and installing
 do not count), or if the last such run reported failures (a non-zero exit, or failure
@@ -845,7 +846,7 @@ markers such as `1 failed`, `FAILED (errors=2)` or a traceback in the output). `
 allows up to three such rounds and adds one review of the diff before the final answer
 (source of the problem, other call sites, edge cases, preconditions of code it now calls,
 compatibility, and reporting exactly what ran). That review is proportional: it is
-skipped when the change is small in a git workspace (one source file and no more
+skipped when the production-code change is small in a git workspace (one non-test source file and no more
 than 40 added plus removed lines) and a run after the last edit passed; larger or
 multi-file changes, and changes without a passing run, still get it. The same state of the code is never sent
 back twice, so a model that explains why nothing can run is not asked again. Turns that
