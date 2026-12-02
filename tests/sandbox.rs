@@ -1,8 +1,11 @@
 //! Landlock enforcement through the real `nyq __sandbox` helper (Linux only).
 #![cfg(target_os = "linux")]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 fn sandboxed(writable: &[&Path], net: bool, script: &str, cwd: &Path) -> Output {
     sandboxed_args(writable, net, &[], &["bash", "-c", script], cwd)
@@ -42,6 +45,211 @@ fn landlock_available() -> bool {
     ok
 }
 
+fn fake_model_server(
+    replies: Vec<Vec<Value>>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for (stream, chunks) in listener.incoming().zip(replies) {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            log.lock()
+                .unwrap()
+                .push(serde_json::from_slice(&body).unwrap());
+            let mut out = String::from(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            );
+            for c in chunks {
+                out.push_str(&format!("data: {c}\n\n"));
+            }
+            out.push_str("data: [DONE]\n\n");
+            stream.write_all(out.as_bytes()).unwrap();
+        }
+    });
+    (url, seen)
+}
+
+fn delta(d: Value) -> Value {
+    json!({"choices": [{"index": 0, "delta": d}]})
+}
+
+fn private_cache_root(home: &Path, cwd: &Path) -> PathBuf {
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let hash = Sha256::digest(cwd.to_string_lossy().as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    home.join(".local/state/nyq/sandbox-cache")
+        .join(&hash[..32])
+}
+
+#[test]
+fn print_mode_redirects_toolchain_cache_environment() {
+    if !landlock_available() {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let nyq_home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let global_pip = home.path().join(".cache/pip");
+    std::fs::create_dir_all(&global_pip).unwrap();
+    std::fs::write(global_pip.join("seed"), "seeded\n").unwrap();
+
+    let probe = r#"printf 'pip=%s\n' "$PIP_CACHE_DIR"
+test -z "${RUSTC_WRAPPER:-}" || exit 26
+test -r "$PIP_CACHE_DIR/seed" || exit 21
+mkdir -p "$PIP_CACHE_DIR/new" || exit 24
+echo private > "$PIP_CACHE_DIR/new/item" || exit 22
+if echo poison > "$HOME/.cache/pip/poison" 2>/dev/null; then exit 23; fi
+echo x > "$HOME/other"
+"#;
+    let args = serde_json::json!({"command": probe}).to_string();
+    let call = delta(
+        json!({"tool_calls": [{"index": 0, "id": "cache", "type": "function",
+        "function": {"name": "bash", "arguments": args}}]}),
+    );
+    let (url, seen) = fake_model_server(vec![vec![call], vec![delta(json!({"content": "done"}))]]);
+    let out = Command::new(env!("CARGO_BIN_EXE_nyq"))
+        .args([
+            "--print",
+            "--yolo",
+            "--sandbox",
+            "workspace-write",
+            "run the cache probe",
+        ])
+        .current_dir(work.path())
+        .env("NYQ_HOME", nyq_home.path())
+        .env("HOME", home.path())
+        .env("NYQ_BASE_URL", &url)
+        .env("NYQ_MODEL", "fake-model")
+        .env("RUSTC_WRAPPER", "sccache")
+        .env_remove("NYQ_API_KEY")
+        .env_remove("NYQ_PROVIDER")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let root = private_cache_root(home.path(), work.path());
+    let pip = root.join("xdg-cache/pip");
+    assert_eq!(
+        std::fs::read_to_string(pip.join("new/item")).unwrap(),
+        "private\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(pip.join("seed")).unwrap(),
+        "seeded\n"
+    );
+    assert!(!global_pip.join("poison").exists());
+    assert_eq!(
+        std::fs::read_to_string(global_pip.join("seed")).unwrap(),
+        "seeded\n"
+    );
+    assert!(!home.path().join("other").exists());
+    let bodies = seen.lock().unwrap();
+    let tool_result = bodies[1]["messages"].to_string();
+    assert!(tool_result.contains("other"), "{tool_result}");
+    assert!(
+        tool_result.contains("sandbox_shared_caches = true"),
+        "{tool_result}"
+    );
+}
+
+#[test]
+fn shared_cache_opt_in_writes_real_caches_but_not_credential_files() {
+    if !landlock_available() {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let nyq_home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    std::fs::write(
+        nyq_home.path().join("settings.toml"),
+        "sandbox_shared_caches = true\n",
+    )
+    .unwrap();
+    let pip = home.path().join(".cache/pip");
+    let cargo = home.path().join(".cargo");
+    let gradle = home.path().join(".gradle");
+    for dir in [&pip, &cargo, &gradle] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(cargo.join("credentials.toml"), "token = 'secret'\n").unwrap();
+    std::fs::write(gradle.join("gradle.properties"), "token=secret\n").unwrap();
+
+    let probe = r#"echo shared > "$HOME/.cache/pip/shared" || exit 21
+if echo bad > "$HOME/.cargo/credentials.toml" 2>/dev/null; then exit 22; fi
+if echo bad > "$HOME/.gradle/gradle.properties" 2>/dev/null; then exit 23; fi
+exit 0
+"#;
+    let args = serde_json::json!({"command": probe}).to_string();
+    let call = delta(
+        json!({"tool_calls": [{"index": 0, "id": "shared", "type": "function",
+        "function": {"name": "bash", "arguments": args}}]}),
+    );
+    let (url, _) = fake_model_server(vec![vec![call], vec![delta(json!({"content": "done"}))]]);
+    let out = Command::new(env!("CARGO_BIN_EXE_nyq"))
+        .args([
+            "--print",
+            "--yolo",
+            "--sandbox",
+            "workspace-write",
+            "run the shared-cache probe",
+        ])
+        .current_dir(work.path())
+        .env("NYQ_HOME", nyq_home.path())
+        .env("HOME", home.path())
+        .env("NYQ_BASE_URL", &url)
+        .env("NYQ_MODEL", "fake-model")
+        .env_remove("NYQ_API_KEY")
+        .env_remove("NYQ_PROVIDER")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(pip.join("shared")).unwrap(),
+        "shared\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(cargo.join("credentials.toml")).unwrap(),
+        "token = 'secret'\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(gradle.join("gradle.properties")).unwrap(),
+        "token=secret\n"
+    );
+}
+
 #[test]
 fn writes_only_inside_allowed_roots() {
     if !landlock_available() {
@@ -72,6 +280,159 @@ fn writes_only_inside_allowed_roots() {
         work.path(),
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "readable");
+}
+
+#[test]
+fn redirected_cache_is_writable_but_global_cache_and_home_are_not() {
+    if !landlock_available() {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    // Keep the global cache and private cache outside /tmp: scratch writes
+    // are allowed there by design, which would make this test meaningless.
+    let outside = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let global = outside.path().join("global-pip");
+    let private = outside.path().join("private-pip");
+    let home = outside.path().join("home");
+    for dir in [&global, &private, &home] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(global.join("already"), "global\n").unwrap();
+
+    let script = r#"
+set -u
+cat "$GLOBAL_CACHE/already" >/dev/null || exit 21
+mkdir -p "$PIP_CACHE_DIR/new" || exit 24
+echo private > "$PIP_CACHE_DIR/new/item" || exit 25
+if echo poison > "$GLOBAL_CACHE/poison" 2>/dev/null; then exit 22; fi
+if echo x > "$HOME/other" 2>/dev/null; then exit 23; fi
+exit 0
+"#;
+    let mut c = Command::new(env!("CARGO_BIN_EXE_nyq"));
+    c.arg("__sandbox")
+        .arg("--write")
+        .arg("/dev/null")
+        .arg("--write")
+        .arg(work.path())
+        .arg("--write")
+        .arg(&private)
+        .args(["--", "bash", "-c", script])
+        .current_dir(work.path())
+        .env("HOME", &home)
+        .env("GLOBAL_CACHE", &global)
+        .env("PIP_CACHE_DIR", &private);
+    let out = c.output().unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(private.join("new/item")).unwrap(),
+        "private\n"
+    );
+    assert!(!global.join("poison").exists());
+    assert!(!home.join("other").exists());
+    assert_eq!(
+        std::fs::read_to_string(global.join("already")).unwrap(),
+        "global\n"
+    );
+}
+
+#[test]
+fn real_cargo_test_with_sccache_uses_private_cache_dirs() {
+    if !landlock_available() || !on_path("cargo") || !on_path("sccache") {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(work.path().join("src")).unwrap();
+    std::fs::write(
+        work.path().join("Cargo.toml"),
+        r#"[package]
+name = "sandbox-cargo-probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tinydep = { path = "tinydep" }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.path().join("src/main.rs"),
+        r#"fn main() {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn uses_the_path_dependency() {
+        assert_eq!(tinydep::add(1, 1), 2);
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(work.path().join("tinydep/src")).unwrap();
+    std::fs::write(
+        work.path().join("tinydep/Cargo.toml"),
+        r#"[package]
+name = "tinydep"
+version = "0.1.0"
+edition = "2021"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.path().join("tinydep/src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    )
+    .unwrap();
+
+    let outside = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let cargo_home = outside.path().join("cargo-home");
+    let sccache = outside.path().join("sccache");
+    std::fs::create_dir_all(&cargo_home).unwrap();
+    std::fs::create_dir_all(&sccache).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_nyq"));
+    c.arg("__sandbox")
+        .arg("--net")
+        .arg("--write")
+        .arg("/tmp")
+        .arg("--write")
+        .arg("/dev/null")
+        .arg("--write")
+        .arg(work.path())
+        .arg("--write")
+        .arg(&cargo_home)
+        .arg("--write")
+        .arg(&sccache)
+        .args([
+            "--",
+            "bash",
+            "-c",
+            "cargo test --offline && printf 'int x(void){return 1;}\n' > probe.c && sccache cc -c probe.c -o probe.o",
+        ])
+        .current_dir(work.path())
+        .env("CARGO_HOME", &cargo_home)
+        .env("SCCACHE_DIR", &sccache)
+        .env("SCCACHE_SERVER_PORT", port.to_string())
+        .env("RUSTC_WRAPPER", "sccache");
+    let out = c.output().unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}
+stderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(cargo_home.join(".package-cache").exists());
+    assert!(sccache.read_dir().unwrap().next().is_some());
 }
 
 #[test]

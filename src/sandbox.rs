@@ -40,6 +40,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub(crate) mod cache;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Mode {
     /// No sandbox: commands run with the user's full permissions.
@@ -87,6 +89,9 @@ pub struct Policy {
     /// the user-level `macos_allow_pasteboard` setting and defaults to false.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub macos_allow_pasteboard: bool,
+    /// Use the real global toolchain caches instead of per-workspace private
+    /// ones. Controlled by the user-only `sandbox_shared_caches` setting.
+    pub shared_caches: bool,
     /// Extra writable roots besides the workspace (WorkspaceWrite only).
     pub writable: Vec<PathBuf>,
 }
@@ -102,6 +107,7 @@ impl Default for Policy {
             expose_credentials: env_flag("NYQ_SANDBOX_ALLOW_CREDENTIALS"),
             hide_git_credentials: false,
             macos_allow_pasteboard: false,
+            shared_caches: false,
             writable: Vec::new(),
         }
     }
@@ -131,6 +137,27 @@ pub fn first_notes_only(text: String) -> String {
             !l.starts_with("nyq sandbox: ") || l.contains("SECURITY") || shown.insert(l.to_string())
         })
         .collect()
+}
+
+fn rustc_wrapper_is_sccache() -> bool {
+    let Some(wrapper) = std::env::var_os("RUSTC_WRAPPER") else {
+        return false;
+    };
+    let text = wrapper.to_string_lossy();
+    let program = text.split_whitespace().next().unwrap_or("");
+    Path::new(program)
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with("sccache"))
+}
+
+/// Print an operational sandbox note once per process. These notes explain a
+/// deliberate compatibility fallback; they are not command output.
+fn print_note_once(line: &str) {
+    let mut shown = SHOWN_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let shown = shown.get_or_insert_with(Default::default);
+    if shown.insert(line.to_string()) {
+        eprintln!("{line}");
+    }
 }
 
 /// First argument of the hidden re-exec helper: `nyq __sandbox ...`.
@@ -318,6 +345,15 @@ fn push_credential(out: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+fn env_path(
+    getenv: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    names: &[&str],
+) -> Option<PathBuf> {
+    names
+        .iter()
+        .find_map(|name| getenv(name).filter(|v| !v.is_empty()).map(PathBuf::from))
+}
+
 /// Credential paths for explicit homes and an environment lookup. Split out
 /// from process state so tests can use a fake passwd home and fake overrides.
 fn credential_paths_with(
@@ -340,6 +376,13 @@ fn credential_paths_with(
             ".docker/config.json",
             ".netrc",
             ".git-credentials",
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
+            ".npmrc",
+            ".pypirc",
+            ".gradle/gradle.properties",
+            ".m2/settings.xml",
+            ".m2/settings-security.xml",
             ".codex",
         ] {
             push(home.join(rel));
@@ -402,6 +445,25 @@ fn credential_paths_with(
         }
     }
     if let Some(p) = env("NETRC") {
+        push(p);
+    }
+    // The Linux helper starts after the outer process has redirected
+    // CARGO_HOME to the private cache. The original path is carried in this
+    // internal variable so a custom credential store is still masked.
+    if let Some(p) = env_path(getenv, &["NYQ_SANDBOX_SOURCE_CARGO_HOME", "CARGO_HOME"]) {
+        push(p.join("credentials"));
+        push(p.join("credentials.toml"));
+    }
+    if let Some(p) = env_path(
+        getenv,
+        &["NYQ_SANDBOX_SOURCE_GRADLE_USER_HOME", "GRADLE_USER_HOME"],
+    ) {
+        push(p.join("gradle.properties"));
+    }
+    if let Some(p) = env_path(getenv, &["npm_config_userconfig", "NPM_CONFIG_USERCONFIG"]) {
+        push(p);
+    }
+    if let Some(p) = env_path(getenv, &["PIP_CONFIG_FILE"]) {
         push(p);
     }
     if let Some(p) = env("GIT_CONFIG_GLOBAL") {
@@ -1221,6 +1283,38 @@ pub fn shell_command(
     } else {
         policy
     };
+    // Workspace-write commands use a per-workspace cache root. It is added
+    // only to this process policy (not the session policy), so file tools do
+    // not treat caches as workspace inputs.
+    let mut adjusted = policy.clone();
+    let mut cache_plan = None;
+    if adjusted.mode == Mode::WorkspaceWrite {
+        if adjusted.shared_caches {
+            for root in cache::shared_roots() {
+                // The opt-in is explicit, so make first-use package-manager
+                // caches available to Landlock as well as to Seatbelt. Errors
+                // are ignored here: an uncreated cache simply remains closed.
+                let _ = std::fs::create_dir_all(&root);
+                adjusted.writable.push(root);
+            }
+            for file in cache::shared_files() {
+                if let Some(parent) = file.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if !file.exists() {
+                    let _ = std::fs::write(&file, []);
+                }
+                adjusted.writable.push(file);
+            }
+        } else if let Some(plan) = cache::plan(&adjusted, cwd) {
+            plan.prepare().map_err(|e| {
+                anyhow::anyhow!("preparing the sandbox cache {}: {e}", plan.root.display())
+            })?;
+            adjusted.writable.push(plan.root.clone());
+            cache_plan = Some(plan);
+        }
+    }
+    let policy = &adjusted;
     let argv = shell(script);
     let argv = match policy.mode {
         Mode::Off => argv,
@@ -1231,6 +1325,29 @@ pub fn shell_command(
     if crate::envscrub::enabled() {
         // The helper process and the shell it spawns both inherit this set.
         crate::envscrub::apply(&mut c, &crate::envscrub::passthrough());
+    }
+    if let Some(plan) = cache_plan {
+        // Cache redirection is part of the sandbox policy, not inheritable
+        // user state: apply it after CI environment scrubbing as well. Keep
+        // the original Cargo home visible to the Linux helper's credential
+        // mask calculation: CARGO_HOME itself now names the private cache.
+        if let Some(source) = std::env::var_os("CARGO_HOME") {
+            c.env("NYQ_SANDBOX_SOURCE_CARGO_HOME", source);
+        }
+        if let Some(source) = std::env::var_os("GRADLE_USER_HOME") {
+            c.env("NYQ_SANDBOX_SOURCE_GRADLE_USER_HOME", source);
+        }
+        c.envs(plan.env);
+    }
+    if policy.mode != Mode::Off && !policy.network && rustc_wrapper_is_sccache() {
+        // sccache's client always talks to its local daemon over loopback
+        // TCP unless the user deliberately configures a Unix socket. The
+        // network sandbox denies that IPC, so keeping the wrapper would make
+        // every rustc invocation fail even with SCCACHE_DIR redirected.
+        c.env_remove("RUSTC_WRAPPER");
+        print_note_once(
+            "nyq sandbox: disabled RUSTC_WRAPPER=sccache for this command because the sccache daemon needs loopback networking; compilation continues without it (use --allow-network to keep it)",
+        );
     }
     Ok(c)
 }
@@ -1458,6 +1575,15 @@ fn seatbelt_profile_with_credentials(
         s.push_str(&format!(" ({kind} {})", quote(r)));
     }
     s.push_str(")\n");
+    // SBPL allows above override the initial write deny. Package-manager
+    // credential files often live inside cache homes (`~/.gradle`,
+    // `~/.m2`, a custom CARGO_HOME), so even a user-approved writable cache
+    // root must not make them mutable. Reads remain controlled separately by
+    // `hide_credentials`; writes are denied unconditionally.
+    for p in credentials {
+        s.push_str(&format!("(deny file-write* (literal {}))\n", quote(p)));
+        s.push_str(&format!("(deny file-write* (subpath {}))\n", quote(p)));
+    }
     if !network {
         // `(deny network*)` includes unix sockets. Re-allowing them was an
         // escape through host daemons such as the Docker socket. The
@@ -4003,6 +4129,45 @@ mod tests {
             assert!(paths.contains(&expected), "missing {expected:?}");
         }
         assert!(paths.contains(&kube_a) && paths.contains(&kube_b));
+        for rel in [
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
+            ".npmrc",
+            ".pypirc",
+            ".gradle/gradle.properties",
+            ".m2/settings.xml",
+            ".m2/settings-security.xml",
+        ] {
+            let expected = effective.join(rel);
+            assert!(paths.contains(&expected), "missing {expected:?}");
+        }
+    }
+
+    #[test]
+    fn custom_cargo_and_npm_credential_locations_are_masked() {
+        let home = tempfile::tempdir().unwrap();
+        let mut map = std::collections::HashMap::new();
+        let cargo = home.path().join("cargo-home");
+        let npmrc = home.path().join("custom-npmrc");
+        let pipconf = home.path().join("pip.conf");
+        let gradle = home.path().join("gradle-home");
+        map.insert(
+            "NYQ_SANDBOX_SOURCE_CARGO_HOME",
+            cargo.clone().into_os_string(),
+        );
+        map.insert(
+            "NYQ_SANDBOX_SOURCE_GRADLE_USER_HOME",
+            gradle.clone().into_os_string(),
+        );
+        map.insert("npm_config_userconfig", npmrc.clone().into_os_string());
+        map.insert("PIP_CONFIG_FILE", pipconf.clone().into_os_string());
+        let getenv = |name: &str| map.get(name).cloned();
+        let paths = credential_paths_with(&[home.path().to_path_buf()], &getenv);
+        assert!(paths.contains(&cargo.join("credentials")));
+        assert!(paths.contains(&cargo.join("credentials.toml")));
+        assert!(paths.contains(&npmrc));
+        assert!(paths.contains(&pipconf));
+        assert!(paths.contains(&gradle.join("gradle.properties")));
     }
 
     #[test]

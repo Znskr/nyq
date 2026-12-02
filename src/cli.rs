@@ -704,6 +704,7 @@ impl Ctx<'_> {
             mode: settings::sandbox_mode_or(self.cli.sandbox),
             network: self.cli.allow_network,
             macos_allow_pasteboard: settings::current().macos_allow_pasteboard,
+            shared_caches: settings::current().sandbox_shared_caches,
             writable: extra_dirs(self.home, self.cwd, self.cli),
             ..Default::default()
         }
