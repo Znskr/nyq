@@ -148,6 +148,8 @@ fn changed_after_approval(tool: &str, path: &Path) -> ToolOutput {
     ))
 }
 
+type ApprovedTextEdit = Result<(String, String, [u8; 32]), ToolOutput>;
+
 /// Consume this call's cached text edit and prove that the file's bytes are
 /// still the bytes the preview planned from. The returned `new`/`diff` are
 /// exactly the approved computation; no replacement or range selection is
@@ -157,7 +159,7 @@ fn approved_text_plan(
     ctx: &ToolCtx,
     user_path: &str,
     path: &Path,
-) -> Option<Result<(String, String), ToolOutput>> {
+) -> Option<ApprovedTextEdit> {
     let plan: TextPlan = take_plan(ctx)?;
     if plan.path != path {
         return None;
@@ -167,7 +169,7 @@ fn approved_text_plan(
         if hash_bytes(&bytes) != plan.base_hash {
             return Err(changed_after_approval(tool, path));
         }
-        Ok((plan.new, plan.diff))
+        Ok((plan.new, plan.diff, plan.base_hash))
     })())
 }
 
@@ -1105,7 +1107,7 @@ impl Tool for EditFile {
         if let Err(e) = check_precision_edit(&ctx.file_ledger, "edit_file", &path) {
             return ToolOutput::err(e);
         }
-        let (new, diff) = match approved_text_plan("edit_file", ctx, p, &path) {
+        let (new, diff, base_hash) = match approved_text_plan("edit_file", ctx, p, &path) {
             Some(Ok(v)) => v,
             Some(Err(e)) => return e,
             None => {
@@ -1114,11 +1116,15 @@ impl Tool for EditFile {
                     Err(e) => return e,
                 };
                 {
+                    let base_hash = hash_bytes(old.as_bytes());
                     let diff = unified_diff(&path, &old, &new);
-                    (new, diff)
+                    (new, diff, base_hash)
                 }
             }
         };
+        if let Err(message) = validate_edit_base(ctx, p, &path, base_hash, "edit_file") {
+            return ToolOutput::err(message);
+        }
         if let Err(e) = commit_bytes(ctx, p, &path, new.as_bytes()) {
             return ToolOutput::err(format!("edit_file: {e}: {}", display_path(&path)));
         }
@@ -1286,6 +1292,43 @@ fn load_edit_bytes(
             display_path(path)
         ))),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_EDIT_REVALIDATION_HOOK: std::cell::RefCell<
+        Option<Box<dyn FnOnce() + 'static>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_before_edit_revalidation_hook(hook: impl FnOnce() + 'static) {
+    BEFORE_EDIT_REVALIDATION_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Re-read the edit target just before its atomic replacement and compare it
+/// with the bytes the edit was computed from. Without this check an external
+/// write in the compute/commit window would be silently discarded. Tests may
+/// install a hook to place a deterministic concurrent write in that window.
+fn validate_edit_base(
+    ctx: &ToolCtx,
+    user_path: &str,
+    path: &Path,
+    base_hash: [u8; 32],
+    tool: &str,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_EDIT_REVALIDATION_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+    let bytes = load_edit_bytes(ctx, user_path, path, tool).map_err(|out| out.content)?;
+    if hash_bytes(&bytes) != base_hash {
+        return Err(format!(
+            "{tool}: {} changed while editing; re-read it before editing it again.",
+            display_path(path)
+        ));
+    }
+    Ok(())
 }
 
 /// Read `path` for editing: directories, binaries, non-UTF-8 text and files
@@ -1615,7 +1658,7 @@ impl Tool for MultiEdit {
         if let Err(e) = check_precision_edit(&ctx.file_ledger, "multi_edit", &path) {
             return ToolOutput::err(e);
         }
-        let (new, diff) = match approved_text_plan("multi_edit", ctx, p, &path) {
+        let (new, diff, base_hash) = match approved_text_plan("multi_edit", ctx, p, &path) {
             Some(Ok(v)) => v,
             Some(Err(e)) => return e,
             None => {
@@ -1624,11 +1667,15 @@ impl Tool for MultiEdit {
                     Err(e) => return e,
                 };
                 {
+                    let base_hash = hash_bytes(old.as_bytes());
                     let diff = unified_diff(&path, &old, &new);
-                    (new, diff)
+                    (new, diff, base_hash)
                 }
             }
         };
+        if let Err(message) = validate_edit_base(ctx, p, &path, base_hash, "multi_edit") {
+            return ToolOutput::err(message);
+        }
         if let Err(e) = commit_bytes(ctx, p, &path, new.as_bytes()) {
             return ToolOutput::err(format!("multi_edit: {e}: {}", display_path(&path)));
         }
@@ -1774,7 +1821,7 @@ impl Tool for EditRange {
         if let Err(e) = ctx.file_ledger.check("edit_range", &path) {
             return ToolOutput::err(e);
         }
-        let (new, diff) = match approved_text_plan("edit_range", ctx, p, &path) {
+        let (new, diff, base_hash) = match approved_text_plan("edit_range", ctx, p, &path) {
             Some(Ok(v)) => v,
             Some(Err(e)) => return e,
             None => {
@@ -1783,11 +1830,15 @@ impl Tool for EditRange {
                     Err(e) => return e,
                 };
                 {
+                    let base_hash = hash_bytes(old.as_bytes());
                     let diff = unified_diff(&path, &old, &new);
-                    (new, diff)
+                    (new, diff, base_hash)
                 }
             }
         };
+        if let Err(message) = validate_edit_base(ctx, p, &path, base_hash, "edit_range") {
+            return ToolOutput::err(message);
+        }
         if let Err(e) = commit_bytes(ctx, p, &path, new.as_bytes()) {
             return ToolOutput::err(format!("edit_range: {e}: {}", display_path(&path)));
         }
@@ -2234,12 +2285,35 @@ impl Tool for ApplyPatch {
         let mut done: Vec<(PathBuf, String, Option<Vec<u8>>)> = Vec::new();
         for (i, file) in planned.iter().enumerate() {
             let before = snapshots.get_mut(i).and_then(Option::take);
-            let result = match &file.plan {
-                Planned::Write { bytes } => commit_bytes(ctx, &file.user_path, &file.path, bytes),
-                Planned::Create { bytes } => commit_create(ctx, &file.user_path, &file.path, bytes),
-                Planned::Delete => commit_delete(ctx, &file.user_path, &file.path),
+            let commit_error =
+                |e: std::io::Error| format!("apply_patch: {e}: {}", display_path(&file.path));
+            let result: Result<(), String> = match &file.plan {
+                Planned::Write { bytes } => {
+                    if let Some(base_hash) = file.base_hash {
+                        if let Err(message) = validate_edit_base(
+                            ctx,
+                            &file.user_path,
+                            &file.path,
+                            base_hash,
+                            "apply_patch",
+                        ) {
+                            Err(message)
+                        } else {
+                            commit_bytes(ctx, &file.user_path, &file.path, bytes)
+                                .map_err(commit_error)
+                        }
+                    } else {
+                        commit_bytes(ctx, &file.user_path, &file.path, bytes).map_err(commit_error)
+                    }
+                }
+                Planned::Create { bytes } => {
+                    commit_create(ctx, &file.user_path, &file.path, bytes).map_err(commit_error)
+                }
+                Planned::Delete => {
+                    commit_delete(ctx, &file.user_path, &file.path).map_err(commit_error)
+                }
             };
-            if let Err(e) = result {
+            if let Err(message) = result {
                 for (path, user_path, old) in done.iter().rev() {
                     match old {
                         Some(bytes) => {
@@ -2251,10 +2325,11 @@ impl Tool for ApplyPatch {
                     }
                 }
                 return ToolOutput {
-                    content: format!(
-                        "apply_patch: {e}: {} (earlier files were restored)",
-                        display_path(&file.path)
-                    ),
+                    content: if done.is_empty() {
+                        message
+                    } else {
+                        format!("{message} (earlier files were restored)")
+                    },
                     is_error: true,
                     changed: !done.is_empty(),
                     ..ToolOutput::default()
@@ -3576,6 +3651,80 @@ diff --git a/a.txt b/a.txt
             &c,
         );
         assert!(!out.is_error, "{}", out.content);
+    }
+
+    #[test]
+    fn precise_edits_revalidate_their_base_immediately_before_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let set_race = |path: &Path, text: &'static str| {
+            let target = path.to_path_buf();
+            set_before_edit_revalidation_hook(move || {
+                std::fs::write(&target, text).unwrap();
+            });
+        };
+        let changed = |out: &ToolOutput| {
+            out.is_error
+                && out.content.contains("changed while editing")
+                && out.content.contains("re-read it")
+        };
+
+        let file = dir.path().join("race-edit.txt");
+        std::fs::write(&file, "target text\n").unwrap();
+        set_race(&file, "target text plus a concurrent write\n");
+        let out = run_ctx(
+            &EditFile,
+            json!({"path": "race-edit.txt", "old_string": "target", "new_string": "edited"}),
+            &c,
+        );
+        assert!(changed(&out), "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "target text plus a concurrent write\n"
+        );
+
+        let file = dir.path().join("race-multi.txt");
+        std::fs::write(&file, "target text\n").unwrap();
+        set_race(&file, "target text plus a concurrent write\n");
+        let out = run_ctx(
+            &MultiEdit,
+            json!({"path": "race-multi.txt", "edits": [{"old_string": "target", "new_string": "edited"}]}),
+            &c,
+        );
+        assert!(changed(&out), "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "target text plus a concurrent write\n"
+        );
+
+        let file = dir.path().join("race-range.txt");
+        std::fs::write(&file, "start\nold\nend\n").unwrap();
+        prime(&c, "race-range.txt");
+        set_race(&file, "start\nold\nend plus a concurrent write\n");
+        let out = run_ctx(
+            &EditRange,
+            json!({"path": "race-range.txt", "start_regex": "^start$", "end_regex": "^end$", "new_text": "start\nnew\nend\n"}),
+            &c,
+        );
+        assert!(changed(&out), "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "start\nold\nend plus a concurrent write\n"
+        );
+
+        let file = dir.path().join("race-patch.txt");
+        std::fs::write(&file, "target text\n").unwrap();
+        set_race(&file, "target text plus a concurrent write\n");
+        let out = run_ctx(
+            &ApplyPatch,
+            json!({"patch": "--- a/race-patch.txt\n+++ b/race-patch.txt\n@@ -1 +1 @@\n-target text\n+edited text\n"}),
+            &c,
+        );
+        assert!(changed(&out), "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "target text plus a concurrent write\n"
+        );
     }
 
     #[test]

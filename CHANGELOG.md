@@ -33,9 +33,12 @@ provider from an older nyq.
 - **Fewer edit round trips.** `edit_file`, `multi_edit` and patch updates no
   longer require a separate `read_file` first: because the exact replacement or
   patch context itself proves the target bytes, the file is read while
-  computing the edit and its approval diff. Whole-file overwrites, deletes and
-  regex-range edits still require a prior read, and any external change since
-  the file was seen is still refused. `edit_file`/`multi_edit` also accept a
+  computing the edit and its approval diff. The file's content hash is checked
+  again immediately before its atomic replacement, so an external write in that
+  window is refused instead of silently discarded. Whole-file overwrites,
+  deletes and regex-range edits still require a prior read, and any external
+  change since the file was seen is still refused. `edit_file`/`multi_edit`
+  also accept a
   whitespace-normalized match only when exactly one line-aligned match exists,
   never guessing among ambiguous matches; when no match exists the error shows
   the closest matching lines and the one-step recovery.
