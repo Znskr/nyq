@@ -11,8 +11,9 @@ shell commands.
 - **Typed tasks.** `nyq -p "…" --schema result.json --validate build` runs until
   a submitted result passes its checks, prints it as JSON and exits 0 (2 when its
   budget runs out). A background build keeps the model looking at the real state.
-- **Edits that hold.** `multi_edit`, `apply_patch` and `edit_range`, with a
-  read-before-edit guard; a working set shows open files from disk on every request.
+- **Edits that hold.** `multi_edit`, `apply_patch` and `edit_range`, exact-match
+  freshness checks and a read-before-overwrite guard; a working set shows open
+  files from disk on every request.
 - **Safe by construction.** Sandboxed shell (Landlock and seccomp on Linux),
   permission rules, taint rules (`deny exec when tainted-by:web`), crash-safe
   sessions that never re-run a call by themselves.

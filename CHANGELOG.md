@@ -22,6 +22,31 @@ provider from an older nyq.
   per-process secret) instead of changing on every request, preserving provider
   prompt-cache prefixes without making the boundary predictable to content.
 
+### Tools
+
+- **Shell exit status is command output, not a tool failure.** A command that
+  runs to completion is now a successful `bash` tool call even when it exits
+  non-zero; the final `exit code N` line remains machine-readable. This stops
+  ordinary failing tests, reproduction scripts, grep misses and dependency
+  diagnostics from being reported to the model as tool errors. Timeouts,
+  cancellation, spawn failures and sandbox-tamper detection remain errors.
+- **Fewer edit round trips.** `edit_file`, `multi_edit` and patch updates no
+  longer require a separate `read_file` first: because the exact replacement or
+  patch context itself proves the target bytes, the file is read while
+  computing the edit and its approval diff. Whole-file overwrites, deletes and
+  regex-range edits still require a prior read, and any external change since
+  the file was seen is still refused. `edit_file`/`multi_edit` also accept a
+  whitespace-normalized match only when exactly one line-aligned match exists,
+  never guessing among ambiguous matches; when no match exists the error shows
+  the closest matching lines and the one-step recovery.
+- **More forgiving arguments.** Common aliases are canonicalized before schema
+  validation (`file_path`/`filename` → `path`, `start_line`/`max_lines` for
+  `read_file`, `timeout` → `timeout_secs`, and common `grep`/`glob` output-mode
+  spellings). `list_dir` accepts `limit` (1-500).
+- **DeepSeek Flash versioned names are recognized as vision-capable.** Names
+  such as `DeepSeek-V4.1-Flash-1017` no longer degrade to the text-only vision
+  fallback path solely because they are not spelled exactly `deepseek-flash`.
+
 ### Models
 
 - **Signing in makes nyq Pro the default.** A successful `nyq login` (browser
