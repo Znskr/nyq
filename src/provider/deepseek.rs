@@ -99,7 +99,9 @@ pub struct Caps {
 }
 
 fn is_flash(model: &str) -> bool {
-    model.to_ascii_lowercase().starts_with("deepseek-flash")
+    let model = model.to_ascii_lowercase();
+    model.starts_with("deepseek-flash")
+        || (model.starts_with("deepseek-v") && model.contains("flash"))
 }
 
 fn is_pro(model: &str) -> bool {
@@ -1235,6 +1237,9 @@ mod tests {
         assert!(!caps.vision);
         // Unlisted models fall back to built-in and catalog knowledge.
         let caps = capabilities("deepseek-flash", None, None);
+        assert!(vision_capable("deepseek-flash"));
+        assert!(vision_capable("DeepSeek-V4.1-Flash-1017"));
+        assert!(!vision_capable("deepseek-v4-pro"));
         assert!(caps.system_in_history && caps.vision);
         assert_eq!(caps.tool_update, Some(ToolUpdate::AdditionOnly));
         let caps = capabilities("deepseek-v4-pro", None, None);

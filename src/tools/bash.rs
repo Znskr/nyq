@@ -54,10 +54,11 @@ impl Tool for Bash {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "bash".into(),
-            description: "Run a command with bash -c in the workspace; returns stdout and stderr. Long output keeps \
-                its start and end (the rest via read_tool_result). A non-zero exit is an error (\"exit code N\"). \
-                Timeout in seconds: default 120, max 600. run_in_background (servers, watchers) returns an id at \
-                once: read with bash_output, stop with kill_shell; process_wait and process_write via load_tools."
+            description: "Run a command with bash -c in the workspace; returns stdout, stderr and the exit status. \
+                A non-zero exit is reported as \"exit code N\" output, not as a tool failure: use it to decide what \
+                to do next. Long output keeps its start and end (the rest via read_tool_result). Timeout in seconds: \
+                default 120, max 600. run_in_background (servers, watchers) returns an id at once: read with \
+                bash_output, stop with kill_shell; process_wait and process_write via load_tools."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -289,18 +290,22 @@ async fn run_command(
     let bytes = capture.render();
     drop(capture);
     note_git_degraded(bytes.as_bytes());
-    let (exit, failed) = match status.as_ref().and_then(exit_note) {
-        Some(note) => match status
+    let exit = status.as_ref().and_then(exit_note).map(|note| {
+        match status
             .as_ref()
             .and_then(|s| s.code())
             .and_then(|code| benign_exit(command, code))
         {
-            Some(meaning) => (Some(format!("{note} ({meaning})")), false),
-            None => (Some(note), true),
-        },
-        None => (None, false),
-    };
-    let mut is_error = timed_out || failed;
+            Some(meaning) => format!("{note} ({meaning})"),
+            None => note,
+        }
+    });
+    // A command that ran and returned a status is a successful tool call even
+    // when that status is non-zero: test failures, grep misses, repro scripts
+    // and shell diagnostics are data the model is supposed to reason about.
+    // The tool itself fails when it cannot run, times out, is cancelled, or
+    // detects sandbox tampering.
+    let mut is_error = timed_out;
     let mut content = crate::sandbox::first_notes_only(bytes);
     if timed_out {
         let secs = timeout.map(|d| d.as_secs()).unwrap_or(0);
@@ -308,9 +313,6 @@ async fn run_command(
             &mut content,
             &format!("command timed out after {secs}s (process group terminated)"),
         );
-    }
-    if let Some(note) = &exit {
-        push_line(&mut content, note);
     }
     if content.is_empty() {
         content = "(no output)".into();
@@ -321,7 +323,7 @@ async fn run_command(
         "Operation not permitted",
         "Network is unreachable",
     ];
-    if is_error
+    if status.as_ref().is_some_and(|s| !s.success())
         && sandbox.mode != crate::sandbox::Mode::Off
         && denied.iter().any(|d| content.contains(d))
     {
@@ -334,6 +336,11 @@ async fn run_command(
     // flag it as an error too so the tamper cannot pass as a clean run.
     if !link_warnings.is_empty() || content.contains("nyq sandbox: SECURITY") {
         is_error = true;
+    }
+    // Keep the machine-readable status as the final output line; validators
+    // and agents can rely on it even when explanatory notes were added.
+    if let Some(note) = &exit {
+        push_line(&mut content, note);
     }
     ToolOutput {
         content,
@@ -922,7 +929,8 @@ mod tests {
             Some(&ctx.file_ledger),
         )
         .await;
-        assert!(out.is_error, "{}", out.content);
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.ends_with("exit code 1"), "{}", out.content);
         assert!(ctx
             .file_ledger
             .check("edit_file", &dir.path().join("missed.txt"))
@@ -946,7 +954,10 @@ mod tests {
         assert!(out.content.contains("oops") && out.content.contains("out"));
 
         let out = run(json!({"command": "echo before; exit 3"})).await;
-        assert!(out.is_error);
+        assert!(
+            !out.is_error,
+            "a completed non-zero command is still a tool result"
+        );
         assert!(out.content.contains("before"));
         assert!(out.content.ends_with("exit code 3"));
 
@@ -975,7 +986,8 @@ mod tests {
         // With no controlling terminal, even an unsandboxed command cannot use
         // /dev/tty as a channel back to the user's terminal.
         let out = run(json!({"command": "echo terminal-write > /dev/tty"})).await;
-        assert!(out.is_error, "{}", out.content);
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("exit code"), "{}", out.content);
     }
 
     #[tokio::test]
@@ -1175,7 +1187,12 @@ mod tests {
             out.content
         );
         let out = run(json!({"command": "grep -q x /nonexistent-file-nyq"})).await;
-        assert!(out.is_error, "exit 2 is a real failure: {}", out.content);
+        assert!(
+            !out.is_error,
+            "exit 2 is command output, not a tool failure: {}",
+            out.content
+        );
+        assert!(out.content.ends_with("exit code 2"), "{}", out.content);
         assert_eq!(benign_exit("FOO=1 diff a b", 1), Some("the inputs differ"));
         assert_eq!(
             benign_exit("cd x && [ -f y ]", 1),

@@ -292,6 +292,21 @@ impl FileLedger {
     }
 }
 
+/// Freshness rule for edits whose own context proves the target bytes
+/// (`edit_file`, `multi_edit`, patch updates). An unread file is read as part
+/// of computing the exact replacement and its approval diff, so requiring a
+/// separate read_file call only costs a round trip. Do not stamp the ledger
+/// here: a failed match must not make a later blind overwrite look read. A
+/// successful write stamps it. An externally changed file is still refused
+/// because the model's information is stale. Whole-file writes, deletes and
+/// regex-range edits keep the stricter read-first rule.
+fn check_precision_edit(ledger: &FileLedger, tool: &str, path: &Path) -> Result<(), String> {
+    match ledger.check(tool, path) {
+        Err(e) if e.ends_with("read it first.") => Ok(()),
+        other => other,
+    }
+}
+
 /// Open a regular file. Directories and devices are rejected before any byte
 /// is copied (so `/dev/zero` cannot grow without bound).
 fn check_regular_file(path: &Path, file: fs::File) -> Result<fs::File, ToolOutput> {
@@ -724,7 +739,8 @@ impl Tool for ListDir {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string"}
+                    "path": {"type": "string"},
+                    "limit": {"type": "integer", "description": "Default and maximum 500."}
                 }
             }),
         }
@@ -791,9 +807,18 @@ impl Tool for ListDir {
         if total == 0 {
             return ToolOutput::ok(format!("list_dir: {} is empty.", display_path(&path)));
         }
-        let mut out = names.into_iter().take(500).collect::<Vec<_>>().join("\n");
-        if total > 500 {
-            out.push_str(&format!("\n({} more entries)", total - 500));
+        let limit = int_arg(&args, "limit").unwrap_or(500).clamp(1, 500) as usize;
+        let mut out = names.into_iter().take(limit).collect::<Vec<_>>().join("\n");
+        if total > limit {
+            out.push_str(&format!(
+                "\n({} more entries{})",
+                total - limit,
+                if limit < 500 {
+                    "; raise limit to see more"
+                } else {
+                    ""
+                }
+            ));
         }
         ToolOutput::ok(out)
     }
@@ -1077,7 +1102,7 @@ impl Tool for EditFile {
         if let Some(msg) = sandbox_denied(ctx, p, &path, "edit_file") {
             return ToolOutput::err(msg);
         }
-        if let Err(e) = ctx.file_ledger.check("edit_file", &path) {
+        if let Err(e) = check_precision_edit(&ctx.file_ledger, "edit_file", &path) {
             return ToolOutput::err(e);
         }
         let (new, diff) = match approved_text_plan("edit_file", ctx, p, &path) {
@@ -1282,9 +1307,133 @@ fn load_text(
         .map_err(|_| ToolOutput::err(format!("{tool}: {} is not UTF-8 text.", display_path(path))))
 }
 
+/// Whitespace-insensitive form of one line: indentation and every run of
+/// whitespace collapse. This is only a matcher; replacement text is never
+/// normalized, and a match is accepted only when it is unique.
+fn normalized_line(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `(start, end)` byte offsets of each line's content, excluding its line
+/// ending. Replacing `start..end` therefore cannot delete the final newline.
+fn line_offsets(content: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    for line in content.split_inclusive('\n') {
+        let start = pos;
+        pos += line.len();
+        let mut end = pos;
+        if line.ends_with('\n') {
+            end -= 1;
+            if end > start && line.as_bytes().get(end - start - 1) == Some(&b'\r') {
+                end -= 1;
+            }
+        }
+        out.push((start, end));
+    }
+    out
+}
+
+/// The unique line-aligned match for `old` when whitespace is normalized.
+/// Returns `(start_byte, end_byte, 1-based start_line)`. More than one match
+/// is ambiguity and deliberately behaves as no fallback match.
+fn unique_whitespace_match(content: &str, old: &str) -> Option<(usize, usize, usize)> {
+    let wanted: Vec<String> = old.lines().map(normalized_line).collect();
+    if wanted.is_empty() || wanted.iter().all(String::is_empty) {
+        return None;
+    }
+    let lines = line_offsets(content);
+    if wanted.len() > lines.len() {
+        return None;
+    }
+    let normalized: Vec<String> = lines
+        .iter()
+        .map(|(start, end)| normalized_line(&content[*start..*end]))
+        .collect();
+    let mut found = Vec::new();
+    for pos in 0..=lines.len() - wanted.len() {
+        if normalized[pos..pos + wanted.len()] == wanted[..] {
+            found.push(pos);
+        }
+    }
+    let [pos] = found[..] else { return None };
+    let (start, _) = lines[pos];
+    let (_, end) = lines[pos + wanted.len() - 1];
+    Some((start, end, pos + 1))
+}
+
+/// The most similar same-length line window, for a recovery message. The
+/// score counts whitespace-normalized equal lines, with a small preference
+/// for windows whose first or last line matches.
+fn closest_lines(content: &str, old: &str) -> Option<(usize, usize, usize)> {
+    let wanted: Vec<String> = old.lines().map(normalized_line).collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let lines = line_offsets(content);
+    if lines.is_empty() {
+        return None;
+    }
+    let normalized: Vec<String> = lines
+        .iter()
+        .map(|(start, end)| normalized_line(&content[*start..*end]))
+        .collect();
+    let width = wanted.len().min(lines.len());
+    let mut best: Option<(usize, usize)> = None; // (score, pos)
+    for pos in 0..=lines.len() - width {
+        let mut score = normalized[pos..pos + width]
+            .iter()
+            .zip(&wanted[..width])
+            .filter(|(have, want)| have == want && !want.is_empty())
+            .count()
+            * 10;
+        if normalized[pos] == wanted[0] && !wanted[0].is_empty() {
+            score += 3;
+        }
+        if normalized[pos + width - 1] == wanted[width - 1] && !wanted[width - 1].is_empty() {
+            score += 2;
+        }
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, pos));
+        }
+    }
+    let (score, pos) = best?;
+    (score >= 10).then_some((pos + 1, width, score / 10))
+}
+
+fn not_found_error(content: &str, path: &Path, old: &str) -> String {
+    let mut msg = format!("old_string not found in {}.", display_path(path));
+    if let Some((line_no, width, matched)) = closest_lines(content, old) {
+        let lines = line_offsets(content);
+        let end_line = line_no + width - 1;
+        msg.push_str(&format!(
+            "\nClosest matching lines ({} of {} whitespace-normalized lines match, lines {line_no}-{end_line}):",
+            matched, width
+        ));
+        let shown_end = end_line.min(line_no + 7);
+        for n in line_no..=shown_end {
+            let (start, end) = lines[n - 1];
+            let text: String = content[start..end].chars().take(180).collect();
+            msg.push_str(&format!("\n{n:>6}\t{text}"));
+        }
+        if end_line > shown_end {
+            msg.push_str("\n     …");
+        }
+        msg.push_str(&format!(
+            "\nRecover in one step: read_file this file at offset {line_no}, then resend old_string exactly as it appears there."
+        ));
+    } else {
+        msg.push_str(
+            "\nNo whitespace-normalized line sequence is close. Re-read the file and copy the exact text to replace.",
+        );
+    }
+    msg
+}
+
 /// Replace `old_string` with `new_string` inside `content`: exact match,
-/// `replace_all` semantics, the file's line endings preserved. Errors carry
-/// no tool prefix; the caller names the tool (and the edit index).
+/// then a unique whitespace-normalized line match; `replace_all` semantics,
+/// the file's line endings preserved. Errors carry no tool prefix; the caller
+/// names the tool (and the edit index).
 fn replace_in(
     content: &str,
     path: &Path,
@@ -1310,7 +1459,12 @@ fn replace_in(
 
     let count = content.matches(&old).count();
     if count == 0 {
-        return Err(format!("old_string not found in {}.", display_path(path)));
+        if !replace_all {
+            if let Some((start, end, _line)) = unique_whitespace_match(content, &old) {
+                return Ok(format!("{}{}{}", &content[..start], new, &content[end..]));
+            }
+        }
+        return Err(not_found_error(content, path, &old));
     }
     if count > 1 && !replace_all {
         return Err(format!(
@@ -1458,7 +1612,7 @@ impl Tool for MultiEdit {
         if let Some(msg) = sandbox_denied(ctx, p, &path, "multi_edit") {
             return ToolOutput::err(msg);
         }
-        if let Err(e) = ctx.file_ledger.check("multi_edit", &path) {
+        if let Err(e) = check_precision_edit(&ctx.file_ledger, "multi_edit", &path) {
             return ToolOutput::err(e);
         }
         let (new, diff) = match approved_text_plan("multi_edit", ctx, p, &path) {
@@ -1885,7 +2039,7 @@ fn plan_patch(ctx: &ToolCtx, args: &Value) -> Result<Vec<PlannedFile>, ToolOutpu
                 });
             }
             super::patch::Change::Update(_) => {
-                if let Err(e) = ctx.file_ledger.check("apply_patch", &path) {
+                if let Err(e) = check_precision_edit(&ctx.file_ledger, "apply_patch", &path) {
                     return Err(ToolOutput::err(e));
                 }
                 let old = load_text(ctx, &file.path, &path, "apply_patch")?;
@@ -1914,7 +2068,11 @@ fn validate_patch_plan(ctx: &ToolCtx, planned: &[PlannedFile]) -> Result<(), Too
         match file.base_hash {
             Some(hash) => {
                 if let Err(e) = ctx.file_ledger.check("apply_patch", &file.path) {
-                    return Err(ToolOutput::err(e));
+                    let unread_precision_write =
+                        e.ends_with("read it first.") && matches!(file.plan, Planned::Write { .. });
+                    if !unread_precision_write {
+                        return Err(ToolOutput::err(e));
+                    }
                 }
                 if content_hash(&file.path) != Some(hash) {
                     return Err(changed_after_approval("apply_patch", &file.path));
@@ -2326,6 +2484,14 @@ mod tests {
         assert!(!out.is_error);
         assert_eq!(out.content.lines().count(), 501); // 500 entries + note
         assert!(out.content.contains("(5 more entries)"));
+        let out = run(&ListDir, json!({"path": "sub", "limit": 2}), dir.path());
+        assert!(!out.is_error);
+        assert_eq!(out.content.lines().count(), 3);
+        assert!(
+            out.content.contains("(503 more entries; raise limit"),
+            "{}",
+            out.content
+        );
 
         assert!(run(&ListDir, json!({"path": "nope"}), dir.path()).is_error);
         assert!(run(&ListDir, json!({"path": "alpha"}), dir.path()).is_error);
@@ -3269,16 +3435,58 @@ diff --git a/a.txt b/a.txt
     }
 
     #[test]
+    fn edit_exact_unique_whitespace_and_recovery_message() {
+        let path = Path::new("sample.py");
+        let content = "def f():\n    x = 1\n        \n    return x\n";
+        // Exact matching still wins.
+        let out = replace_in(content, path, "    x = 1", "    x = 2", false).unwrap();
+        assert!(out.contains("    x = 2"));
+        // A unique whitespace-normalized sequence matches despite indentation
+        // and trailing-whitespace differences; the file's final newline stays.
+        let out = replace_in(
+            content,
+            path,
+            "def f():\n  x = 1\n\n  return x",
+            "def f():\n    x = 2\n\n    return x",
+            false,
+        )
+        .unwrap();
+        assert_eq!(out, "def f():\n    x = 2\n\n    return x\n");
+        // Ambiguous normalized matches are never guessed.
+        let err = replace_in("x = 1\n\nx = 1\n", path, "  x = 1", "x = 2", false).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        // A miss names the closest lines and says how to recover in one step.
+        let err = replace_in(
+            "alpha\nbeta unchanged\ngamma\n",
+            path,
+            "alpha\nbeta changed\ngamma",
+            "replacement",
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("Closest matching lines"), "{err}");
+        assert!(err.contains("beta unchanged"), "{err}");
+        assert!(err.contains("Recover in one step"), "{err}");
+    }
+
+    #[test]
     fn read_before_edit_guard() {
         let dir = tempfile::tempdir().unwrap();
         let c = ctx(dir.path());
         let file = dir.path().join("g.txt");
         std::fs::write(&file, "original content\n").unwrap();
 
-        // Never read in this session.
+        // A failed exact edit does not count as a read for a later blind
+        // whole-file overwrite.
         let out = run_ctx(
             &EditFile,
-            json!({"path": "g.txt", "old_string": "original", "new_string": "x"}),
+            json!({"path": "g.txt", "old_string": "absent", "new_string": "x"}),
+            &c,
+        );
+        assert!(out.is_error, "{}", out.content);
+        let out = run_ctx(
+            &WriteFile,
+            json!({"path": "g.txt", "content": "blind\n"}),
             &c,
         );
         assert!(
@@ -3286,12 +3494,18 @@ diff --git a/a.txt b/a.txt
             "{}",
             out.content
         );
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "original content\n"
-        );
 
-        // After a read the edit works and re-stamps the record.
+        // Exact-match edits read the file while computing the edit; no
+        // separate read_file round trip is needed. The unchanged bytes outside
+        // the match are still protected by the exact replacement and the diff.
+        let out = run_ctx(
+            &EditFile,
+            json!({"path": "g.txt", "old_string": "original", "new_string": "x"}),
+            &c,
+        );
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x content\n");
+        std::fs::write(&file, "original content\n").unwrap();
         prime(&c, "g.txt");
         let out = run_ctx(
             &EditFile,
@@ -3329,24 +3543,19 @@ diff --git a/a.txt b/a.txt
             json!({"path": "u.txt", "edits": [{"old_string": "u", "new_string": "x"}]}),
             &c,
         );
-        assert!(
-            out.is_error && out.content.contains("read it first"),
-            "{}",
-            out.content
-        );
+        assert!(!out.is_error, "{}", out.content);
+        std::fs::write(dir.path().join("u.txt"), "unread\n").unwrap();
+        prime(&c, "u.txt");
         let out = run_ctx(
             &ApplyPatch,
             json!({"patch": "--- a/u.txt\n+++ b/u.txt\n@@ -1 +1 @@\n-unread\n+x\n"}),
             &c,
         );
-        assert!(
-            out.is_error && out.content.contains("read it first"),
-            "{}",
-            out.content
-        );
+        assert!(!out.is_error, "{}", out.content);
+        std::fs::write(dir.path().join("v.txt"), "unread\n").unwrap();
         let out = run_ctx(
             &WriteFile,
-            json!({"path": "u.txt", "content": "over\n"}),
+            json!({"path": "v.txt", "content": "over\n"}),
             &c,
         );
         assert!(
