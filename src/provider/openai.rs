@@ -233,20 +233,21 @@ impl Provider for OpenAiProvider {
 
     async fn stream(&self, req: Request<'_>, on_event: EventSink<'_>) -> Result<Response> {
         let client = crate::http::authed_client();
-        let mut request = client
-            .post(format!(
+        let body = self.body(req);
+        let (mut request, header_timeout) = super::json_request(
+            client.post(format!(
                 "{}/chat/completions",
                 self.base_url.trim_end_matches('/')
-            ))
-            .json(&self.body(req));
+            )),
+            &body,
+        )?;
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key);
         }
         for (k, v) in &self.headers {
             request = request.header(k, v);
         }
-        let response =
-            crate::http::send_with_header_timeout(request, crate::http::HEADER_TIMEOUT).await?;
+        let response = crate::http::send_with_header_timeout(request, header_timeout).await?;
         let http = sse::checked(response).await?;
         let mut events = sse::events(http);
         let mut budget = sse::Budget::new(sse::stream_limits());
@@ -257,7 +258,7 @@ impl Provider for OpenAiProvider {
         // that carries the reason is still applied; later chunks are not.
         let mut terminal = false;
         while let Some(event) = events.next().await {
-            let event = event?;
+            let event = event.map_err(sse::event_error)?;
             if event.data.trim() == "[DONE]" {
                 completed = true;
                 break;
@@ -442,7 +443,12 @@ impl Provider for OpenAiProvider {
                 arguments: call.arguments,
             };
         }
-        anyhow::ensure!(completed, "OpenAI stream ended before completion");
+        if !completed {
+            return Err(sse::IncompleteStream {
+                message: "OpenAI stream ended before completion".into(),
+            }
+            .into());
+        }
         Ok(response)
     }
 }
@@ -856,5 +862,30 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("continued after a terminal event"), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn model_catalog_timeout_stays_short() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let provider = OpenAiProvider::new(url, None, "m".into());
+        let started = tokio::time::Instant::now();
+        // Even a very long model-request override must not leak into the
+        // small catalog control call.
+        let result = crate::provider::REQUEST_TIMEOUT_OVERRIDE
+            .scope(std::time::Duration::from_secs(3600), provider.list_models())
+            .await;
+        assert!(result.is_err(), "{result:?}");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_secs(5)
+                && elapsed < std::time::Duration::from_secs(10),
+            "{elapsed:?}"
+        );
+        task.abort();
     }
 }

@@ -20,7 +20,7 @@ tokio::task_local! {
 #[derive(Debug)]
 pub struct HttpError {
     pub status: u16,
-    /// The `Retry-After` header, when given in seconds.
+    /// The `Retry-After` header as a delay (delay-seconds or HTTP-date).
     pub retry_after: Option<std::time::Duration>,
     /// A subscription-plan quota window (Zalthar `plan_quota_exceeded`):
     /// retrying before the reset cannot help, whatever `Retry-After` says.
@@ -49,6 +49,22 @@ impl std::fmt::Display for EmptyStream {
 }
 
 impl std::error::Error for EmptyStream {}
+
+/// A provider closed a stream before its terminal event. Before any output
+/// this is indistinguishable from a transient connection drop, so it is
+/// retried like one.
+#[derive(Debug)]
+pub struct IncompleteStream {
+    pub message: String,
+}
+
+impl std::fmt::Display for IncompleteStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IncompleteStream {}
 
 /// The configured provider stream limits, with zeroes treated as their
 /// defaults so a partly populated settings table cannot disable a bound.
@@ -102,6 +118,14 @@ fn nonzero(value: u64, default: u64) -> u64 {
 #[derive(Debug)]
 pub enum StreamError {
     Transport(reqwest::Error),
+    /// No wire bytes arrived for this many seconds.
+    Idle {
+        seconds: u64,
+    },
+    /// The whole stream exceeded its duration cap.
+    Total {
+        seconds: u64,
+    },
     Limit(String),
 }
 
@@ -109,12 +133,27 @@ impl std::fmt::Display for StreamError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StreamError::Transport(e) => write!(f, "{e}"),
+            StreamError::Idle { seconds } => write!(
+                f,
+                "provider stream limit exceeded: SSE stream received no bytes for {seconds} seconds"
+            ),
+            StreamError::Total { seconds } => write!(
+                f,
+                "provider stream limit exceeded: SSE stream exceeded its total duration cap of {seconds} seconds"
+            ),
             StreamError::Limit(message) => f.write_str(message),
         }
     }
 }
 
-impl std::error::Error for StreamError {}
+impl std::error::Error for StreamError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StreamError::Transport(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 type BoxedBytes = Pin<Box<dyn Stream<Item = std::result::Result<Vec<u8>, StreamError>> + Send>>;
 
@@ -225,17 +264,15 @@ impl Stream for BoundedByteStream {
         let now = Instant::now();
         if now >= self.total_deadline {
             self.failed = true;
-            return Poll::Ready(Some(Err(limit(format!(
-                "SSE stream exceeded its total duration cap of {} seconds",
-                self.limits.total_timeout_secs
-            )))));
+            return Poll::Ready(Some(Err(StreamError::Total {
+                seconds: self.limits.total_timeout_secs,
+            })));
         }
         if now >= self.idle_deadline {
             self.failed = true;
-            return Poll::Ready(Some(Err(limit(format!(
-                "SSE stream received no bytes for {} seconds",
-                self.limits.idle_timeout_secs
-            )))));
+            return Poll::Ready(Some(Err(StreamError::Idle {
+                seconds: self.limits.idle_timeout_secs,
+            })));
         }
         match self.inner.as_mut().poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
@@ -257,15 +294,13 @@ impl Stream for BoundedByteStream {
                     self.failed = true;
                     let now = Instant::now();
                     let error = if now >= self.total_deadline {
-                        limit(format!(
-                            "SSE stream exceeded its total duration cap of {} seconds",
-                            self.limits.total_timeout_secs
-                        ))
+                        StreamError::Total {
+                            seconds: self.limits.total_timeout_secs,
+                        }
                     } else {
-                        limit(format!(
-                            "SSE stream received no bytes for {} seconds",
-                            self.limits.idle_timeout_secs
-                        ))
+                        StreamError::Idle {
+                            seconds: self.limits.idle_timeout_secs,
+                        }
                     };
                     Poll::Ready(Some(Err(error)))
                 }
@@ -303,6 +338,20 @@ where
     S: Stream<Item = std::result::Result<Vec<u8>, StreamError>> + Send + 'static,
 {
     EventStream::new(BoundedByteStream::new(Box::pin(stream), limits))
+}
+
+/// Convert an SSE parser error while preserving the typed transport causes
+/// retries classify. `eventsource-stream` does not expose its inner error as
+/// an error chain source, so leaving conversion to `?` would hide a connection
+/// reset or an idle-timeout marker inside an opaque wrapper.
+pub fn event_error(error: eventsource_stream::EventStreamError<StreamError>) -> anyhow::Error {
+    match error {
+        eventsource_stream::EventStreamError::Transport(StreamError::Transport(error)) => {
+            error.into()
+        }
+        eventsource_stream::EventStreamError::Transport(error) => error.into(),
+        error => error.into(),
+    }
 }
 
 /// Semantic accumulation budgets for one response. These complement the wire
@@ -422,6 +471,18 @@ fn add_cap(used: &mut u64, added: u64, cap: u64, label: &str, what: &str) -> Res
     Ok(())
 }
 
+/// Parse `Retry-After`: delay-seconds, or the HTTP-date form (the IMF-fixdate
+/// shape endpoints actually send). A past or invalid date carries no guidance.
+fn parse_retry_after(value: &str) -> Option<std::time::Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(std::time::Duration::from_secs(seconds));
+    }
+    let date = chrono::NaiveDateTime::parse_from_str(value, "%a, %d %b %Y %H:%M:%S GMT").ok()?;
+    let at = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(date, chrono::Utc);
+    at.signed_duration_since(chrono::Utc::now()).to_std().ok()
+}
+
 pub async fn checked(response: reqwest::Response) -> Result<reqwest::Response> {
     let status = response.status();
     if !status.is_success() {
@@ -429,8 +490,7 @@ pub async fn checked(response: reqwest::Response) -> Result<reqwest::Response> {
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(std::time::Duration::from_secs);
+            .and_then(parse_retry_after);
         let quota_reset = response
             .headers()
             .get("x-zalthar-quota-reset")
@@ -693,6 +753,27 @@ mod parsing_tests {
         assert_eq!(
             e(500, r#"{"detail":"x"}"#),
             r#"HTTP 500 Internal Server Error: {"detail":"x"}"#
+        );
+    }
+
+    #[test]
+    fn retry_after_accepts_delay_seconds_and_http_dates() {
+        assert_eq!(
+            super::parse_retry_after("0"),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            super::parse_retry_after("12"),
+            Some(std::time::Duration::from_secs(12))
+        );
+        assert_eq!(super::parse_retry_after("not a date"), None);
+        let at = chrono::Utc::now() + chrono::Duration::seconds(90);
+        let value = at.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let parsed = super::parse_retry_after(&value).expect(&value);
+        assert!(
+            parsed > std::time::Duration::from_secs(60)
+                && parsed <= std::time::Duration::from_secs(90),
+            "{parsed:?}"
         );
     }
 

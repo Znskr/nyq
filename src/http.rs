@@ -155,6 +155,33 @@ pub async fn json_body<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// A request did not receive response headers before its deadline. Kept as a
+/// typed error so provider retries can tell it apart from a final HTTP reply.
+#[derive(Clone, Copy, Debug)]
+pub struct HeaderTimeout {
+    pub timeout: Duration,
+}
+
+impl std::fmt::Display for HeaderTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.timeout.subsec_nanos() == 0 {
+            write!(
+                f,
+                "timed out waiting for response headers after {} seconds",
+                self.timeout.as_secs()
+            )
+        } else {
+            write!(
+                f,
+                "timed out waiting for response headers after {} milliseconds",
+                self.timeout.as_millis()
+            )
+        }
+    }
+}
+
+impl std::error::Error for HeaderTimeout {}
+
 /// Send a request with a deadline for the response headers alone. Request
 /// timeouts cover the body too, which makes them wrong for long-lived SSE.
 pub async fn send_with_header_timeout(
@@ -163,10 +190,7 @@ pub async fn send_with_header_timeout(
 ) -> anyhow::Result<reqwest::Response> {
     match tokio::time::timeout(timeout, request.send()).await {
         Ok(response) => Ok(response?),
-        Err(_) => anyhow::bail!(
-            "timed out waiting for response headers after {} seconds",
-            timeout.as_secs()
-        ),
+        Err(_) => Err(HeaderTimeout { timeout }.into()),
     }
 }
 

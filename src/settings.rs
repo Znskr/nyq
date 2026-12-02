@@ -219,6 +219,11 @@ impl Default for Intents {
     }
 }
 
+/// The default base deadline for a model request's response headers.
+/// Queueing behind other requests dominates on a busy endpoint, so this is
+/// minutes rather than the short timeout of a control call.
+pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 300;
+
 /// Hard budgets for one provider SSE response. These stop a broken or
 /// malicious compatible endpoint from growing memory without bound or keeping
 /// a turn open forever; the defaults are far above normal model output.
@@ -382,6 +387,11 @@ pub struct Settings {
     /// a call may still ask for more). Profiles use it; a project may not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_timeout_secs: Option<u64>,
+    /// Base deadline for a model request's response headers (seconds;
+    /// `NYQ_REQUEST_TIMEOUT_SECS` overrides it). Large requests extend it
+    /// proportionally; zero uses the default. A project may not set it.
+    #[serde(alias = "request_timeout")]
+    pub request_timeout_secs: u64,
     /// Hard caps for provider server-sent-event streams.
     pub provider_stream_limits: ProviderStreamLimits,
     /// Skills (by id, as `/skills` shows them) never offered to the model or
@@ -441,6 +451,7 @@ impl Default for Settings {
             disabled_tools: Vec::new(),
             enabled_tools: Vec::new(),
             command_timeout_secs: None,
+            request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
             provider_stream_limits: ProviderStreamLimits::default(),
             disabled_skills: Vec::new(),
             workset: Workset::default(),
@@ -2154,6 +2165,38 @@ mod tests {
             warnings
                 .iter()
                 .any(|w| w.contains("provider_stream_limits")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn request_timeout_loads_with_alias_and_project_cannot_set_it() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("settings.toml"),
+            "request_timeout_secs = 17\n",
+        )
+        .unwrap();
+        let (s, warn) = load(home.path());
+        assert!(warn.is_none(), "{warn:?}");
+        assert_eq!(s.request_timeout_secs, 17);
+
+        std::fs::write(home.path().join("settings.toml"), "request_timeout = 19\n").unwrap();
+        let (s, warn) = load(home.path());
+        assert!(warn.is_none(), "{warn:?}");
+        assert_eq!(s.request_timeout_secs, 19);
+
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cwd.path().join(".nyq")).unwrap();
+        std::fs::write(
+            cwd.path().join(".nyq/settings.toml"),
+            "request_timeout_secs = 1\n",
+        )
+        .unwrap();
+        let (s, warnings) = load_layered(home.path(), cwd.path());
+        assert_eq!(s.request_timeout_secs, 19);
+        assert!(
+            warnings.iter().any(|w| w.contains("request_timeout_secs")),
             "{warnings:?}"
         );
     }

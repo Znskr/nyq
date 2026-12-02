@@ -24,6 +24,13 @@ provider from an older nyq.
   `nyq doctor`, `nyq setup` and `nyq provider` report the same provider as
   startup.
 - `nyq login --api-key` no longer prints the plan and usage lines twice.
+- **Slow and overloaded endpoints no longer lose a turn.** Model requests now
+  wait minutes, not 30 seconds, for response headers (`request_timeout_secs`,
+  default 300, or `NYQ_REQUEST_TIMEOUT_SECS`; large prompts extend it
+  proportionally), while catalog/sign-in/update control calls keep short
+  timeouts. Header timeouts, connection drops, retryable 429/5xx replies and
+  pre-output stream stalls retry with bounded exponential backoff and jitter,
+  honor `Retry-After`, and report clearly when the retries are exhausted.
 
 ## v0.0.2
 

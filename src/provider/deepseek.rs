@@ -704,11 +704,13 @@ impl Provider for DeepSeekProvider {
             .build()
             .context("creating Messages client")?;
         let (body, tool_changes) = self.body(req);
-        let mut request = client
-            .post(format!("{}/messages", self.base_url.trim_end_matches('/')))
-            .header("anthropic-version", anthropic::VERSION)
-            .header("accept", "text/event-stream")
-            .json(&body);
+        let (mut request, header_timeout) = super::json_request(
+            client
+                .post(format!("{}/messages", self.base_url.trim_end_matches('/')))
+                .header("anthropic-version", anthropic::VERSION)
+                .header("accept", "text/event-stream"),
+            &body,
+        )?;
         request = anthropic::authorize(request, self.api_key.as_deref(), false);
         for (k, v) in &self.headers {
             request = request.header(k, v);
@@ -720,7 +722,7 @@ impl Provider for DeepSeekProvider {
             request = request.header("anthropic-beta", TOOL_CHANGES_BETA);
         }
         anthropic::read_stream_opts(
-            crate::http::send_with_header_timeout(request, crate::http::HEADER_TIMEOUT)
+            crate::http::send_with_header_timeout(request, header_timeout)
                 .await
                 .context("sending request")?,
             &self.label,

@@ -568,11 +568,20 @@ impl Provider for CustomProvider {
                     message: text,
                 }
                 .into()
+            } else if error.chain().any(|e| {
+                e.is::<reqwest::Error>()
+                    || e.is::<crate::http::HeaderTimeout>()
+                    || e.is::<sse::StreamError>()
+                    || e.is::<sse::EmptyStream>()
+                    || e.is::<sse::IncompleteStream>()
+            }) {
+                // Transport and timeout errors carry no response text, and
+                // provider base URLs are already forbidden from containing
+                // credentials. Keep their types so retry classification works
+                // through this provider's redacting wrapper.
+                error
             } else {
-                match error.downcast::<reqwest::Error>() {
-                    Ok(error) => error.without_url().into(),
-                    Err(_) => anyhow::anyhow!(text),
-                }
+                anyhow::anyhow!(text)
             }
         })
     }
