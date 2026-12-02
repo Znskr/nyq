@@ -184,7 +184,9 @@ fn mark(item: &Item) -> u64 {
         s.as_bytes()[..s.len().min(64)].hash(&mut h);
     };
     match item {
-        Item::User { text: t, images } => {
+        Item::User {
+            text: t, images, ..
+        } => {
             text(t);
             images.len().hash(&mut h);
             for image in images {
@@ -225,7 +227,7 @@ pub(super) fn project<'a>(items: &'a [Item], state: &CompactState) -> Cow<'a, [I
 
 fn raw_item(e: &Estimator, item: &Item) -> f64 {
     match item {
-        Item::User { text, images } => {
+        Item::User { text, images, .. } => {
             e.raw_text(text) + images.iter().map(|i| e.raw_image(i)).sum::<f64>()
         }
         Item::Assistant { text } => e.raw_text(text),
@@ -511,7 +513,7 @@ fn plan_prune(items: &[Item], cut: usize, e: &Estimator, store: &Store) -> Vec<(
                     labels: labels.clone(),
                 })
             }
-            Item::User { text, images } if image_rank[i] + images.len() > PRUNE_KEEP_IMAGES => {
+            Item::User { text, images, .. } if image_rank[i] + images.len() > PRUNE_KEEP_IMAGES => {
                 // Keep this item's newest images while the budget lasts.
                 let kept = PRUNE_KEEP_IMAGES.saturating_sub(image_rank[i]);
                 let (old, new) = images.split_at(images.len() - kept);
@@ -532,6 +534,7 @@ fn plan_prune(items: &[Item], cut: usize, e: &Estimator, store: &Store) -> Vec<(
                 Some(Item::User {
                     text,
                     images: new.to_vec(),
+                    labels: Vec::new(),
                 })
             }
             _ => None,
@@ -1753,6 +1756,7 @@ mod tests {
             Item::User {
                 text: "screenshots".into(),
                 images: vec![png(800, 600), png(10, 10), png(20, 20)],
+                labels: Vec::new(),
             },
             call("b4", "bash", serde_json::json!({"command": "cargo test"})),
             result("b4", error.clone(), true),
@@ -1800,7 +1804,7 @@ mod tests {
         };
         assert_eq!(stored_id(output), Some("bash-0123abcd"));
         // Only the newest two images stay; the oldest becomes a placeholder.
-        let Some(Item::User { text, images }) = plan.get(&15) else {
+        let Some(Item::User { text, images, .. }) = plan.get(&15) else {
             panic!()
         };
         assert_eq!(images, &vec![png(10, 10), png(20, 20)]);
@@ -2397,6 +2401,7 @@ mod tests {
         let item = Item::User {
             text: "why".into(),
             images: vec![image.clone(), image],
+            labels: Vec::new(),
         };
         let e = Estimator::default();
         let tokens = item_tokens(&e, &item);
@@ -2488,6 +2493,7 @@ mod tests {
                 media_type: "image/png".into(),
                 data: "A".repeat(20_000),
             }],
+            labels: Vec::new(),
         };
         agent
             .turn(item, &mut QuietUi, CancellationToken::new())

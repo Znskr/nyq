@@ -295,6 +295,7 @@ mod tests {
                     media_type: "image/png".into(),
                     data: "QUJD".into(),
                 }],
+                labels: Vec::new(),
             }),
         );
         std::fs::write(&path, content).unwrap();

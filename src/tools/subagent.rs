@@ -790,6 +790,51 @@ fn display(calls: &[(String, String)]) -> String {
         .join("\n")
 }
 
+/// Attach the child's own untrusted provenance to its report. A child is
+/// not untrusted merely because it is a child: an untainted child produces a
+/// trusted report. When the child saw or inherited web/MCP/extension/external
+/// content, those original labels propagate so the parent cannot use the
+/// child as a provenance laundering boundary. `Child` labels themselves are
+/// intentionally not propagated.
+fn attach_child_provenance(
+    out: &mut ToolOutput,
+    agent: &Agent,
+    cwd: &Path,
+    ledger: &crate::taint::Ledger,
+) {
+    let trust = agent.permissions.taint.trust();
+    let mut labels: std::collections::BTreeSet<_> = agent
+        .taint
+        .visible_untrusted_labels(cwd, trust)
+        .into_iter()
+        .chain(ledger.labels())
+        .filter(|label| !matches!(label, crate::taint::Label::Child(_)))
+        .collect();
+    let writes: Vec<_> = ledger
+        .files
+        .iter()
+        .filter(|file| !file.labels.is_empty())
+        .map(|file| file.path.clone())
+        .collect();
+    for file in &ledger.files {
+        labels.extend(file.labels.iter().cloned());
+    }
+    if labels.is_empty() {
+        return;
+    }
+    let provenance = out
+        .provenance
+        .get_or_insert_with(|| Box::new(crate::taint::Provenance::default()));
+    provenance.labels.extend(labels);
+    provenance.labels.sort();
+    provenance.labels.dedup();
+    for path in writes {
+        if !provenance.writes.contains(&path) {
+            provenance.writes.push(path);
+        }
+    }
+}
+
 /// The tool output for a finished turn: the report or the failure. `child`
 /// is the evidence label's id; `changes` an isolated child's diff summary.
 fn report(
@@ -901,7 +946,10 @@ async fn one_shot(args: &Value, ctx: &ToolCtx) -> ToolOutput {
         ),
     )
     .await;
-    report(outcome, &agent, String::new(), &id, None)
+    let ledger = agent.taint.ledger();
+    let mut out = report(outcome, &agent, String::new(), &id, None);
+    attach_child_provenance(&mut out, &agent, &ctx.cwd, &ledger);
+    out
 }
 
 /// Create the named subagent `name`, or send it a follow-up message.
@@ -1033,9 +1081,14 @@ pub(crate) async fn run_named(
         record.delegation = delegation_of(args);
     }
     let input = match input {
-        Some(Item::User { text, images }) => Some(Item::User {
+        Some(Item::User {
+            text,
+            images,
+            labels,
+        }) => Some(Item::User {
             text: with_instructions(&text, typed.as_ref()),
             images,
+            labels,
         }),
         other => other,
     };
@@ -1147,21 +1200,10 @@ pub(crate) async fn run_named(
         _ => format!("; `{name}` can finish this with action \"resume\""),
     };
     let mut out = report(outcome, &agent, footer, &name, changes);
-    // Files the child wrote from untrusted content read as tainted here
-    // too — the parent's index sees this call's result, not the ledger.
-    if out.provenance.is_none() && !ledger.files.is_empty() {
-        let labels: std::collections::BTreeSet<crate::taint::Label> = ledger
-            .files
-            .iter()
-            .flat_map(|f| f.labels.iter().cloned())
-            .collect();
-        if !labels.is_empty() {
-            out.provenance = Some(Box::new(crate::taint::Provenance {
-                labels: labels.into_iter().collect(),
-                writes: ledger.files.iter().map(|f| f.path.clone()).collect(),
-            }));
-        }
-    }
+    // Files the child wrote from untrusted content, and the untrusted
+    // context visible to the child, keep their original provenance here too —
+    // the parent's index sees this call's result, not the child's ledger.
+    attach_child_provenance(&mut out, &agent, &cwd, &ledger);
     // An isolated child changed its worktree, not this workspace: only a
     // merge does that.
     if record.isolation.is_some() {
@@ -1642,6 +1684,11 @@ pub(crate) fn pump(ctx: &ToolCtx) -> anyhow::Result<()> {
                     }
                     .into();
                     j.result = Some(truncate(&output.content, MAX_REPORT));
+                    j.labels = output
+                        .provenance
+                        .as_ref()
+                        .map(|p| p.labels.clone())
+                        .unwrap_or_default();
                 }
             }
             if let Err(e) = s.commit(next) {
@@ -1759,6 +1806,7 @@ mod tests {
                 state: "succeeded".into(),
                 result: Some("Evidence from child".into()),
                 delivered: false,
+                labels: Vec::new(),
             }])
             .unwrap();
         parent
@@ -1848,7 +1896,7 @@ mod tests {
             .items
             .iter()
             .any(|i| matches!(i, Item::User { text, .. } if text == "first task")));
-        for (id, _) in results {
+        for (id, _, _) in results {
             crate::orchestration::acknowledge(path, &id).unwrap();
         }
         assert!(crate::orchestration::results(path).unwrap().is_empty());
@@ -3365,9 +3413,37 @@ mod tests {
         );
     }
 
-    /// In print mode with yolo (as under the `ci` profile) nobody can be
-    /// asked: a tainted external task is denied and never reaches the
-    /// agent. An untainted one runs in the workspace, and the files it
+    #[test]
+    fn child_result_provenance_reflects_the_childs_own_taint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = crate::agent::test_support::test_agent();
+        child.cwd = dir.path().to_path_buf();
+        let ledger = crate::taint::Ledger::default();
+        let mut clean = ToolOutput::ok("clean report");
+        attach_child_provenance(&mut clean, &child, &child.cwd.clone(), &ledger);
+        assert!(
+            clean.provenance.is_none(),
+            "a child is not untrusted by birth"
+        );
+
+        child.taint.ingest(
+            "w",
+            vec![crate::taint::Label::Web("evil.example".into())],
+            "attacker controlled page",
+        );
+        let mut tainted = ToolOutput::ok("report influenced by the page");
+        attach_child_provenance(&mut tainted, &child, &child.cwd.clone(), &ledger);
+        let labels = &tainted.provenance.as_deref().unwrap().labels;
+        assert!(labels.contains(&crate::taint::Label::Web("evil.example".into())));
+        assert!(!labels
+            .iter()
+            .any(|l| matches!(l, crate::taint::Label::Child(_))));
+    }
+
+    /// In print mode with yolo a task that itself carries untrusted external
+    /// instructions is still denied and never reaches the agent. Explicit
+    /// yolo does, however, trust unrelated context for the structural
+    /// boundary, so a clean follow-up external task can run; the files it
     /// changed carry its label.
     #[tokio::test]
     async fn print_mode_denies_a_tainted_external_task_and_labels_a_clean_ones_edits() {
@@ -3410,11 +3486,11 @@ mod tests {
             .unwrap();
         let out = results(&agent);
         assert!(out[1].contains("denied"), "{out:?}");
-        assert!(seen.prompts.lock().unwrap().is_empty());
+        assert_eq!(seen.prompts.lock().unwrap().len(), 1);
         assert!(out
             .iter()
             .any(|r| r.contains("The user denied this tool call")));
-        assert!(!repo.path().join("README.md").exists());
+        assert!(repo.path().join("README.md").exists());
         let read: Vec<String> = crate::taint::labels_for(
             "r",
             "read_file",
@@ -3425,6 +3501,6 @@ mod tests {
         .iter()
         .map(ToString::to_string)
         .collect();
-        assert!(!read.contains(&"external:fake".to_string()), "{read:?}");
+        assert!(read.contains(&"external:fake".to_string()), "{read:?}");
     }
 }

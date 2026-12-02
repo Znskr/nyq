@@ -616,6 +616,7 @@ mod tests {
             state: state.into(),
             result: result.map(str::to_string),
             delivered: false,
+            labels: Vec::new(),
         }
     }
 

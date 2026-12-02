@@ -1601,7 +1601,7 @@ pub fn format_summary(meta: &Meta, items: &[Item]) -> String {
     let mut body = String::new();
     for item in items {
         let line = match item {
-            Item::User { text, images } => {
+            Item::User { text, images, .. } => {
                 users += 1;
                 body.push_str(&format!("\n[turn {users}]\n"));
                 let images = match images.len() {
@@ -3712,6 +3712,7 @@ mod tests {
                 media_type: "image/png".into(),
                 data: String::new(),
             }],
+            labels: Vec::new(),
         };
         assert_eq!(
             title(vec![user("/compact"), user("\n  fix   the\nparser  ")]),

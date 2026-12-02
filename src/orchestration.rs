@@ -20,6 +20,14 @@ pub struct Job {
     pub state: String,
     pub result: Option<String>,
     pub delivered: bool,
+    /// Untrusted provenance the child carried into this result. Kept outside
+    /// the report text so child output cannot forge or remove it.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::taint::de_labels"
+    )]
+    pub labels: crate::taint::Labels,
 }
 #[derive(Serialize, Deserialize)]
 struct Entry {
@@ -219,6 +227,7 @@ pub fn enqueue(dir: &Path, name: &str, args: &Value) -> Result<String> {
         state: "queued".into(),
         result: None,
         delivered: false,
+        labels: Vec::new(),
     });
     s.commit(next)?;
     Ok(id)
@@ -244,7 +253,7 @@ pub fn pending(dir: &Path) -> Result<bool> {
         .iter()
         .any(|j| matches!(j.state.as_str(), "queued" | "running")))
 }
-pub fn results(dir: &Path) -> Result<Vec<(String, String)>> {
+pub fn results(dir: &Path) -> Result<Vec<(String, String, crate::taint::Labels)>> {
     Ok(store(dir)?
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -261,6 +270,7 @@ pub fn results(dir: &Path) -> Result<Vec<(String, String)>> {
                     j.state,
                     j.result.as_deref().unwrap_or_default()
                 ),
+                j.labels.clone(),
             )
         })
         .collect())
@@ -442,6 +452,7 @@ pub fn post(dir: &Path, from: &str, text: &str) -> Result<String> {
         state: "succeeded".into(),
         result: Some(format!("[message from {from}] {text}")),
         delivered: false,
+        labels: Vec::new(),
     });
     s.commit(next)?;
     Ok(id)
@@ -534,6 +545,7 @@ mod tests {
             state: state.into(),
             result: None,
             delivered: false,
+            labels: Vec::new(),
         };
         s.commit(vec![j("running"), j("queued")]).unwrap();
         assert!(Store::open(d.path()).is_err());
@@ -553,6 +565,7 @@ mod tests {
             state: state.into(),
             result: None,
             delivered: false,
+            labels: Vec::new(),
         };
         s.commit(vec![job("running"), job("queued")]).unwrap();
         drop(s);

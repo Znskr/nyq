@@ -714,6 +714,155 @@ fn reaches_network(command: &str) -> bool {
         })
 }
 
+/// Shell words for provenance classification. This is deliberately more
+/// tolerant than the permission lexer: a newline inside a quoted string is
+/// common in `python -c` commands and is not evidence of network use. The
+/// result is only used to recognize a few fetcher programs, never to decide
+/// whether a command may run.
+fn provenance_words(command: &str) -> Option<Vec<String>> {
+    let flattened = command.replace(['\n', '\r'], " ");
+    let mut out = Vec::new();
+    for token in crate::command_effect::lex(&flattened)? {
+        match token {
+            crate::command_effect::Token::Word(w) if !w.dynamic => out.push(w.text),
+            crate::command_effect::Token::Word(_) => return None,
+            // Operators do not matter for recognizing a fetcher. Keeping the
+            // word stream flat can misattribute a later option to an earlier
+            // program, so callers treat this as best effort rather than as a
+            // security boundary in its own right.
+            crate::command_effect::Token::Op(_) => {}
+        }
+    }
+    Some(out)
+}
+
+fn words_after<'a>(words: &'a [String], program: &str) -> Vec<(usize, &'a [String])> {
+    let mut out = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        if crate::agent::program_base(word) == program {
+            out.push((i, &words[i + 1..]));
+        }
+    }
+    out
+}
+
+fn curl_writes_stdout(args: &[String]) -> bool {
+    !args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "-o" | "--output" | "-O" | "--remote-name" | "--remote-name-all"
+        ) || a.starts_with("--output=")
+            || (a.starts_with("-o") && !a.starts_with("--") && a.len() > 2)
+    })
+}
+
+fn wget_writes_stdout(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "-O-"
+            || a == "--output-document=-"
+            || (!a.starts_with("--") && a.starts_with('-') && a.ends_with("O-"))
+    }) || args
+        .windows(2)
+        .any(|pair| matches!(pair[0].as_str(), "-O" | "--output-document") && pair[1] == "-")
+}
+
+fn gh_hostname(args: &[String]) -> String {
+    args.iter()
+        .find_map(|a| a.strip_prefix("--hostname=").map(str::to_string))
+        .or_else(|| {
+            args.windows(2)
+                .find_map(|pair| (pair[0] == "--hostname").then(|| pair[1].clone()))
+        })
+        .unwrap_or_else(|| "github.com".into())
+}
+
+fn gh_exposes_remote_text(args: &[String]) -> bool {
+    let positional: Vec<&str> = args
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    match positional.as_slice() {
+        ["api", ..] => true,
+        ["pr", verb, ..] | ["issue", verb, ..] => {
+            matches!(*verb, "view" | "diff" | "list" | "checks" | "comment")
+        }
+        ["release", verb, ..] | ["repo", verb, ..] | ["gist", verb, ..] => {
+            matches!(*verb, "view" | "list")
+        }
+        ["run", verb, ..] => matches!(*verb, "view" | "list" | "log"),
+        ["search", ..] => true,
+        _ => false,
+    }
+}
+
+/// Web labels for remote content a shell command itself prints into the
+/// model's context. This is intentionally not “the command used the network”:
+/// package installs, builds, tests and workspace git operations are ordinary
+/// local development actions even when they contact a configured index or
+/// remote. What taints is attacker-controlled response text entering context —
+/// a direct fetcher writing a response to stdout, or a small set of API
+/// clients whose output is remote user/CI content. Other network command
+/// output is a documented residual risk rather than a reason to latch every
+/// shell command whose syntax or package manager might use the network.
+fn shell_output_web_labels(command: &str) -> BTreeSet<Label> {
+    let mut out = BTreeSet::new();
+    let Some(words) = provenance_words(command) else {
+        return out;
+    };
+    for (_, args) in words_after(&words, "curl") {
+        if curl_writes_stdout(args) {
+            out.extend(url_hosts(&args.join(" ")).into_iter().map(Label::Web));
+        }
+    }
+    for (_, args) in words_after(&words, "wget") {
+        if wget_writes_stdout(args) {
+            out.extend(url_hosts(&args.join(" ")).into_iter().map(Label::Web));
+        }
+    }
+    for (_, args) in words_after(&words, "gh") {
+        if gh_exposes_remote_text(args) {
+            out.insert(Label::Web(gh_hostname(args)));
+        }
+    }
+    out
+}
+
+/// Provenance for files a shell command downloads. Unlike output provenance,
+/// this covers explicit download commands because their bytes are attacker
+/// controlled when read later. Workspace git operations such as fetch, pull
+/// and push are deliberately absent: normal development would be unusable if
+/// every pulled workspace file latched the injection boundary. A clone of a
+/// new tree is still remote content and keeps its provenance.
+fn shell_download_web_labels(command: &str) -> BTreeSet<Label> {
+    let mut out = BTreeSet::new();
+    let Some(words) = provenance_words(command) else {
+        return out;
+    };
+    for program in ["curl", "wget", "aria2c", "scp"] {
+        for (_, args) in words_after(&words, program) {
+            let hosts = url_hosts(&args.join(" "));
+            if hosts.is_empty() {
+                out.insert(Label::Web("net".into()));
+            } else {
+                out.extend(hosts.into_iter().map(Label::Web));
+            }
+        }
+    }
+    for (i, _) in words_after(&words, "git") {
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        if git_subcommand(&refs, i) == Some("clone") {
+            let hosts = url_hosts(&words[i + 1..].join(" "));
+            if hosts.is_empty() {
+                out.insert(Label::Web("net".into()));
+            } else {
+                out.extend(hosts.into_iter().map(Label::Web));
+            }
+        }
+    }
+    out
+}
+
 /// The effects of a call in the taint policy's vocabulary (`deny exec when
 /// tainted-by:web`, the classifier's `effects`). Built-in tools answer from
 /// their declared effects (`Tool::effects`): a process is `exec`, a declared
@@ -1280,20 +1429,19 @@ pub fn labels_for_with_mcp(
         }
     };
     match tool {
-        "read_file" | "list_dir" | "glob" | "grep" | "view_image" | "write_file" | "edit_file"
-        | "multi_edit" | "edit_range" => {
+        // Directory entries are names, not file content. Listing a directory
+        // (inside or outside the workspace, including a parent of the
+        // workspace) therefore never carries file provenance. `grep` is not
+        // in this list: its output is file content.
+        "list_dir" | "glob" => {}
+        "read_file" | "grep" | "view_image" | "write_file" | "edit_file" | "multi_edit"
+        | "edit_range" => {
             file(str_arg(args, "path").unwrap_or("."), &mut labels);
         }
         "bash" => {
             labels.insert(Label::Exec);
             let command = str_arg(args, "command").unwrap_or("");
-            let hosts = url_hosts(command);
-            labels.extend(hosts.iter().cloned().map(Label::Web));
-            // `git clone`, `gh`, package managers: remote content without
-            // a URL in the text, labeled `net` so `tainted-by:web*` hits.
-            if hosts.is_empty() && reaches_network(command) {
-                labels.insert(Label::Web("net".into()));
-            }
+            labels.extend(shell_output_web_labels(command));
         }
         "bash_output" | "process_wait" | "process_write" | "kill_shell" | "apply_patch" => {
             labels.insert(Label::Exec);
@@ -1364,11 +1512,12 @@ impl Trust {
     /// external agent changed its `external:` label.
     pub fn untrusted(self, label: &Label, cwd: &Path) -> bool {
         match label {
-            Label::Web(_)
-            | Label::Mcp(_)
-            | Label::Ext(_)
-            | Label::Child(_)
-            | Label::External(_) => true,
+            Label::Web(_) | Label::Mcp(_) | Label::Ext(_) | Label::External(_) => true,
+            // A child report is evidence, but a child is not untrusted merely
+            // because it is a child: it ran under nyq's own permission and
+            // provenance rules. The report taints only when the child's own
+            // untrusted inputs are propagated with it.
+            Label::Child(_) => false,
             Label::File(path) => {
                 if self.workspace_files_untrusted {
                     return true;
@@ -1698,6 +1847,9 @@ pub struct Index {
     script: Option<BTreeSet<Label>>,
     /// A child's tainted delegation (see [`Index::delegate`]).
     delegation: Option<Delegation>,
+    /// The long boundary explanation is printed once per agent; later denials
+    /// remain tool errors without flooding headless stderr.
+    boundary_notice_shown: bool,
 }
 
 impl Index {
@@ -1952,6 +2104,18 @@ impl Index {
         self.boundary_ids = next;
     }
 
+    /// Whether the long prompt-injection boundary explanation should be
+    /// shown for this agent. The first boundary ask/denial explains the
+    /// trust decision and the headless escape hatch; repeat boundary hits do
+    /// not reprint the paragraph.
+    pub fn show_boundary_notice(&mut self) -> bool {
+        if self.boundary_notice_shown {
+            return false;
+        }
+        self.boundary_notice_shown = true;
+        true
+    }
+
     /// Human-readable sources currently holding the boundary latch.
     pub fn untrusted_sources(&self, cwd: &Path, trust: Trust) -> Vec<String> {
         let mut out: Vec<String> = self
@@ -2076,11 +2240,18 @@ impl Index {
                     };
                     self.ingest(id, labels, output);
                 }
-                Item::User { text, .. } => {
+                Item::User { text, labels, .. } => {
                     if let Some(child) = orchestration_child(text) {
                         let key = format!("{ORCHESTRATION_MARKER}{child}]");
                         if !self.seen(&key) {
-                            self.note_input(&key, vec![Label::Child(child.to_string())], text);
+                            // The child id remains useful evidence, but a
+                            // `child:` label is trusted by itself. Untrusted
+                            // labels the child actually carried are stored
+                            // beside this user-role item so replay/resume
+                            // preserves the real provenance.
+                            let mut provenance = vec![Label::Child(child.to_string())];
+                            provenance.extend(labels.iter().cloned());
+                            self.note_input(&key, provenance, text);
                         }
                     }
                 }
@@ -2152,10 +2323,7 @@ impl Index {
             "bash" => {
                 let command = str_arg(args, "command").unwrap_or("");
                 let mut labels = untrusted;
-                labels.extend(url_hosts(command).into_iter().map(Label::Web));
-                if labels.is_empty() && reaches_network(command) {
-                    labels.insert(Label::Web("net".into()));
-                }
+                labels.extend(shell_download_web_labels(command));
                 for full in bash_write_targets(command, cwd) {
                     self.written
                         .entry(canonicalish(&full))
@@ -2703,13 +2871,7 @@ mod tests {
                 .collect();
         assert_eq!(
             labels,
-            [
-                "file:/outside/x",
-                "file:/w/out.md",
-                "mcp:wiki",
-                "ext:lint",
-                "child:scout"
-            ]
+            ["file:/outside/x", "file:/w/out.md", "mcp:wiki", "ext:lint"]
         );
         assert_eq!(
             labels_for("r", "read_file", &json!({"path": "plain.md"}), cwd, &index)
@@ -2782,11 +2944,8 @@ mod tests {
         assert_eq!(read(&index, "a.bin"), ["file:/w/a.bin", "web:get.example"]);
         assert_eq!(read(&index, "c.bin"), ["file:/w/c.bin", "web:get.example"]);
         assert_eq!(read(&index, "dest"), ["file:/w/dest", "web:evil.example"]);
-        assert_eq!(
-            read(&index, "sub/copied.txt"),
-            ["file:/w/sub/copied.txt", "web:x"]
-        );
-        assert_eq!(read(&index, "piped.md"), ["file:/w/piped.md", "web:x"]);
+        assert_eq!(read(&index, "sub/copied.txt"), ["file:/w/sub/copied.txt"]);
+        assert_eq!(read(&index, "piped.md"), ["file:/w/piped.md"]);
 
         // A tainted call labels its redirects even without a URL — the
         // call's own untrusted labels apply.
@@ -3051,7 +3210,7 @@ mod tests {
     }
 
     #[test]
-    fn network_commands_label_their_output() {
+    fn ordinary_local_commands_do_not_label_output_as_web() {
         let index = Index::default();
         let l = |command: &str| -> Vec<String> {
             labels_for(
@@ -3065,118 +3224,59 @@ mod tests {
             .map(Label::to_string)
             .collect()
         };
-        assert_eq!(l("git clone git@h:r"), ["exec", "web:net"]);
-        assert_eq!(l("git fetch origin"), ["exec", "web:net"]);
-        assert_eq!(l("git -C repo fetch origin"), ["exec", "web:net"]);
-        assert_eq!(l("git --git-dir=repo/.git fetch"), ["exec", "web:net"]);
-        assert_eq!(
-            l("git --no-pager -c core.fsmonitor=false -c core.gitProxy= fetch origin"),
-            ["exec", "web:net"]
-        );
-        assert_eq!(l("gh pr view 1"), ["exec", "web:net"]);
-        assert_eq!(l("npm install left-pad"), ["exec", "web:net"]);
-        assert_eq!(l("ssh host id"), ["exec", "web:net"]);
+        // Network use by ordinary development tools is not, by itself,
+        // attacker-controlled content entering context.
+        for command in [
+            "git fetch origin",
+            "git pull --ff-only",
+            "git push origin main",
+            "npm install left-pad",
+            "pip install pytest",
+            "cargo build",
+            "cargo test",
+            "cargo add serde",
+            "docker pull alpine",
+            "ssh host id",
+            "python -c \"import sys\nprint(sys.version)\"",
+        ] {
+            assert_eq!(l(command), ["exec"], "{command}");
+        }
+        // A direct fetcher writing response bytes to stdout does import web
+        // content. Writing it only to a file does not taint the command output;
+        // the downloaded file itself is labelled by `note_writes` instead.
         assert_eq!(
             l("curl https://api.example.io/x"),
             ["exec", "web:api.example.io"]
         );
-        // Local git, offline package-manager subcommands and reads stay unlabeled.
-        assert_eq!(l("git status"), ["exec"]);
-        assert_eq!(l("git remote update"), ["exec", "web:net"]);
-        assert_eq!(l("git lfs pull"), ["exec", "web:net"]);
-        assert_eq!(l("git svn fetch"), ["exec", "web:net"]);
-        assert_eq!(l("pip list"), ["exec"]);
-        assert_eq!(l("cargo build"), ["exec", "web:net"]);
-        assert_eq!(l("cargo build --offline"), ["exec"]);
-        assert_eq!(l("docker ps"), ["exec"]);
-        assert_eq!(l("cargo add serde"), ["exec", "web:net"]);
-        assert_eq!(l("docker pull alpine"), ["exec", "web:net"]);
+        assert_eq!(l("curl -s https://api.example.io/x -o out.json"), ["exec"]);
+        assert_eq!(l("wget https://api.example.io/x"), ["exec"]);
         assert_eq!(
-            l("cargo --manifest-path Cargo.toml build"),
-            ["exec", "web:net"]
+            l("wget -O - https://api.example.io/x"),
+            ["exec", "web:api.example.io"]
         );
-        assert_eq!(
-            l("cargo --manifest-path=Cargo.toml build --offline"),
-            ["exec"]
-        );
-        assert_eq!(l("npm --userconfig=/tmp/rc install"), ["exec", "web:net"]);
-        assert_eq!(l("npm --prefix /tmp/project install"), ["exec", "web:net"]);
-        assert_eq!(l("npm publish"), ["exec", "web:net"]);
-        assert_eq!(l("cargo publish"), ["exec", "web:net"]);
-        assert_eq!(l("cargo login"), ["exec", "web:net"]);
-        assert_eq!(l("cargo owner --add user"), ["exec", "web:net"]);
-        assert_eq!(l("cargo yank"), ["exec", "web:net"]);
-        assert_eq!(l("docker push example/image"), ["exec", "web:net"]);
-        assert_eq!(
-            l("docker -H tcp://host push example/image"),
-            ["exec", "web:net"]
-        );
-        assert_eq!(l("docker login registry.example"), ["exec", "web:net"]);
-        assert_eq!(l("twine upload dist/*"), ["exec", "web:net"]);
-        assert_eq!(l("aws s3 ls"), ["exec", "web:net"]);
-        assert_eq!(l("gcloud compute instances list"), ["exec", "web:net"]);
-        assert_eq!(l("az account show"), ["exec", "web:net"]);
-        assert_eq!(l("rsync -a x host:y"), ["exec", "web:net"]);
-        assert_eq!(l("npm ci"), ["exec", "web:net"]);
-        assert_eq!(l("pnpm i"), ["exec", "web:net"]);
-        assert_eq!(l("yarn"), ["exec", "web:net"]);
-        assert_eq!(l("go test ./..."), ["exec", "web:net"]);
-        assert_eq!(l("go mod download"), ["exec", "web:net"]);
-        assert_eq!(l("pip download x"), ["exec", "web:net"]);
-        assert_eq!(l("uv sync"), ["exec", "web:net"]);
-        assert_eq!(l("\"car\"go test"), ["exec", "web:net"]);
-        assert_eq!(l("w''get evil.example"), ["exec", "web:net"]);
-        assert_eq!(l("g''it fetch origin"), ["exec", "web:net"]);
-        assert_eq!(l(r"c\argo test"), ["exec", "web:net"]);
-        assert_eq!(l("cargo -Z unstable-options build"), ["exec", "web:net"]);
-        assert_eq!(l("cargo -Zunstable-options publish"), ["exec", "web:net"]);
-        assert_eq!(l("cargo -Z unstable-options build --offline"), ["exec"]);
-        assert_eq!(l("cargo -Z unstable-options publish"), ["exec", "web:net"]);
-        assert_eq!(
-            l("cargo --unknown-global x build --offline"),
-            ["exec", "web:net"]
-        );
-        assert_eq!(l("npm --unknown-global x install"), ["exec", "web:net"]);
-        assert_eq!(l("docker --unknown-global x ps"), ["exec", "web:net"]);
-        assert_eq!(l("dotnet --unknown-global x build"), ["exec", "web:net"]);
-        assert_eq!(
-            l("docker --context remote pull alpine"),
-            ["exec", "web:net"]
-        );
-        assert_eq!(l("dotnet nuget push package.nupkg"), ["exec", "web:net"]);
-        for command in [
-            "dotnet build",
-            "dotnet run",
-            "dotnet test",
-            "dotnet publish",
-            "dotnet pack",
-        ] {
-            assert_eq!(l(command), ["exec", "web:net"], "{command}");
-            assert_eq!(
-                l(&format!("{command} --no-restore")),
-                ["exec"],
-                "{command} --no-restore"
+        assert_eq!(l("gh pr view 1"), ["exec", "web:github.com"]);
+    }
+
+    #[test]
+    fn workspace_reads_and_directory_listings_are_trusted() {
+        let cwd = Path::new("/w/repo");
+        let index = Index::default();
+        let labels = |tool: &str, args: Value| labels_for("c", tool, &args, cwd, &index);
+        let read = labels("read_file", json!({"path": "src/lib.rs"}));
+        assert!(read.contains(&Label::File("/w/repo/src/lib.rs".into())));
+        assert!(!read.iter().any(|l| Trust::default().untrusted(l, cwd)));
+        for path in [".", "..", "/tmp"] {
+            assert!(
+                labels("list_dir", json!({"path": path})).is_empty(),
+                "listing {path} never carries file provenance"
+            );
+            assert!(
+                labels("glob", json!({"path": path, "pattern": "**/*"})).is_empty(),
+                "globbing {path} never carries file provenance"
             );
         }
-        for command in [
-            "pdm publish",
-            "hatch publish",
-            "poetry publish",
-            "gem push package.gem",
-            "mvn deploy",
-            "gradle publish",
-            "helm push chart registry",
-            "fly deploy",
-            "flyctl deploy",
-            "netlify deploy",
-            "wrangler deploy",
-            "wrangler publish",
-        ] {
-            assert_eq!(l(command), ["exec", "web:net"], "{command}");
-        }
-        assert_eq!(l("vercel"), ["exec", "web:net"]);
-        assert_eq!(l("vercel --version"), ["exec"]);
-        assert_eq!(l("cat f"), ["exec"]);
+        let outside = labels("read_file", json!({"path": "../secret.txt"}));
+        assert!(outside.iter().any(|l| Trust::default().untrusted(l, cwd)));
     }
 
     #[test]
@@ -3245,7 +3345,17 @@ mod tests {
         let text = "[orchestration-result:t7]
 [Child reader · task t7 · done]
 paraphrased child report";
-        let items = vec![Item::user(text)];
+        let clean = vec![Item::user(text)];
+        let mut clean_index = Index::default();
+        clean_index.sync(&clean, cwd);
+        clean_index.reconcile_context(&clean);
+        assert!(!clean_index.has_untrusted_content(cwd, Trust::default()));
+
+        let items = vec![Item::User {
+            text: text.into(),
+            images: Vec::new(),
+            labels: vec![Label::Web("child-page.example".into())],
+        }];
         let mut index = Index::default();
         index.sync(&items, cwd);
         index.reconcile_context(&items);

@@ -21,7 +21,7 @@ pub(crate) fn is_anthropic_reasoning(id: &Option<String>) -> bool {
 
 pub fn body(model: &str, effort: Option<&str>, req: Request<'_>) -> Value {
     let input: Vec<Value> = req.items.iter().filter_map(|item| Some(match item {
-        Item::User { text, images } => {
+        Item::User { text, images, .. } => {
             let mut content = vec![json!({"type":"input_text","text":text})];
             content.extend(images.iter().map(|i| json!({"type":"input_image","detail":"auto","image_url":i.data_url()})));
             json!({"role":"user","content":content})

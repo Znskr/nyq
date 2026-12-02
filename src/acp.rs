@@ -1367,7 +1367,11 @@ fn user_item(blocks: &[acp::ContentBlock], cwd: &Path) -> Item {
         }
         text.push_str(&extra);
     }
-    Item::User { text, images }
+    Item::User {
+        text,
+        images,
+        labels: Vec::new(),
+    }
 }
 
 fn supported_image(mime: &str) -> bool {
@@ -2511,7 +2515,7 @@ mod tests {
             )),
             acp::ContentBlock::Image(acp::ImageContent::new("aGk=", "image/png")),
         ];
-        let Item::User { text, images } = user_item(&blocks, cwd) else {
+        let Item::User { text, images, .. } = user_item(&blocks, cwd) else {
             panic!()
         };
         // `file:///work/...` is a local path only on Unix; Windows keeps the link.

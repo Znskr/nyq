@@ -13,6 +13,15 @@ pub enum Item {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<Image>,
+        /// Provenance of internally delivered user-role content (currently
+        /// orchestration child reports). Stored with the session, never sent
+        /// to the model as anything but the message text itself.
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            deserialize_with = "crate::taint::de_labels"
+        )]
+        labels: crate::taint::Labels,
     },
     Assistant {
         text: String,
@@ -66,6 +75,7 @@ impl Item {
         Item::User {
             text: text.into(),
             images: Vec::new(),
+            labels: Vec::new(),
         }
     }
 }

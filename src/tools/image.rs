@@ -173,6 +173,7 @@ impl Tool for Vision {
         let items = [Item::User {
             text: question.to_string(),
             images,
+            labels: Vec::new(),
         }];
         let req = crate::types::Request {
             system: VISION_SYSTEM,
@@ -291,6 +292,7 @@ pub fn user_message(text: &str, cwd: &Path) -> Result<(Item, Vec<String>)> {
         Item::User {
             text: text.to_string(),
             images,
+            labels: Vec::new(),
         },
         attached,
     ))
@@ -380,7 +382,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(attached, vec!["shot.png"]);
-        let Item::User { images, text } = item else {
+        let Item::User { images, text, .. } = item else {
             panic!()
         };
         assert_eq!(images.len(), 1);
@@ -404,7 +406,7 @@ mod tests {
             .1
             .is_empty());
         let (item, attached, warning) = user_turn("long note @nope.png", dir.path());
-        let Item::User { text, images } = item else {
+        let Item::User { text, images, .. } = item else {
             panic!()
         };
         assert_eq!(text, "long note @nope.png");
@@ -443,7 +445,7 @@ mod tests {
                 req: crate::types::Request<'_>,
                 _: EventSink<'_>,
             ) -> anyhow::Result<crate::types::Response> {
-                let Item::User { text, images } = &req.items[0] else {
+                let Item::User { text, images, .. } = &req.items[0] else {
                     panic!()
                 };
                 self.0.lock().unwrap().push((text.clone(), images.len()));

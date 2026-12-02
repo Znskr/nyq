@@ -423,7 +423,7 @@ impl Agent {
 
     pub(crate) fn push_counted(&mut self, mut item: Item) {
         // A text-only model gets attached images as files for `vision`.
-        if let Item::User { text, images } = &mut item {
+        if let Item::User { text, images, .. } = &mut item {
             if !images.is_empty() && self.text_only() {
                 let key = crate::tools::artifacts::session_key(
                     self.session.as_ref().map(|s| s.id.as_str()),
@@ -703,12 +703,13 @@ mod tests {
         agent.push_counted(Item::User {
             text: "look".into(),
             images: vec![png],
+            labels: Vec::new(),
         });
         match old {
             Some(v) => std::env::set_var("NYQ_HOME", v),
             None => std::env::remove_var("NYQ_HOME"),
         }
-        let Some(Item::User { text, images }) = agent.items.last() else {
+        let Some(Item::User { text, images, .. }) = agent.items.last() else {
             panic!()
         };
         assert!(

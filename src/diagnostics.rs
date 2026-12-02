@@ -30,7 +30,7 @@ fn excerpt(text: &str) -> Value {
 /// One session item, reduced to what helps debugging.
 fn item_event(item: &Item) -> Value {
     match item {
-        Item::User { text, images } => {
+        Item::User { text, images, .. } => {
             json!({ "type": "user", "text": excerpt(text), "images": images.len() })
         }
         Item::Assistant { text } => json!({ "type": "assistant", "text": excerpt(text) }),

@@ -788,6 +788,7 @@ mod tests {
                     media_type: "image/png".into(),
                     data: "b64".into(),
                 }],
+                labels: Vec::new(),
             },
             Item::Assistant { text: "ok".into() },
             thinking(Some("thinking"), "why", Some("sig-1")),
@@ -922,6 +923,7 @@ mod tests {
                 media_type: "image/png".into(),
                 data: "b64".into(),
             }],
+            labels: Vec::new(),
         }];
         let (body, _) = p.body(request("s", &items, &[]));
         assert_eq!(

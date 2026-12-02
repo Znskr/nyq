@@ -132,10 +132,10 @@ impl OpenAiProvider {
                 }
             }
             match item {
-                Item::User { text, images } if images.is_empty() => {
+                Item::User { text, images, .. } if images.is_empty() => {
                     messages.push(json!({"role":"user","content":text}))
                 }
-                Item::User { text, images } => {
+                Item::User { text, images, .. } => {
                     let mut content = vec![json!({"type":"text","text":text})];
                     content.extend(
                         images

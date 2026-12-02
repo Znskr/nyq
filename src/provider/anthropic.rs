@@ -199,7 +199,7 @@ pub fn wire_messages(items: &[Item], reasoning: Reasoning) -> Vec<Value> {
     };
     for item in items {
         match item {
-            Item::User { text, images } => {
+            Item::User { text, images, .. } => {
                 for image in images {
                     push(
                         "user",
@@ -820,6 +820,7 @@ mod tests {
                     media_type: "image/png".into(),
                     data: "AAA=".into(),
                 }],
+                labels: Vec::new(),
             },
             Item::Reasoning {
                 id: Some(THINKING.into()),
