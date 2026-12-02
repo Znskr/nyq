@@ -160,16 +160,24 @@ base, so very large prompts get proportionally more time without making a
 turn unbounded. Model listings, sign-in/whoami calls and update checks keep
 their own short timeouts.
 
-A request that fails before anything was streamed (HTTP 429, 500, 502, 503,
-504, Anthropic's 529 overload, the same errors reported inside the stream, a
-connection error or reset, a response-header timeout, or a stream that goes
-idle before producing output) is retried up to three times with exponential
-backoff and jitter. The server's `Retry-After` is honored exactly up to one
-minute; the status line shows `Retrying in Ns`. A `Retry-After` over a minute
-(a spent quota) is reported at once, and Zalthar's `plan_quota_exceeded` 429
-is never retried: the message says when the plan window resets. If the retries
-are exhausted the error says how many attempts were made. Errors with a JSON
-body read like `API access denied · HTTP 403 · Provider: X · code: message`.
+A request that fails before anything was streamed is retried with exponential
+backoff and jitter, at most three times in all. The full budget is used when
+the request cannot have duplicated provider-side work: connect/DNS/TLS
+failures and explicit server refusals (HTTP 429, 503, Anthropic's 529
+overload, and the standard proxy retryables 502/504, including the same errors
+reported inside the stream). After the request may have been submitted — a
+response-header timeout, a post-upload reset, a stream that goes idle or ends
+before output, an empty reply, or HTTP 500 — the smaller
+`request_retries_after_send` budget applies (default 1; 0 disables it). The
+provider may already be processing and billing that request, and these
+streaming endpoints do not offer an idempotency key, so the notice says such a
+retry may duplicate the request. The server's `Retry-After` is honored exactly
+up to one minute; the status line shows `Retrying in Ns`. A `Retry-After` over
+a minute (a spent quota) is reported at once, and Zalthar's
+`plan_quota_exceeded` 429 is never retried: the message says when the plan
+window resets. If the retries are exhausted the error says how many attempts
+were made. Errors with a JSON body read like `API access denied · HTTP 403 ·
+Provider: X · code: message`.
 
 ### Add a compatible provider (no config editing)
 
@@ -1975,6 +1983,7 @@ compares two result files.
 | `NYQ_DEBUG=1` | like `--debug`: developer-only features (the `/tools` menu) for this run |
 | `NYQ_MAX_OUTPUT_TOKENS=N` | per-request output cap (`max_tokens`) for the DeepSeek and Anthropic wires; also `max_output_tokens` in settings.toml. Default: the endpoint's listing or catalog value, else 256k on `api.deepseek.com` and 32k elsewhere |
 | `NYQ_REQUEST_TIMEOUT_SECS=N` | base response-header deadline for model requests in seconds (default 300; large serialized requests extend it proportionally, up to 4×). Also `request_timeout_secs` in settings.toml; `NYQ_REQUEST_TIMEOUT` is accepted as an alias. Control calls keep their short timeouts |
+| `NYQ_REQUEST_RETRIES_AFTER_SEND=N` | retries after a model request may already have been submitted (default 1, at most the overall retry budget; 0 disables). Also `request_retries_after_send` in settings.toml. Such a retry can duplicate provider-side processing and billing, because these providers do not offer an idempotency key for streaming generation requests |
 | `NYQ_AGENT_EFFORT=low\|medium\|high` | how much nyq checks its own code changes (see "Agent effort"); also `agent_effort` in settings.toml. Default: medium for `-p`, low interactively |
 | `NYQ_MAX_AGENT_STEPS=N` | cap on model requests per turn (interactive default unlimited; headless/print default 200; 0 is unlimited; also `max_agent_steps` in settings.toml). At 80% the model is told to make its best edit; after the cap it gets 3 steps to finish, then nyq stops with a notice |
 | `NYQ_MAX_AGENT_COST_USD=X` | priced cost ceiling per turn (default unlimited; 0 is unlimited; also `max_agent_cost_usd` in settings.toml). Unknown provider/model pricing cannot enforce it |
@@ -2025,3 +2034,16 @@ minutes; `total_timeout_secs` ends it after one hour. A zero value keeps that fi
 default. An idle stall before any output is a retryable transport failure; once
 output has streamed, or when a byte/item/total cap is hit, the turn ends with an
 error rather than risking duplicated output.
+
+Retries distinguish failures before the request was sent from failures after it
+may have reached the provider. Connect/DNS/TLS failures and explicit server
+refusals (429, 503 and 529, plus the standard proxy retryables 502 and 504)
+use the full retry budget. A response-header timeout, a reset after upload, a
+pre-output stall or truncation, an empty reply or a 500 uses the smaller
+after-send budget (`request_retries_after_send`, default 1). Those cases are
+ambiguous: the provider may already be processing and billing the first request,
+and Anthropic, DeepSeek and OpenAI-compatible streaming endpoints do not offer
+an idempotency key nyq can use to join the duplicate. One retry is the default
+because losing the whole turn is usually worse than one possible duplicate
+charge; set it to 0 to disable that risk. Retry notices say when a retry is in
+this after-send budget and that it may duplicate the request.

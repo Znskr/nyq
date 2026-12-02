@@ -224,6 +224,11 @@ impl Default for Intents {
 /// minutes rather than the short timeout of a control call.
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 300;
 
+/// The default number of retries once a model request may have reached the
+/// server. One recovery attempt is worth the small duplicate-billing risk;
+/// more are an explicit user opt-in.
+pub const DEFAULT_REQUEST_RETRIES_AFTER_SEND: u32 = 1;
+
 /// Hard budgets for one provider SSE response. These stop a broken or
 /// malicious compatible endpoint from growing memory without bound or keeping
 /// a turn open forever; the defaults are far above normal model output.
@@ -396,6 +401,11 @@ pub struct Settings {
     /// proportionally; zero uses the default. A project may not set it.
     #[serde(alias = "request_timeout")]
     pub request_timeout_secs: u64,
+    /// Retries after a model request may have been submitted to the provider
+    /// (`NYQ_REQUEST_RETRIES_AFTER_SEND` overrides it). One bounded recovery
+    /// attempt is the default; zero disables these retries. The total
+    /// retry budget bounds values above it. A project may not set it.
+    pub request_retries_after_send: u32,
     /// Hard caps for provider server-sent-event streams.
     pub provider_stream_limits: ProviderStreamLimits,
     /// Skills (by id, as `/skills` shows them) never offered to the model or
@@ -457,6 +467,7 @@ impl Default for Settings {
             enabled_tools: Vec::new(),
             command_timeout_secs: None,
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+            request_retries_after_send: DEFAULT_REQUEST_RETRIES_AFTER_SEND,
             provider_stream_limits: ProviderStreamLimits::default(),
             disabled_skills: Vec::new(),
             workset: Workset::default(),
@@ -2228,6 +2239,35 @@ mod tests {
         assert_eq!(s.request_timeout_secs, 19);
         assert!(
             warnings.iter().any(|w| w.contains("request_timeout_secs")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn request_retries_after_send_loads_and_project_cannot_set_it() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("settings.toml"),
+            "request_retries_after_send = 2\n",
+        )
+        .unwrap();
+        let (s, warn) = load(home.path());
+        assert!(warn.is_none(), "{warn:?}");
+        assert_eq!(s.request_retries_after_send, 2);
+
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cwd.path().join(".nyq")).unwrap();
+        std::fs::write(
+            cwd.path().join(".nyq/settings.toml"),
+            "request_retries_after_send = 3\n",
+        )
+        .unwrap();
+        let (s, warnings) = load_layered(home.path(), cwd.path());
+        assert_eq!(s.request_retries_after_send, 2);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("request_retries_after_send")),
             "{warnings:?}"
         );
     }

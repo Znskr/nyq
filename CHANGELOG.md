@@ -93,9 +93,16 @@ provider from an older nyq.
   wait minutes, not 30 seconds, for response headers (`request_timeout_secs`,
   default 300, or `NYQ_REQUEST_TIMEOUT_SECS`; large prompts extend it
   proportionally), while catalog/sign-in/update control calls keep short
-  timeouts. Header timeouts, connection drops, retryable 429/5xx replies and
-  pre-output stream stalls retry with bounded exponential backoff and jitter,
-  honor `Retry-After`, and report clearly when the retries are exhausted.
+  timeouts. Connect failures and explicit retryable server refusals
+  (429/502/503/504/529) use the full retry budget. Header timeouts, drops after
+  submission, pre-output stream stalls and 500 replies are ambiguous because
+  the provider may already be processing and billing the request; they retry at
+  most once by default (`request_retries_after_send`, or
+  `NYQ_REQUEST_RETRIES_AFTER_SEND`, 0 disables), the notice says they may
+  duplicate the request, and retries use bounded exponential backoff and jitter
+  and honor `Retry-After`. Anthropic, DeepSeek and OpenAI-compatible streaming
+  endpoints do not offer an idempotency key for joining such a duplicate, so
+  this is a deliberate small duplicate-billing tradeoff against losing a turn.
 
 ## v0.0.2
 

@@ -118,6 +118,7 @@ pub fn listed_fast(provider: &str, model: &str) -> bool {
 #[cfg(test)]
 tokio::task_local! {
     pub static REQUEST_TIMEOUT_OVERRIDE: Duration;
+    pub static REQUEST_RETRIES_AFTER_SEND_OVERRIDE: u32;
 }
 
 /// One extra second of header deadline per this many request bytes. At the
@@ -206,23 +207,65 @@ fn backoff(attempt: u32) -> Duration {
     jittered((BACKOFF * 2u32.pow(attempt)).min(MAX_DELAY))
 }
 
-/// How long to wait before retrying after `error` (attempt 0 = first
-/// retry), or None when retrying cannot help: rate limits, server errors
-/// (500/502/503/504, Anthropic's 529 overload), connection failures or
-/// resets, response-header timeouts, empty replies, and pre-output stream
-/// stalls are transient.
-fn retry_delay(error: &anyhow::Error, attempt: u32) -> Option<Duration> {
+/// How much of the total retry budget a failure may use. `Full` is for
+/// failures that cannot duplicate provider-side work; `AfterSend` is bounded
+/// separately because the request may already be processed and billed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryBudget {
+    Full,
+    AfterSend,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RetryDecision {
+    delay: Duration,
+    budget: RetryBudget,
+}
+
+/// The configured retry budget for failures after a request may have been
+/// submitted. Zero disables these retries; values above the overall retry
+/// budget are clamped by it.
+fn configured_request_retries_after_send() -> u32 {
+    #[cfg(test)]
+    if let Ok(retries) = REQUEST_RETRIES_AFTER_SEND_OVERRIDE.try_with(|retries| *retries) {
+        return retries.min(RETRIES);
+    }
+    if let Some(retries) = std::env::var("NYQ_REQUEST_RETRIES_AFTER_SEND")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+    {
+        return retries.min(RETRIES);
+    }
+    crate::settings::current()
+        .request_retries_after_send
+        .min(RETRIES)
+}
+
+/// How long to wait before retrying after `error` (attempt 0 = first retry),
+/// and which duplicate-submission budget it may use. Failures before the
+/// request was sent and explicit server refusals (429/503/529, plus the
+/// standard proxy retryables 502/504) use the full budget. Header timeouts,
+/// post-submission resets, pre-output stream stalls or truncation, empty
+/// replies and 500 use the after-send budget: the original request may still
+/// be processed. Everything else is final.
+fn retry_decision(error: &anyhow::Error, attempt: u32) -> Option<RetryDecision> {
     let backoff = backoff(attempt);
     error.chain().find_map(|cause| {
         if cause.downcast_ref::<sse::EmptyStream>().is_some()
             || cause.downcast_ref::<sse::IncompleteStream>().is_some()
             || cause.downcast_ref::<crate::http::HeaderTimeout>().is_some()
         {
-            return Some(Some(backoff));
+            return Some(Some(RetryDecision {
+                delay: backoff,
+                budget: RetryBudget::AfterSend,
+            }));
         }
         if let Some(e) = cause.downcast_ref::<sse::StreamError>() {
             return match e {
-                sse::StreamError::Idle { .. } => Some(Some(backoff)),
+                sse::StreamError::Idle { .. } => Some(Some(RetryDecision {
+                    delay: backoff,
+                    budget: RetryBudget::AfterSend,
+                })),
                 // The reqwest error is this error's source; classify it there.
                 sse::StreamError::Transport(_) => None,
                 _ => Some(None),
@@ -233,20 +276,39 @@ fn retry_delay(error: &anyhow::Error, attempt: u32) -> Option<Duration> {
             if e.plan_quota {
                 return Some(None);
             }
-            if !matches!(e.status, 429 | 500 | 502 | 503 | 504 | 529) {
-                return Some(None);
-            }
+            let budget = match e.status {
+                // Explicit refusals mean the request was not processed. The
+                // proxy statuses can in rare cases have reached an upstream,
+                // but they are the standard retryable proxy failures.
+                429 | 502 | 503 | 504 | 529 => RetryBudget::Full,
+                // A 500 can be emitted after model processing started.
+                500 => RetryBudget::AfterSend,
+                _ => return Some(None),
+            };
             return Some(match e.retry_after {
                 Some(after) if after > GIVE_UP_AFTER => None,
-                Some(after) => Some(after),
-                None => Some(backoff),
+                Some(after) => Some(RetryDecision {
+                    delay: after,
+                    budget,
+                }),
+                None => Some(RetryDecision {
+                    delay: backoff,
+                    budget,
+                }),
             });
         }
         if let Some(e) = cause.downcast_ref::<reqwest::Error>() {
-            return Some(
-                (e.is_connect() || e.is_timeout() || e.is_request() || e.is_body())
-                    .then_some(backoff),
-            );
+            return Some(match crate::http::send_failure_stage(e) {
+                Some(crate::http::SendFailureStage::BeforeSend) => Some(RetryDecision {
+                    delay: backoff,
+                    budget: RetryBudget::Full,
+                }),
+                Some(crate::http::SendFailureStage::AfterSend) => Some(RetryDecision {
+                    delay: backoff,
+                    budget: RetryBudget::AfterSend,
+                }),
+                None => None,
+            });
         }
         None
     })?
@@ -260,7 +322,9 @@ pub async fn stream_with_retry(
     req: Request<'_>,
     on_event: EventSink<'_>,
 ) -> anyhow::Result<Response> {
-    let mut attempt = 0;
+    let mut retries = 0;
+    let mut after_send_retries = 0;
+    let after_send_limit = configured_request_retries_after_send();
     loop {
         let mut produced = false;
         let result = {
@@ -271,19 +335,29 @@ pub async fn stream_with_retry(
             provider.stream(req, &mut sink).await
         };
         let error = match result {
-            Err(e) if !produced && attempt < RETRIES => e,
-            Err(e) if !produced && attempt > 0 => {
+            Err(e) if !produced && retries < RETRIES => e,
+            Err(e) if !produced && retries > 0 => {
                 return Err(e.context(format!(
-                    "model request failed after {} attempts ({attempt} retries)",
-                    attempt + 1
+                    "model request failed after {} attempts ({retries} retries)",
+                    retries + 1
                 )))
             }
             result => return result,
         };
-        let Some(delay) = retry_delay(&error, attempt) else {
+        let Some(decision) = retry_decision(&error, retries) else {
             return Err(error);
         };
-        attempt += 1;
+        if decision.budget == RetryBudget::AfterSend && after_send_retries >= after_send_limit {
+            return Err(error.context(format!(
+                "model request failed after {} attempts ({retries} retries); not retrying again \
+                 after submission (request_retries_after_send={after_send_limit})",
+                retries + 1
+            )));
+        }
+        retries += 1;
+        if decision.budget == RetryBudget::AfterSend {
+            after_send_retries += 1;
+        }
         let reason: String = format!("{error:#}")
             .lines()
             .next()
@@ -291,11 +365,17 @@ pub async fn stream_with_retry(
             .chars()
             .take(120)
             .collect();
+        let progress = match decision.budget {
+            RetryBudget::Full => format!("{retries}/{RETRIES}"),
+            RetryBudget::AfterSend => format!(
+                "after send {after_send_retries}/{after_send_limit}; may duplicate the request"
+            ),
+        };
         on_event(StreamEvent::Retrying(format!(
-            "Retrying in {:.0}s ({attempt}/{RETRIES}) · {reason}",
-            delay.as_secs_f64().ceil()
+            "Retrying in {:.0}s ({progress}) · {reason}",
+            decision.delay.as_secs_f64().ceil()
         )));
-        tokio::time::sleep(delay).await;
+        tokio::time::sleep(decision.delay).await;
     }
 }
 
@@ -482,6 +562,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn request_retries_after_send_env_overrides_the_setting() {
+        let _lock = sse::tests::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var_os("NYQ_REQUEST_RETRIES_AFTER_SEND");
+        std::env::set_var("NYQ_REQUEST_RETRIES_AFTER_SEND", "2");
+        assert_eq!(configured_request_retries_after_send(), 2);
+        std::env::set_var("NYQ_REQUEST_RETRIES_AFTER_SEND", "99");
+        assert_eq!(configured_request_retries_after_send(), RETRIES);
+        std::env::set_var("NYQ_REQUEST_RETRIES_AFTER_SEND", "not-a-number");
+        assert_eq!(
+            configured_request_retries_after_send(),
+            crate::settings::DEFAULT_REQUEST_RETRIES_AFTER_SEND
+        );
+        match saved {
+            Some(value) => std::env::set_var("NYQ_REQUEST_RETRIES_AFTER_SEND", value),
+            None => std::env::remove_var("NYQ_REQUEST_RETRIES_AFTER_SEND"),
+        }
+    }
+
     enum Plan {
         Respond {
             status: u16,
@@ -657,7 +756,9 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(request_count(&mut requests), 2);
         assert!(
-            matches!(&events[0], StreamEvent::Retrying(reason) if reason.contains("response headers")),
+            matches!(&events[0], StreamEvent::Retrying(reason) if reason.contains("response headers")
+                && reason.contains("after send 1/1")
+                && reason.contains("may duplicate the request")),
             "{events:?}"
         );
         task.abort();
@@ -665,7 +766,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn header_timeout_retries_are_bounded_and_reported_clearly() {
-        let plans = (0..4)
+        let plans = (0..2)
             .map(|_| Plan::Hold {
                 send_headers: false,
                 hold: Duration::from_secs(30),
@@ -673,17 +774,51 @@ mod tests {
             .collect();
         let (url, mut requests, task) = scripted_server(plans).await;
         let provider = OpenAiProvider::new(url, None, "m".into());
-        let mut sink = |_| {};
+        let mut events = Vec::new();
+        let mut sink = |e| events.push(e);
         let call = stream_with_retry(&provider, request(), &mut sink);
+        let call = REQUEST_RETRIES_AFTER_SEND_OVERRIDE.scope(1, call);
         let result = REQUEST_TIMEOUT_OVERRIDE
             .scope(Duration::from_millis(50), call)
             .await;
         let text = format!("{:#}", result.unwrap_err());
         assert!(
-            text.contains("after 4 attempts (3 retries)") && text.contains("response headers"),
+            text.contains("after 2 attempts (1 retries)")
+                && text.contains("response headers")
+                && text.contains("request_retries_after_send=1"),
             "{text}"
         );
-        assert_eq!(request_count(&mut requests), 4);
+        assert_eq!(request_count(&mut requests), 2);
+        assert!(
+            matches!(&events[0], StreamEvent::Retrying(reason) if reason.contains("after send 1/1")
+                && reason.contains("may duplicate the request")),
+            "{events:?}"
+        );
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn zero_after_send_retries_disables_a_header_timeout_retry() {
+        let (url, mut requests, task) = scripted_server(vec![Plan::Hold {
+            send_headers: false,
+            hold: Duration::from_secs(30),
+        }])
+        .await;
+        let provider = OpenAiProvider::new(url, None, "m".into());
+        let mut events = Vec::new();
+        let mut sink = |e| events.push(e);
+        let call = stream_with_retry(&provider, request(), &mut sink);
+        let call = REQUEST_RETRIES_AFTER_SEND_OVERRIDE.scope(0, call);
+        let result = REQUEST_TIMEOUT_OVERRIDE
+            .scope(Duration::from_millis(50), call)
+            .await;
+        let text = format!("{:#}", result.unwrap_err());
+        assert!(
+            text.contains("response headers") && text.contains("request_retries_after_send=0"),
+            "{text}"
+        );
+        assert_eq!(request_count(&mut requests), 1);
+        assert!(events.is_empty(), "{events:?}");
         task.abort();
     }
 

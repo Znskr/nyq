@@ -182,6 +182,34 @@ impl std::fmt::Display for HeaderTimeout {
 
 impl std::error::Error for HeaderTimeout {}
 
+/// Whether a transport failure happened before the request could be sent, or
+/// only after it may have reached the server. reqwest cannot always tell an
+/// upload-side reset apart from a server-side one, so ambiguous errors are
+/// deliberately conservative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendFailureStage {
+    /// DNS resolution, connection setup or TLS failed before the request was
+    /// written. Retrying cannot duplicate server-side processing.
+    BeforeSend,
+    /// The request body may already have been submitted. A retry can duplicate
+    /// server-side processing and billing.
+    AfterSend,
+}
+
+/// Classify a reqwest submission error for retry accounting. `is_connect`
+/// must win first: reqwest wraps connect and request failures in the same
+/// top-level `is_request` kind. A timeout or request/body error that is not
+/// also a connect error is ambiguous and therefore treated as after-send.
+pub fn send_failure_stage(error: &reqwest::Error) -> Option<SendFailureStage> {
+    if error.is_connect() {
+        return Some(SendFailureStage::BeforeSend);
+    }
+    if error.is_timeout() || error.is_request() || error.is_body() {
+        return Some(SendFailureStage::AfterSend);
+    }
+    None
+}
+
 /// Send a request with a deadline for the response headers alone. Request
 /// timeouts cover the body too, which makes them wrong for long-lived SSE.
 pub async fn send_with_header_timeout(
