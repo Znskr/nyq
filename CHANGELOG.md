@@ -172,7 +172,10 @@ graph, scripts). Old sessions, settings and permission files keep loading.
   longer become `web:net` merely because they may use the network. `web:net`
   is reserved for downloaded remote content without a parseable host; direct
   `curl`/`wget` output to stdout and remote text displayed by clients such as
-  `gh pr view` are web provenance. Child reports are trusted when the child
+  `gh pr view` are web provenance. Shell commands are split into simple
+  commands before fetcher options are interpreted, so an output option in a
+  later command cannot hide response bytes, while opaque nested or dynamic
+  shell forms fail closed. Child reports are trusted when the child
   was untainted and propagate the child's original labels when it was not.
   Explicit yolo trusts the structural prompt-injection boundary outside the
   fail-closed CI profile; deny rules, conditional taint rules, and tainted
