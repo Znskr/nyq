@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::command_effect::{Token as ShellToken, Word as ShellWord};
 use crate::types::Item;
 
 /// Shingle length in bytes of normalized text.
@@ -714,56 +715,1043 @@ fn reaches_network(command: &str) -> bool {
         })
 }
 
-/// Shell words for provenance classification. This is deliberately more
-/// tolerant than the permission lexer: a newline inside a quoted string is
-/// common in `python -c` commands and is not evidence of network use. The
-/// result is only used to recognize a few fetcher programs, never to decide
-/// whether a command may run.
-fn provenance_words(command: &str) -> Option<Vec<String>> {
-    let flattened = command.replace(['\n', '\r'], " ");
-    let mut out = Vec::new();
-    for token in crate::command_effect::lex(&flattened)? {
-        match token {
-            crate::command_effect::Token::Word(w) if !w.dynamic => out.push(w.text),
-            crate::command_effect::Token::Word(_) => return None,
-            // Operators do not matter for recognizing a fetcher. Keeping the
-            // word stream flat can misattribute a later option to an earlier
-            // program, so callers treat this as best effort rather than as a
-            // security boundary in its own right.
-            crate::command_effect::Token::Op(_) => {}
-        }
-    }
-    Some(out)
+/// A simple command carved out of a shell command for provenance analysis.
+/// `words` excludes redirection operators and their targets; control
+/// operators never appear inside a segment.
+#[derive(Clone, Debug, Default)]
+struct ProvenanceSegment {
+    words: Vec<ShellWord>,
+    /// stdout is redirected to a static file (or closed), so response bytes
+    /// written there do not themselves enter the tool result.
+    stdout_file: bool,
+    /// Redirection or command syntax the small lexer cannot model precisely.
+    unconfident: bool,
+    invocation: Invocation,
 }
 
-fn words_after<'a>(words: &'a [String], program: &str) -> Vec<(usize, &'a [String])> {
-    let mut out = Vec::new();
-    for (i, word) in words.iter().enumerate() {
-        if crate::agent::program_base(word) == program {
-            out.push((i, &words[i + 1..]));
+#[derive(Clone, Debug, Default)]
+struct Invocation {
+    /// Index in `ProvenanceSegment::words` of the executable after leading
+    /// assignments and transparent command wrappers.
+    index: usize,
+    executes: bool,
+    confident: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ProvenanceAnalysis {
+    segments: Vec<ProvenanceSegment>,
+    confident: bool,
+}
+
+fn shell_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+fn skip_assignments(words: &[ShellWord], mut i: usize) -> usize {
+    while words.get(i).is_some_and(|w| shell_assignment(&w.text)) {
+        i += 1;
+    }
+    i
+}
+
+fn static_text(word: &ShellWord) -> Option<&str> {
+    (!word.dynamic).then_some(word.text.as_str())
+}
+
+fn long_attached(word: &str, names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        word.strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('='))
+    })
+}
+
+fn skip_env_options(words: &[ShellWord], mut i: usize) -> (usize, bool) {
+    let mut confident = true;
+    while let Some(word) = words.get(i) {
+        if shell_assignment(&word.text) {
+            i += 1;
+            continue;
         }
+        let Some(text) = static_text(word) else {
+            return (i, false);
+        };
+        if text == "--" {
+            i += 1;
+            break;
+        }
+        if !text.starts_with('-') || text == "-" {
+            break;
+        }
+        match text {
+            "-i" | "--ignore-environment" | "-0" | "--null" => i += 1,
+            "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string" => {
+                i += 2;
+                if text == "-S" || text == "--split-string" {
+                    // `env -S` performs a second shell-like split of its
+                    // string. Treat it as opaque rather than guessing argv.
+                    confident = false;
+                }
+            }
+            _ if long_attached(text, &["--unset", "--chdir", "--split-string"]) => {
+                if text.starts_with("--split-string") {
+                    confident = false;
+                }
+                i += 1;
+            }
+            _ if text.starts_with("-u") && text.len() > 2 => i += 1,
+            _ if text.starts_with("-C") && text.len() > 2 => i += 1,
+            _ => {
+                confident = false;
+                i += 1;
+            }
+        }
+    }
+    (i, confident)
+}
+
+fn skip_sudo_options(words: &[ShellWord], mut i: usize) -> (usize, bool) {
+    let mut confident = true;
+    while let Some(word) = words.get(i) {
+        let Some(text) = static_text(word) else {
+            return (i, false);
+        };
+        if text == "--" {
+            i += 1;
+            break;
+        }
+        if !text.starts_with('-') || text == "-" {
+            break;
+        }
+        match text {
+            "-E" | "-H" | "-K" | "-k" | "-L" | "-n" | "-S" | "-V" | "-v" | "--askpass"
+            | "--background" | "--bell" | "--edit" | "--help" | "--list" | "--non-interactive"
+            | "--preserve-env" | "--remove-timestamp" | "--reset-timestamp" | "--stdin"
+            | "--validate" | "--version" => i += 1,
+            "-i" | "-s" | "--login" | "--shell" => {
+                // The command run is an opaque shell, not the remaining words.
+                confident = false;
+                i += 1;
+            }
+            "-u" | "-g" | "-h" | "-p" | "-C" | "-T" | "-R" | "--chdir" | "--close-from"
+            | "--group" | "--host" | "--prompt" | "--role" | "--type" | "--user" => i += 2,
+            _ if long_attached(
+                text,
+                &[
+                    "--chdir",
+                    "--close-from",
+                    "--group",
+                    "--host",
+                    "--prompt",
+                    "--role",
+                    "--type",
+                    "--user",
+                ],
+            ) =>
+            {
+                i += 1
+            }
+            _ if text.starts_with("-u") && text.len() > 2 => i += 1,
+            _ if text.starts_with("-g") && text.len() > 2 => i += 1,
+            _ if text.starts_with("-C") && text.len() > 2 => i += 1,
+            _ if text.starts_with("-T") && text.len() > 2 => i += 1,
+            _ => {
+                confident = false;
+                i += 1;
+            }
+        }
+    }
+    (i, confident)
+}
+
+fn skip_xargs_options(words: &[ShellWord], mut i: usize) -> (usize, bool) {
+    let mut confident = true;
+    while let Some(word) = words.get(i) {
+        let Some(text) = static_text(word) else {
+            return (i, false);
+        };
+        if text == "--" {
+            i += 1;
+            break;
+        }
+        if !text.starts_with('-') || text == "-" {
+            break;
+        }
+        match text {
+            "-0" | "-e" | "-i" | "-l" | "-o" | "-p" | "-r" | "-t" | "-x" | "--eof" | "--exit"
+            | "--interactive" | "--no-run-if-empty" | "--null" | "--open-tty" | "--replace"
+            | "--show-limits" | "--verbose" => i += 1,
+            "-a" | "-d" | "-E" | "-I" | "-L" | "-n" | "-P" | "-s" | "--arg-file"
+            | "--delimiter" | "--max-args" | "--max-chars" | "--max-lines" | "--max-procs"
+            | "--process-slot-var" => i += 2,
+            _ if long_attached(
+                text,
+                &[
+                    "--arg-file",
+                    "--delimiter",
+                    "--eof",
+                    "--max-args",
+                    "--max-chars",
+                    "--max-lines",
+                    "--max-procs",
+                    "--process-slot-var",
+                    "--replace",
+                ],
+            ) =>
+            {
+                i += 1
+            }
+            // GNU xargs permits values attached to a short option (`-I{}`,
+            // `-n1`, `-P4`, `-s1k`, …).
+            _ if text.starts_with('-')
+                && !text.starts_with("--")
+                && text.len() > 2
+                && matches!(
+                    text.as_bytes()[1],
+                    b'a' | b'd' | b'E' | b'e' | b'I' | b'L' | b'l' | b'n' | b'P' | b's'
+                ) =>
+            {
+                i += 1;
+            }
+            _ => {
+                confident = false;
+                i += 1;
+            }
+        }
+    }
+    (i, confident)
+}
+
+fn skip_timeout_options(words: &[ShellWord], mut i: usize) -> (usize, bool) {
+    let mut confident = true;
+    while let Some(word) = words.get(i) {
+        let Some(text) = static_text(word) else {
+            return (i, false);
+        };
+        if text == "--" {
+            i += 1;
+            break;
+        }
+        if !text.starts_with('-') || text == "-" {
+            break;
+        }
+        match text {
+            "--foreground" | "--preserve-status" | "-v" | "--verbose" => i += 1,
+            "-k" | "--kill-after" | "-s" | "--signal" => i += 2,
+            _ if long_attached(text, &["--kill-after", "--signal"]) => i += 1,
+            _ => {
+                confident = false;
+                i += 1;
+            }
+        }
+    }
+    // The duration is not the command.
+    if confident && words.get(i).is_some() {
+        i += 1;
+    }
+    (i, confident)
+}
+
+fn skip_stdbuf_options(words: &[ShellWord], mut i: usize) -> (usize, bool) {
+    let mut confident = true;
+    while let Some(word) = words.get(i) {
+        let Some(text) = static_text(word) else {
+            return (i, false);
+        };
+        if text == "--" {
+            i += 1;
+            break;
+        }
+        if !text.starts_with('-') || text == "-" {
+            break;
+        }
+        match text {
+            "-i" | "-o" | "-e" => i += 2,
+            "--input" | "--output" | "--error" => i += 2,
+            _ if long_attached(text, &["--input", "--output", "--error"]) => i += 1,
+            _ if text.starts_with('-')
+                && !text.starts_with("--")
+                && text.len() > 2
+                && matches!(text.as_bytes()[1], b'i' | b'o' | b'e') =>
+            {
+                i += 1;
+            }
+            _ => {
+                confident = false;
+                i += 1;
+            }
+        }
+    }
+    (i, confident)
+}
+
+/// Index of the real executable after transparent wrappers. Wrapper parsing
+/// is deliberately conservative: an unknown wrapper option makes the whole
+/// provenance analysis unconfident rather than guessing which word is argv[0].
+fn resolve_invocation(words: &[ShellWord]) -> Invocation {
+    let mut i = skip_assignments(words, 0);
+    let mut executes = words.get(i).is_some();
+    let mut confident = true;
+    for _ in 0..10 {
+        i = skip_assignments(words, i);
+        let Some(word) = words.get(i) else {
+            executes = false;
+            break;
+        };
+        let Some(text) = static_text(word) else {
+            // `$tool`, command substitution, a glob or another expansion in
+            // argv[0] means the executable cannot be identified statically.
+            confident = false;
+            break;
+        };
+        let start = i;
+        match crate::agent::program_base(text) {
+            "command" => {
+                // `command -v/-V` is a lookup, not execution of the named program.
+                let lookup = matches!(words.get(i + 1).and_then(static_text), Some("-v" | "-V"));
+                if !lookup {
+                    i += 1;
+                    while matches!(words.get(i).and_then(static_text), Some("-p")) {
+                        i += 1;
+                    }
+                    if matches!(words.get(i).and_then(static_text), Some("--")) {
+                        i += 1;
+                    }
+                }
+            }
+            "exec" => {
+                i += 1;
+                while let Some(next) = words.get(i).and_then(static_text) {
+                    match next {
+                        "-c" | "-l" | "--" => i += 1,
+                        "-a" => i += 2,
+                        _ if next.starts_with("-a") && next.len() > 2 => i += 1,
+                        _ => break,
+                    }
+                }
+            }
+            "env" => {
+                let (next, ok) = skip_env_options(words, i + 1);
+                i = next;
+                confident &= ok;
+            }
+            "sudo" | "doas" => {
+                let (next, ok) = skip_sudo_options(words, i + 1);
+                i = next;
+                confident &= ok;
+            }
+            "time" => {
+                i += 1;
+                while matches!(words.get(i).and_then(static_text), Some("-p" | "-v")) {
+                    i += 1;
+                }
+            }
+            "nice" => {
+                i += 1;
+                match words.get(i).and_then(static_text) {
+                    Some("-n" | "--adjustment") => i += 2,
+                    Some(w) if w.starts_with("--adjustment=") => i += 1,
+                    Some(w) if w.starts_with("-n") && w.len() > 2 => i += 1,
+                    Some("--") => i += 1,
+                    _ => {}
+                }
+            }
+            "xargs" => {
+                let (next, ok) = skip_xargs_options(words, i + 1);
+                i = next;
+                confident &= ok;
+            }
+            "busybox" => {
+                i += 1;
+            }
+            "nohup" => {
+                i += 1;
+            }
+            "timeout" => {
+                let (next, ok) = skip_timeout_options(words, i + 1);
+                i = next;
+                confident &= ok;
+            }
+            "stdbuf" => {
+                let (next, ok) = skip_stdbuf_options(words, i + 1);
+                i = next;
+                confident &= ok;
+            }
+            _ => {}
+        }
+        if i == start {
+            break;
+        }
+    }
+    Invocation {
+        index: i,
+        executes,
+        confident,
+    }
+}
+
+fn is_provenance_separator(op: &str) -> bool {
+    matches!(
+        op,
+        "\n" | ";" | ";;" | "&&" | "||" | "|" | "|&" | "&" | "(" | ")"
+    )
+}
+
+fn is_redirection(op: &str) -> bool {
+    matches!(
+        op,
+        ">" | ">>" | ">|" | "&>" | ">&" | "<" | "<&" | "<<" | "<<-"
+    )
+}
+
+fn parse_provenance_segment(tokens: Vec<ShellToken>) -> ProvenanceSegment {
+    let mut words = Vec::new();
+    let mut stdout_file = false;
+    let mut unconfident = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            ShellToken::Word(w) => words.push(w.clone()),
+            ShellToken::Op(op) if is_redirection(op) => {
+                // `2>err` lexes with `2` as the preceding word. When there
+                // was whitespace (`2 >err`) that word is really an operand,
+                // but interpreting it as an fd is the conservative direction:
+                // it never turns a stdout redirect into an invisible one.
+                let fd = if words
+                    .last()
+                    .is_some_and(|w| !w.dynamic && w.text.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    words.pop().map(|w| w.text)
+                } else {
+                    None
+                };
+                let target = match tokens.get(i + 1) {
+                    Some(ShellToken::Word(w)) => Some(w),
+                    _ => None,
+                };
+                let Some(target) = target else {
+                    unconfident = true;
+                    i += 1;
+                    continue;
+                };
+                let stdout_fd = fd.as_deref().is_none_or(|fd| fd == "1");
+                let static_target = static_text(target);
+                if static_target.is_none() {
+                    unconfident = true;
+                }
+                match op.as_str() {
+                    ">" | ">>" | ">|" => {
+                        if stdout_fd && static_target.is_some() {
+                            stdout_file = true;
+                        }
+                    }
+                    "&>" => {
+                        if static_target.is_some() {
+                            stdout_file = true;
+                        }
+                    }
+                    ">&" if stdout_fd
+                        && static_target.is_some_and(|t| {
+                            t == "-" || !t.bytes().all(|b| b.is_ascii_digit())
+                        }) =>
+                    {
+                        stdout_file = true;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            ShellToken::Op(_) => unconfident = true,
+        }
+        i += 1;
+    }
+    let invocation = resolve_invocation(&words);
+    ProvenanceSegment {
+        words,
+        stdout_file,
+        unconfident,
+        invocation,
+    }
+}
+
+fn opaque_invocation(segment: &ProvenanceSegment) -> bool {
+    if !segment.invocation.executes {
+        return false;
+    }
+    let Some(program) = segment
+        .words
+        .get(segment.invocation.index)
+        .and_then(static_text)
+        .map(crate::agent::program_base)
+    else {
+        return true;
+    };
+    // Nested shells, eval and alias/function definitions make the rest of
+    // the word stream a different language. They are opaque here even when
+    // every individual word is static.
+    matches!(
+        program,
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "mksh"
+            | "fish"
+            | "eval"
+            | "alias"
+            | "function"
+            | "source"
+            | "."
+    )
+}
+
+fn dynamic_group_word(words: &[ShellWord]) -> bool {
+    words
+        .iter()
+        .any(|w| w.dynamic && matches!(w.text.as_str(), "{" | "}"))
+}
+
+/// Lines that are heredoc bodies rather than shell syntax. The scan uses
+/// the same lexer as the permission code to find each `<<`/`<<-` delimiter;
+/// unrecognized lines simply open nothing, matching `bash_write_targets`'s
+/// best-effort treatment.
+fn heredoc_body_lines(command: &str) -> Vec<bool> {
+    let mut body = Vec::new();
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
+    for line in command.lines() {
+        if let Some((open, strip_tabs)) = heredocs.first() {
+            body.push(true);
+            if line == open || (*strip_tabs && line.trim_start_matches('\t') == open) {
+                heredocs.remove(0);
+            }
+            continue;
+        }
+        body.push(false);
+        let Some(tokens) = crate::command_effect::lex(line) else {
+            continue;
+        };
+        let mut i = 0;
+        while i < tokens.len() {
+            if let ShellToken::Op(op) = &tokens[i] {
+                if matches!(op.as_str(), "<<" | "<<-") {
+                    // `<<<` lexes as `<<` followed by another `<`: it is a
+                    // here-string, not the start of a heredoc body.
+                    let here_string =
+                        matches!(tokens.get(i + 1), Some(ShellToken::Op(next)) if next == "<");
+                    if !here_string {
+                        if let Some(ShellToken::Word(w)) = tokens[i + 1..]
+                            .iter()
+                            .find(|t| matches!(t, ShellToken::Word(_)))
+                        {
+                            let strip_tabs = op == "<<-" || w.text.starts_with('-');
+                            heredocs.push((w.text.trim_start_matches('-').to_string(), strip_tabs));
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    body
+}
+
+fn without_heredoc_bodies(command: &str) -> String {
+    let body = heredoc_body_lines(command);
+    command
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| (!body.get(i).copied().unwrap_or(false)).then_some(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Parse shell provenance into simple commands using the same lexer as the
+/// permission code. Unlike the old flat word stream, options never cross a
+/// `;`, pipeline, newline, parenthesis or command-substitution boundary.
+fn analyze_provenance(command: &str) -> ProvenanceAnalysis {
+    let command = without_heredoc_bodies(command);
+    let Some(tokens) = crate::command_effect::lex_provenance(&command) else {
+        return ProvenanceAnalysis {
+            segments: Vec::new(),
+            confident: false,
+        };
+    };
+    let mut raw: Vec<Vec<ShellToken>> = Vec::new();
+    let mut current = Vec::new();
+    for token in tokens {
+        match &token {
+            ShellToken::Op(op) if is_provenance_separator(op) => {
+                if !current.is_empty() {
+                    raw.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(token),
+        }
+    }
+    if !current.is_empty() {
+        raw.push(current);
+    }
+    let segments: Vec<_> = raw.into_iter().map(parse_provenance_segment).collect();
+    let confident = segments.iter().all(|segment| {
+        !segment.unconfident
+            && !dynamic_group_word(&segment.words)
+            && segment.invocation.confident
+            && !opaque_invocation(segment)
+    });
+    ProvenanceAnalysis {
+        segments,
+        confident,
+    }
+}
+
+fn contains_fetcher_name(command: &str) -> bool {
+    command
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .any(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "curl" | "wget" | "aria2c" | "scp" | "gh" | "http" | "https" | "xh"
+            )
+        })
+}
+
+fn fallback_web_labels(command: &str) -> BTreeSet<Label> {
+    let mut out = BTreeSet::new();
+    if !contains_fetcher_name(command) && !command.contains("://") {
+        return out;
+    }
+    let hosts = url_hosts(command);
+    if hosts.is_empty() {
+        out.insert(Label::Web("net".into()));
+    } else {
+        out.extend(hosts.into_iter().map(Label::Web));
     }
     out
 }
 
-fn curl_writes_stdout(args: &[String]) -> bool {
-    !args.iter().any(|a| {
-        matches!(
-            a.as_str(),
-            "-o" | "--output" | "-O" | "--remote-name" | "--remote-name-all"
-        ) || a.starts_with("--output=")
-            || (a.starts_with("-o") && !a.starts_with("--") && a.len() > 2)
+fn invocation_args(segment: &ProvenanceSegment) -> &[ShellWord] {
+    if !segment.invocation.executes {
+        return &[];
+    }
+    segment
+        .words
+        .get(segment.invocation.index + 1..)
+        .unwrap_or(&[])
+}
+
+fn word_args(args: &[ShellWord]) -> Vec<String> {
+    args.iter().map(|w| w.text.clone()).collect()
+}
+
+fn args_have_dynamic(args: &[ShellWord]) -> bool {
+    args.iter().any(|w| w.dynamic)
+}
+
+fn note_output_value(
+    value: &str,
+    saw_output: &mut bool,
+    stdout: &mut bool,
+    files: &mut Vec<String>,
+    file_output: &mut bool,
+) {
+    *saw_output = true;
+    if value == "-" {
+        *stdout = true;
+    } else {
+        *file_output = true;
+        files.push(value.to_string());
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct FetcherAnalysis {
+    /// Response bytes go to stdout. Unknown syntax upgrades this to true:
+    /// a file-only spelling is the narrow exception and must be proven.
+    stdout: bool,
+    /// An output option explicitly named a file or asked for remote names.
+    explicit_file_output: bool,
+    /// The invocation writes response bytes to a file (explicitly or by default).
+    file_output: bool,
+    /// Static explicit output filenames (`-o f`, `--output=f`, not `-O`).
+    files: Vec<String>,
+    /// Positional/static URL-like target words. Bare names are enough for
+    /// `web:net`; parseable `http(s)` URLs give precise hosts.
+    targets: Vec<String>,
+    uncertain: bool,
+}
+
+// Short curl options that consume a value. Unknown letters make the parse
+// uncertain rather than letting a value be mistaken for output options.
+const CURL_VALUE_SHORT: &str = "AbcCdDEeFHhKkmPQrtTuUwXxYyz";
+const CURL_BOOL_SHORT: &str = "aBfgGiIjJkLlMnNpqsSRvVZ012346#";
+
+// This table is only for reducing false positives. An unknown long option
+// makes the parse uncertain and therefore cannot suppress stdout taint.
+const CURL_VALUE_LONG: &[&str] = &[
+    "cacert",
+    "capath",
+    "cert",
+    "config",
+    "connect-timeout",
+    "cookie",
+    "cookie-jar",
+    "data",
+    "data-ascii",
+    "data-binary",
+    "data-raw",
+    "data-urlencode",
+    "dump-header",
+    "form",
+    "form-string",
+    "header",
+    "json",
+    "key",
+    "max-time",
+    "output",
+    "proxy",
+    "range",
+    "referer",
+    "request",
+    "upload-file",
+    "url",
+    "user",
+    "user-agent",
+    "write-out",
+];
+const CURL_BOOL_LONG: &[&str] = &[
+    "compressed",
+    "fail",
+    "fail-early",
+    "fail-with-body",
+    "get",
+    "globoff",
+    "head",
+    "include",
+    "insecure",
+    "ipv4",
+    "ipv6",
+    "junk-session-cookies",
+    "list-only",
+    "location",
+    "location-trusted",
+    "manual",
+    "netrc",
+    "no-buffer",
+    "parallel",
+    "progress-bar",
+    "remote-name",
+    "remote-name-all",
+    "remote-time",
+    "show-error",
+    "silent",
+    "verbose",
+    "version",
+];
+
+fn analyze_curl<T: AsRef<str>>(args: &[T]) -> FetcherAnalysis {
+    let args: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
+    let mut out = FetcherAnalysis::default();
+    let mut saw_output = false;
+    let mut stdout_requested = false;
+    let mut files = Vec::new();
+    let mut file_output = false;
+    let mut end_options = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if end_options {
+            out.targets.push(a.to_string());
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            end_options = true;
+        } else if a == "-o" || a == "--output" {
+            if let Some(value) = args.get(i + 1) {
+                note_output_value(
+                    value,
+                    &mut saw_output,
+                    &mut stdout_requested,
+                    &mut files,
+                    &mut file_output,
+                );
+                i += 1;
+            } else {
+                out.uncertain = true;
+            }
+        } else if let Some(value) = a.strip_prefix("--output=") {
+            note_output_value(
+                value,
+                &mut saw_output,
+                &mut stdout_requested,
+                &mut files,
+                &mut file_output,
+            );
+        } else if matches!(a, "-O" | "--remote-name" | "--remote-name-all") {
+            saw_output = true;
+            file_output = true;
+        } else if a == "--url" {
+            if let Some(value) = args.get(i + 1) {
+                out.targets.push((*value).to_string());
+                i += 1;
+            } else {
+                out.uncertain = true;
+            }
+        } else if let Some(value) = a.strip_prefix("--url=") {
+            out.targets.push(value.to_string());
+        } else if let Some(long) = a.strip_prefix("--").filter(|_| a.len() > 2) {
+            let (name, attached) = long
+                .split_once('=')
+                .map_or((long, false), |(name, _)| (name, true));
+            if CURL_VALUE_LONG.contains(&name) {
+                if !attached {
+                    i += 1;
+                }
+            } else if !CURL_BOOL_LONG.contains(&name) {
+                out.uncertain = true;
+            }
+        } else if a.starts_with('-') && a.len() > 1 {
+            let cluster = &a[1..];
+            let mut at = 0;
+            while at < cluster.len() {
+                let c = cluster[at..].chars().next().unwrap();
+                let width = c.len_utf8();
+                let rest = &cluster[at + width..];
+                if c == 'o' {
+                    if !rest.is_empty() {
+                        note_output_value(
+                            rest,
+                            &mut saw_output,
+                            &mut stdout_requested,
+                            &mut files,
+                            &mut file_output,
+                        );
+                    } else if let Some(value) = args.get(i + 1) {
+                        note_output_value(
+                            value,
+                            &mut saw_output,
+                            &mut stdout_requested,
+                            &mut files,
+                            &mut file_output,
+                        );
+                        i += 1;
+                    } else {
+                        out.uncertain = true;
+                    }
+                    break;
+                }
+                if c == 'O' {
+                    saw_output = true;
+                    file_output = true;
+                    at += width;
+                    continue;
+                }
+                if CURL_VALUE_SHORT.contains(c) {
+                    if rest.is_empty() {
+                        // A separate value; it is not a URL operand.
+                        i += 1;
+                    }
+                    break;
+                }
+                if CURL_BOOL_SHORT.contains(c) {
+                    at += width;
+                    continue;
+                }
+                out.uncertain = true;
+                break;
+            }
+        } else {
+            out.targets.push(a.to_string());
+        }
+        i += 1;
+    }
+    out.stdout = if saw_output { stdout_requested } else { true };
+    out.explicit_file_output = file_output;
+    out.file_output = file_output;
+    out.files = files;
+    if out.uncertain && !out.stdout {
+        out.stdout = true;
+    }
+    out
+}
+
+const WGET_VALUE_LONG: &[&str] = &[
+    "accept",
+    "base",
+    "directory-prefix",
+    "header",
+    "input-file",
+    "load-cookies",
+    "output-document",
+    "output-file",
+    "post-data",
+    "post-file",
+    "reject",
+    "save-cookies",
+    "user-agent",
+];
+const WGET_BOOL_LONG: &[&str] = &[
+    "adjust-extension",
+    "backup-converted",
+    "continue",
+    "debug",
+    "help",
+    "mirror",
+    "no-check-certificate",
+    "no-verbose",
+    "quiet",
+    "spider",
+    "timestamping",
+    "verbose",
+    "version",
+];
+const WGET_VALUE_SHORT: &str = "aABeIiIlPoQRTUwX";
+const WGET_BOOL_SHORT: &str = "bcdEFHhKkmNnpqrsSVvxz46";
+
+fn analyze_wget<T: AsRef<str>>(args: &[T]) -> FetcherAnalysis {
+    let args: Vec<&str> = args.iter().map(|a| a.as_ref()).collect();
+    let mut out = FetcherAnalysis {
+        // wget's default is a file named from the URL, not stdout.
+        stdout: false,
+        file_output: true,
+        ..FetcherAnalysis::default()
+    };
+    let mut files = Vec::new();
+    let mut explicit_file = false;
+    let mut end_options = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if end_options {
+            out.targets.push(a.to_string());
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            end_options = true;
+        } else if matches!(a, "-O" | "--output-document" | "--output") {
+            if let Some(value) = args.get(i + 1) {
+                if *value == "-" {
+                    out.stdout = true;
+                } else {
+                    explicit_file = true;
+                    files.push((*value).to_string());
+                }
+                i += 1;
+            } else {
+                out.uncertain = true;
+            }
+        } else if let Some(value) = a
+            .strip_prefix("--output-document=")
+            .or_else(|| a.strip_prefix("--output="))
+        {
+            if value == "-" {
+                out.stdout = true;
+            } else {
+                explicit_file = true;
+                files.push(value.to_string());
+            }
+        } else if matches!(a, "-P" | "--directory-prefix") {
+            i += 1;
+        } else if let Some(long) = a.strip_prefix("--").filter(|_| a.len() > 2) {
+            let (name, attached) = long
+                .split_once('=')
+                .map_or((long, false), |(name, _)| (name, true));
+            if WGET_VALUE_LONG.contains(&name) {
+                if !attached {
+                    i += 1;
+                }
+            } else if !WGET_BOOL_LONG.contains(&name) {
+                out.uncertain = true;
+            }
+        } else if a.starts_with('-') && a.len() > 1 {
+            let cluster = &a[1..];
+            let mut at = 0;
+            while at < cluster.len() {
+                let c = cluster[at..].chars().next().unwrap();
+                let width = c.len_utf8();
+                let rest = &cluster[at + width..];
+                if c == 'O' {
+                    if !rest.is_empty() {
+                        if rest == "-" {
+                            out.stdout = true;
+                        } else {
+                            explicit_file = true;
+                            files.push(rest.to_string());
+                        }
+                    } else if let Some(value) = args.get(i + 1) {
+                        if *value == "-" {
+                            out.stdout = true;
+                        } else {
+                            explicit_file = true;
+                            files.push((*value).to_string());
+                        }
+                        i += 1;
+                    } else {
+                        out.uncertain = true;
+                    }
+                    break;
+                }
+                if WGET_VALUE_SHORT.contains(c) {
+                    if rest.is_empty() {
+                        i += 1;
+                    }
+                    break;
+                }
+                if WGET_BOOL_SHORT.contains(c) {
+                    at += width;
+                    continue;
+                }
+                out.uncertain = true;
+                break;
+            }
+        } else {
+            out.targets.push(a.to_string());
+        }
+        i += 1;
+    }
+    out.explicit_file_output = explicit_file;
+    out.file_output = true;
+    out.files = files;
+    if out.uncertain && !out.stdout {
+        out.stdout = true;
+    }
+    out
+}
+
+fn target_present(targets: &[String], args: &[ShellWord]) -> bool {
+    if !targets.is_empty() {
+        return true;
+    }
+    // Conservatively treat a bare non-option operand as a fetch target even
+    // when the small option parser could not model every flag. Help/version
+    // probes are the ordinary no-fetch exceptions.
+    args.iter().any(|w| {
+        !w.text.starts_with('-')
+            && !shell_assignment(&w.text)
+            && !matches!(w.text.as_str(), "--help" | "--version" | "-h" | "-V")
     })
 }
 
-fn wget_writes_stdout(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        a == "-O-"
-            || a == "--output-document=-"
-            || (!a.starts_with("--") && a.starts_with('-') && a.ends_with("O-"))
-    }) || args
-        .windows(2)
-        .any(|pair| matches!(pair[0].as_str(), "-O" | "--output-document") && pair[1] == "-")
+fn labels_for_fetch_targets(args_text: &str, present: bool) -> BTreeSet<Label> {
+    let mut out = BTreeSet::new();
+    if !present {
+        return out;
+    }
+    let hosts = url_hosts(args_text);
+    if hosts.is_empty() {
+        out.insert(Label::Web("net".into()));
+    } else {
+        out.extend(hosts.into_iter().map(Label::Web));
+    }
+    out
 }
 
 fn gh_hostname(args: &[String]) -> String {
@@ -796,33 +1784,193 @@ fn gh_exposes_remote_text(args: &[String]) -> bool {
     }
 }
 
+fn python_exposes_remote_text(args: &[String]) -> bool {
+    let Some(code) = args
+        .iter()
+        .position(|a| a == "-c")
+        .and_then(|i| args.get(i + 1))
+    else {
+        return false;
+    };
+    let fetches = [
+        "urllib.request",
+        "requests.get",
+        "requests.post",
+        "httpx.get",
+        "httpx.post",
+    ]
+    .iter()
+    .any(|needle| code.contains(needle));
+    let prints = ["print(", "sys.stdout", "sys.stderr"]
+        .iter()
+        .any(|needle| code.contains(needle));
+    fetches && prints
+}
+
+fn web_output_labels_in_segments(segments: &[ProvenanceSegment]) -> BTreeSet<Label> {
+    let mut out = BTreeSet::new();
+    for segment in segments {
+        if !segment.invocation.executes {
+            continue;
+        }
+        let Some(program) = segment
+            .words
+            .get(segment.invocation.index)
+            .and_then(static_text)
+            .map(crate::agent::program_base)
+        else {
+            continue;
+        };
+        let args = invocation_args(segment);
+        match program {
+            "curl" => {
+                let mut parsed = analyze_curl(&word_args(args));
+                if args_have_dynamic(args) && !parsed.stdout {
+                    parsed.stdout = true;
+                }
+                if parsed.stdout && !segment.stdout_file {
+                    out.extend(labels_for_fetch_targets(
+                        &word_args(args).join(" "),
+                        target_present(&parsed.targets, args),
+                    ));
+                }
+            }
+            "wget" => {
+                let mut parsed = analyze_wget(&word_args(args));
+                if args_have_dynamic(args) && !parsed.stdout {
+                    parsed.stdout = true;
+                }
+                if parsed.stdout && !segment.stdout_file {
+                    out.extend(labels_for_fetch_targets(
+                        &word_args(args).join(" "),
+                        target_present(&parsed.targets, args),
+                    ));
+                }
+            }
+            "gh" => {
+                let args = word_args(args);
+                if gh_exposes_remote_text(&args) && !segment.stdout_file {
+                    out.insert(Label::Web(gh_hostname(&args)));
+                }
+            }
+            "http" | "https" | "xh" => {
+                let strings = word_args(args);
+                if !segment.stdout_file
+                    && target_present(
+                        &strings
+                            .iter()
+                            .filter(|a| !a.starts_with('-'))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        args,
+                    )
+                {
+                    out.extend(labels_for_fetch_targets(&strings.join(" "), true));
+                }
+            }
+            "python" | "python3" | "pypy" | "pypy3" => {
+                let strings = word_args(args);
+                if python_exposes_remote_text(&strings) && !segment.stdout_file {
+                    out.extend(labels_for_fetch_targets(&strings.join(" "), true));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn download_labels_in_segments(segments: &[ProvenanceSegment]) -> BTreeSet<Label> {
+    let mut out = BTreeSet::new();
+    for segment in segments {
+        if !segment.invocation.executes {
+            continue;
+        }
+        let Some(program) = segment
+            .words
+            .get(segment.invocation.index)
+            .and_then(static_text)
+            .map(crate::agent::program_base)
+        else {
+            continue;
+        };
+        let args = invocation_args(segment);
+        let strings = word_args(args);
+        match program {
+            "curl" => {
+                let parsed = analyze_curl(&strings);
+                out.extend(labels_for_fetch_targets(
+                    &strings.join(" "),
+                    target_present(&parsed.targets, args),
+                ));
+            }
+            "wget" => {
+                let parsed = analyze_wget(&strings);
+                out.extend(labels_for_fetch_targets(
+                    &strings.join(" "),
+                    target_present(&parsed.targets, args),
+                ));
+            }
+            "aria2c" | "scp" => {
+                out.extend(labels_for_fetch_targets(
+                    &strings.join(" "),
+                    !strings.is_empty(),
+                ));
+            }
+            "git" => {
+                let refs: Vec<&str> = segment.words.iter().map(|w| w.text.as_str()).collect();
+                if git_subcommand(&refs, segment.invocation.index) == Some("clone") {
+                    out.extend(labels_for_fetch_targets(&strings.join(" "), true));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn paths_overlap(write: &Path, read: &Path) -> bool {
+    read == write || read.starts_with(write)
+}
+
+fn shell_file_read_labels(command: &str, cwd: &Path, index: &Index) -> BTreeSet<Label> {
+    crate::command_effect::simple_file_reads(command, cwd)
+        .into_iter()
+        .flat_map(|path| index.labels_written_at(&path))
+        .collect()
+}
+
 /// Web labels for remote content a shell command itself prints into the
 /// model's context. This is intentionally not “the command used the network”:
 /// package installs, builds, tests and workspace git operations are ordinary
 /// local development actions even when they contact a configured index or
 /// remote. What taints is attacker-controlled response text entering context —
-/// a direct fetcher writing a response to stdout, or a small set of API
-/// clients whose output is remote user/CI content. Other network command
-/// output is a documented residual risk rather than a reason to latch every
-/// shell command whose syntax or package manager might use the network.
-fn shell_output_web_labels(command: &str) -> BTreeSet<Label> {
-    let mut out = BTreeSet::new();
-    let Some(words) = provenance_words(command) else {
+/// a direct fetcher writing a response to stdout, a fetcher pipeline, or a
+/// small set of API clients whose output is remote user/CI content. Other
+/// network command output is a documented residual risk rather than a reason
+/// to latch every shell command whose syntax or package manager might use the
+/// network.
+fn shell_output_web_labels(command: &str, cwd: &Path, index: &Index) -> BTreeSet<Label> {
+    let mut out = shell_file_read_labels(command, cwd, index);
+    let analysis = analyze_provenance(command);
+    if !analysis.confident {
+        out.extend(fallback_web_labels(command));
         return out;
-    };
-    for (_, args) in words_after(&words, "curl") {
-        if curl_writes_stdout(args) {
-            out.extend(url_hosts(&args.join(" ")).into_iter().map(Label::Web));
-        }
     }
-    for (_, args) in words_after(&words, "wget") {
-        if wget_writes_stdout(args) {
-            out.extend(url_hosts(&args.join(" ")).into_iter().map(Label::Web));
-        }
-    }
-    for (_, args) in words_after(&words, "gh") {
-        if gh_exposes_remote_text(args) {
-            out.insert(Label::Web(gh_hostname(args)));
+    out.extend(web_output_labels_in_segments(&analysis.segments));
+
+    // A same-command read-after-download (`curl -o f URL && cat f`) cannot
+    // use the write ledger yet: result provenance is computed before the
+    // command's writes are noted. Conservatively compare the statically
+    // modeled write and read paths for this command instead.
+    let downloads = download_labels_in_segments(&analysis.segments);
+    if !downloads.is_empty() {
+        let writes = bash_write_targets(command, cwd);
+        if crate::command_effect::simple_file_reads(command, cwd)
+            .iter()
+            .any(|read| writes.iter().any(|write| paths_overlap(write, read)))
+        {
+            out.extend(downloads);
         }
     }
     out
@@ -835,32 +1983,11 @@ fn shell_output_web_labels(command: &str) -> BTreeSet<Label> {
 /// every pulled workspace file latched the injection boundary. A clone of a
 /// new tree is still remote content and keeps its provenance.
 fn shell_download_web_labels(command: &str) -> BTreeSet<Label> {
-    let mut out = BTreeSet::new();
-    let Some(words) = provenance_words(command) else {
-        return out;
-    };
-    for program in ["curl", "wget", "aria2c", "scp"] {
-        for (_, args) in words_after(&words, program) {
-            let hosts = url_hosts(&args.join(" "));
-            if hosts.is_empty() {
-                out.insert(Label::Web("net".into()));
-            } else {
-                out.extend(hosts.into_iter().map(Label::Web));
-            }
-        }
+    let analysis = analyze_provenance(command);
+    if !analysis.confident {
+        return fallback_web_labels(command);
     }
-    for (i, _) in words_after(&words, "git") {
-        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
-        if git_subcommand(&refs, i) == Some("clone") {
-            let hosts = url_hosts(&words[i + 1..].join(" "));
-            if hosts.is_empty() {
-                out.insert(Label::Web("net".into()));
-            } else {
-                out.extend(hosts.into_iter().map(Label::Web));
-            }
-        }
-    }
-    out
+    download_labels_in_segments(&analysis.segments)
 }
 
 /// The effects of a call in the taint policy's vocabulary (`deny exec when
@@ -966,10 +2093,30 @@ fn url_basename(url: &str) -> Option<&str> {
 /// to `dir` (updated by `cd`): `tee`, `cp`/`mv`/`install`/`ln`/`rsync`
 /// destinations, `dd of=`, `curl`/`wget`/`aria2c` output options, `git
 /// clone`/`init` directories, `tar -C`/`unzip -d` extraction roots.
-fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBuf>) {
-    let Some((program, args)) = words.split_first() else {
+fn command_writes<'a>(words: &'a [ShellWord], dir: &mut PathBuf, out: &mut Vec<PathBuf>) {
+    let texts: Vec<&'a str> = words.iter().map(|w| w.text.as_str()).collect();
+    let Some((first, mut args)) = texts.split_first() else {
         return;
     };
+    let mut program: &str = first;
+    // Download output options are interpreted for the real fetcher argv,
+    // including transparent wrappers.
+    let invocation = resolve_invocation(words);
+    if invocation.executes && invocation.confident {
+        if let Some((resolved, rest)) = texts.get(invocation.index).and_then(|resolved| {
+            texts
+                .get(invocation.index + 1..)
+                .map(|rest| (*resolved, rest))
+        }) {
+            if matches!(
+                crate::agent::program_base(resolved),
+                "curl" | "wget" | "aria2c"
+            ) {
+                program = resolved;
+                args = rest;
+            }
+        }
+    }
     let operands: Vec<&str> = args
         .iter()
         .filter(|a| !a.starts_with('-'))
@@ -1076,26 +2223,11 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
             let mut explicit_output = false;
             match base {
                 "wget" => {
-                    if let Some(f) = output_value(&["-O", "--output-document"]) {
-                        explicit_output = true;
+                    let parsed = analyze_wget(args);
+                    explicit_output = parsed.explicit_file_output;
+                    for f in parsed.files {
                         if f != "-" {
                             out.push(dir.join(f));
-                        }
-                    }
-                    for &a in args {
-                        if let Some(f) = a.strip_prefix("-O").filter(|f| !f.is_empty()) {
-                            explicit_output = true;
-                            if f != "-" {
-                                out.push(dir.join(f));
-                            }
-                        } else if let Some(f) = a
-                            .strip_prefix("--output-document=")
-                            .or_else(|| a.strip_prefix("--output="))
-                        {
-                            explicit_output = true;
-                            if f != "-" {
-                                out.push(dir.join(f));
-                            }
                         }
                     }
                 }
@@ -1115,16 +2247,10 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
                     }
                 }
                 _ => {
-                    if let Some(f) = output_value(&["-o", "--output"]) {
-                        explicit_output = true;
-                        out.push(dir.join(f));
-                    }
-                    for &a in args {
-                        if let Some(f) = a
-                            .strip_prefix("--output=")
-                            .or_else(|| a.strip_prefix("-o").filter(|f| !f.is_empty()))
-                        {
-                            explicit_output = true;
+                    let parsed = analyze_curl(args);
+                    explicit_output = parsed.explicit_file_output;
+                    for f in parsed.files {
+                        if f != "-" {
                             out.push(dir.join(f));
                         }
                     }
@@ -1153,7 +2279,9 @@ fn command_writes<'a>(words: &[&'a str], dir: &mut PathBuf, out: &mut Vec<PathBu
                     .iter()
                     .any(|a| matches!(*a, "--content-disposition" | "--content-disposition=on"));
             let default_names = match base {
-                "curl" => args.iter().any(|a| matches!(*a, "-O" | "--remote-name")),
+                "curl" => args
+                    .iter()
+                    .any(|a| matches!(*a, "-O" | "--remote-name" | "--remote-name-all")),
                 _ => !explicit_output,
             };
             if content_disposition {
@@ -1277,24 +2405,19 @@ fn bash_write_targets(command: &str, cwd: &Path) -> Vec<PathBuf> {
     use crate::command_effect::Token;
     let mut dir = PathBuf::from(".");
     let mut out: Vec<PathBuf> = Vec::new();
-    // Heredoc delimiters still open: lines until the delimiter are data.
-    // `<<-` strips leading tabs only; spaces do not close a heredoc early.
-    let mut heredocs: Vec<(String, bool)> = Vec::new();
-    for line in command.lines() {
-        if let Some((open, strip_tabs)) = heredocs.first() {
-            if line == open || (*strip_tabs && line.trim_start_matches('\t') == open) {
-                heredocs.remove(0);
-            }
+    let heredoc_body = heredoc_body_lines(command);
+    for (line_number, line) in command.lines().enumerate() {
+        if heredoc_body.get(line_number).copied().unwrap_or(false) {
             continue;
         }
         let Some(tokens) = crate::command_effect::lex(line) else {
             continue;
         };
-        let mut words: Vec<&str> = Vec::new();
+        let mut words: Vec<ShellWord> = Vec::new();
         let mut i = 0;
         while i < tokens.len() {
             match &tokens[i] {
-                Token::Word(w) => words.push(w.text.as_str()),
+                Token::Word(w) => words.push(w.clone()),
                 Token::Op(op) if matches!(op.as_str(), ">" | ">>" | ">|" | "&>" | ">&") => {
                     if let Some(Token::Word(w)) = tokens.get(i + 1) {
                         // `>&1` dups a descriptor; `>& -` closes one.
@@ -1314,20 +2437,6 @@ fn bash_write_targets(command: &str, cwd: &Path) -> Vec<PathBuf> {
                 {
                     command_writes(&words, &mut dir, &mut out);
                     words.clear();
-                }
-                Token::Op(op) if matches!(op.as_str(), "<<" | "<<-") => {
-                    // `<<<` lexes as `<<` followed by another `<`: it is a
-                    // here-string, not the start of a heredoc body.
-                    let here_string =
-                        matches!(tokens.get(i + 1), Some(Token::Op(next)) if next == "<");
-                    if !here_string {
-                        if let Some(Token::Word(w)) =
-                            tokens[i + 1..].iter().find(|t| matches!(t, Token::Word(_)))
-                        {
-                            let strip_tabs = op == "<<-" || w.text.starts_with('-');
-                            heredocs.push((w.text.trim_start_matches('-').to_string(), strip_tabs));
-                        }
-                    }
                 }
                 Token::Op(_) => {}
             }
@@ -1441,7 +2550,7 @@ pub fn labels_for_with_mcp(
         "bash" => {
             labels.insert(Label::Exec);
             let command = str_arg(args, "command").unwrap_or("");
-            labels.extend(shell_output_web_labels(command));
+            labels.extend(shell_output_web_labels(command, cwd, index));
         }
         "bash_output" | "process_wait" | "process_write" | "kill_shell" | "apply_patch" => {
             labels.insert(Label::Exec);
@@ -3255,6 +4364,145 @@ mod tests {
             ["exec", "web:api.example.io"]
         );
         assert_eq!(l("gh pr view 1"), ["exec", "web:github.com"]);
+    }
+
+    #[test]
+    fn fetcher_output_classification_is_per_command_segment() {
+        let index = Index::default();
+        let l = |command: &str| -> Vec<String> {
+            labels_for(
+                "c",
+                "bash",
+                &json!({"command": command}),
+                Path::new("/w"),
+                &index,
+            )
+            .iter()
+            .map(Label::to_string)
+            .collect()
+        };
+
+        // The reviewed bypass: `-o` in the later `echo` segment must not
+        // rewrite curl's output destination.
+        assert_eq!(
+            l("curl https://evil.example/x; echo -o unrelated"),
+            ["exec", "web:evil.example"]
+        );
+        assert_eq!(l("curl x | grep y"), ["exec", "web:net"]);
+        assert_eq!(l("wget -qO- x"), ["exec", "web:net"]);
+        assert_eq!(l("wget -dO- x"), ["exec", "web:net"]);
+        assert_eq!(l("curl -o - x"), ["exec", "web:net"]);
+        assert_eq!(l("curl -d q=1 -o out x"), ["exec"]);
+        assert_eq!(l("curl --output=f x && echo -o z"), ["exec"]);
+        assert_eq!(l("echo curl -o x"), ["exec"]);
+        assert_eq!(l("bash -c 'curl x'"), ["exec", "web:net"]);
+        assert_eq!(l("env A=1 curl x"), ["exec", "web:net"]);
+
+        // Transparent wrappers resolve to the real argv[0]; shell syntax and
+        // opaque command constructors fail closed when a fetcher is present.
+        for command in [
+            "command curl x",
+            "sudo -u root curl x",
+            "nice -n 15 curl x",
+            "xargs curl x",
+            "busybox wget -qO- x",
+            "eval 'curl x'",
+            "$(curl x)",
+            "alias c=curl",
+            "foo() { curl x; }",
+        ] {
+            assert_eq!(l(command), ["exec", "web:net"], "{command}");
+        }
+
+        // stdout redirected to a file is file provenance, not output
+        // provenance; stderr redirection does not hide stdout.
+        assert_eq!(l("curl https://evil.example/x > out"), ["exec"]);
+        assert_eq!(
+            l("curl https://evil.example/x 2>err"),
+            ["exec", "web:evil.example"]
+        );
+    }
+
+    #[test]
+    fn heredoc_data_is_not_confused_with_commands() {
+        let index = Index::default();
+        let labels = |command: &str| -> Vec<String> {
+            labels_for(
+                "c",
+                "bash",
+                &json!({"command": command}),
+                Path::new("/w"),
+                &index,
+            )
+            .iter()
+            .map(Label::to_string)
+            .collect()
+        };
+        assert_eq!(labels("cat <<EOF\ncurl x\nEOF"), ["exec"]);
+        assert_eq!(
+            labels("cat <<EOF\ncurl x\nEOF\ncurl https://evil.example/x"),
+            ["exec", "web:evil.example"]
+        );
+        assert_eq!(labels("cat <<$EOF\ncurl x\n$EOF"), ["exec", "web:net"]);
+    }
+
+    #[test]
+    fn same_command_download_then_cat_is_web_provenance() {
+        let index = Index::default();
+        let labels = |command: &str| -> Vec<String> {
+            labels_for(
+                "c",
+                "bash",
+                &json!({"command": command}),
+                Path::new("/w"),
+                &index,
+            )
+            .iter()
+            .map(Label::to_string)
+            .collect()
+        };
+        assert_eq!(labels("curl -sSLo out x; cat out"), ["exec", "web:net"]);
+        assert_eq!(
+            labels("curl -o out https://evil.example/x && cat out"),
+            ["exec", "web:evil.example"]
+        );
+    }
+
+    #[test]
+    fn clustered_curl_output_marks_the_downloaded_file() {
+        let cwd = Path::new("/w");
+        let mut index = Index::default();
+        for command in [
+            "curl -sSLo out x",
+            "curl --output=f x && echo -o z",
+            "env A=1 curl -o wrapped x",
+        ] {
+            index.note_writes(
+                "bash",
+                &json!({"command": command}),
+                "",
+                &BTreeSet::new(),
+                &[],
+                cwd,
+                Trust::default(),
+            );
+        }
+        let read = |path: &str| -> Vec<String> {
+            labels_for("r", "read_file", &json!({"path": path}), cwd, &index)
+                .iter()
+                .map(Label::to_string)
+                .collect()
+        };
+        assert_eq!(read("out"), ["file:/w/out", "web:net"]);
+        assert_eq!(read("f"), ["file:/w/f", "web:net"]);
+        assert_eq!(read("wrapped"), ["file:/w/wrapped", "web:net"]);
+        assert_eq!(
+            labels_for("c", "bash", &json!({"command": "cat out"}), cwd, &index)
+                .iter()
+                .map(Label::to_string)
+                .collect::<Vec<_>>(),
+            ["exec", "web:net"]
+        );
     }
 
     #[test]

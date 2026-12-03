@@ -49,7 +49,19 @@ pub(crate) struct Word {
 /// this lexer does not model (backslashes outside single quotes, newlines,
 /// comments, unterminated quotes, NUL).
 pub(crate) fn lex(cmd: &str) -> Option<Vec<Token>> {
-    if cmd.len() > MAX_COMMAND || cmd.contains(['\n', '\r', '\0']) {
+    lex_impl(cmd, false)
+}
+
+/// Split a multi-line command into words and operators for provenance
+/// analysis. Newlines are operators outside quotes and ordinary word bytes
+/// inside them; the result is never used to reconstruct or authorize a
+/// command. Unsupported syntax still returns None just as [`lex`] does.
+pub(crate) fn lex_provenance(cmd: &str) -> Option<Vec<Token>> {
+    lex_impl(cmd, true)
+}
+
+fn lex_impl(cmd: &str, multiline: bool) -> Option<Vec<Token>> {
+    if cmd.len() > MAX_COMMAND || cmd.contains(['\r', '\0']) || (!multiline && cmd.contains('\n')) {
         return None;
     }
     let mut out = Vec::new();
@@ -58,6 +70,10 @@ pub(crate) fn lex(cmd: &str) -> Option<Vec<Token>> {
     while let Some(c) = chars.next() {
         match c {
             ' ' | '\t' => out.extend(word.take().map(Token::Word)),
+            '\n' => {
+                out.extend(word.take().map(Token::Word));
+                out.push(Token::Op("\n".into()));
+            }
             '\'' => {
                 let w = word.get_or_insert_with(empty);
                 loop {
@@ -200,12 +216,14 @@ pub fn read_only(cmd: &str, cwd: &Path, extra: &[PathBuf]) -> Option<String> {
 /// result feeds the read-before-edit ledger; it is not a security decision,
 /// so false negatives are fine and dangerous spellings are simply ignored.
 pub(crate) fn simple_file_reads(cmd: &str, cwd: &Path) -> Vec<PathBuf> {
-    let tokens = lex(cmd.trim());
+    let tokens = lex_provenance(cmd.trim());
     let mut stages: Vec<Vec<Word>> = vec![Vec::new()];
     for token in tokens.unwrap_or_default() {
         match token {
             Token::Word(w) => stages.last_mut().unwrap().push(w),
-            Token::Op(op) if matches!(op.as_str(), "&&" | ";" | "|") => stages.push(Vec::new()),
+            Token::Op(op) if matches!(op.as_str(), "&&" | ";" | "|" | "\n") => {
+                stages.push(Vec::new())
+            }
             Token::Op(_) => return Vec::new(),
         }
     }
