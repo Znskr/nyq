@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.0.3
+
+### Fixes
+
+- **Custom providers at startup.** A saved custom provider (`providers.json`,
+  OpenAI or Anthropic compatible) now resolves when it is the default or last
+  used model. Interactive startup previously reported `unknown provider` and
+  only `--provider NAME` or `-p` runs found it.
+
 ## v0.0.2
 
 nyq 0.0.2 adds typed tasks that finish only when a validator accepts the result,
