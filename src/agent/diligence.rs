@@ -490,11 +490,13 @@ pub(crate) const APPROACH_NOTE: &str = "[Approach] This reads like a problem to 
 reproduce it cheaply: a small script or narrow test that shows the wrong behaviour. Work out the correct externally \
 visible behaviour from the code, its tests, docs and existing conventions (including exact error/warning types and \
 representations), not only from the report's example. Prefer the smallest conservative fix over a more general \
-inference. Batch related searches and reads instead of taking one lookup per step. If the project cannot run, make \
+inference. Once the cause is narrow enough to test, make that edit instead of continuing open-ended analysis. \
+Batch related searches and reads instead of taking one lookup per step. If the project cannot run, make \
 one focused environment attempt (a virtualenv or `python -m ensurepip` with the configured package index); if that \
 does not work, use the strongest local check available and say what could not run. Fix the cause where the wrong \
 value is produced, not only where it shows up. Work from the code here: do not download releases or search other \
-trees for a ready-made fix.";
+trees for a ready-made fix; use repository history only to answer a specific convention or regression question, \
+not for open-ended archaeology.";
 
 pub(crate) const VERIFY_NOTE: &str = "[Verify] You changed code and nothing has run it since the last change. \
 Run your reproduction or the narrowest existing tests for the files you edited, with a timeout. If a test fails, \
@@ -714,6 +716,15 @@ mod tests {
         ] {
             assert!(!runs_code(cmd), "{cmd}");
         }
+    }
+
+    #[test]
+    fn the_approach_note_steers_toward_a_testable_edit() {
+        assert!(APPROACH_NOTE.contains("narrow enough to test"));
+        assert!(APPROACH_NOTE.contains("open-ended analysis"));
+        assert!(APPROACH_NOTE.contains("repository history"));
+        assert!(APPROACH_NOTE.contains("open-ended archaeology"));
+        assert!(APPROACH_NOTE.contains("exact error/warning types"));
     }
 
     #[test]

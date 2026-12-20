@@ -866,8 +866,10 @@ diff you didn't see.
 it) sets how much nyq checks its own code changes. Unset, headless runs (`-p`) use
 `medium` and interactive turns `low`, which adds nothing. At `medium`, a request that reads
 like a bug to fix gets one short note after it (reproduce the problem cheaply, work out the
-expected behaviour from the code, batch related investigation, make one focused environment
-attempt if the project cannot run, fix the cause, and work from the workspace rather than
+expected externally visible behaviour and exact conventions from the code, batch related
+investigation, make a testable edit once the cause is narrow enough rather than continuing
+open-ended analysis or repository-history archaeology, make one focused environment attempt
+if the project cannot run, fix the cause, and work from the workspace rather than
 hunting upstream for a ready-made answer); and when the model is about to answer after changing
 code, it is sent back once if nothing has run the changed code since the last change
 (a shell command that runs tests, a script or `python -c`; reading, editing and installing
