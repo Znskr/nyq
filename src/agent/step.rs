@@ -339,7 +339,7 @@ impl Agent {
                     }
                 } else if !time_warned && used >= (max.saturating_mul(4) / 5).max(1) {
                     time_warned = true;
-                            self.push_counted(Item::user(time_budget_note(used, max)));
+                    self.push_counted(Item::user(time_budget_note(used, max)));
                 }
             }
             self.child_results(ui, &cancel, false).await?;
