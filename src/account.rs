@@ -795,7 +795,10 @@ async fn tui_login(home: &Path, agent: &mut Agent, tui: &Tui, name: Option<&str>
         .set_busy(Some("Signing in to nyq Pro"), Some(cancel.clone()));
     let result = tokio::select! {
         r = crate::provider::zalthar::login(home, |url| {
-            ui::info(&format!("Sign in to nyq Pro in your browser (waiting up to 5 minutes):\n  {url}"));
+            ui::info_link(
+                "Sign in to nyq Pro in your browser (waiting up to 5 minutes):",
+                url,
+            );
             crate::login::open_browser(url);
         }) => Some(r),
         _ = cancel.cancelled() => None,

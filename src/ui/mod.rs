@@ -463,6 +463,28 @@ pub fn info(msg: &str) {
     }
 }
 
+/// Info whose second line is nyq's own http(s) URL. In the TUI it is an
+/// OSC-8 hyperlink that survives soft wrapping; outside it stays plain text.
+pub fn info_link(intro: &str, url: &str) {
+    let intro = sanitize_text(intro);
+    let safe = reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+        && !url.chars().any(char::is_control);
+    match tui::active() {
+        Some(screen) => {
+            let url = if safe {
+                render::link(url, url)
+            } else {
+                sanitize_text(url)
+            };
+            screen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .print_trusted_info(&format!("{intro}\n  {url}"), Style::new());
+        }
+        None => eprintln!("{intro}\n  {}", sanitize_text(url)),
+    }
+}
+
 /// What resuming had to repair (see `session::Recovery`), one notice per finding.
 pub fn recovery(recovery: &crate::session::Recovery) {
     for note in recovery.notes() {
@@ -485,6 +507,19 @@ pub fn error(msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osc8_links_are_preserved_across_soft_wraps() {
+        let url = "https://app.zalthar.com/cli/authorize?state=abc&code_challenge=xyz";
+        let linked = render::link(url, url);
+        let rows = render::wrap_row(&format!("  {linked}"), 32);
+        assert!(rows.len() > 1, "{rows:?}");
+        assert!(rows.iter().all(|r| r.contains("\x1b]8;;")), "{rows:?}");
+        assert_eq!(
+            render::strip_ansi(&rows.join("")).replace(' ', ""),
+            format!("  {url}").replace(' ', "")
+        );
+    }
 
     #[test]
     fn no_menus_without_the_tui_and_a_terminal() {

@@ -1967,6 +1967,13 @@ impl Screen {
         self.emit(&rows);
     }
 
+    /// Trusted styled info (for nyq's own hyperlinks): logged plain, then
+    /// printed without stripping its terminal escapes.
+    pub(super) fn print_trusted_info(&mut self, text: &str, style: Style) {
+        self.log.info(&super::render::strip_ansi(text));
+        self.print_styled_info(text, style);
+    }
+
     /// The startup banner, sized to the terminal, with a tip that changes
     /// from launch to launch.
     pub fn print_banner(&mut self, version: &str) {
