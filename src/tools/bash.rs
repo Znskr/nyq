@@ -4,7 +4,7 @@
 use std::io;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
@@ -47,6 +47,23 @@ pub(super) fn ci_network_git_block(command: &str) -> Option<String> {
     .then(|| {
         "bash: network git operations are disabled in the CI profile; set `ci_allow_network_git = true` in the user settings to allow them".to_string()
     })
+}
+
+/// Remaining time in the owning turn's soft budget, or the refusal to start
+/// more work once it is effectively spent.
+pub(crate) fn turn_time_left(deadline: Instant) -> Result<Duration, &'static str> {
+    let now = Instant::now();
+    let Some(remaining) = deadline.checked_duration_since(now) else {
+        return Err(
+            "the turn's wall-clock budget is exhausted; do not start another command. Finish with the current workspace state.",
+        );
+    };
+    if remaining < Duration::from_secs(1) {
+        return Err(
+            "less than one second remains in the turn's wall-clock budget; do not start another command. Finish with the current workspace state.",
+        );
+    }
+    Ok(remaining)
 }
 
 #[async_trait::async_trait]
@@ -139,6 +156,11 @@ impl Tool for Bash {
         if let Some(error) = ci_network_git_block(command) {
             return ToolOutput::err(error);
         }
+        if let Some(deadline) = ctx.deadline {
+            if let Err(error) = turn_time_left(deadline) {
+                return ToolOutput::err(format!("bash: {error}"));
+            }
+        }
         if args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
             let interactive = args
                 .get("interactive")
@@ -151,19 +173,30 @@ impl Tool for Bash {
                 interactive,
             );
         }
-        let timeout = Duration::from_secs(
+        let mut timeout = Duration::from_secs(
             args.get("timeout_secs")
                 .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
                 .or_else(crate::profiles::command_timeout)
                 .unwrap_or(DEFAULT_TIMEOUT)
                 .clamp(1, MAX_TIMEOUT),
         );
+        let mut capped_by_turn = false;
+        if let Some(deadline) = ctx.deadline {
+            let remaining = match turn_time_left(deadline) {
+                Ok(remaining) => remaining,
+                Err(error) => return ToolOutput::err(format!("bash: {error}")),
+            };
+            if remaining < timeout {
+                timeout = remaining;
+                capped_by_turn = true;
+            }
+        }
 
         let store = Some((
             crate::config::home(),
             super::artifacts::session_key(ctx.session_id.as_deref()),
         ));
-        run_command(
+        let mut out = run_command(
             command,
             &ctx.cwd,
             &ctx.sandbox,
@@ -172,7 +205,14 @@ impl Tool for Bash {
             store,
             Some(&ctx.file_ledger),
         )
-        .await
+        .await;
+        if capped_by_turn && out.content.contains("command timed out after") {
+            push_line(
+                &mut out.content,
+                "The timeout was shortened because the turn's wall-clock budget is nearly exhausted. Do not start another long command; finish with the current workspace state.",
+            );
+        }
+        out
     }
 }
 
@@ -1354,6 +1394,54 @@ mod tests {
             spec.parameters["properties"]["timeout_secs"]["type"],
             "integer"
         );
+    }
+
+    #[tokio::test]
+    async fn turn_deadline_caps_a_commands_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let mut ctx = make_ctx(dir.path(), &cancel);
+        ctx.deadline = Some(Instant::now() + Duration::from_millis(1100));
+        let started = Instant::now();
+        let out = Bash
+            .run(json!({"command": "sleep 10", "timeout_secs": 10}), &ctx)
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(out.content.contains("command timed out"), "{}", out.content);
+        assert!(
+            out.content
+                .contains("wall-clock budget is nearly exhausted"),
+            "{}",
+            out.content
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn an_expired_turn_deadline_rejects_a_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let mut ctx = make_ctx(dir.path(), &cancel);
+        ctx.deadline = Some(Instant::now() - Duration::from_millis(1));
+        let out = Bash.run(json!({"command": "echo no"}), &ctx).await;
+        assert!(out.is_error);
+        assert!(out.content.contains("wall-clock budget is exhausted"));
+    }
+
+    #[tokio::test]
+    async fn an_expired_turn_deadline_rejects_a_background_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let mut ctx = make_ctx(dir.path(), &cancel);
+        ctx.deadline = Some(Instant::now() - Duration::from_millis(1));
+        let out = Bash
+            .run(
+                json!({"command": "sleep 10", "run_in_background": true}),
+                &ctx,
+            )
+            .await;
+        assert!(out.is_error);
+        assert!(out.content.contains("wall-clock budget is exhausted"));
     }
 
     #[tokio::test]

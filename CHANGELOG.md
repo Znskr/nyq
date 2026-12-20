@@ -17,6 +17,13 @@ provider from an older nyq.
 - **Earlier off-task steering.** Drift detection now intervenes after 8 quiet
   tool rounds instead of 15, and repeated environment setup exhausts its grace
   after 4 calls instead of 8.
+- **Wall-clock turn budgets.** `max_agent_seconds` (or `NYQ_MAX_AGENT_SECONDS`)
+  gives unattended turns a soft time budget. At 80% the agent is told to stop
+  exploring and finalize its best patch; at the budget it gets three model
+  steps to finish, verification/review and drift notes stop reopening the
+  answer, and foreground shell commands are clipped to the remaining time.
+  This lets a supervisor pass a deadline slightly inside its own hard kill
+  instead of losing the final answer to post-completion diligence.
 - **Cache-stable prompt-injection boundaries.** Tool-result and project-
   instruction boundary nonces are stable within a process (keyed by a random
   per-process secret) instead of changing on every request, preserving provider

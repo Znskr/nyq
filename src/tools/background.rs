@@ -1217,11 +1217,26 @@ impl Tool for ProcessWait {
             },
             None => None,
         };
-        let secs = args
+        if let Some(deadline) = ctx.deadline {
+            if let Err(error) = super::bash::turn_time_left(deadline) {
+                return ToolOutput::err(format!("process_wait: {error}"));
+            }
+        }
+        let mut secs = args
             .get("timeout_secs")
             .and_then(Value::as_u64)
             .unwrap_or(WAIT_DEFAULT)
             .clamp(1, WAIT_MAX);
+        let mut capped_by_turn = false;
+        if let Some(deadline) = ctx.deadline {
+            if let Ok(remaining) = super::bash::turn_time_left(deadline) {
+                let remaining = remaining.as_secs().max(1);
+                if remaining < secs {
+                    secs = remaining;
+                    capped_by_turn = true;
+                }
+            }
+        }
         match wait(
             id,
             &WaitFor { pattern, port },
@@ -1231,6 +1246,9 @@ impl Tool for ProcessWait {
         .await
         {
             Ok(text) => ToolOutput::ok(text),
+            Err(e) if capped_by_turn && e.contains("timed out") => ToolOutput::err(format!(
+                "process_wait: {e}. The wait was shortened because the turn's wall-clock budget is nearly exhausted; do not start another long wait."
+            )),
             Err(e) => ToolOutput::err(format!("process_wait: {e}")),
         }
     }
@@ -1510,6 +1528,22 @@ mod tests {
             String::from_utf8_lossy(&pgrep.stdout)
         );
         assert!(read_new(999_999).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_expired_turn_deadline_rejects_process_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolCtx {
+            cwd: dir.path().into(),
+            sandbox: Arc::new(policy()),
+            deadline: Some(Instant::now() - Duration::from_millis(1)),
+            ..Default::default()
+        };
+        let out = ProcessWait
+            .run(json!({"id": 999_999, "timeout_secs": 30}), &ctx)
+            .await;
+        assert!(out.is_error);
+        assert!(out.content.contains("wall-clock budget is exhausted"));
     }
 
     #[tokio::test]

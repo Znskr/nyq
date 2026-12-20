@@ -354,6 +354,13 @@ pub struct Settings {
     /// known for the active provider/model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_agent_cost_usd: Option<f64>,
+    /// Wall-clock seconds one turn may use before nyq tells the agent to
+    /// finish (default: unlimited; 0 is unlimited too;
+    /// `NYQ_MAX_AGENT_SECONDS` overrides it). This is a soft budget: leave
+    /// enough margin after it for the final answer when an outer supervisor
+    /// applies a hard kill.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_agent_seconds: Option<u64>,
     /// How much nyq checks its own code changes in a turn: `low` (nothing
     /// extra), `medium` (reproduce bug reports first; run changed code before
     /// finishing, fix failures) or `high` (also more rounds and a diff
@@ -455,6 +462,7 @@ impl Default for Settings {
             macos_allow_pasteboard: false,
             max_agent_steps: None,
             max_agent_cost_usd: None,
+            max_agent_seconds: None,
             agent_effort: None,
             max_output_tokens: None,
             slash_menu_categories: true,
@@ -1052,6 +1060,22 @@ pub fn dump_config() -> Value {
                 "source": if source == "NYQ_MAX_AGENT_STEPS" { "env" } else if limit.is_some() || source == "settings" {
                     settings
                         .get("max_agent_steps")
+                        .and_then(|e| e.get("source"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("settings")
+                } else { "default" },
+            }),
+        );
+        // The effective wall-clock turn budget, also when unset (unlimited)
+        // or set by env.
+        let (seconds, source) = crate::agent::time_limit();
+        settings.insert(
+            "max_agent_seconds".into(),
+            serde_json::json!({
+                "value": crate::agent::describe_time_limit(seconds),
+                "source": if source == "NYQ_MAX_AGENT_SECONDS" { "env" } else if seconds.is_some() || source == "settings" {
+                    settings
+                        .get("max_agent_seconds")
                         .and_then(|e| e.get("source"))
                         .and_then(Value::as_str)
                         .unwrap_or("settings")

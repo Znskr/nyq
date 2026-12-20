@@ -838,7 +838,13 @@ has no step limit by default: it runs until the model finishes, you press Esc, o
 budget ends it. Headless/print turns default to 200 model steps. With a cap
 (`max_agent_steps` / `NYQ_MAX_AGENT_STEPS`; 0 is unlimited) nyq tells the model at 80%
 to make its best edit now, gives it 3 more steps after the cap to finish, then stops
-with a notice instead of an error. `max_agent_cost_usd` /
+with a notice instead of an error. `max_agent_seconds` /
+`NYQ_MAX_AGENT_SECONDS` optionally gives one turn a wall-clock budget. At 80% nyq tells
+the model to stop exploring and make sure its best fix is applied; at the limit it gets
+3 model steps to finish, verification/review and drift notes no longer reopen the answer,
+foreground shell commands are clipped to the remaining time, and then nyq stops with a
+notice. This is a soft budget: when an outer supervisor applies a hard kill, set the nyq
+budget lower by enough margin for the final answer. `max_agent_cost_usd` /
 `NYQ_MAX_AGENT_COST_USD` optionally caps the priced cost of one turn; when the ceiling
 is crossed nyq keeps the response but stops before further tool side effects. Cost
 enforcement needs known pricing for the active provider/model. If 8 tool rounds in a row change nothing in the
@@ -1986,6 +1992,7 @@ compares two result files.
 | `NYQ_REQUEST_RETRIES_AFTER_SEND=N` | retries after a model request may already have been submitted (default 1, at most the overall retry budget; 0 disables). Also `request_retries_after_send` in settings.toml. Such a retry can duplicate provider-side processing and billing, because these providers do not offer an idempotency key for streaming generation requests |
 | `NYQ_AGENT_EFFORT=low\|medium\|high` | how much nyq checks its own code changes (see "Agent effort"); also `agent_effort` in settings.toml. Default: medium for `-p`, low interactively |
 | `NYQ_MAX_AGENT_STEPS=N` | cap on model requests per turn (interactive default unlimited; headless/print default 200; 0 is unlimited; also `max_agent_steps` in settings.toml). At 80% the model is told to make its best edit; after the cap it gets 3 steps to finish, then nyq stops with a notice |
+| `NYQ_MAX_AGENT_SECONDS=N` | soft wall-clock budget per turn in seconds (default unlimited; 0 is unlimited; also `max_agent_seconds` in settings.toml). At 80% the model is told to finalize; after the budget it gets 3 model steps to finish while shell commands are clipped to the remaining time. Leave margin below any outer hard timeout |
 | `NYQ_MAX_AGENT_COST_USD=X` | priced cost ceiling per turn (default unlimited; 0 is unlimited; also `max_agent_cost_usd` in settings.toml). Unknown provider/model pricing cannot enforce it |
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `NYQ_ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` | the `anthropic` provider: key (`x-api-key`), bearer token, Anthropic-compatible endpoint, default model |
 | `NYQ_NO_OPEN_BROWSER=1` | sign-in flows print the URL instead of opening a browser (also when stdin is not a terminal) |

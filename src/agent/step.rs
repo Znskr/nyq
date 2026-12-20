@@ -65,6 +65,30 @@ pub fn step_limit() -> (Option<usize>, &'static str) {
     }
 }
 
+/// The configured wall-clock budget for one turn, in seconds:
+/// `NYQ_MAX_AGENT_SECONDS`, else `max_agent_seconds` in settings. Zero or
+/// unset means unlimited. This is a soft budget: at the limit nyq gives the
+/// turn a few model steps to finish rather than cutting off mid-tool-call.
+pub fn time_limit() -> (Option<u64>, &'static str) {
+    let parse = |v: &str| v.trim().parse::<u64>().ok();
+    if let Some(n) = std::env::var("NYQ_MAX_AGENT_SECONDS")
+        .ok()
+        .as_deref()
+        .and_then(parse)
+    {
+        return ((n > 0).then_some(n), "NYQ_MAX_AGENT_SECONDS");
+    }
+    match crate::settings::current().max_agent_seconds {
+        Some(n) => ((n > 0).then_some(n), "settings"),
+        None => (None, "default"),
+    }
+}
+
+/// The time budget for display: seconds, or "unlimited".
+pub fn describe_time_limit(limit: Option<u64>) -> String {
+    limit.map_or_else(|| "unlimited".into(), |n| n.to_string())
+}
+
 /// The step cap for display: a number, or "unlimited".
 pub fn describe_step_limit(limit: Option<usize>) -> String {
     limit.map_or_else(|| "unlimited".into(), |n| n.to_string())
@@ -83,6 +107,31 @@ fn final_note(max: usize) -> String {
     format!(
         "[Step budget] All {max} model steps are used. You have {GRACE_STEPS} more: if the change is not in \
          yet, make your best edit now; then stop and give your final answer."
+    )
+}
+
+/// Extra model steps after a time cap is reached. They are counted in steps
+/// rather than seconds so the turn can still finish when one generation or
+/// command overshoots the clock.
+const TIME_GRACE_STEPS: usize = 3;
+
+/// Sent once when 80% of an explicit wall-clock budget is used.
+fn time_budget_note(used: u64, max: u64) -> String {
+    format!(
+        "[Time budget] {used} of {max} wall-clock seconds used. The budget is nearly spent: stop exploring, \
+         make sure the best fix you have is actually applied in the workspace, remove scratch reproductions and \
+         unrelated edits from the final diff, run only the narrowest decisive check if there is time, then finish \
+         with a short summary."
+    )
+}
+
+/// Sent when an explicit wall-clock budget is reached; a short grace follows.
+fn time_final_note(max: u64) -> String {
+    format!(
+        "[Time budget] The {max}-second turn budget is used. You have {TIME_GRACE_STEPS} more model steps: \
+         do not start more exploration, environment setup, commands, or broad test runs. If the fix is not in \
+         the workspace yet, make your best file edit now; leave a clean final diff without scratch reproductions \
+         or unrelated edits, then stop and give your final answer."
     )
 }
 
@@ -241,18 +290,26 @@ impl Agent {
             step_limit_for_mode(configured_steps, step_source, self.task.headless)
         }));
         let max_cost = self.task.cost_cap.unwrap_or_else(cost_limit);
+        let max_seconds = self.task.time_cap.unwrap_or_else(|| time_limit().0);
+        let turn_started = std::time::Instant::now();
         let mut turn_cost = 0.0;
         let warn_at = max_steps.map(|n| (n * 4).div_ceil(5).max(1));
         // W9: a fresh task state (budget, ladder, verifier baseline).
         self.task_begin();
         self.drift_begin();
         self.diligence_begin();
+        self.task.turn_deadline = max_seconds
+            .and_then(|secs| turn_started.checked_add(std::time::Duration::from_secs(secs)));
+        self.task.time_final = false;
         // A Stop hook may keep the turn going once.
         let mut stop_continued = false;
         // Failing calls by (tool, arguments), to stop the model looping on one.
         let mut failures: HashMap<(String, String), usize> = HashMap::new();
         // A context-overflow error is retried once after compacting.
         let mut overflow_retried = false;
+        let mut time_warned = false;
+        let mut time_final_step = None;
+        let mut time_exhausted = false;
         for step in 0.. {
             if cancel.is_cancelled() {
                 return Ok(TurnEnd::Cancelled);
@@ -265,6 +322,24 @@ impl Agent {
                     self.push_counted(Item::user(final_note(max)));
                 } else if Some(step) == warn_at && step < max {
                     self.push_counted(Item::user(budget_note(step, max)));
+                }
+            }
+            if let Some(max) = max_seconds {
+                let used = turn_started.elapsed().as_secs();
+                if used >= max {
+                    let final_step = time_final_step.unwrap_or(step);
+                    if time_final_step.is_none() {
+                        self.push_counted(Item::user(time_final_note(max)));
+                        self.task.time_final = true;
+                        time_final_step = Some(step);
+                    }
+                    if step >= final_step + TIME_GRACE_STEPS {
+                        time_exhausted = true;
+                        break;
+                    }
+                } else if !time_warned && used >= (max.saturating_mul(4) / 5).max(1) {
+                    time_warned = true;
+                            self.push_counted(Item::user(time_budget_note(used, max)));
                 }
             }
             self.child_results(ui, &cancel, false).await?;
@@ -509,6 +584,16 @@ impl Agent {
             for item in self.take_steering(ui) {
                 self.push_counted(item);
             }
+        }
+        if time_exhausted {
+            let max = max_seconds.unwrap_or_default();
+            self.task_out_of_time(ui);
+            ui.notice(&format!(
+                "Stopped after the {max}-second turn time budget (+{TIME_GRACE_STEPS} model steps to finish) without a final answer. \
+                 The cap is NYQ_MAX_AGENT_SECONDS or max_agent_seconds in settings; 0 is unlimited."
+            ));
+            self.submitted = self.items.len();
+            return Ok(TurnEnd::Done);
         }
         // Only a cap ends the loop (configured, or the headless default).
         let max_steps = max_steps.unwrap_or_default();
@@ -784,6 +869,144 @@ mod tests {
     fn step_limit_zero_or_unset_is_unlimited() {
         assert_eq!(describe_step_limit(None), "unlimited");
         assert_eq!(describe_step_limit(Some(40)), "40");
+    }
+
+    struct SlowFirst {
+        inner: ScriptedTurns,
+        slept: std::sync::atomic::AtomicBool,
+        delay_ms: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for SlowFirst {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        fn model(&self) -> &str {
+            "fake"
+        }
+        fn set_model(&mut self, _: String) {}
+        fn fork(&self) -> Box<dyn Provider> {
+            Box::new(SlowFirst {
+                inner: ScriptedTurns {
+                    left: std::sync::Arc::clone(&self.inner.left),
+                },
+                slept: std::sync::atomic::AtomicBool::new(true),
+                delay_ms: self.delay_ms,
+            })
+        }
+        async fn stream(&self, req: Request<'_>, sink: EventSink<'_>) -> Result<Response> {
+            if !self.slept.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+            }
+            self.inner.stream(req, sink).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_time_cap_grants_steps_then_ends_the_turn() {
+        let (tool, _) = probe("mcp__x__go", unknown_fx, false);
+        let script: Vec<Response> = (0..4)
+            .map(|i| {
+                reply(vec![call(
+                    &i.to_string(),
+                    "mcp__x__go",
+                    serde_json::json!({}),
+                )])
+            })
+            .collect();
+        let mut agent = scripted(Vec::new());
+        agent.provider = Box::new(SlowFirst {
+            inner: ScriptedTurns {
+                left: std::sync::Arc::new(std::sync::Mutex::new(script)),
+            },
+            slept: std::sync::atomic::AtomicBool::new(false),
+            delay_ms: 1100,
+        });
+        agent.tools.add(Box::new(tool));
+        agent.task.step_cap = Some(None);
+        agent.task.time_cap = Some(Some(1));
+        let mut ui = NoticeCatch(Vec::new());
+        let end = agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(end, TurnEnd::Done));
+        assert!(
+            ui.0.iter().any(|n| n.contains("1-second turn time budget")),
+            "{:?}",
+            ui.0
+        );
+        let notes: Vec<&str> = agent
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::User { text, .. } if text.starts_with("[Time budget]") => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("The 1-second turn budget is used"));
+        let calls = agent
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::ToolCall { .. }))
+            .count();
+        assert_eq!(calls, 1 + TIME_GRACE_STEPS);
+    }
+
+    #[tokio::test]
+    async fn a_time_cap_warns_when_most_of_the_budget_is_used() {
+        let (tool, _) = probe("mcp__x__go", unknown_fx, false);
+        let script = vec![
+            reply(vec![call("0", "mcp__x__go", serde_json::json!({}))]),
+            Response {
+                truncated: false,
+                items: vec![Item::Assistant {
+                    text: "done".into(),
+                }],
+                usage: None,
+            },
+        ];
+        let mut agent = scripted(Vec::new());
+        agent.provider = Box::new(SlowFirst {
+            inner: ScriptedTurns {
+                left: std::sync::Arc::new(std::sync::Mutex::new(script)),
+            },
+            slept: std::sync::atomic::AtomicBool::new(false),
+            delay_ms: 1300,
+        });
+        agent.tools.add(Box::new(tool));
+        agent.task.step_cap = Some(None);
+        agent.task.time_cap = Some(Some(2));
+        let mut ui = NoticeCatch(Vec::new());
+        let end = agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(end, TurnEnd::Done));
+        let notes: Vec<&str> = agent
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::User { text, .. } if text.starts_with("[Time budget]") => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("1 of 2 wall-clock seconds used"));
+        assert!(notes[0].contains("best fix"));
+    }
+
+    #[test]
+    fn time_budget_notes_are_specific() {
+        assert!(time_budget_note(80, 100).contains("80 of 100"));
+        assert!(time_budget_note(80, 100).contains("best fix"));
+        assert!(time_budget_note(80, 100).contains("scratch reproductions"));
+        assert!(time_final_note(100).contains("do not start more exploration"));
+        assert!(time_final_note(100).contains("clean final diff"));
+        assert_eq!(describe_time_limit(None), "unlimited");
+        assert_eq!(describe_time_limit(Some(2400)), "2400");
     }
 
     #[tokio::test]
