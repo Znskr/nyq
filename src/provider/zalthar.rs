@@ -64,6 +64,31 @@ pub fn app_url() -> String {
     crate::http::secure_env(APP_URL_ENV).unwrap_or_else(|| APP_URL.into())
 }
 
+fn billing_url() -> String {
+    format!("{}/billing", app_url().trim_end_matches('/'))
+}
+
+/// Whether the subscription state needs the user's attention in billing.
+fn plan_needs_attention(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "inactive"
+            | "expired"
+            | "canceled"
+            | "cancelled"
+            | "past_due"
+            | "unpaid"
+            | "incomplete"
+            | "paused"
+    )
+}
+
+fn plan_billing_note(status: &str) -> String {
+    plan_needs_attention(status)
+        .then(|| format!(" — manage or renew it at {}", billing_url()))
+        .unwrap_or_default()
+}
+
 /// The API origin for CLI endpoints (`NYQ_ZALTHAR_API_URL`, honoured only
 /// when https or loopback http).
 pub fn api_url() -> String {
@@ -440,13 +465,16 @@ fn signed_in(account: &Account) -> String {
             let name = plan["name"].as_str().or_else(|| plan["code"].as_str());
             let status = plan["status"].as_str();
             match (name, status) {
-                (Some(n), Some(s)) => msg.push_str(&format!(" Plan: {n} ({s}).")),
+                (Some(n), Some(s)) => {
+                    msg.push_str(&format!(" Plan: {n} ({s}){}.", plan_billing_note(s)))
+                }
                 (Some(n), None) => msg.push_str(&format!(" Plan: {n}.")),
                 _ => {}
             }
         }
         None => msg.push_str(&format!(
-            " No nyq Pro plan on this account — subscribe at {APP_URL}/billing."
+            " No nyq Pro plan on this account — subscribe at {}.",
+            billing_url()
         )),
     }
     let model = sanitize_model(&account.default_model);
@@ -709,12 +737,16 @@ pub fn whoami_lines(who: &Whoami, now: Option<chrono::DateTime<chrono::Utc>>) ->
             } else {
                 &plan.name
             };
-            lines.push(format!("  plan: {name} ({})", plan.status));
+            lines.push(format!(
+                "  plan: {name} ({}){}",
+                plan.status,
+                plan_billing_note(&plan.status)
+            ));
             for window in &plan.windows {
                 lines.push(format!("  {}", describe_window(window, now)));
             }
         }
-        None => lines.push(format!("  no plan — {APP_URL}/billing")),
+        None => lines.push(format!("  no plan — {}", billing_url())),
     }
     lines
 }
@@ -986,6 +1018,41 @@ mod tests {
         assert!(lines.contains("12/600 requests"), "{lines}");
         assert!(lines.contains("resets 2026-11-24 18:30 UTC"), "{lines}");
         task.await.unwrap();
+    }
+
+    #[test]
+    fn inactive_plans_point_to_billing() {
+        for status in ["inactive", "expired", "past_due"] {
+            assert!(plan_needs_attention(status), "{status}");
+        }
+        for status in ["active", "trialing", ""] {
+            assert!(!plan_needs_attention(status), "{status}");
+        }
+        let who = Whoami {
+            org_id: "org_1".into(),
+            org_name: "Acme".into(),
+            key_id: "key_1".into(),
+            plan: Some(Plan {
+                code: "nyq-pro".into(),
+                name: "nyq Pro".into(),
+                status: "inactive".into(),
+                windows: Vec::new(),
+            }),
+        };
+        let lines = whoami_lines(&who, None).join("\n");
+        let expected = format!("manage or renew it at {}", billing_url());
+        assert!(lines.contains(&expected), "{lines}");
+        let account = Account {
+            api_key: "k".into(),
+            key_id: "k".into(),
+            org_id: "o".into(),
+            org_name: "Acme".into(),
+            base_url: "b".into(),
+            default_model: DEFAULT_MODEL.into(),
+            plan: Some(json!({"name":"nyq Pro","status":"expired"})),
+        };
+        let signed = signed_in(&account);
+        assert!(signed.contains(&expected), "{signed}");
     }
 
     #[tokio::test]

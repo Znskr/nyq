@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::thread;
 
 use serde_json::{json, Value};
@@ -67,6 +67,56 @@ fn nyq(work: &Path, home: &Path) -> Command {
         .env_remove("OPENCODE_API_KEY")
         .env_remove("XAI_API_KEY");
     cmd
+}
+
+/// Serve one whoami reply with the given nyq Pro plan status.
+fn fake_whoami(status: &str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let body = json!({
+        "org_id": "org_1",
+        "org_name": "Acme",
+        "key_id": "key_1",
+        "plan": {
+            "code": "nyq-pro",
+            "name": "nyq Pro",
+            "status": status,
+            "windows": []
+        }
+    })
+    .to_string();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let out = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(out.as_bytes()).unwrap();
+    });
+    url
+}
+
+fn run_input(cmd: &mut Command, input: &[u8]) -> (Output, String, String) {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out, stdout, stderr)
 }
 
 fn run(cmd: &mut Command) -> (Output, String, String) {
@@ -148,5 +198,25 @@ fn fresh_setup_guidance_names_the_cli_setup_command() {
     assert!(
         stderr.contains("`nyq setup` → Connections → Add compatible provider"),
         "{stderr}"
+    );
+}
+
+#[test]
+fn pasted_key_login_warns_when_the_plan_is_inactive() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let api = fake_whoami("inactive");
+    let (out, stdout, _stderr) = run_input(
+        nyq(work.path(), home.path())
+            .env("NYQ_ZALTHAR_API_URL", &api)
+            .env("NYQ_ZALTHAR_APP_URL", &api)
+            .args(["login", "--api-key"]),
+        b"zk-test\n",
+    );
+    assert!(out.status.success(), "stdout: {stdout}");
+    let billing = format!("manage or renew it at {api}/billing");
+    assert!(
+        stdout.contains("plan: nyq Pro (inactive)") && stdout.contains(&billing),
+        "{stdout}"
     );
 }
