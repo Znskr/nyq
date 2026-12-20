@@ -22,6 +22,12 @@ provider from an older nyq.
   local check and the code, instead of letting package-version searches or
   service installation consume the turn. Package-version probes and operating
   system package updates count as setup for the existing install-loop drift.
+- **Oracle-preserving patch review.** A small production change no longer skips
+  the high-effort diff review when tracked test files were edited or deleted.
+  The review asks for unrequested test edits to be reverted, required
+  expectation updates to be kept deliberate, or worthwhile regression coverage
+  to move into a new focused file. Bug-fix guidance now also stresses exact
+  externally visible semantics and conservative fixes over broader inference.
 - **Wall-clock turn budgets.** `max_agent_seconds` (or `NYQ_MAX_AGENT_SECONDS`)
   gives unattended turns a soft time budget. At 80% the agent is told to stop
   exploring and finalize its best patch; at the budget it gets three model

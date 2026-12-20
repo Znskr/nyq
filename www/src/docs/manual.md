@@ -877,8 +877,11 @@ allows up to three such rounds and adds one review of the diff before the final 
 (source of the problem, other call sites, edge cases, preconditions of code it now calls,
 compatibility, and reporting exactly what ran). That review is proportional: it is
 skipped when the production-code change is small in a git workspace (one non-test source file and no more
-than 40 added plus removed lines) and a run after the last edit passed; larger or
-multi-file changes, and changes without a passing run, still get it. The same state of the code is never sent
+than 40 added plus removed lines), no tracked test file was edited or deleted, and a run after the last edit
+passed; larger or multi-file changes, changes without a passing run, and changes touching existing tests still
+get it. When existing tests are in the diff, the review asks whether those edits are required expectation
+updates, accidental test weakening, scratch content to remove, or regression coverage better moved to a new
+focused file. The same state of the code is never sent
 back twice, so a model that explains why nothing can run is not asked again. Turns that
 change no code, subagents and typed tasks are not affected, and nothing is added to the
 system prompt. `nyq doctor` and `--dump-config` show the setting.

@@ -378,6 +378,10 @@ const SMALL_REVIEW_LINES: usize = 40;
 struct ChangeSummary {
     source_files: usize,
     changed_lines: usize,
+    /// Tracked test files edited or deleted. New regression-test files do not
+    /// count here: changing an existing test can weaken the project's oracle,
+    /// so even a small production change gets the diff review then.
+    edited_existing_tests: usize,
 }
 
 impl ChangeSummary {
@@ -385,6 +389,7 @@ impl ChangeSummary {
         self.source_files > 0
             && self.source_files <= SMALL_REVIEW_SOURCE_FILES
             && self.changed_lines <= SMALL_REVIEW_LINES
+            && self.edited_existing_tests == 0
     }
 }
 
@@ -463,6 +468,9 @@ fn change_summary(cwd: &Path) -> Option<ChangeSummary> {
     let mut summary = ChangeSummary::default();
     for (status, path) in entries {
         if is_test_path(&path) {
+            if status != "??" {
+                summary.edited_existing_tests += 1;
+            }
             continue;
         }
         let lines = if status.starts_with('R') || status.starts_with('C') {
@@ -479,12 +487,14 @@ fn change_summary(cwd: &Path) -> Option<ChangeSummary> {
 }
 
 pub(crate) const APPROACH_NOTE: &str = "[Approach] This reads like a problem to fix in the code. Before editing, \
-reproduce it cheaply: a small script or narrow test that shows the wrong behaviour. Work out the correct behaviour \
-from the code, its tests and docs, not only from the report's example. Batch related searches and reads instead of \
-taking one lookup per step. If the project cannot run, make one focused environment attempt (a virtualenv or \
-`python -m ensurepip` with the configured package index); if that does not work, use the strongest local check \
-available and say what could not run. Fix the cause where the wrong value is produced, not only where it shows up. \
-Work from the code here: do not download releases or search other trees for a ready-made fix.";
+reproduce it cheaply: a small script or narrow test that shows the wrong behaviour. Work out the correct externally \
+visible behaviour from the code, its tests, docs and existing conventions (including exact error/warning types and \
+representations), not only from the report's example. Prefer the smallest conservative fix over a more general \
+inference. Batch related searches and reads instead of taking one lookup per step. If the project cannot run, make \
+one focused environment attempt (a virtualenv or `python -m ensurepip` with the configured package index); if that \
+does not work, use the strongest local check available and say what could not run. Fix the cause where the wrong \
+value is produced, not only where it shows up. Work from the code here: do not download releases or search other \
+trees for a ready-made fix.";
 
 pub(crate) const VERIFY_NOTE: &str = "[Verify] You changed code and nothing has run it since the last change. \
 Run your reproduction or the narrowest existing tests for the files you edited, with a timeout. If a test fails, \
@@ -497,9 +507,27 @@ Use the evidence already collected where possible rather than restarting verific
 happens on the original code may stay, and your answer must say so.";
 
 pub(crate) const REVIEW_NOTE: &str = "[Review] Before your final answer, do one focused review of `git diff`: \
-source versus symptom, other call sites that obviously need the same change, edge cases, preconditions, and \
-compatibility. Do not reopen settled exploration or repeat passing tests; only act on a concrete problem you find. \
+source versus symptom, other call sites that obviously need the same change, edge cases, preconditions, \
+compatibility, and externally visible semantics. Match the project's existing conventions exactly (error and \
+warning types, representations, and compatibility shims) and prefer the smallest conservative behaviour the report \
+requires over a more general inference. Check that the final diff contains no scratch reproductions or unrelated \
+edits. Do not reopen settled exploration or repeat passing tests; only act on a concrete problem you find. \
 Then answer briefly, stating exactly what you ran and what passed.";
+
+/// The additional review when an existing test file is part of the diff.
+/// Regression coverage can be useful locally, but carrying unrequested edits
+/// to the project's oracle is much riskier than carrying a focused source fix.
+fn review_note(edited_existing_tests: bool) -> String {
+    if !edited_existing_tests {
+        return REVIEW_NOTE.to_string();
+    }
+    format!(
+        "{REVIEW_NOTE} You modified existing test files. If the request did not ask for test changes, \
+         revert those edits unless they are required expectation updates, never keep edits made only to force \
+         the project tests to pass, and do not carry incidental scratch or regression edits in the final diff. \
+         If regression coverage is worth keeping, prefer moving it to a new focused test file."
+    )
+}
 
 impl Agent {
     /// Start of a turn: the effort in use, the git baseline, and the approach
@@ -567,10 +595,12 @@ impl Agent {
             d.wrote_since_run = true;
         }
         if let Some(after) = after {
-            d.last_run = Some(Run {
-                after,
-                failed: run_failed(out),
-            });
+            let failed = run_failed(out);
+            // A new run is new evidence even when it did not change the
+            // source fingerprint: a failure it reveals may be sent back once
+            // although an earlier "nothing ran" note used the same state.
+            d.noted_at = None;
+            d.last_run = Some(Run { after, failed });
             d.wrote_since_run = false;
         }
     }
@@ -579,7 +609,7 @@ impl Agent {
     /// instead, if the turn's code changes are unverified, failing, or (high)
     /// not yet reviewed.
     pub(super) fn diligence_finish(&mut self, ui: &mut dyn Ui) -> Option<Item> {
-        if !self.task.diligence.active {
+        if !self.task.diligence.active || self.task.time_final {
             return None;
         }
         let cwd = self.cwd.clone();
@@ -596,25 +626,32 @@ impl Agent {
         let failing = !unverified && d.last_run.as_ref().is_some_and(|r| r.failed);
         let verified = !unverified && !failing;
         let can_note = d.notes < d.effort.verify_notes() && d.noted_at != Some(now);
-        let (note, notice) = if (unverified || failing) && can_note {
+        let (note, notice): (String, &str) = if (unverified || failing) && can_note {
             d.notes += 1;
             d.noted_at = Some(now);
             if unverified {
-                (VERIFY_NOTE, "The change has not been run since it was made: asking for a test run before finishing.")
+                (
+                    VERIFY_NOTE.to_string(),
+                    "The change has not been run since it was made: asking for a test run before finishing.",
+                )
             } else {
                 (
-                    FAILED_NOTE,
+                    FAILED_NOTE.to_string(),
                     "The last test run after the change failed: asking for a fix before finishing.",
                 )
             }
         } else if d.effort == Effort::High && !d.reviewed {
-            let small = verified && change_summary(&cwd).is_some_and(|summary| summary.small());
+            let summary = change_summary(&cwd);
+            let small = verified && summary.as_ref().is_some_and(|summary| summary.small());
             if small {
                 return None;
             }
             d.reviewed = true;
+            let edited_tests = summary
+                .as_ref()
+                .is_some_and(|summary| summary.edited_existing_tests > 0);
             (
-                REVIEW_NOTE,
+                review_note(edited_tests),
                 "Asking for a review of the diff before finishing.",
             )
         } else {
@@ -747,6 +784,17 @@ mod tests {
                 std::fs::write(path, text).unwrap();
                 return ToolOutput::ok("");
             }
+            if cmd.starts_with("patch-existing-test") {
+                let path = self.0.join("tests/test_existing.py");
+                let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+                text.push_str("# test edit\n");
+                std::fs::write(path, text).unwrap();
+                return ToolOutput::ok("");
+            }
+            if cmd.starts_with("patch-new-test") {
+                std::fs::write(self.0.join("tests/test_new.py"), "# new test\n").unwrap();
+                return ToolOutput::ok("");
+            }
             if cmd.starts_with("echo") {
                 std::fs::write(self.0.join("notes.txt"), cmd).unwrap();
                 return ToolOutput::ok("");
@@ -762,6 +810,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("x.py"), "x = 1\n").unwrap();
         std::fs::write(dir.path().join("y.py"), "y = 1\n").unwrap();
+        std::fs::create_dir(dir.path().join("tests")).unwrap();
+        std::fs::write(
+            dir.path().join("tests/test_existing.py"),
+            "def test_x():\n    pass\n",
+        )
+        .unwrap();
         for args in [
             vec!["init", "-q"],
             vec!["add", "."],
@@ -881,6 +935,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_run_after_the_unverified_note_can_report_its_own_failure() {
+        let (agent, _, ok) = run_turn(
+            vec![
+                bash("1", "sed -i 's/a/b/' x.py"),
+                answer("done"),
+                bash("2", "python -m pytest tests/test_focused.py FAIL"),
+                answer("done"),
+                answer("the failure is pre-existing"),
+                answer("reviewed; the failure is pre-existing"),
+            ],
+            true,
+            Some("high"),
+            "Add a flag",
+        )
+        .await;
+        assert!(ok);
+        let verify: Vec<&str> = agent
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::User { text, .. } if text.starts_with("[Verify]") => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(verify.len(), 2, "{verify:?}");
+        assert!(verify[0].contains("nothing has run"));
+        assert!(verify[1].contains("last run"));
+    }
+
+    #[tokio::test]
     async fn a_small_verified_change_skips_the_review_at_high() {
         let (agent, _, ok) = run_turn(
             vec![
@@ -895,6 +979,54 @@ mod tests {
         .await;
         assert!(ok);
         assert_eq!(notes(&agent, "[Verify]"), 0);
+        assert_eq!(notes(&agent, "[Review]"), 0);
+    }
+
+    #[tokio::test]
+    async fn editing_an_existing_test_keeps_the_small_change_review() {
+        let (agent, _, ok) = run_turn(
+            vec![
+                bash("1", "sed -i 's/a/b/' x.py"),
+                bash("2", "patch-existing-test"),
+                bash("3", "python -m pytest tests"),
+                answer("fixed, 4 passed"),
+                answer("reviewed, implementation and test edit are intentional"),
+            ],
+            true,
+            Some("high"),
+            "Add a flag",
+        )
+        .await;
+        assert!(ok);
+        let reviews: Vec<&str> = agent
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::User { text, .. } if text.starts_with("[Review]") => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reviews.len(), 1, "{reviews:?}");
+        assert!(reviews[0].contains("scratch reproductions"));
+        assert!(reviews[0].contains("modified existing test files"));
+        assert!(reviews[0].contains("revert those edits"));
+    }
+
+    #[tokio::test]
+    async fn a_new_regression_test_file_does_not_expand_the_small_change_review() {
+        let (agent, _, ok) = run_turn(
+            vec![
+                bash("1", "sed -i 's/a/b/' x.py"),
+                bash("2", "patch-new-test"),
+                bash("3", "python -m pytest tests"),
+                answer("fixed, 4 passed"),
+            ],
+            true,
+            Some("high"),
+            "Add a flag",
+        )
+        .await;
+        assert!(ok);
         assert_eq!(notes(&agent, "[Review]"), 0);
     }
 
@@ -952,6 +1084,38 @@ mod tests {
         assert!(!is_source_path(".venv/lib/python3.12/site-packages/x.py"));
         assert!(!is_source_path("node_modules/a/index.js"));
         assert!(!is_source_path("pkg.egg-info/x.py"));
+    }
+
+    #[tokio::test]
+    async fn time_budget_grace_does_not_reopen_a_finished_change() {
+        let dir = git_workspace();
+        let baseline = code_fingerprint(dir.path());
+        std::fs::write(
+            dir.path().join("x.py"),
+            "x = 2
+",
+        )
+        .unwrap();
+        let state = || Diligence {
+            effort: Effort::High,
+            active: true,
+            baseline,
+            tool_wrote: true,
+            ..Diligence::default()
+        };
+
+        let mut untreated = scripted(Vec::new());
+        untreated.cwd = dir.path().to_path_buf();
+        untreated.task.diligence = state();
+        let mut ui = NoticeCatch(Vec::new());
+        assert!(untreated.diligence_finish(&mut ui).is_some());
+
+        let mut agent = scripted(Vec::new());
+        agent.cwd = dir.path().to_path_buf();
+        agent.task.diligence = state();
+        agent.task.time_final = true;
+        let mut ui = NoticeCatch(Vec::new());
+        assert!(agent.diligence_finish(&mut ui).is_none());
     }
 
     #[tokio::test]
