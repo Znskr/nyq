@@ -542,6 +542,17 @@ mod tests {
         assert_eq!(
             c(
                 "bash",
+                json!({"command": "python -m pip index versions example"})
+            ),
+            cl(false, false, true)
+        );
+        assert_eq!(
+            c("bash", json!({"command": "apt-get update"})),
+            cl(false, false, true)
+        );
+        assert_eq!(
+            c(
+                "bash",
                 json!({"command": ".venv/bin/python -m pytest tests/test_x.py"})
             ),
             cl(false, false, false)
