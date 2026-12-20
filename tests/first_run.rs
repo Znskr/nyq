@@ -119,3 +119,34 @@ fn resuming_a_removed_provider_session_falls_back_without_an_error() {
     assert!(stderr.contains("Resumed oldsession"), "{stderr}");
     assert!(!stderr.contains("error:"), "{stderr}");
 }
+
+#[test]
+fn removed_provider_env_error_names_the_repair() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, _stdout, stderr) = run(nyq(work.path(), home.path())
+        .env("NYQ_PROVIDER", "codex")
+        .args(["-p", "hello"]));
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("unknown provider `codex` in NYQ_PROVIDER")
+            && stderr.contains("ChatGPT (codex) and Grok sign-ins were removed")
+            && stderr.contains("Unset NYQ_PROVIDER or set it to a supported provider"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("/model"), "{stderr}");
+}
+
+#[test]
+fn fresh_setup_guidance_names_the_cli_setup_command() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, _stdout, stderr) = run(nyq(work.path(), home.path()).args(["-p", "hello"]));
+    assert!(!out.status.success());
+    assert!(stderr.contains("no model configured"), "{stderr}");
+    assert!(stderr.contains("run `nyq login`"), "{stderr}");
+    assert!(
+        stderr.contains("`nyq setup` → Connections → Add compatible provider"),
+        "{stderr}"
+    );
+}

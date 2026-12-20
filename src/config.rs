@@ -189,15 +189,42 @@ fn env(name: &str) -> Option<String> {
 /// The error for a provider name nyq does not know, which may come from a
 /// flag, the environment, or a saved setting (settings.toml, last-model.json).
 pub fn unknown_provider(name: &str) -> anyhow::Error {
+    unknown_provider_in(name, ChoiceSource::None)
+}
+
+/// Where an unknown provider name came from, so the repair is specific.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChoiceSource {
+    None,
+    Flag,
+    Env,
+    Settings,
+    LastModel,
+}
+
+fn unknown_provider_in(name: &str, source: ChoiceSource) -> anyhow::Error {
+    let place = match source {
+        ChoiceSource::None => "",
+        ChoiceSource::Flag => " in --provider",
+        ChoiceSource::Env => " in NYQ_PROVIDER",
+        ChoiceSource::Settings => " in settings.toml",
+        ChoiceSource::LastModel => " in last-model.json",
+    };
     let removed = if crate::account::removed_provider(name) {
-        " ChatGPT (codex) and Grok sign-ins were removed: nyq Pro is the only sign-in (`nyq login`); other providers use their API key environment variable."
+        " ChatGPT (codex) and Grok sign-ins were removed; nyq Pro is the only sign-in (`nyq login`)."
     } else {
         ""
     };
-    anyhow::anyhow!(
-        "unknown provider `{name}` (expected zalthar, anthropic, deepseek, ollama, openai, opencode-go, opencode, xai or a saved custom provider id).{removed} \
-         If it is saved in settings.toml or last-model.json, choose another with `nyq provider NAME` or /model."
-    )
+    let repair = match source {
+        ChoiceSource::Env => " Unset NYQ_PROVIDER or set it to a supported provider.",
+        ChoiceSource::Settings | ChoiceSource::LastModel => {
+            " Run `nyq provider NAME` to replace the saved choice."
+        }
+        ChoiceSource::None | ChoiceSource::Flag => {
+            " Run `nyq provider` for supported provider names."
+        }
+    };
+    anyhow::anyhow!("unknown provider `{name}`{place}.{removed}{repair}")
 }
 
 /// [`provider_with_notice`] without the notice (tests).
@@ -293,6 +320,14 @@ fn keyless_service(home: &Path, name: &str) -> Option<Service> {
 
 /// The provider a last-model.json entry names.
 fn build_last(home: &Path, last: LastModel) -> Result<Box<dyn Provider>> {
+    // A stale custom id in last-model.json is reported where it came from;
+    // hosted services, openai and ollama are built below.
+    if Service::parse(&last.provider).is_none()
+        && !matches!(last.provider.as_str(), "openai" | "ollama")
+        && crate::provider::custom::find(home, &last.provider)?.is_none()
+    {
+        return Err(unknown_provider_in(&last.provider, ChoiceSource::LastModel));
+    }
     crate::models::build(
         home,
         &crate::models::ModelChoice {
@@ -342,9 +377,9 @@ fn resolve(
     }
 
     let chosen = provider_flag
-        .map(str::to_string)
-        .or_else(|| env("NYQ_PROVIDER"))
-        .or_else(|| env("NYQ_BASE_URL").map(|_| "openai".into()));
+        .map(|p| (p.to_string(), ChoiceSource::Flag))
+        .or_else(|| env("NYQ_PROVIDER").map(|p| (p, ChoiceSource::Env)))
+        .or_else(|| env("NYQ_BASE_URL").map(|_| ("openai".into(), ChoiceSource::Env)));
     // settings.toml's provider is a saved choice too: without credentials it
     // gives way to detection, like last-model.json above (but not when a
     // model was asked for explicitly, which is meant for it).
@@ -362,17 +397,18 @@ fn resolve(
                 }
                 None => true,
             },
-        );
+        )
+        .map(|name| (name, ChoiceSource::Settings));
     let detected = || {
         model_file
             .base_url
             .as_ref()
-            .map(|_| "openai".to_string())
+            .map(|_| ("openai".to_string(), ChoiceSource::None))
             .or_else(|| {
                 Service::ALL
                     .into_iter()
                     .find(|s| crate::provider::hosted::api_key(home, *s).is_some())
-                    .map(|s| s.id().into())
+                    .map(|s| (s.id().into(), ChoiceSource::None))
             })
     };
     let kind = chosen.or(saved).or_else(detected).or_else(|| {
@@ -382,6 +418,7 @@ fn resolve(
             .provider
             .clone()
             .filter(|_| keyless_last.is_none() && matches!(skipped, Some(Skipped::NoKey(_))))
+            .map(|name| (name, ChoiceSource::Settings))
     });
     if kind.is_none() {
         if let Some(last) = keyless_last {
@@ -389,7 +426,11 @@ fn resolve(
         }
     }
 
-    match kind.as_deref() {
+    let (kind, source) = kind
+        .as_ref()
+        .map(|(name, source)| (name.as_str(), *source))
+        .unzip();
+    match kind {
         Some("openai") => {
             let base_url = env("NYQ_BASE_URL")
                 .or(model_file.base_url)
@@ -412,7 +453,7 @@ fn resolve(
         Some(other) => {
             if Service::parse(other).is_none() {
                 let definition = crate::provider::custom::find(home, other)?
-                    .ok_or_else(|| unknown_provider(other))?;
+                    .ok_or_else(|| unknown_provider_in(other, source.unwrap_or(ChoiceSource::None)))?;
                 let model = model_flag
                     .map(str::to_owned)
                     .or_else(|| env("NYQ_MODEL"))
@@ -425,7 +466,7 @@ fn resolve(
                     settings.effort.filter(|e| e != "auto"),
                 );
             }
-            let service = Service::parse(other).ok_or_else(|| unknown_provider(other))?;
+            let service = Service::parse(other).ok_or_else(|| unknown_provider_in(other, source.unwrap_or(ChoiceSource::None)))?;
             let model = model_flag
                 .map(str::to_string)
                 .or_else(|| env("NYQ_MODEL"))
@@ -435,7 +476,7 @@ fn resolve(
             Ok(Box::new(HostedProvider::configured(home, service, model, effort)?))
         }
         None => bail!(
-            "no model configured.\n  • nyq Pro ($10/month, DeepSeek Flash V4.1): run `nyq login`\n  • Anthropic API (or a compatible endpoint): set ANTHROPIC_API_KEY [ANTHROPIC_BASE_URL=…]\n  • DeepSeek API: set DEEPSEEK_API_KEY\n  • OpenCode Go/Zen or xAI: set OPENCODE_API_KEY or XAI_API_KEY\n  • Any OpenAI-compatible API: export NYQ_BASE_URL=… NYQ_MODEL=… [NYQ_API_KEY=…]\n  • A named compatible endpoint: /setup → Connections → Add compatible provider"
+            "no model configured.\n  • nyq Pro ($10/month, DeepSeek Flash V4.1): run `nyq login`\n  • Anthropic API (or a compatible endpoint): set ANTHROPIC_API_KEY [ANTHROPIC_BASE_URL=…]\n  • DeepSeek API: set DEEPSEEK_API_KEY\n  • OpenCode Go/Zen or xAI: set OPENCODE_API_KEY or XAI_API_KEY\n  • Any OpenAI-compatible API: export NYQ_BASE_URL=… NYQ_MODEL=… [NYQ_API_KEY=…]\n  • A named compatible endpoint: `nyq setup` → Connections → Add compatible provider"
         ),
     }
 }
@@ -612,7 +653,9 @@ mod tests {
         );
         let err = format!("{:#}", result.err().unwrap());
         assert!(
-            err.starts_with("no model configured") && err.contains("nyq login"),
+            err.starts_with("no model configured")
+                && err.contains("nyq login")
+                && err.contains("`nyq setup` → Connections"),
             "{err}"
         );
         // The saved file is left alone; picking a model overwrites it.
@@ -648,14 +691,26 @@ mod tests {
         let (notice, result) = provider_with_notice(home, Some("codex"), None);
         assert!(notice.is_none());
         let err = result.err().unwrap().to_string();
-        assert!(err.starts_with("unknown provider `codex`"), "{err}");
+        assert!(
+            err.starts_with("unknown provider `codex` in --provider")
+                && err.contains("nyq provider` for supported provider names"),
+            "{err}"
+        );
         std::env::set_var("NYQ_PROVIDER", "codex");
         let err = provider(home, None, None).err().unwrap().to_string();
-        assert!(err.starts_with("unknown provider `codex`"), "{err}");
+        assert!(
+            err.starts_with("unknown provider `codex` in NYQ_PROVIDER")
+                && err.contains("Unset NYQ_PROVIDER"),
+            "{err}"
+        );
         std::env::remove_var("NYQ_PROVIDER");
         std::fs::write(home.join("settings.toml"), "provider = \"codex\"\n").unwrap();
         let err = provider(home, None, None).err().unwrap().to_string();
-        assert!(err.starts_with("unknown provider `codex`"), "{err}");
+        assert!(
+            err.starts_with("unknown provider `codex` in settings.toml")
+                && err.contains("nyq provider NAME` to replace"),
+            "{err}"
+        );
         std::fs::remove_file(home.join("settings.toml")).unwrap();
 
         // Choosing a model replaces the stale entry.
