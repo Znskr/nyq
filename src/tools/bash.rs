@@ -994,7 +994,7 @@ pub(super) fn exit_note(status: &std::process::ExitStatus) -> Option<String> {
     Some(format!("exit code {}", status.code().unwrap_or(-1)))
 }
 
-fn push_line(s: &mut String, line: &str) {
+pub(crate) fn push_line(s: &mut String, line: &str) {
     if !s.is_empty() {
         s.push('\n');
     }

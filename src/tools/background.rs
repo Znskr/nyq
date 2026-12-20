@@ -1245,10 +1245,15 @@ impl Tool for ProcessWait {
         )
         .await
         {
-            Ok(text) => ToolOutput::ok(text),
-            Err(e) if capped_by_turn && e.contains("timed out") => ToolOutput::err(format!(
-                "process_wait: {e}. The wait was shortened because the turn's wall-clock budget is nearly exhausted; do not start another long wait."
-            )),
+            Ok(mut text) => {
+                if capped_by_turn && text.starts_with("[wait: timed out") {
+                    super::bash::push_line(
+                        &mut text,
+                        "The wait was shortened because the turn's wall-clock budget is nearly exhausted; do not start another long wait.",
+                    );
+                }
+                ToolOutput::ok(text)
+            }
             Err(e) => ToolOutput::err(format!("process_wait: {e}")),
         }
     }
@@ -1544,6 +1549,31 @@ mod tests {
             .await;
         assert!(out.is_error);
         assert!(out.content.contains("wall-clock budget is exhausted"));
+    }
+
+    #[tokio::test]
+    async fn turn_deadline_caps_process_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = start("sleep 10", dir.path(), &policy(), false).unwrap();
+        let ctx = ToolCtx {
+            cwd: dir.path().into(),
+            sandbox: Arc::new(policy()),
+            deadline: Some(Instant::now() + Duration::from_millis(1100)),
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let out = ProcessWait
+            .run(json!({"id": id, "timeout_secs": 10}), &ctx)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content
+                .contains("wall-clock budget is nearly exhausted"),
+            "{}",
+            out.content
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let _ = kill(id).await;
     }
 
     #[tokio::test]
