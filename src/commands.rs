@@ -564,12 +564,11 @@ pub fn restore_prefs(home: &Path, agent: &mut Agent, prefs: Option<&session::Pre
                 ));
             }
             Err(e) => {
-                ui::error(&format!(
-                    "could not restore {} · {} ({e:#}); using {} · {}",
-                    p.provider,
-                    p.model,
+                ui::info(&restore_fallback_notice(
+                    p,
+                    &e,
                     agent.provider.name(),
-                    agent.provider.model()
+                    agent.provider.model(),
                 ));
                 return;
             }
@@ -577,6 +576,33 @@ pub fn restore_prefs(home: &Path, agent: &mut Agent, prefs: Option<&session::Pre
     }
     agent.provider.set_effort(p.effort.clone());
     agent.provider.set_fast(p.fast);
+}
+
+/// The concise notice when a resumed session's saved model cannot be used.
+/// Removed subscription sign-ins are an expected upgrade case, not an error;
+/// other failures keep their first, actionable line.
+fn restore_fallback_notice(
+    prefs: &session::Prefs,
+    error: &anyhow::Error,
+    provider: &str,
+    model: &str,
+) -> String {
+    if crate::account::removed_provider(&prefs.provider) {
+        let label = if prefs.provider.trim().eq_ignore_ascii_case("grok") {
+            "Grok"
+        } else {
+            "ChatGPT/Codex"
+        };
+        return format!(
+            "Saved session model ({label}) is no longer available; using {provider} · {model}."
+        );
+    }
+    let why = format!("{error:#}");
+    let why = why.lines().next().unwrap_or("unavailable");
+    format!(
+        "Saved session model {} · {} is unavailable ({why}); using {provider} · {model}.",
+        prefs.provider, prefs.model
+    )
 }
 
 /// `/reset`: drop the transcript and background processes, keeping this
@@ -705,6 +731,36 @@ mod tests {
         assert_eq!(parse_effort("AUTO", &[]).unwrap(), "auto");
         let error = parse_effort("high", &[]).unwrap_err().to_string();
         assert!(error.contains("supported: auto"));
+    }
+
+    #[test]
+    fn restore_fallback_notices_are_concise_and_actionable() {
+        let prefs = |provider: &str| crate::session::Prefs {
+            provider: provider.into(),
+            model: "old-model".into(),
+            ..Default::default()
+        };
+        let error = anyhow::anyhow!("unknown provider `codex`\nwith details");
+        let notice =
+            restore_fallback_notice(&prefs("codex"), &error, "zalthar", "nyq-pro/deepseek-flash");
+        assert_eq!(
+            notice,
+            "Saved session model (ChatGPT/Codex) is no longer available; using zalthar · nyq-pro/deepseek-flash."
+        );
+        let notice =
+            restore_fallback_notice(&prefs("grok"), &error, "zalthar", "nyq-pro/deepseek-flash");
+        assert!(notice.contains("(Grok)"), "{notice}");
+        let error = anyhow::anyhow!("the Anthropic API needs an API key\nmore detail");
+        let notice = restore_fallback_notice(
+            &prefs("anthropic"),
+            &error,
+            "zalthar",
+            "nyq-pro/deepseek-flash",
+        );
+        assert_eq!(
+            notice,
+            "Saved session model anthropic · old-model is unavailable (the Anthropic API needs an API key); using zalthar · nyq-pro/deepseek-flash."
+        );
     }
 
     #[test]
