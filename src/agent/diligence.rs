@@ -478,13 +478,13 @@ fn change_summary(cwd: &Path) -> Option<ChangeSummary> {
     Some(summary)
 }
 
-pub(crate) const APPROACH_NOTE: &str = "[Approach] This reads like a problem to fix in the code. Before editing, \
-reproduce it cheaply: a small script or narrow test that shows the wrong behaviour. Work out the correct behaviour \
-from the code, its tests and docs, not only from the report's example. Batch related searches and reads instead of \
-taking one lookup per step. If the project cannot run, make one focused environment attempt (a virtualenv or \
-`python -m ensurepip` with the configured package index); if that does not work, use the strongest local check \
-available and say what could not run. Fix the cause where the wrong value is produced, not only where it shows up. \
-Work from the code here: do not download releases or search other trees for a ready-made fix.";
+pub(crate) const APPROACH_NOTE: &str = "[Approach] Treat this as a problem to fix in the code. Before editing, \
+reproduce it cheaply with a small script or narrow test; batch independent searches and reads, and combine the \
+first reproduction with one read-only `;`-separated environment probe (runtime, package manager, declared \
+dependencies). If setup is needed, install the missing dependencies together in one focused attempt; if the project \
+still cannot run, use the strongest local check available and say what could not run. Work out the correct behaviour from the \
+code, its tests and docs, not only from the report's example. Fix the cause where the wrong value is produced, \
+not only where it shows up. Do not download releases or hunt other trees for a ready-made fix.";
 
 pub(crate) const VERIFY_NOTE: &str = "[Verify] You changed code and nothing has run it since the last change. \
 Run your reproduction or the narrowest existing tests for the files you edited, with a timeout. If a test fails, \

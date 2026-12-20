@@ -34,6 +34,11 @@ const MIN_OFFSITE: usize = 4;
 const MAX_STEERS: usize = 3;
 /// Environment setup calls tolerated before they count as an install loop.
 const SETUP_GRACE: usize = 4;
+const SETUP_NUDGE_AT: usize = 2;
+
+const SETUP_EFFICIENCY_NOTE: &str = "[Setup efficiency] Inspect dependency declarations and batch remaining installs \
+into one command, then run the narrow check. Avoid repeated rebuilds and one-package installs; if setup still fails, use \
+the strongest local check and report it.";
 
 /// Per-turn drift state (reset at the start of each turn).
 #[derive(Default)]
@@ -50,6 +55,9 @@ pub struct Drift {
     steers: usize,
     /// Environment setup calls since code last ran or the workspace changed.
     setup: usize,
+    setup_rounds: usize,
+    round_setup: bool,
+    setup_nudged: bool,
     /// `git status`/`git diff` fingerprint at the start of the quiet stretch
     /// (None: not a git workspace, or not taken yet).
     baseline: Option<u64>,
@@ -298,6 +306,7 @@ impl Agent {
                 class.offsite = true;
             }
         }
+        d.round_setup |= class.setup;
         d.round_calls += 1;
         d.round_wrote |= class.wrote;
         d.round_offsite += usize::from(class.offsite);
@@ -306,9 +315,19 @@ impl Agent {
     /// After a tool round: count it, and steer when the turn has drifted.
     pub(super) fn drift_after_round(&mut self, ui: &mut dyn Ui) {
         let cwd = self.cwd.clone();
+        let setup_note = {
+            let d = &mut self.task.drift;
+            d.setup_rounds += usize::from(d.round_setup);
+            let repeated = d.round_setup && d.setup_rounds == SETUP_NUDGE_AT && !d.setup_nudged;
+            d.setup_nudged |= repeated;
+            repeated
+        };
+        if setup_note {
+            self.push_counted(Item::user(SETUP_EFFICIENCY_NOTE));
+        }
         let d = &mut self.task.drift;
         let (wrote, calls, offsite) = (d.round_wrote, d.round_calls, d.round_offsite);
-        (d.round_wrote, d.round_calls, d.round_offsite) = (false, 0, 0);
+        (d.round_wrote, d.round_calls, d.round_offsite, d.round_setup) = (false, 0, 0, false);
         if wrote {
             (d.quiet, d.calls, d.offsite, d.baseline, d.setup) = (0, 0, 0, None, 0);
             return;
@@ -568,6 +587,65 @@ mod tests {
         )
         .await;
         assert_eq!(steers(&agent), 0);
+    }
+
+    #[tokio::test]
+    async fn repeated_setup_gets_one_batching_hint() {
+        let (agent, _) = run_rounds("python -m pip install -q missing-dep", 3).await;
+        let notes = agent
+            .items
+            .iter()
+            .filter(
+                |i| matches!(i, Item::User { text, .. } if text.starts_with("[Setup efficiency]")),
+            )
+            .count();
+        assert_eq!(notes, 1);
+        assert!(results(&agent)
+            .iter()
+            .all(|out| !out.contains("[Setup efficiency]")));
+    }
+
+    #[tokio::test]
+    async fn parallel_setup_calls_count_as_one_setup_round() {
+        let command = "python -m pip install -q missing-dep";
+        let round = |first: &str, second: &str| {
+            reply(vec![
+                call(first, "mcp__x__sh", json!({"command": command})),
+                call(second, "mcp__x__sh", json!({"command": command})),
+            ])
+        };
+        let mut script = vec![round("a", "b"), round("c", "d")];
+        script.push(Response {
+            truncated: false,
+            items: vec![Item::Assistant {
+                text: "done".into(),
+            }],
+            usage: None,
+        });
+        let (tool, _) = probe("mcp__x__sh", unknown_fx, false);
+        let mut agent = scripted(script);
+        agent.tools.add(Box::new(tool));
+        agent.task.step_cap = Some(None);
+        let mut ui = NoticeCatch(Vec::new());
+        agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut results_before = None;
+        let mut results_seen = 0;
+        let mut notes = 0;
+        for item in &agent.items {
+            match item {
+                Item::ToolResult { .. } => results_seen += 1,
+                Item::User { text, .. } if text.starts_with("[Setup efficiency]") => {
+                    notes += 1;
+                    results_before = Some(results_seen);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(notes, 1);
+        assert_eq!(results_before, Some(4));
     }
 
     #[test]
