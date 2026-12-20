@@ -16,13 +16,35 @@ provider from an older nyq.
   rather than regression-test size.
 - **Shorter tool-use turns.** The base prompt notes that shell commands start
   in the workspace. A redundant leading `cd <workspace> &&` is removed before
-  a shell command is stored or run. The bug-fix approach
-  note asks for one combined reproduction/environment probe, and a repeated
-  environment-setup round gets one immediate hint to inspect dependency
-  declarations and batch the remaining installs.
+  a shell command is stored or run. The bug-fix approach note asks for one
+  combined reproduction/environment probe.
 - **Earlier off-task steering.** Drift detection now intervenes after 8 quiet
   tool rounds instead of 15, and repeated environment setup exhausts its grace
   after 4 calls instead of 8.
+- **Environment setup steering.** A second environment-setup round whose
+  results succeed or are mixed gets one advisory hint to inspect dependency
+  declarations and batch the remaining installs. Two consecutive failed setup,
+  installation or build attempts instead produce a stronger steer back to the
+  strongest local check and the code. The failure steer takes precedence
+  whenever they coincide and consumes any unused advisory for that turn, so
+  the two never both answer the same setup situation. Package-version probes
+  and operating system package updates count as setup for the existing
+  install-loop drift.
+- **Oracle-preserving patch review.** A small production change no longer skips
+  the high-effort diff review when tracked test files were edited or deleted.
+  The review asks for unrequested test edits to be reverted, required
+  expectation updates to be kept deliberate, or worthwhile regression coverage
+  to move into a new focused file. Bug-fix guidance now also stresses exact
+  externally visible semantics, conservative fixes over broader inference, and
+  moving from a narrow cause to a testable edit instead of open-ended analysis
+  or repository-history archaeology.
+- **Wall-clock turn budgets.** `max_agent_seconds` (or `NYQ_MAX_AGENT_SECONDS`)
+  gives unattended turns a soft time budget. At 80% the agent is told to stop
+  exploring and finalize its best patch; at the budget it gets three model
+  steps to finish, verification/review and drift notes stop reopening the
+  answer, and foreground shell commands are clipped to the remaining time.
+  This lets a supervisor pass a deadline slightly inside its own hard kill
+  instead of losing the final answer to post-completion diligence.
 - **Cache-stable prompt-injection boundaries.** Tool-result and project-
   instruction boundary nonces are stable within a process (keyed by a random
   per-process secret) instead of changing on every request, preserving provider

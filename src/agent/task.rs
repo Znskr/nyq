@@ -85,6 +85,14 @@ pub struct TaskRuntime {
     pub(crate) step_cap: Option<Option<usize>>,
     /// Test seam for the turn cost ceiling (Some(None) = unlimited).
     pub(crate) cost_cap: Option<Option<f64>>,
+    /// Test seam for the turn wall-clock budget, in seconds (Some(None) = unlimited).
+    pub(crate) time_cap: Option<Option<u64>>,
+    /// The running turn's soft wall-clock deadline, shared with tools so a
+    /// long command cannot consume the rest of an already spent budget.
+    pub(crate) turn_deadline: Option<std::time::Instant>,
+    /// The final time-budget note was sent. Diligence and drift must not
+    /// reopen a finished answer during the short grace that follows.
+    pub(crate) time_final: bool,
     /// What the accepted result's `--memo` entry keeps from this run.
     memo_evidence: Option<MemoEvidence>,
 }
@@ -350,8 +358,10 @@ impl Agent {
             v.settle(opts.verify_wait).await;
         }
         self.fold_verify(&opts);
-        if let Some(end) = self.climb(ui, cancel).await? {
-            return Ok(Some(end));
+        if !self.task.time_final {
+            if let Some(end) = self.climb(ui, cancel).await? {
+                return Ok(Some(end));
+            }
         }
         if self.task_explicit() {
             let Some(st) = &mut self.task.state else {
@@ -522,6 +532,9 @@ impl Agent {
                 ));
             }
         }
+        if self.task.time_final {
+            return Ok(None);
+        }
         self.climb(ui, cancel).await
     }
 
@@ -529,6 +542,13 @@ impl Agent {
     pub(super) fn task_out_of_steps(&mut self, ui: &mut dyn Ui) {
         if self.task_typed() && self.task.outcome.is_none() {
             self.finish_exhausted("step limit reached without an accepted submission", ui);
+        }
+    }
+
+    /// The wall-clock budget ended a typed task without an accepted result.
+    pub(super) fn task_out_of_time(&mut self, ui: &mut dyn Ui) {
+        if self.task_typed() && self.task.outcome.is_none() {
+            self.finish_exhausted("time limit reached without an accepted submission", ui);
         }
     }
 

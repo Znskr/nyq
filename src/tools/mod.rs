@@ -335,6 +335,9 @@ pub struct ToolCtx {
     /// taint the child inherits (see `crate::taint::Delegation`). Set by
     /// dispatch, never by the model.
     pub delegation: Option<crate::taint::Delegation>,
+    /// Soft wall-clock deadline of the turn that owns this call. Long-running
+    /// tools use it to avoid consuming time reserved for finishing.
+    pub deadline: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Debug, Default)]

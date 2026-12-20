@@ -826,9 +826,7 @@ checked against the tool's schema before a call runs or asks. `bash` keeps the b
 and end of long output and stores the whole of it for `read_tool_result`; `grep`/`rg`
 finding nothing, `diff`/`cmp` finding differences and a false `test` (exit code 1) are
 not reported as failures. `bash` already starts in the workspace; a redundant leading
-`cd <workspace> &&` is removed before the command is stored or run. The second
-environment-setup round in a turn is followed once by a hint to inspect
-dependency declarations and batch the remaining installs. API keys,
+`cd <workspace> &&` is removed before the command is stored or run. API keys,
 GitHub/GitLab/Slack/AWS tokens, bearer tokens,
 `*_TOKEN=`/`*_SECRET=`-style assignments and private key blocks are replaced with
 `[redacted]` in every tool result before the model or the session file sees it. When
@@ -842,7 +840,13 @@ has no step limit by default: it runs until the model finishes, you press Esc, o
 budget ends it. Headless/print turns default to 200 model steps. With a cap
 (`max_agent_steps` / `NYQ_MAX_AGENT_STEPS`; 0 is unlimited) nyq tells the model at 80%
 to make its best edit now, gives it 3 more steps after the cap to finish, then stops
-with a notice instead of an error. `max_agent_cost_usd` /
+with a notice instead of an error. `max_agent_seconds` /
+`NYQ_MAX_AGENT_SECONDS` optionally gives one turn a wall-clock budget. At 80% nyq tells
+the model to stop exploring and make sure its best fix is applied; at the limit it gets
+3 model steps to finish, verification/review and drift notes no longer reopen the answer,
+foreground shell commands are clipped to the remaining time, and then nyq stops with a
+notice. This is a soft budget: when an outer supervisor applies a hard kill, set the nyq
+budget lower by enough margin for the final answer. `max_agent_cost_usd` /
 `NYQ_MAX_AGENT_COST_USD` optionally caps the priced cost of one turn; when the ceiling
 is crossed nyq keeps the response but stops before further tool side effects. Cost
 enforcement needs known pricing for the active provider/model. If 8 tool rounds in a row change nothing in the
@@ -851,20 +855,32 @@ trees or dependency installations for a ready-made answer, or repeat environment
 setup without leading to a test or other code run, nyq steers the model back to
 editing the code (in a typed task this is a stall for the escalation ladder).
 Creating or filling the project's environment and running its tests count as
-legitimate setup and feedback, not as drift by themselves; edits made through the
-shell in a git workspace count as changes. If a file changes
+legitimate setup and feedback, not as drift by themselves. A second
+environment-setup round whose results succeed or are mixed is followed once by
+an advisory hint to inspect dependency declarations and batch the remaining
+installs. If two consecutive setup, installation or build attempts fail, nyq
+instead sends a stronger steer: apply the one fix directly named by the latest
+error or continue with the strongest local check rather than starting another
+broad rebuild, version search or service installation. The failure steer takes
+precedence whenever they coincide and consumes any unused batching hint for
+that turn, so the two never both answer the same setup situation. Edits made
+through the shell in a git workspace count as changes. If a file changes
 while its edit or write waits for approval, the call is refused rather than applying a
 diff you didn't see.
 
 **Agent effort.** `agent_effort` (`low`, `medium`, `high`; `NYQ_AGENT_EFFORT` overrides
 it) sets how much nyq checks its own code changes. Unset, headless runs (`-p`) use
 `medium` and interactive turns `low`, which adds nothing. At `medium`, a request that reads
-like a bug to fix gets one short note after it (reproduce the problem cheaply, work out the
-expected behaviour from the code, batch independent investigation, combine the first
-reproduction with a read-only environment probe, install missing dependencies together in
-one focused attempt, fix the cause, and work from the workspace rather than hunting upstream
-for a ready-made answer); and when the model is about to answer after changing
-code, it is sent back once if nothing has run the changed code since the last change
+like a bug to fix gets one short note after it: reproduce the problem cheaply, combining
+that first reproduction with a read-only environment probe; batch independent investigation;
+work out exact externally visible behaviour and conventions from the code (including
+error/warning types and representations); install missing dependencies together in one
+focused attempt, or use the strongest local check if the project still cannot run; prefer
+the smallest conservative fix and make a testable edit once the cause is narrow enough
+rather than continuing open-ended analysis or repository-history archaeology; and fix the
+cause in this workspace rather than hunting upstream for a ready-made answer. When the
+model is about to answer after changing code, it is sent back once if nothing has run the
+changed code since the last change
 (a shell command that runs tests, a script or `python -c`; reading, editing and installing
 do not count), or if the last such run reported failures (a non-zero exit, or failure
 markers such as `1 failed`, `FAILED (errors=2)` or a traceback in the output). `high`
@@ -872,8 +888,11 @@ allows up to three such rounds and adds one review of the diff before the final 
 (source of the problem, other call sites, edge cases, preconditions of code it now calls,
 compatibility, and reporting exactly what ran). That review is proportional: it is
 skipped when the production-code change is small in a git workspace (one non-test source file and no more
-than 40 added plus removed lines) and a run after the last edit passed; larger or
-multi-file changes, and changes without a passing run, still get it. The same state of the code is never sent
+than 40 added plus removed lines), no tracked test file was edited or deleted, and a run after the last edit
+passed; larger or multi-file changes, changes without a passing run, and changes touching existing tests still
+get it. When existing tests are in the diff, the review asks whether those edits are required expectation
+updates, accidental test weakening, scratch content to remove, or regression coverage better moved to a new
+focused file. The same state of the code is never sent
 back twice, so a model that explains why nothing can run is not asked again. Turns that
 change no code, subagents and typed tasks are not affected, and nothing is added to the
 system prompt. `nyq doctor` and `--dump-config` show the setting.
@@ -1991,6 +2010,7 @@ compares two result files.
 | `NYQ_REQUEST_RETRIES_AFTER_SEND=N` | retries after a model request may already have been submitted (default 1, at most the overall retry budget; 0 disables). Also `request_retries_after_send` in settings.toml. Such a retry can duplicate provider-side processing and billing, because these providers do not offer an idempotency key for streaming generation requests |
 | `NYQ_AGENT_EFFORT=low\|medium\|high` | how much nyq checks its own code changes (see "Agent effort"); also `agent_effort` in settings.toml. Default: medium for `-p`, low interactively |
 | `NYQ_MAX_AGENT_STEPS=N` | cap on model requests per turn (interactive default unlimited; headless/print default 200; 0 is unlimited; also `max_agent_steps` in settings.toml). At 80% the model is told to make its best edit; after the cap it gets 3 steps to finish, then nyq stops with a notice |
+| `NYQ_MAX_AGENT_SECONDS=N` | soft wall-clock budget per turn in seconds (default unlimited; 0 is unlimited; also `max_agent_seconds` in settings.toml). At 80% the model is told to finalize; after the budget it gets 3 model steps to finish while shell commands are clipped to the remaining time. Leave margin below any outer hard timeout |
 | `NYQ_MAX_AGENT_COST_USD=X` | priced cost ceiling per turn (default unlimited; 0 is unlimited; also `max_agent_cost_usd` in settings.toml). Unknown provider/model pricing cannot enforce it |
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `NYQ_ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` | the `anthropic` provider: key (`x-api-key`), bearer token, Anthropic-compatible endpoint, default model |
 | `NYQ_NO_OPEN_BROWSER=1` | sign-in flows print the URL instead of opening a browser (also when stdin is not a terminal) |

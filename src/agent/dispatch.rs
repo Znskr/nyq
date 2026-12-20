@@ -1309,6 +1309,7 @@ impl Agent {
             file_ledger: self.tools.file_ledger(),
             approval_plan: Default::default(),
             delegation: None,
+            deadline: self.task.turn_deadline,
         };
         let summary_of = |args: &Value| {
             if meta {

@@ -35,7 +35,7 @@ pub(crate) use permission_rules::{
     is_file_tool, json_value_digest, lexical, normalize_url, path_under_git, paths_under_git,
     paths_under_sink, program_base, resolved, sha256_hex, subagent_mode, McpGrantContext,
 };
-pub use step::{describe_step_limit, step_limit};
+pub use step::{describe_step_limit, describe_time_limit, step_limit, time_limit};
 pub use task::TaskRuntime;
 #[cfg(test)]
 pub(crate) use test_support::test_agent;
