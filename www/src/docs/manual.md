@@ -853,8 +853,12 @@ trees or dependency installations for a ready-made answer, or repeat environment
 setup without leading to a test or other code run, nyq steers the model back to
 editing the code (in a typed task this is a stall for the escalation ladder).
 Creating or filling the project's environment and running its tests count as
-legitimate setup and feedback, not as drift by themselves; edits made through the
-shell in a git workspace count as changes. If a file changes
+legitimate setup and feedback, not as drift by themselves. Separately, two failed
+setup, installation or build attempts in a row produce a more specific steer:
+apply the one fix directly named by the latest error or continue with the
+strongest local check rather than starting another broad rebuild, version search
+or service installation. Edits made through the shell in a git workspace count
+as changes. If a file changes
 while its edit or write waits for approval, the call is refused rather than applying a
 diff you didn't see.
 

@@ -17,6 +17,11 @@ provider from an older nyq.
 - **Earlier off-task steering.** Drift detection now intervenes after 8 quiet
   tool rounds instead of 15, and repeated environment setup exhausts its grace
   after 4 calls instead of 8.
+- **Environment-repair spiral steering.** Two failed setup, installation or
+  build attempts in a row now produce a specific steer back to the strongest
+  local check and the code, instead of letting package-version searches or
+  service installation consume the turn. Package-version probes and operating
+  system package updates count as setup for the existing install-loop drift.
 - **Wall-clock turn budgets.** `max_agent_seconds` (or `NYQ_MAX_AGENT_SECONDS`)
   gives unattended turns a soft time budget. At 80% the agent is told to stop
   exploring and finalize its best patch; at the budget it gets three model
