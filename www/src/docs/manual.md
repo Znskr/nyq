@@ -825,7 +825,11 @@ commands and anything undeclared alone; results keep their order. Arguments are
 checked against the tool's schema before a call runs or asks. `bash` keeps the beginning
 and end of long output and stores the whole of it for `read_tool_result`; `grep`/`rg`
 finding nothing, `diff`/`cmp` finding differences and a false `test` (exit code 1) are
-not reported as failures. API keys, GitHub/GitLab/Slack/AWS tokens, bearer tokens,
+not reported as failures. `bash` already starts in the workspace; a redundant leading
+`cd <workspace> &&` is removed before the command is stored or run. The second
+environment-setup round in a turn is followed once by a hint to inspect
+dependency declarations and batch the remaining installs. API keys,
+GitHub/GitLab/Slack/AWS tokens, bearer tokens,
 `*_TOKEN=`/`*_SECRET=`-style assignments and private key blocks are replaced with
 `[redacted]` in every tool result before the model or the session file sees it. When
 the same call fails three times, the model is told to change approach. Each request also
@@ -856,9 +860,10 @@ diff you didn't see.
 it) sets how much nyq checks its own code changes. Unset, headless runs (`-p`) use
 `medium` and interactive turns `low`, which adds nothing. At `medium`, a request that reads
 like a bug to fix gets one short note after it (reproduce the problem cheaply, work out the
-expected behaviour from the code, batch related investigation, make one focused environment
-attempt if the project cannot run, fix the cause, and work from the workspace rather than
-hunting upstream for a ready-made answer); and when the model is about to answer after changing
+expected behaviour from the code, batch independent investigation, combine the first
+reproduction with a read-only environment probe, install missing dependencies together in
+one focused attempt, fix the cause, and work from the workspace rather than hunting upstream
+for a ready-made answer); and when the model is about to answer after changing
 code, it is sent back once if nothing has run the changed code since the last change
 (a shell command that runs tests, a script or `python -c`; reading, editing and installing
 do not count), or if the last such run reported failures (a non-zero exit, or failure

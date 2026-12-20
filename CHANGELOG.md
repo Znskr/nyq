@@ -14,6 +14,12 @@ provider from an older nyq.
   narrower: they reuse evidence already collected, avoid repeating passing tests,
   and the high-effort self-review is proportional to production-code changes
   rather than regression-test size.
+- **Shorter tool-use turns.** The base prompt notes that shell commands start
+  in the workspace. A redundant leading `cd <workspace> &&` is removed before
+  a shell command is stored or run. The bug-fix approach
+  note asks for one combined reproduction/environment probe, and a repeated
+  environment-setup round gets one immediate hint to inspect dependency
+  declarations and batch the remaining installs.
 - **Earlier off-task steering.** Drift detection now intervenes after 8 quiet
   tool rounds instead of 15, and repeated environment setup exhausts its grace
   after 4 calls instead of 8.
