@@ -381,8 +381,9 @@ impl Agent {
                 self.context_estimated = true;
             }
 
-            let calls: Vec<(String, String, String)> = response
-                .items
+            let mut response_items = response.items;
+            super::dispatch::canonicalize_response_items(&mut response_items, &self.cwd);
+            let calls: Vec<(String, String, String)> = response_items
                 .iter()
                 .filter_map(|i| match i {
                     Item::ToolCall {
@@ -393,7 +394,7 @@ impl Agent {
                     _ => None,
                 })
                 .collect();
-            for item in response.items {
+            for item in response_items {
                 self.push(item);
             }
             if max_cost.is_some_and(|max| turn_cost >= max) {

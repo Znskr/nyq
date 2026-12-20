@@ -42,6 +42,172 @@ fn norm_path(cwd: &Path, p: &Path) -> PathBuf {
     out
 }
 
+fn skip_shell_ws(s: &str, mut i: usize) -> usize {
+    while i < s.len() {
+        let Some(c) = s[i..].chars().next() else {
+            break;
+        };
+        if !c.is_whitespace() {
+            break;
+        }
+        i += c.len_utf8();
+    }
+    i
+}
+
+fn shell_word_at(s: &str, start: usize) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut quote = None;
+    let mut end = s.len();
+    let mut chars = s.get(start..)?.char_indices().peekable();
+    while let Some((offset, c)) = chars.next() {
+        let i = start + offset;
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+                continue;
+            }
+            if q == '"' && c == '\\' {
+                match chars.peek().map(|(_, c)| *c) {
+                    Some(next @ ('$' | '`' | '"' | '\\')) => {
+                        chars.next();
+                        out.push(next);
+                    }
+                    _ => out.push(c),
+                }
+                continue;
+            }
+            if q == '"' && matches!(c, '$' | '`') {
+                return None;
+            }
+            out.push(c);
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            c if c.is_whitespace() => {
+                end = i;
+                break;
+            }
+            ';' | '&' | '|' | '<' | '>' | '(' | ')' => {
+                end = i;
+                break;
+            }
+            '\\' => {
+                let (_, escaped) = chars.next()?;
+                if escaped == '\n' {
+                    return None;
+                }
+                out.push(escaped);
+            }
+            '$' | '`' | '~' | '*' | '?' | '[' | ']' | '{' | '}' => return None,
+            c => out.push(c),
+        }
+    }
+    if quote.is_some() || out.is_empty() {
+        None
+    } else {
+        Some((out, end))
+    }
+}
+
+fn same_workspace_dir_with_pwd(path: &str, cwd: &Path, initial_pwd: Option<&Path>) -> bool {
+    let path = Path::new(path);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return false;
+    }
+    let lexical_path = norm_path(Path::new("/"), path);
+    let real_cwd = crate::winpath::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    if lexical_path != real_cwd {
+        return false;
+    }
+    if let Some(pwd) = initial_pwd.filter(|p| p.is_absolute()) {
+        if pwd.as_os_str() != real_cwd.as_os_str()
+            && crate::winpath::canonicalize(pwd).is_ok_and(|real| real == real_cwd)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_workspace_dir(path: &str, cwd: &Path) -> bool {
+    same_workspace_dir_with_pwd(path, cwd, std::env::var_os("PWD").as_deref().map(Path::new))
+}
+
+fn strip_workspace_cd(command: &str, cwd: &Path) -> Option<String> {
+    let start = skip_shell_ws(command, 0);
+    let (word, end) = shell_word_at(command, start)?;
+    if word != "cd" {
+        return None;
+    }
+    let target_start = skip_shell_ws(command, end);
+    if target_start == end {
+        return None;
+    }
+    let (target, end) = shell_word_at(command, target_start)?;
+    if !same_workspace_dir(&target, cwd) {
+        return None;
+    }
+    let op = skip_shell_ws(command, end);
+    if command.get(op..op + 2) != Some("&&") {
+        return None;
+    }
+    let rest = command.get(op + 2..)?.trim_start();
+    if rest.contains("OLDPWD") || contains_cd_word(rest) {
+        return None;
+    }
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+fn contains_cd_word(command: &str) -> bool {
+    command.match_indices("cd").any(|(i, _)| {
+        let before = i == 0
+            || !command[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let after = command[i + 2..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        before && after
+    })
+}
+
+pub(super) fn canonicalize_response_items(items: &mut [Item], cwd: &Path) {
+    for item in items {
+        let Item::ToolCall {
+            name, arguments, ..
+        } = item
+        else {
+            continue;
+        };
+        if name != "bash" {
+            continue;
+        }
+        let Ok(mut args) = serde_json::from_str::<Value>(arguments) else {
+            continue;
+        };
+        let stripped = args
+            .get("command")
+            .and_then(Value::as_str)
+            .and_then(|command| strip_workspace_cd(command, cwd));
+        let Some(stripped) = stripped else {
+            continue;
+        };
+        let Some(map) = args.as_object_mut() else {
+            continue;
+        };
+        map.insert("command".into(), Value::String(stripped));
+        *arguments = args.to_string();
+    }
+}
+
 /// A call's wave footprint: its class plus the normalized paths it reads
 /// and writes (empty for classes that carry none).
 #[derive(Clone)]
@@ -1843,6 +2009,105 @@ mod tests {
         let mut args = serde_json::json!({"timeout":30});
         Agent::normalize_builtin_args("bash", &mut args);
         assert_eq!(args["timeout_secs"], 30);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn redundant_workspace_cd_prefixes_are_recognized_conservatively() {
+        let root = tempfile::tempdir().unwrap();
+        let root = crate::winpath::canonicalize(root.path()).unwrap();
+        let cwd = root.join("work dir");
+        std::fs::create_dir(&cwd).unwrap();
+        let quoted = format!("cd '{}' && echo ok", cwd.display());
+        assert_eq!(
+            strip_workspace_cd(&quoted, &cwd).as_deref(),
+            Some("echo ok")
+        );
+        let double_quoted = format!("cd \"{}\" && echo ok", cwd.display());
+        assert_eq!(
+            strip_workspace_cd(&double_quoted, &cwd).as_deref(),
+            Some("echo ok")
+        );
+        let escaped = format!(
+            "cd {} && echo ok",
+            cwd.display().to_string().replace(' ', "\\ ")
+        );
+        assert_eq!(
+            strip_workspace_cd(&escaped, &cwd).as_deref(),
+            Some("echo ok")
+        );
+        let child = format!("cd '{}' && echo ok", cwd.join("sub").display());
+        assert_eq!(strip_workspace_cd(&child, &cwd), None);
+        let dynamic = format!(
+            "cd \"$HOME/{}\" && echo ok",
+            cwd.file_name().unwrap().to_string_lossy()
+        );
+        assert_eq!(strip_workspace_cd(&dynamic, &cwd), None);
+        let bare = format!("cd '{}' &&", cwd.display());
+        assert_eq!(strip_workspace_cd(&bare, &cwd), None);
+        let squashed = root.join("workdir");
+        std::fs::create_dir(&squashed).unwrap();
+        let literal_backslash = format!("cd \"{}\" && echo ok", root.join("work\\dir").display());
+        assert_eq!(strip_workspace_cd(&literal_backslash, &squashed), None);
+        let real = root.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let logical = format!("cd '{}' && echo ok", link.display());
+        assert_eq!(strip_workspace_cd(&logical, &real), None);
+        let through_missing = format!(
+            "cd '{}' && echo ok",
+            root.join("missing").join("..").join("work dir").display()
+        );
+        assert_eq!(strip_workspace_cd(&through_missing, &cwd), None);
+        let exact = format!("{}", real.display());
+        assert!(same_workspace_dir_with_pwd(
+            &exact,
+            &real,
+            Some(Path::new("/elsewhere"))
+        ));
+        assert!(!same_workspace_dir_with_pwd(&exact, &real, Some(&link)));
+        assert!(same_workspace_dir_with_pwd(&exact, &real, Some(&real)));
+        let oldpwd = format!("cd '{}' && echo \"$OLDPWD\"", cwd.display());
+        assert_eq!(strip_workspace_cd(&oldpwd, &cwd), None);
+        let cd_dash = format!("cd '{}' && cd sub && cd -", cwd.display());
+        assert_eq!(strip_workspace_cd(&cd_dash, &cwd), None);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn redundant_workspace_cd_is_removed_before_the_call_is_stored() {
+        let root = tempfile::tempdir().unwrap();
+        let root = crate::winpath::canonicalize(root.path()).unwrap();
+        let cwd = root.join("workspace");
+        std::fs::create_dir(&cwd).unwrap();
+        let command = format!("cd '{}' && echo hi", cwd.display());
+        let mut agent = scripted(vec![
+            reply(vec![call(
+                "a",
+                "bash",
+                serde_json::json!({"command": command, "timeout_secs": 1}),
+            )]),
+            reply(vec![Item::Assistant {
+                text: "done".into(),
+            }]),
+        ]);
+        agent.cwd = cwd;
+        let (tool, _) = probe("bash", exec_fx, false);
+        agent.tools.add(Box::new(tool));
+        agent
+            .turn(Item::user("go"), &mut QuietUi, CancellationToken::new())
+            .await
+            .unwrap();
+        let stored = agent.items.iter().find_map(|item| match item {
+            Item::ToolCall {
+                name, arguments, ..
+            } if name == "bash" => Some(arguments),
+            _ => None,
+        });
+        let args: Value = serde_json::from_str(stored.unwrap()).unwrap();
+        assert_eq!(args["command"], "echo hi");
+        assert_eq!(args["timeout_secs"], 1);
     }
 
     /// Answers approvals with `answer`, recording (rule, save_rule) per request.
