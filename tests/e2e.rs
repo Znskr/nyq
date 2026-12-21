@@ -538,7 +538,7 @@ fn usage_is_logged_and_reported_without_exposing_auth() {
         .output()
         .unwrap();
     assert!(report.status.success());
-    let text = String::from_utf8_lossy(&report.stderr);
+    let text = String::from_utf8_lossy(&report.stdout);
     assert!(text.contains("openai/priced: 1 requests"), "{text}");
     assert!(text.contains("$0.000300"), "{text}");
     let out = Command::new(env!("CARGO_BIN_EXE_nyq"))
@@ -593,7 +593,7 @@ fn usage_status_and_doctor_commands_work_without_model_requests() {
         .output()
         .unwrap();
     assert!(report.status.success());
-    assert!(String::from_utf8_lossy(&report.stderr).contains("openai/priced: 1 requests"));
+    assert!(String::from_utf8_lossy(&report.stdout).contains("openai/priced: 1 requests"));
     let status = command()
         .args(["status", "--json", "--provider", "openai"])
         .env("NYQ_BASE_URL", "http://127.0.0.1:1/v1")
@@ -615,10 +615,11 @@ fn usage_status_and_doctor_commands_work_without_model_requests() {
         .output()
         .unwrap();
     assert!(!doctor.status.success());
-    let text = String::from_utf8_lossy(&doctor.stderr);
+    let text = String::from_utf8_lossy(&doctor.stdout);
     assert!(text.contains("✗ auth:"));
     assert!(text.contains("run nyq login"));
     assert!(text.contains("✓ profile:"));
+    assert!(String::from_utf8_lossy(&doctor.stderr).contains("doctor found failing checks"));
 }
 
 #[test]

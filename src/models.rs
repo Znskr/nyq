@@ -546,7 +546,8 @@ mod tests {
         };
         let err = build(dir.path(), &choice, None).err().unwrap().to_string();
         assert!(
-            err.starts_with("unknown provider `vercel`") && err.contains("nyq provider NAME"),
+            err.starts_with("unknown provider `vercel`")
+                && err.contains("supported provider names"),
             "{err}"
         );
         // A last-model.json from before the ChatGPT and Grok sign-ins were

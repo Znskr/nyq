@@ -132,10 +132,7 @@ fn compatible_providers_have_no_login() {
         let out = cli(home.path(), args, "1\nnew-id\nhttp://127.0.0.1:1/v1\n");
         assert!(!out.status.success(), "{args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("only nyq Pro sign-in is supported"),
-            "{stderr}"
-        );
+        assert!(stderr.contains("has no sign-in"), "{stderr}");
         assert!(!stderr.contains("secret-test-key"));
     }
     assert_eq!(

@@ -867,12 +867,14 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                error.contains(&format!("`{name}`"))
-                    && error.contains("only nyq Pro sign-in is supported")
-                    && error.contains("environment variable")
-                    && error.contains("/setup → Connections"),
+                error.contains(&format!("`{name}`")) && error.contains("has no sign-in"),
                 "{error}"
             );
+            match name {
+                "anthropic" => assert!(error.contains("ANTHROPIC_API_KEY"), "{error}"),
+                "custom" => assert!(error.contains("`nyq setup` → Connections"), "{error}"),
+                _ => assert!(error.contains("sign-ins were removed"), "{error}"),
+            }
         }
         assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
     }

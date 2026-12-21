@@ -328,7 +328,7 @@ mod tests {
         std::fs::write(home.join("chatgpt-auth.json"), "{}").unwrap();
         for name in ["codex", "grok", "anthropic", "work-gateway"] {
             let error = logout(home, name).await.unwrap_err().to_string();
-            assert!(error.contains("only nyq Pro sign-in"), "{error}");
+            assert!(error.contains("has no sign-in"), "{error}");
         }
         assert!(home.join("chatgpt-auth.json").exists());
         assert_eq!(

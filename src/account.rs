@@ -1035,11 +1035,25 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(
-                error.contains("only nyq Pro sign-in is supported")
-                    && error.contains("environment variable"),
-                "{name}: {error}"
-            );
+            assert!(error.contains("has no sign-in"), "{name}: {error}");
+            match name {
+                "chatgpt" | "codex" | "grok" => assert!(
+                    error.contains("sign-ins were removed") && error.contains("`nyq login`"),
+                    "{name}: {error}"
+                ),
+                "anthropic" => assert!(error.contains("ANTHROPIC_API_KEY"), "{name}: {error}"),
+                "deepseek" => assert!(error.contains("DEEPSEEK_API_KEY"), "{name}: {error}"),
+                "opencode-go" | "opencode" => {
+                    assert!(error.contains("OPENCODE_API_KEY"), "{name}: {error}")
+                }
+                "xai" => assert!(error.contains("XAI_API_KEY"), "{name}: {error}"),
+                "openai" => assert!(error.contains("NYQ_BASE_URL"), "{name}: {error}"),
+                "ollama" => assert!(error.contains("local endpoint"), "{name}: {error}"),
+                _ => assert!(
+                    error.contains("`nyq setup` → Connections"),
+                    "{name}: {error}"
+                ),
+            }
         }
         // Nothing was written.
         assert!(!home.join("auth.json").exists());
