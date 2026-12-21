@@ -244,3 +244,20 @@ fn standalone_reports_use_stdout() {
         "stderr: {stderr}"
     );
 }
+
+#[test]
+fn logout_notes_an_environment_key_that_still_applies() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, stdout, _stderr) = run(nyq(work.path(), home.path())
+        .env("ZALTHAR_API_KEY", "zk-env-test")
+        .args(["logout"]));
+    assert!(out.status.success());
+    assert!(stdout.contains("No sign-ins stored by nyq."), "{stdout}");
+    assert!(
+        stdout.contains("ZALTHAR_API_KEY is still set")
+            && stdout.contains("unset it to stop using nyq Pro")
+            && !stdout.contains("zk-env-test"),
+        "{stdout}"
+    );
+}

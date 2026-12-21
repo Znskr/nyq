@@ -149,12 +149,27 @@ fn open_browser_windows(url: &str) {
     }
 }
 
+fn zalthar_env_key_is_set() -> bool {
+    std::env::var("ZALTHAR_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+}
+
+fn with_zalthar_env_note(mut msg: String, env_key_is_set: bool) -> String {
+    if env_key_is_set {
+        msg.push('\n');
+        msg.push_str("Note: ZALTHAR_API_KEY is still set in your environment; unset it to stop using nyq Pro.");
+    }
+    msg
+}
+
 /// `nyq logout <provider>`: sign out of nyq Pro, the only sign-in.
 pub async fn logout(home: &Path, provider: &str) -> Result<String> {
     if !is_nyq_pro(provider) {
         return Err(only_nyq_pro(provider));
     }
-    zalthar_logout(home).await
+    Ok(with_zalthar_env_note(
+        zalthar_logout(home).await?,
+        zalthar_env_key_is_set(),
+    ))
 }
 
 /// `nyq logout zalthar`: revoke the CLI key on the server (best effort),
@@ -195,11 +210,14 @@ pub async fn logout_all(home: &Path) -> Result<String> {
             ));
         }
     }
-    Ok(if done.is_empty() {
-        "No sign-ins stored by nyq.".into()
-    } else {
-        done.join("\n")
-    })
+    Ok(with_zalthar_env_note(
+        if done.is_empty() {
+            "No sign-ins stored by nyq.".into()
+        } else {
+            done.join("\n")
+        },
+        zalthar_env_key_is_set(),
+    ))
 }
 
 pub(crate) fn read_secret() -> Result<String> {
@@ -287,6 +305,19 @@ mod tests {
         assert_eq!(
             logout(home, "nyq-pro").await.unwrap(),
             "No nyq Pro sign-in stored by nyq."
+        );
+    }
+
+    #[test]
+    fn logout_env_key_note_is_concise_and_secret_free() {
+        let msg = with_zalthar_env_note("No sign-ins stored by nyq.".into(), true);
+        assert_eq!(
+            msg,
+            "No sign-ins stored by nyq.\nNote: ZALTHAR_API_KEY is still set in your environment; unset it to stop using nyq Pro."
+        );
+        assert_eq!(
+            with_zalthar_env_note("No sign-ins stored by nyq.".into(), false),
+            "No sign-ins stored by nyq."
         );
     }
 
