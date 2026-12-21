@@ -61,6 +61,15 @@ pub fn status(
         "context_limits": crate::limits::report()})
 }
 pub fn show_status(value: &Value, as_json: bool) -> Result<()> {
+    show_status_to(value, as_json, false)
+}
+
+/// [`show_status`] for the standalone `nyq status` report.
+pub fn show_cli_status(value: &Value, as_json: bool) -> Result<()> {
+    show_status_to(value, as_json, true)
+}
+
+fn show_status_to(value: &Value, as_json: bool, report: bool) -> Result<()> {
     if as_json {
         println!("{}", serde_json::to_string_pretty(value)?);
     } else {
@@ -113,7 +122,11 @@ pub fn show_status(value: &Value, as_json: bool) -> Result<()> {
         if !changed.is_empty() {
             lines.push(format!("  context_limits: {}", changed.join(", ")));
         }
-        ui::list(&lines);
+        if report {
+            ui::report(&lines);
+        } else {
+            ui::list(&lines);
+        }
     }
     Ok(())
 }
@@ -497,7 +510,7 @@ pub async fn doctor(
         }
         return Ok(());
     }
-    ui::list(&checks.iter().map(Check::line).collect::<Vec<_>>());
+    ui::report(&checks.iter().map(Check::line).collect::<Vec<_>>());
     anyhow::ensure!(passed, "doctor found failing checks");
     Ok(())
 }
@@ -576,7 +589,7 @@ pub async fn models(home: &Path, json: bool) -> Result<()> {
             "No models found. Run nyq login for nyq Pro, or set a provider's API key.".into(),
         );
     }
-    ui::list(&lines);
+    ui::report(&lines);
     for w in warnings {
         ui::error(&w);
     }
@@ -601,7 +614,7 @@ pub fn cli_status(
     );
     value["mcp_config_valid"] = json!(errors.is_empty());
     value["model_config_valid"] = json!(provider.is_some());
-    show_status(&value, as_json)
+    show_cli_status(&value, as_json)
 }
 #[cfg(test)]
 mod tests {

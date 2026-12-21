@@ -220,3 +220,27 @@ fn pasted_key_login_warns_when_the_plan_is_inactive() {
         "{stdout}"
     );
 }
+
+#[test]
+fn standalone_reports_use_stdout() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    for (args, needle) in [
+        (vec!["usage"], "Usage by provider:"),
+        (vec!["status"], "provider:"),
+        (vec!["models"], "No models found"),
+    ] {
+        let (out, stdout, _stderr) = run(nyq(work.path(), home.path())
+            .env("OLLAMA_HOST", "127.0.0.1:9")
+            .args(&args));
+        assert!(out.status.success(), "{args:?}: {stdout}");
+        assert!(stdout.contains(needle), "{args:?} stdout: {stdout}");
+    }
+    let (out, stdout, stderr) = run(nyq(work.path(), home.path()).args(["doctor"]));
+    assert!(!out.status.success());
+    assert!(stdout.contains("model configuration:"), "stdout: {stdout}");
+    assert!(
+        stderr.contains("doctor found failing checks"),
+        "stderr: {stderr}"
+    );
+}

@@ -445,7 +445,7 @@ impl Ctx<'_> {
                 };
                 workspace::run_cli(self.home, self.cwd, request, json)?
             }
-            Command::Usage { period, json } => usage::show(self.home, period, json)?,
+            Command::Usage { period, json } => usage::show_cli(self.home, period, json)?,
             Command::Status { json } => {
                 let (notice, provider) = config::provider_with_notice(
                     self.home,

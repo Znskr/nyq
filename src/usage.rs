@@ -362,9 +362,20 @@ fn read_with(path: &Path, mut add: impl FnMut(&mut Report, Record)) -> Result<Re
     Ok(report)
 }
 pub fn show(home: &Path, period: Period, json: bool) -> Result<()> {
+    show_to(home, period, json, false)
+}
+
+/// [`show`] for the standalone `nyq usage` report.
+pub fn show_cli(home: &Path, period: Period, json: bool) -> Result<()> {
+    show_to(home, period, json, true)
+}
+
+fn show_to(home: &Path, period: Period, json: bool, cli: bool) -> Result<()> {
     let report = read(home, period)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report.to_json(period))?);
+    } else if cli {
+        crate::ui::report(&report.lines());
     } else {
         crate::ui::list(&report.lines());
     }

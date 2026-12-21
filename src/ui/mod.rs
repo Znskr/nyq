@@ -443,6 +443,18 @@ pub fn list(lines: &[String]) {
     }
 }
 
+/// A complete CLI report (`nyq status`, `nyq doctor`, ...): stdout when no
+/// TUI owns the screen, so it can be piped like the command's JSON form.
+pub fn report(lines: &[String]) {
+    match tui::active() {
+        Some(screen) => screen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .print_list(lines),
+        None => lines.iter().for_each(|l| println!("{}", sanitize_text(l))),
+    }
+}
+
 /// The session title shown in the status line and the window title.
 pub fn set_session_title(title: &str) {
     if let Some(screen) = tui::active() {
