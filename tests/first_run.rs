@@ -414,3 +414,23 @@ fn models_warns_when_nyq_pro_catalog_falls_back_offline() {
     );
     assert!(!stderr.contains("zk-test"), "{stderr}");
 }
+
+#[test]
+fn opening_an_unreadable_old_session_names_recover() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    std::fs::write(
+        sessions.join("oldbroken.jsonl"),
+        "{\"type\":\"user\",\"text\":\"old format\"}\n",
+    )
+    .unwrap();
+    let (out, _stdout, stderr) = run(nyq(work.path(), home.path()).args(["session", "oldbroken"]));
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("saved session 'oldbroken' is unreadable or uses an older format")
+            && stderr.contains("nyq session recover oldbroken"),
+        "{stderr}"
+    );
+}

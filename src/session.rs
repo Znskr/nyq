@@ -1478,11 +1478,50 @@ fn preview_of(text: &str) -> String {
     )
 }
 
+/// The full id of an unreadable session file matched exactly or uniquely by prefix.
+fn unreadable_match(skipped: &[PathBuf], which: &str) -> Option<String> {
+    if which == "last" {
+        return None;
+    }
+    let id = |path: &PathBuf| {
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_owned)
+    };
+    if let Some(exact) = skipped.iter().filter_map(id.clone()).find(|id| id == which) {
+        return Some(exact);
+    }
+    let matches: Vec<String> = skipped
+        .iter()
+        .filter_map(id)
+        .filter(|id| id.starts_with(which))
+        .collect();
+    (matches.len() == 1).then(|| matches[0].clone())
+}
+
+/// The error for a session id that names a file too broken or old to list.
+fn unreadable_error(which: &str, id: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "saved session '{which}' is unreadable or uses an older format; run `nyq session recover {id}`"
+    )
+}
+
 /// Resolve `last`, an id, or a unique id prefix to one session in `dir`.
 pub fn find(dir: &Path, which: &str, cwd: &Path) -> Result<Meta> {
-    let all = list(dir)?;
+    let (all, skipped) = list_report(dir)?;
     if all.is_empty() {
-        bail!("No saved sessions in {}", dir.display());
+        if let Some(id) = unreadable_match(&skipped, which) {
+            return Err(unreadable_error(which, &id));
+        }
+        if skipped.is_empty() {
+            bail!("No saved sessions in {}", dir.display());
+        }
+        bail!(
+            "No readable saved sessions in {}; skipped {} unreadable session file{} (see nyq doctor)",
+            dir.display(),
+            skipped.len(),
+            if skipped.len() == 1 { "" } else { "s" }
+        );
     }
     if which == "last" {
         return all
@@ -1500,7 +1539,10 @@ pub fn find(dir: &Path, which: &str, cwd: &Path) -> Result<Meta> {
         .filter(|m| m.id.starts_with(which))
         .collect();
     match matches.as_slice() {
-        [] => bail!("No session matches '{which}' (see `nyq sessions` or /sessions)."),
+        [] => match unreadable_match(&skipped, which) {
+            Some(id) => Err(unreadable_error(which, &id)),
+            None => bail!("No session matches '{which}' (see `nyq sessions` or /sessions)."),
+        },
         [meta] => Ok(meta.clone()),
         many => bail!(
             "'{which}' is ambiguous; it matches {} sessions: {}",
