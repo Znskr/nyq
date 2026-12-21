@@ -81,7 +81,14 @@ fn fake_whoami(status: &str) -> String {
             "code": "nyq-pro",
             "name": "nyq Pro",
             "status": status,
-            "windows": []
+            "windows": [{
+                "name": "5h",
+                "used_requests": 12,
+                "limit_requests": 600,
+                "used_tokens": 1234,
+                "limit_tokens": 4000000,
+                "resets_at": "2026-11-24T18:30:00Z"
+            }]
         }
     })
     .to_string();
@@ -274,4 +281,38 @@ fn login_other_provider_error_is_short_and_specific() {
     );
     assert!(!stderr.contains("DEEPSEEK_API_KEY"), "{stderr}");
     assert!(stderr.len() < 220, "len {}: {stderr}", stderr.len());
+}
+
+#[test]
+fn credits_show_the_live_plan_and_usage_windows() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let api = fake_whoami("active");
+    let (out, stdout, stderr) = run(nyq(work.path(), home.path())
+        .env("NYQ_ZALTHAR_API_URL", &api)
+        .env("ZALTHAR_API_KEY", "zk-env-test")
+        .args(["credits"]));
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(stdout.contains("Acme (org_1)"), "{stdout}");
+    assert!(stdout.contains("plan: nyq Pro (active)"), "{stdout}");
+    assert!(stdout.contains("5h: 12/600 requests"), "{stdout}");
+    assert!(!stdout.contains("zk-env-test"), "{stdout}");
+
+    let api = fake_whoami("active");
+    let (out, stdout, _stderr) = run(nyq(work.path(), home.path())
+        .env("NYQ_ZALTHAR_API_URL", &api)
+        .env("ZALTHAR_API_KEY", "zk-env-test")
+        .args(["credits", "--json"]));
+    assert!(out.status.success());
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["org_name"], "Acme");
+    assert_eq!(json["plan"]["status"], "active");
+    assert!(!stdout.contains("zk-env-test"), "{stdout}");
+
+    let (out, _stdout, stderr) = run(nyq(work.path(), home.path()).args(["credits"]));
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("no nyq Pro sign-in") && stderr.contains("run `nyq login`"),
+        "{stderr}"
+    );
 }

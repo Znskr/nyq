@@ -660,7 +660,7 @@ pub async fn revoke_stored(home: &Path) -> Option<Revoke> {
 
 /// Who the configured Zalthar key belongs to (stored key or `ZALTHAR_API_KEY`).
 pub async fn whoami(home: &Path) -> Result<Whoami> {
-    let key = api_key(home).context("no Zalthar sign-in: run `nyq login zalthar`")?;
+    let key = api_key(home).context("no nyq Pro sign-in: run `nyq login`")?;
     whoami_at(&api_url(), &key).await
 }
 

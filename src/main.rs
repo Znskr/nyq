@@ -149,6 +149,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "toggle yolo mode (never ask; deny rules still block)",
     ),
     ("/usage", "usage totals (also /cost): /usage [session|24h|7d|30d]"),
+    ("/credits", "nyq Pro plan and live usage windows"),
     (
         "/stats",
         "session turns, requests, tokens, tools and duration",
@@ -1745,6 +1746,14 @@ async fn slash(
             &arg,
             agent.session.as_ref().map(|s| s.id.as_str()),
         )?,
+        "/credits" => {
+            anyhow::ensure!(arg.is_empty(), "usage: /credits");
+            let who = crate::provider::zalthar::whoami(&config::home()).await?;
+            ui::list(&crate::provider::zalthar::whoami_lines(
+                &who,
+                Some(chrono::Utc::now()),
+            ));
+        }
         "/stats" => agent.stats.show(agent.usage),
         "/status" => doctor::show_agent_status(agent, mcp, servers, skills.len())?,
         "/version" => doctor::version(),

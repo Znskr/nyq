@@ -203,6 +203,12 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show the nyq Pro plan and its live usage windows.
+    Credits {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show configuration and runtime status without contacting providers.
     Status {
         #[arg(long)]
@@ -446,6 +452,16 @@ impl Ctx<'_> {
                 workspace::run_cli(self.home, self.cwd, request, json)?
             }
             Command::Usage { period, json } => usage::show_cli(self.home, period, json)?,
+            Command::Credits { json } => {
+                let who = crate::provider::zalthar::whoami(self.home).await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&who)?);
+                } else {
+                    crate::provider::zalthar::whoami_lines(&who, Some(chrono::Utc::now()))
+                        .iter()
+                        .for_each(|line| println!("{line}"));
+                }
+            }
             Command::Status { json } => {
                 let (notice, provider) = config::provider_with_notice(
                     self.home,
