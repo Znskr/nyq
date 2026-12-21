@@ -314,6 +314,39 @@ fn retry_decision(error: &anyhow::Error, attempt: u32) -> Option<RetryDecision> 
     })?
 }
 
+/// Whether the failure never received an HTTP response (DNS, connect, TLS or
+/// a broken connection), as opposed to an endpoint answering with an error.
+fn transport_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.status().is_none())
+    })
+}
+
+/// The attempt count and user action for an exhausted retry chain.
+fn retry_failure_parts(error: &anyhow::Error, retries: u32) -> (String, &'static str) {
+    let retry_word = if retries == 1 { "retry" } else { "retries" };
+    let advice = if transport_failure(error) {
+        "check your network or endpoint"
+    } else {
+        "try again later"
+    };
+    (
+        format!(
+            "model request failed after {} attempts ({retries} {retry_word})",
+            retries + 1
+        ),
+        advice,
+    )
+}
+
+/// The first, actionable sentence of an exhausted retry chain.
+fn retry_failure_context(error: &anyhow::Error, retries: u32) -> String {
+    let (failure, advice) = retry_failure_parts(error, retries);
+    format!("{failure}; {advice}")
+}
+
 /// [`Provider::stream`], retried with backoff on transient failures as long
 /// as nothing has been streamed yet. Each retry is announced to `on_event`
 /// as [`StreamEvent::Retrying`].
@@ -337,10 +370,8 @@ pub async fn stream_with_retry(
         let error = match result {
             Err(e) if !produced && retries < RETRIES => e,
             Err(e) if !produced && retries > 0 => {
-                return Err(e.context(format!(
-                    "model request failed after {} attempts ({retries} retries)",
-                    retries + 1
-                )))
+                let context = retry_failure_context(&e, retries);
+                return Err(e.context(context));
             }
             result => return result,
         };
@@ -348,11 +379,11 @@ pub async fn stream_with_retry(
             return Err(error);
         };
         if decision.budget == RetryBudget::AfterSend && after_send_retries >= after_send_limit {
-            return Err(error.context(format!(
-                "model request failed after {} attempts ({retries} retries); not retrying again \
-                 after submission (request_retries_after_send={after_send_limit})",
-                retries + 1
-            )));
+            let (failure, advice) = retry_failure_parts(&error, retries);
+            let context = format!(
+                "{failure}; the request may have been submitted, so nyq stopped rather than duplicating it (request_retries_after_send={after_send_limit}); {advice}"
+            );
+            return Err(error.context(context));
         }
         retries += 1;
         if decision.budget == RetryBudget::AfterSend {
@@ -483,7 +514,8 @@ mod tests {
         let error = result.unwrap_err();
         let text = format!("{error:#}");
         assert!(
-            text.contains("after 4 attempts (3 retries)") && text.contains("HTTP 503"),
+            text.contains("after 4 attempts (3 retries); try again later")
+                && text.contains("HTTP 503"),
             "{text}"
         );
         assert_eq!((events.len(), seen), (3, 4));
@@ -515,7 +547,12 @@ mod tests {
             &mut |e| events.push(e),
         )
         .await;
-        assert!(result.is_err());
+        let error = result.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(
+            text.contains("after 4 attempts (3 retries); check your network or endpoint"),
+            "{text}"
+        );
         assert_eq!(events.len(), 3, "{events:?}");
     }
 
@@ -783,7 +820,8 @@ mod tests {
             .await;
         let text = format!("{:#}", result.unwrap_err());
         assert!(
-            text.contains("after 2 attempts (1 retries)")
+            text.contains("after 2 attempts (1 retry); the request may have been submitted")
+                && text.contains("rather than duplicating it")
                 && text.contains("response headers")
                 && text.contains("request_retries_after_send=1"),
             "{text}"
