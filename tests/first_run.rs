@@ -261,3 +261,17 @@ fn logout_notes_an_environment_key_that_still_applies() {
         "{stdout}"
     );
 }
+
+#[test]
+fn login_other_provider_error_is_short_and_specific() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, _stdout, stderr) = run(nyq(work.path(), home.path()).args(["login", "anthropic"]));
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("`anthropic` has no sign-in: set ANTHROPIC_API_KEY"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("DEEPSEEK_API_KEY"), "{stderr}");
+    assert!(stderr.len() < 220, "len {}: {stderr}", stderr.len());
+}

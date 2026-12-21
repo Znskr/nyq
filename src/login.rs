@@ -23,10 +23,30 @@ pub fn is_nyq_pro(name: &str) -> bool {
 
 /// The error for asking to sign in to (or out of) anything but nyq Pro.
 pub fn only_nyq_pro(name: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "`{}` has no sign-in: only nyq Pro sign-in is supported (`nyq login`). Other providers are configured with their API key environment variable (ANTHROPIC_API_KEY, DEEPSEEK_API_KEY, OPENCODE_API_KEY, XAI_API_KEY; NYQ_BASE_URL, NYQ_MODEL and NYQ_API_KEY for an OpenAI-compatible endpoint) or /setup → Connections.",
-        name.trim()
-    )
+    let name = name.trim();
+    let lower = name.to_ascii_lowercase();
+    let detail: String = if crate::account::removed_provider(name) {
+        "ChatGPT/Codex and Grok sign-ins were removed; only nyq Pro uses sign-in (`nyq login`)."
+            .into()
+    } else if let Some(service) = Service::parse(name) {
+        match service {
+            Service::Anthropic => "set ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN); only nyq Pro uses sign-in (`nyq login`).".into(),
+            Service::DeepSeek => "set DEEPSEEK_API_KEY; only nyq Pro uses sign-in (`nyq login`).".into(),
+            Service::OpencodeGo | Service::Opencode => {
+                "set OPENCODE_API_KEY; only nyq Pro uses sign-in (`nyq login`).".into()
+            }
+            Service::Xai => "set XAI_API_KEY; only nyq Pro uses sign-in (`nyq login`).".into(),
+            Service::Zalthar => unreachable!("nyq Pro has a sign-in"),
+        }
+    } else if lower == "openai" {
+        "set NYQ_BASE_URL and NYQ_MODEL (plus NYQ_API_KEY if needed); only nyq Pro uses sign-in (`nyq login`).".into()
+    } else if lower == "ollama" {
+        "Ollama uses its local endpoint, not a sign-in; select it with `nyq provider ollama`."
+            .into()
+    } else {
+        "configure it in `nyq setup` → Connections (or /setup inside nyq), or sign in to nyq Pro with `nyq login`.".into()
+    };
+    anyhow::anyhow!("`{name}` has no sign-in: {detail}")
 }
 
 /// What to ask for before reading a pasted nyq Pro key.
@@ -284,12 +304,21 @@ mod tests {
         let error = only_nyq_pro("chatgpt").to_string();
         for part in [
             "`chatgpt`",
-            "only nyq Pro sign-in is supported",
-            "ANTHROPIC_API_KEY",
-            "/setup → Connections",
+            "ChatGPT/Codex and Grok sign-ins were removed",
+            "`nyq login`",
         ] {
             assert!(error.contains(part), "{error}");
         }
+        let error = only_nyq_pro("anthropic").to_string();
+        assert!(
+            error.contains("ANTHROPIC_API_KEY") && !error.contains("DEEPSEEK_API_KEY"),
+            "{error}"
+        );
+        let error = only_nyq_pro("work-gateway").to_string();
+        assert!(
+            error.contains("`nyq setup` → Connections") && error.contains("/setup inside nyq"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
