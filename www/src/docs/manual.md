@@ -75,8 +75,8 @@ subscription windows — 600 requests / 4M tokens per rolling five hours, 4,000
 requests / 25M tokens per week — not a per-token price: `nyq usage` reports the
 requests as subscription usage and `--json` runs carry no `cost_usd`. When a
 window is spent the gateway answers `plan_quota_exceeded` with a reset time; nyq
-reports that instead of retrying. `nyq setup` shows the plan and how much of
-each window is left.
+reports that instead of retrying. `/credits` (or `nyq credits [--json]`) and
+`nyq setup` show the plan and how much of each window is left.
 
 **Anthropic API, or any Anthropic-compatible endpoint.** Set `ANTHROPIC_API_KEY`,
 then `--provider anthropic` (alias `claude`) or `nyq provider anthropic`. Chat
@@ -143,6 +143,8 @@ the Responses API, Claude-style models the Anthropic Messages API, and the rest 
 completions. Model names, context sizes, reasoning efforts and prices come from
 models.dev, refreshed at most daily into `~/.nyq/models.json` (falling back to the
 OpenCode CLI's cache). Every provider with a key gets its own tab in the model switcher.
+If the nyq Pro catalog cannot be loaded, its configured model remains available as a
+fallback and the picker or `nyq models` says the list is partial.
 
 `--provider zalthar|anthropic|deepseek|openai|ollama|opencode-go|opencode|xai` and `--model NAME`
 override the choice. `NYQ_HOME` relocates `~/.nyq`. Switching with `/model` keeps the
@@ -176,8 +178,10 @@ up to one minute; the status line shows `Retrying in Ns`. A `Retry-After` over
 a minute (a spent quota) is reported at once, and Zalthar's
 `plan_quota_exceeded` 429 is never retried: the message says when the plan
 window resets. If the retries are exhausted the error says how many attempts
-were made. Errors with a JSON body read like `API access denied · HTTP 403 ·
-Provider: X · code: message`.
+were made and the next step (check the network or endpoint, or try again later);
+when the after-send budget stops a retry, it also says nyq stopped rather than
+risking another duplicate request. Errors with a JSON body read like `API access
+denied · HTTP 403 · Provider: X · code: message`.
 
 ### Add a compatible provider (no config editing)
 
@@ -211,7 +215,8 @@ built-in provider's environment key.
 | Command | |
 |---|---|
 | `nyq login [zalthar]`, `/login` | nyq Pro browser sign-in, the only sign-in (`--no-browser` prints the URL, `--api-key` reads a key from a hidden prompt or stdin); any other name is refused |
-| `nyq logout [zalthar]`, `/logout` | sign out of nyq Pro; without a name also delete what older versions stored for removed sign-ins |
+| `nyq logout [zalthar]`, `/logout` | sign out of nyq Pro; without a name also delete what older versions stored for removed sign-ins. If `ZALTHAR_API_KEY` is still set, the result says it keeps applying |
+| `nyq credits [--json]`, `/credits` | live nyq Pro account, plan state and remaining rolling usage windows |
 | `/setup` | connections (sign in to nyq Pro, add a compatible provider, replace its key, sign it out or remove it; how to configure the others), model provider, model, credential source |
 | `nyq provider [NAME]` | set the default provider (`settings.toml` `provider` plus `last-model.json`, so the next start uses it); aliases `nyq-pro`, `claude`, `zen`, `go` work |
 | `nyq setup` | connections and the default; on a terminal, sign in to nyq Pro, add/remove compatible providers, sign out or choose the default |
@@ -1961,7 +1966,8 @@ Every response that reports tokens (including compaction and subagents) is recor
 privately in `<NYQ_HOME>/usage.jsonl` (default `~/.nyq/usage.jsonl`). `/usage [24h|7d|30d]`
 (also `/cost`) and `nyq usage --period 7d` show provider and model totals with each
 model's share of tokens; the default is 30 days, and `/usage session` totals this
-conversation.
+conversation. These are local request totals, not the subscription's live window
+counters; use `/credits` or `nyq credits` for those.
 Costs are estimates using local models.dev data in `~/.nyq/models.json` or
 `~/.cache/opencode/models.json`, then a small built-in OpenAI pricing table.
 Unknown pricing is reported separately; nyq Pro subscription requests (and
@@ -1989,7 +1995,7 @@ Doctor also reports settings.toml parse problems, bad `theme_colors` entries,
 saved sessions that need `nyq session recover` or `migrate`, the permission mode
 and step limit, whether the
 folder is a git repository and whether `gh` is installed (informational).
-`nyq doctor`, `models`, `usage`, `sessions`, `session show`, `session migrate|recover`,
+`nyq doctor`, `models`, `usage`, `credits`, `sessions`, `session show`, `session migrate|recover`,
 `workspace`, `upgrade` and `mcp list` accept `--json`. `nyq -v` prints the version.
 
 `nyq bench run DIR [--ablate KEY=VALUE] [-o results.jsonl]` runs every task folder

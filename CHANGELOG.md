@@ -135,6 +135,48 @@ provider from an older nyq.
   endpoints do not offer an idempotency key for joining such a duplicate, so
   this is a deliberate small duplicate-billing tradeoff against losing a turn.
 
+### First-run and upgrade UX
+
+- **Provider errors name their source and a repair that works.** A stale
+  `NYQ_PROVIDER`, `settings.toml` or `last-model.json` value says where it came
+  from; saved choices are repaired with `nyq provider NAME`, while an
+  environment choice says to unset or replace `NYQ_PROVIDER`. First-run setup
+  guidance names `nyq setup` rather than a TUI-only command, and removed
+  ChatGPT/Codex or Grok sign-ins are explained without a wall of provider
+  instructions.
+- **Non-Pro login mistakes are short and specific.** `nyq login anthropic` and
+  similar commands name that provider's exact key or setup path instead of
+  listing every configuration mechanism.
+- **Old sessions fall back or recover clearly.** Resuming a session saved with
+  a removed provider now prints one calm notice naming the replacement model,
+  not a multi-line restoration error. Opening a headerless old or corrupt
+  session points directly to `nyq session recover ID` instead of claiming no
+  session exists.
+- **Billing problems point at billing.** Login, setup and the new credits
+  report mark inactive, expired, past-due and similar nyq Pro plan states with
+  the console billing link; a gateway `subscription_inactive` refusal does the
+  same instead of stopping at a bare 403.
+- **`/credits` and `nyq credits [--json]` show the live nyq Pro plan.** They
+  report the account, plan state and remaining rolling usage windows; `/usage`
+  remains the local token and cost history. Without a sign-in the error is one
+  clear `nyq login` instruction.
+- **Logout tells you when an environment key still applies.** Because
+  `ZALTHAR_API_KEY` takes precedence over stored credentials, `nyq logout` now
+  warns when it is still set (without printing it) instead of implying nyq Pro
+  can no longer be used.
+- **The TUI sign-in link is clickable.** Long browser-login URLs are emitted
+  as OSC 8 hyperlinks and remain clickable across soft-wrapped lines.
+- **Standalone reports use stdout.** Human-readable `nyq models`, `nyq status`
+  and `nyq usage` output can be piped or redirected like their `--json` forms;
+  warnings and errors stay on stderr.
+- **Partial model catalogs say so.** When the nyq Pro gateway catalog cannot
+  be loaded, the configured model remains selectable as before but `nyq
+  models` and `/model` warn that they are showing only that fallback.
+- **Exhausted retries end with the next step.** Transport failures say to
+  check the network or endpoint, server failures say to try again later,
+  retry counts use correct singular grammar, and after-submission retry limits
+  explain that nyq stopped rather than risking another duplicate request.
+
 ## v0.0.2
 
 nyq 0.0.2 adds typed tasks that finish only when a validator accepts the result,
