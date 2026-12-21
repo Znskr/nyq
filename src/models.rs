@@ -138,11 +138,19 @@ async fn hosted(home: &Path) -> (Vec<ModelChoice>, Vec<String>) {
     crate::catalog::refresh(home).await;
     let lists = futures::future::join_all(configured.iter().map(|&service| async move {
         let provider = HostedProvider::configured(home, service, service.default_model(), None)?;
-        provider.list_models().await
+        anyhow::Ok(provider.list_models_report().await)
     }))
     .await;
     let (mut choices, mut warnings) = (Vec::new(), Vec::new());
-    for (service, list) in configured.into_iter().zip(lists) {
+    for (service, report) in configured.into_iter().zip(lists) {
+        let (list, warning) = match report {
+            Ok(report) => report,
+            Err(e) => {
+                warnings.push(format!("{}: {}", service.id(), short(&format!("{e:#}"))));
+                continue;
+            }
+        };
+        warnings.extend(warning.map(|warning| format!("{}: {warning}", service.id())));
         match list {
             Ok(models) => choices.extend(models),
             Err(e) => warnings.push(format!("{}: {}", service.id(), short(&format!("{e:#}")))),

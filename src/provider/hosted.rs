@@ -455,7 +455,7 @@ impl HostedProvider {
     /// nyq does not speak, are left out.
     pub async fn list_models(&self) -> Result<Vec<ModelChoice>> {
         if self.service == Service::Zalthar {
-            return self.list_zalthar().await;
+            return self.list_zalthar_report().await.0;
         }
         if self.is_deepseek() {
             return self.list_deepseek().await;
@@ -493,13 +493,21 @@ impl HostedProvider {
             })
             .collect())
     }
+
+    /// The model list plus a warning when a deliberate partial fallback was used.
+    pub async fn list_models_report(&self) -> (Result<Vec<ModelChoice>>, Option<String>) {
+        if self.service == Service::Zalthar {
+            return self.list_zalthar_report().await;
+        }
+        (self.list_models().await, None)
+    }
 }
 
 impl HostedProvider {
     /// `GET {base}/models` on the Zalthar gateway; the configured model
     /// alone when the listing is empty or unreachable (a refused key still
     /// fails). Listed models default to the bundled model's context.
-    async fn list_zalthar(&self) -> Result<Vec<ModelChoice>> {
+    async fn list_zalthar_report(&self) -> (Result<Vec<ModelChoice>>, Option<String>) {
         let choice = |id: String, context: Option<u64>| ModelChoice {
             provider: self.service.id().into(),
             context_window: Some(context.unwrap_or(crate::provider::zalthar::CONTEXT_WINDOW)),
@@ -520,10 +528,13 @@ impl HostedProvider {
                     models.iter().map(|m| m.id.clone()).collect(),
                     Vec::new(),
                 );
-                return Ok(models
-                    .into_iter()
-                    .map(|m| choice(m.id, m.context_window))
-                    .collect());
+                return (
+                    Ok(models
+                        .into_iter()
+                        .map(|m| choice(m.id, m.context_window))
+                        .collect()),
+                    None,
+                );
             }
             Ok(Ok(_)) => anyhow::anyhow!("the endpoint lists no models"),
             Ok(Err(e)) => e,
@@ -534,9 +545,12 @@ impl HostedProvider {
             c.downcast_ref::<super::sse::HttpError>()
                 .is_some_and(|e| matches!(e.status, 401 | 403))
         }) {
-            return Err(error);
+            return (Err(error), None);
         }
-        Ok(vec![choice(self.model.clone(), None)])
+        (
+            Ok(vec![choice(self.model.clone(), None)]),
+            Some("could not load the live model catalog; showing the configured model only".into()),
+        )
     }
 
     /// The Models API's list; when the endpoint has none (many compatible

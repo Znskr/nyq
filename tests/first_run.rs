@@ -380,3 +380,37 @@ fn inactive_subscription_gateway_error_points_to_billing() {
         "{stderr}"
     );
 }
+
+#[test]
+fn models_warns_when_nyq_pro_catalog_falls_back_offline() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let down = format!("http://{}/v1", listener.local_addr().unwrap());
+    drop(listener);
+    std::fs::write(
+        home.path().join("auth.json"),
+        serde_json::to_vec_pretty(&json!({"zalthar": {
+            "type": "api",
+            "key": "zk-test",
+            "base_url": down,
+            "default_model": "nyq-pro/deepseek-flash"
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+    let api = down.strip_suffix("/v1").unwrap().to_string();
+    let (out, stdout, stderr) = run(nyq(work.path(), home.path())
+        .env("OLLAMA_HOST", "127.0.0.1:9")
+        .env("NYQ_ZALTHAR_API_URL", &api)
+        .args(["models"]));
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(stdout.contains("nyq-pro/deepseek-flash"), "{stdout}");
+    assert!(
+        stderr.contains(
+            "zalthar: could not load the live model catalog; showing the configured model only"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("zk-test"), "{stderr}");
+}
