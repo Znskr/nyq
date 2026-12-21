@@ -84,9 +84,11 @@ fn plan_needs_attention(status: &str) -> bool {
 }
 
 fn plan_billing_note(status: &str) -> String {
-    plan_needs_attention(status)
-        .then(|| format!(" — manage or renew it at {}", billing_url()))
-        .unwrap_or_default()
+    if plan_needs_attention(status) {
+        format!(" — manage or renew it at {}", billing_url())
+    } else {
+        String::new()
+    }
 }
 
 /// The API origin for CLI endpoints (`NYQ_ZALTHAR_API_URL`, honoured only

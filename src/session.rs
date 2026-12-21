@@ -1488,7 +1488,7 @@ fn unreadable_match(skipped: &[PathBuf], which: &str) -> Option<String> {
             .and_then(|stem| stem.to_str())
             .map(str::to_owned)
     };
-    if let Some(exact) = skipped.iter().filter_map(id.clone()).find(|id| id == which) {
+    if let Some(exact) = skipped.iter().filter_map(id).find(|id| id == which) {
         return Some(exact);
     }
     let matches: Vec<String> = skipped
