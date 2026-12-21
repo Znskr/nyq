@@ -604,10 +604,26 @@ pub fn http_error(status: reqwest::StatusCode, body: &str) -> String {
     if let Some(p) = provider {
         out.push_str(&format!(" · Provider: {p}"));
     }
+    let subscription = matches!(
+        kind.as_deref(),
+        Some(
+            "subscription_inactive"
+                | "subscription_expired"
+                | "inactive_subscription"
+                | "expired_subscription"
+                | "plan_inactive"
+        )
+    );
     match (kind, message) {
         (Some(k), Some(m)) if k != m => out.push_str(&format!(" · {k}: {m}")),
         (Some(t), _) | (None, Some(t)) => out.push_str(&format!(" · {t}")),
         (None, None) => {}
+    }
+    if subscription {
+        out.push_str(&format!(
+            " · manage or renew nyq Pro at {}",
+            crate::provider::zalthar::billing_url()
+        ));
     }
     out.split_whitespace()
         .collect::<Vec<_>>()
@@ -748,6 +764,13 @@ mod parsing_tests {
         assert_eq!(
             e(502, "<html>bad gateway</html>"),
             "HTTP 502 Bad Gateway: <html>bad gateway</html>"
+        );
+        assert_eq!(
+            e(403, r#"{"error":{"code":"subscription_inactive","message":"subscription inactive"}}"#),
+            format!(
+                "API access denied · HTTP 403 · subscription_inactive: subscription inactive · manage or renew nyq Pro at {}",
+                crate::provider::zalthar::billing_url()
+            )
         );
         assert_eq!(e(500, ""), "HTTP 500 Internal Server Error");
         assert_eq!(

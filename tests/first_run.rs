@@ -42,6 +42,37 @@ fn fake_openai(replies: Vec<Vec<Value>>) -> String {
     url
 }
 
+/// Serve one JSON error response to a single request.
+fn fake_error(status: u16, body: Value) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let body = body.to_string();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut len = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut discarded = vec![0; len];
+        reader.read_exact(&mut discarded).unwrap();
+        let out = format!(
+            "HTTP/1.1 {status} ERROR\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(out.as_bytes()).unwrap();
+    });
+    url
+}
+
 fn answer(text: &str) -> Vec<Value> {
     vec![
         json!({"choices": [{"index": 0, "delta": {"content": text}}]}),
@@ -313,6 +344,39 @@ fn credits_show_the_live_plan_and_usage_windows() {
     assert!(!out.status.success());
     assert!(
         stderr.contains("no nyq Pro sign-in") && stderr.contains("run `nyq login`"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn inactive_subscription_gateway_error_points_to_billing() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let url = fake_error(
+        403,
+        json!({"error": {"code": "subscription_inactive", "message": "subscription inactive"}}),
+    );
+    let api = url.strip_suffix("/v1").unwrap().to_string();
+    std::fs::write(
+        home.path().join("auth.json"),
+        serde_json::to_vec_pretty(&json!({"zalthar": {
+            "type": "api",
+            "key": "zk-test",
+            "base_url": url,
+            "default_model": "nyq-pro/deepseek-flash"
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+    let (out, _stdout, stderr) = run(nyq(work.path(), home.path())
+        .env("NYQ_ZALTHAR_BASE_URL", &url)
+        .env("NYQ_ZALTHAR_API_URL", &api)
+        .env("NYQ_ZALTHAR_APP_URL", &api)
+        .args(["-p", "hello"]));
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("subscription_inactive: subscription inactive")
+            && stderr.contains(&format!("manage or renew nyq Pro at {api}/billing")),
         "{stderr}"
     );
 }

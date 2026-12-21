@@ -64,7 +64,7 @@ pub fn app_url() -> String {
     crate::http::secure_env(APP_URL_ENV).unwrap_or_else(|| APP_URL.into())
 }
 
-fn billing_url() -> String {
+pub(crate) fn billing_url() -> String {
     format!("{}/billing", app_url().trim_end_matches('/'))
 }
 
