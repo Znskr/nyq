@@ -1006,8 +1006,18 @@ async fn converse(
                 pending.push_back("/continue".into());
             }
         }
-        let next = match pending.pop_front() {
-            Some(t) => Some(UiCommand::Submit(t)),
+        // A model or effort chosen during the last turn comes before the
+        // messages queued in it.
+        let chosen = match tui.commands.try_recv() {
+            Ok(UiCommand::Submit(t)) => {
+                pending.push_back(t);
+                None
+            }
+            Ok(command) => Some(command),
+            Err(_) => None,
+        };
+        let next = match chosen.or_else(|| pending.pop_front().map(UiCommand::Submit)) {
+            Some(command) => Some(command),
             None => tokio::select! {
                 c = tui.commands.recv() => c,
                 // An extension sent a message while nyq was idle.
@@ -1742,6 +1752,7 @@ async fn print_mode(
             price.map(|p| p.cost(agent.usage)),
             result.as_ref().err().map(|e| format!("{e:#}")),
         );
+        value["stop_reason"] = agent.stop_reason(&result).into();
         // W9: the typed result, or why there is none.
         match &outcome {
             Some(task::TaskOutcome::Submitted(v)) => value["result"] = v.clone(),

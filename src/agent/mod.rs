@@ -4,6 +4,7 @@
 mod ask;
 mod carry;
 mod compact;
+mod cutoff;
 mod diligence;
 mod dispatch;
 mod drift;
@@ -23,6 +24,8 @@ mod ui;
 // workstreams' code, hence the `allow`.
 pub use ask::{AskUserTool, ASK_USER};
 pub use compact::set_auto_compact_percent;
+pub(crate) use cutoff::final_answer;
+pub use cutoff::OutputLimit;
 pub use diligence::{describe_effort, effort_setting};
 pub(crate) use journal::is_pure_read;
 #[allow(unused_imports)]
@@ -43,7 +46,7 @@ pub use step::{describe_step_limit, describe_time_limit, step_limit, time_limit}
 pub use task::TaskRuntime;
 #[cfg(test)]
 pub(crate) use test_support::test_agent;
-pub use ui::{Approval, ApprovalRequest, Approver, Ui};
+pub use ui::{Approval, ApprovalRequest, Approver, Steering, Ui};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -65,6 +68,12 @@ pub(crate) const READ_CUT: &str =
 pub(crate) const OUTCOME_LOST: &str =
     "Interrupted by the user while this call was running, before it reported a result: \
      whether it took effect is unknown. Check before repeating it.";
+
+/// The result of a call that came after a command the user's message moved to
+/// the background.
+pub(crate) const STEERED_PAST: &str =
+    "Not run: the user sent a message while an earlier command of this reply was running. \
+     Read it first, then decide whether this call is still needed.";
 
 const TITLE_PROMPT: &str = "\
 Write a 3 to 6 word title for this conversation. Reply with the title only: \

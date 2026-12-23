@@ -617,11 +617,16 @@ impl Agent {
                 busy.add(&f);
             }
             outs.extend(self.exec_wave(&prepared[start..], ui, cancel).await);
+            let moved = outs.iter().any(|(out, ..)| out.moved);
 
             for (((id, name, arguments), p), (mut out, touched, footprint)) in
                 calls[i..end].iter().zip(&prepared).zip(outs)
             {
                 self.record_tool_end(id, name, arguments, p.ran(), &out);
+                if out.moved {
+                    images.extend(self.record_result(id, name, out));
+                    continue;
+                }
                 // W9: touched files, the background verifier, the cycle detector.
                 self.task_observe(
                     name,
@@ -664,6 +669,18 @@ impl Agent {
                 images.extend(self.record_result(id, name, out));
             }
             i = end;
+            if moved && !cancel.is_cancelled() {
+                // The rest may depend on the command that still runs.
+                for (id, ..) in &calls[i..] {
+                    self.push(Item::ToolResult {
+                        id: id.clone(),
+                        output: super::STEERED_PAST.into(),
+                        is_error: true,
+                        labels: Vec::new(),
+                    });
+                }
+                break;
+            }
         }
         // Cancelled during the last wave: every call has its result, and
         // the turn ends here.
@@ -1009,7 +1026,12 @@ impl Agent {
                 let _ = (id, name, arguments);
                 let mut prepared = Vec::with_capacity(end - i);
                 for (id, name, arguments) in &calls[i..end] {
-                    prepared.push(self.prepare(id, name, arguments, ui, cancel).await);
+                    let mut call = self.prepare(id, name, arguments, ui, cancel).await;
+                    if let Prepared::Run(ready) = &mut call {
+                        // The script needs the command's outcome.
+                        ready.ctx.steering = None;
+                    }
+                    prepared.push(call);
                 }
                 let ran = self.exec_wave(&prepared, ui, cancel).await;
                 for (((id, name, arguments), p), (out, _, footprint)) in
@@ -1406,6 +1428,13 @@ impl Agent {
             deadline: self.task.turn_deadline,
             call_id: id.to_string(),
             events: self.trace().map(|t| t.path),
+            // A command must not outlive its writer lease while children work.
+            steering: ui.steering().filter(|_| {
+                !self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| crate::orchestration::enabled(&s.id))
+            }),
         };
         let summary_of = |args: &Value| {
             if meta {

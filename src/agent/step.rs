@@ -137,8 +137,30 @@ fn time_final_note(max: u64) -> String {
 
 const CONTINUE_NOTE: &str = "\n\nThe previous response was interrupted or cut off. Continue from where you stopped. Do not repeat text you already wrote.";
 
+/// Appended to a reply that a new message from the user stopped.
+const STEERED: &str = "[stopped here: the user sent a new message]";
+
+const RETRY: &str = "Send the request again";
+const END_TURN: &str = "End the turn (switch with /model, then /continue)";
+
+/// How waiting for a reply ended.
+enum Waited {
+    Reply(Result<crate::types::Response>),
+    Cancelled,
+    /// The user sent a message meanwhile.
+    Steered,
+}
+
 /// Appended to a reply the user interrupted while it streamed.
 const INTERRUPTED: &str = "[interrupted by the user]";
+
+/// Waits for a steering message; forever where there can be none.
+async fn steered(steering: Option<&dyn super::Steering>) {
+    match steering {
+        Some(s) => s.waiting().await,
+        None => std::future::pending().await,
+    }
+}
 
 impl Agent {
     /// The system prompt as sent: stable between requests (so providers can
@@ -153,6 +175,16 @@ impl Agent {
             system.push_str(CONTINUE_NOTE);
         }
         system
+    }
+
+    /// Whether the turn stops here because the next message needs one of its
+    /// own. A typed task ends only with its result.
+    fn ends_for_next_turn(&self, ui: &dyn Ui) -> bool {
+        let ends = !self.task_typed() && ui.next_turn_waits();
+        if ends {
+            self.task_turn_end();
+        }
+        ends
     }
 
     /// Steering messages from the user and from extensions (`session/send`).
@@ -267,6 +299,9 @@ impl Agent {
                 _ = &mut notified => {},
                 _ = cancel.cancelled() => return Ok(false),
                 _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                    if ui.next_turn_waits() {
+                        return Ok(true);
+                    }
                     let mut input = self.take_steering(ui);
                     if input.is_empty() { input.extend(ui.take_follow_up()); }
                     if !input.is_empty() {
@@ -288,6 +323,7 @@ impl Agent {
         self.record_turn_start(continue_note);
         let started = std::time::Instant::now();
         let result = self.drive_steps(ui, cancel, continue_note).await;
+        self.provider.raise_output_limit(false);
         self.record_turn_end(&result, started.elapsed().as_millis() as u64);
         result
     }
@@ -322,6 +358,11 @@ impl Agent {
         let mut failures: HashMap<(String, String), usize> = HashMap::new();
         // A context-overflow error is retried once after compacting.
         let mut overflow_retried = false;
+        // Replies in a row cut off at the output limit, and whether the next
+        // request asks for less reasoning because of it.
+        let mut cuts = 0;
+        let mut low_effort = false;
+        let mut limit_raised = false;
         let mut time_warned = false;
         let mut time_final_step = None;
         let mut time_exhausted = false;
@@ -363,6 +404,13 @@ impl Agent {
             if !self.auto_compact(ui, &cancel).await? {
                 return Ok(TurnEnd::Cancelled);
             }
+            // Sent while the last tools or a compaction ran.
+            if self.ends_for_next_turn(ui) {
+                return Ok(TurnEnd::Done);
+            }
+            for item in self.take_steering(ui) {
+                self.push_counted(item);
+            }
             // W9: verifier results, the escalation ladder and the budget.
             if let Some(end) = self.task_before_request(ui, &cancel).await? {
                 return Ok(end);
@@ -394,10 +442,15 @@ impl Agent {
                     specs.len()
                 )
             });
+            let smaller = std::mem::take(&mut low_effort)
+                .then(|| self.low_effort_provider())
+                .flatten();
             let started = std::time::Instant::now();
             let mut partial = String::new();
             let mut retries: Vec<String> = Vec::new();
-            let result = {
+            let steering = ui.steering();
+            let patience = ui.patience();
+            let waited = {
                 let req = Request {
                     system: &system,
                     items: &items,
@@ -416,27 +469,50 @@ impl Agent {
                 // Biased: a stop wins over a reply that arrives with it.
                 let r = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => None,
-                    r = crate::provider::stream_with_retry(self.provider.as_ref(), req, &mut sink) => Some(r),
+                    _ = cancel.cancelled() => Waited::Cancelled,
+                    r = crate::provider::stream_patiently(
+                        smaller.as_deref().unwrap_or(self.provider.as_ref()),
+                        req,
+                        patience,
+                        &mut sink,
+                    ) => Waited::Reply(r),
+                    _ = steered(steering.as_deref()) => Waited::Steered,
                 };
                 self.stats.api_time += started.elapsed();
                 r
             };
-            ui.end_message();
+            match &waited {
+                Waited::Reply(Ok(r)) if r.truncated => ui.end_cut_message(),
+                _ => ui.end_message(),
+            }
             self.record_model_result(
-                result.as_ref(),
+                match &waited {
+                    Waited::Reply(r) => Some(r),
+                    _ => None,
+                },
                 &retries,
                 started.elapsed().as_millis() as u64,
             );
-            let Some(result) = result else {
-                crate::trace::log("provider", || "cancelled".into());
-                // Keep what was said, so the next turn knows it was cut short.
-                if !partial.trim().is_empty() {
-                    self.push_counted(Item::Assistant {
-                        text: format!("{}\n\n{INTERRUPTED}", partial.trim_end()),
+            let result = match waited {
+                Waited::Reply(result) => result,
+                stopped => {
+                    let steered = matches!(stopped, Waited::Steered);
+                    crate::trace::log("provider", || {
+                        if steered { "steered" } else { "cancelled" }.into()
                     });
+                    // Keep what was said, so the model knows it was cut short.
+                    if !partial.trim().is_empty() {
+                        let mark = if steered { STEERED } else { INTERRUPTED };
+                        self.push_counted(Item::Assistant {
+                            text: format!("{}\n\n{mark}", partial.trim_end()),
+                        });
+                    }
+                    if steered {
+                        // The loop delivers the message before the next request.
+                        continue;
+                    }
+                    return Ok(TurnEnd::Cancelled);
                 }
-                return Ok(TurnEnd::Cancelled);
             };
             crate::trace::log("provider", || match &result {
                 Ok(r) => format!(
@@ -460,12 +536,37 @@ impl Agent {
                         Reduced::Unchanged => return Err(e),
                     }
                 }
-                Err(e) => return Err(e),
+                // The server does not take the raised limit: nothing ran, so
+                // go back to its own default.
+                Err(e) if limit_raised && crate::provider::bad_request(&e) => {
+                    limit_raised = false;
+                    self.provider.raise_output_limit(false);
+                    low_effort = smaller.is_some();
+                    continue;
+                }
+                Err(e) => {
+                    if let Some(refused) = e.downcast_ref::<crate::provider::sse::Refused>() {
+                        self.account_usage(refused.usage, ui);
+                    }
+                    // Only the user can make it work: wait for them, where
+                    // there is someone to ask.
+                    if let Some(what) = crate::provider::needs_user(&e) {
+                        let question = format!("{what}\n{e:#}");
+                        let options = [RETRY.to_string(), END_TURN.to_string()];
+                        let answer = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Ok(TurnEnd::Cancelled),
+                            answer = ui.ask(&question, &options) => answer,
+                        };
+                        if answer.as_deref() == Some(RETRY) {
+                            low_effort = smaller.is_some();
+                            continue;
+                        }
+                    }
+                    return Err(e);
+                }
             };
             overflow_retried = false;
-            if response.truncated {
-                ui.notice("The reply was cut off at the output limit.");
-            }
             self.account_usage(response.usage, ui);
             // The first request may have fetched the endpoint's model listing.
             self.refresh_context_window();
@@ -487,6 +588,36 @@ impl Agent {
             }
 
             let mut response_items = response.items;
+            let mut cut = None;
+            if response.truncated {
+                cuts += 1;
+                let kept = super::cutoff::trim(&mut response_items);
+                if cuts >= super::cutoff::MAX_CUTS {
+                    // The text stays; calls that will not run do not.
+                    response_items.retain(|i| !matches!(i, Item::ToolCall { .. }));
+                    super::cutoff::trim(&mut response_items);
+                    for item in response_items {
+                        self.push(item);
+                    }
+                    self.submitted = self.items.len();
+                    return Err(self.output_limit().into());
+                }
+                ui.notice(&kept.notice(self.provider.max_output_tokens()));
+                low_effort = kept == super::cutoff::Cut::Nothing;
+                if cuts == 1 && !limit_raised {
+                    let used = response.usage.map_or(0, |u| u.output_tokens);
+                    limit_raised = self
+                        .provider
+                        .raise_output_limit(true)
+                        .is_some_and(|limit| limit > used);
+                    if !limit_raised {
+                        self.provider.raise_output_limit(false);
+                    }
+                }
+                cut = Some(kept);
+            } else {
+                cuts = 0;
+            }
             super::dispatch::canonicalize_response_items(&mut response_items, &self.cwd);
             let calls: Vec<(String, String, String)> = response_items
                 .iter()
@@ -513,6 +644,14 @@ impl Agent {
             }
             self.journal_requested(&calls);
             crate::subagents::checkpoint(&self.items)?;
+            if let (true, Some(cut)) = (calls.is_empty(), cut) {
+                self.submitted = self.items.len();
+                if cancel.is_cancelled() {
+                    return Ok(TurnEnd::Cancelled);
+                }
+                self.push_counted(Item::user(cut.note()));
+                continue;
+            }
             if calls.is_empty() {
                 // This response has been shown to the model. A later tool
                 // result is submitted only once it has been recorded, so a
@@ -522,6 +661,9 @@ impl Agent {
                 // joining a turn that is ending.
                 if cancel.is_cancelled() {
                     return Ok(TurnEnd::Cancelled);
+                }
+                if self.ends_for_next_turn(ui) {
+                    return Ok(TurnEnd::Done);
                 }
                 // Queued input keeps the run going: steering first, then one
                 // follow-up at a time.
@@ -577,11 +719,7 @@ impl Agent {
                         }
                         None => {
                             if let Some(ext) = self.hooks.extensions() {
-                                let last = self.items.iter().rev().find_map(|i| match i {
-                                    Item::Assistant { text } => Some(text.as_str()),
-                                    _ => None,
-                                });
-                                ext.turn_end(last.unwrap_or(""));
+                                ext.turn_end(&super::final_answer(&self.items));
                             }
                             return Ok(TurnEnd::Done);
                         }
@@ -610,6 +748,9 @@ impl Agent {
                     labels: Vec::new(),
                 });
             }
+            if let Some(cut) = cut {
+                self.push_counted(Item::user(cut.note()));
+            }
             // Many quiet rounds of off-site work: steer back to the code (a
             // typed task gets a stall for its ladder instead).
             self.drift_after_round(ui);
@@ -620,9 +761,6 @@ impl Agent {
             }
             if cancel.is_cancelled() {
                 return Ok(TurnEnd::Cancelled);
-            }
-            for item in self.take_steering(ui) {
-                self.push_counted(item);
             }
         }
         if time_exhausted {
@@ -676,32 +814,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "done\n");
-    }
-
-    #[tokio::test]
-    async fn a_truncated_reply_is_kept_and_announced() {
-        let mut agent = agent(Response::default(), None);
-        agent.context_window = 0;
-        agent.items.clear();
-        agent.provider = Box::new(ScriptedTurns {
-            left: std::sync::Arc::new(std::sync::Mutex::new(vec![Response {
-                truncated: true,
-                items: vec![Item::Assistant {
-                    text: "partial".into(),
-                }],
-                usage: None,
-            }])),
-        });
-        let mut ui = NoticeCatch(Vec::new());
-        agent
-            .turn(Item::user("go"), &mut ui, CancellationToken::new())
-            .await
-            .unwrap();
-        assert!(agent
-            .items
-            .iter()
-            .any(|item| matches!(item, Item::Assistant { text } if text == "partial")));
-        assert!(ui.0.iter().any(|m| m.contains("cut off")), "{:?}", ui.0);
     }
 
     #[tokio::test]
@@ -1090,5 +1202,271 @@ mod tests {
                 text: format!("Half an ans\n\n{INTERRUPTED}")
             })
         );
+    }
+
+    type Ready = Box<dyn Fn() -> bool + Send + Sync>;
+
+    /// A user who sends `text` once the reply or command is under way.
+    struct Steers {
+        text: std::sync::Mutex<Option<String>>,
+        ready: Ready,
+        next_turn: bool,
+    }
+
+    impl Steers {
+        fn ui(text: &str, next_turn: bool, ready: Ready) -> SteersUi {
+            SteersUi(std::sync::Arc::new(Self {
+                text: std::sync::Mutex::new(Some(text.into())),
+                ready,
+                next_turn,
+            }))
+        }
+
+        fn sent(&self) -> bool {
+            self.text.lock().unwrap().is_some() && (self.ready)()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::agent::Steering for Steers {
+        async fn waiting(&self) {
+            while !self.sent() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    struct SteersUi(std::sync::Arc<Steers>);
+
+    #[async_trait::async_trait]
+    impl Ui for SteersUi {
+        fn stream(&mut self, _: &StreamEvent) {}
+        fn end_message(&mut self) {}
+        fn tool_start(&mut self, _: &str, _: &str) {}
+        fn tool_end(&mut self, _: &str, _: &crate::tools::ToolOutput) {}
+        async fn approve(
+            &mut self,
+            _: &crate::agent::ApprovalRequest<'_>,
+        ) -> crate::agent::Approval {
+            crate::agent::Approval::Yes
+        }
+        fn steering(&self) -> Option<std::sync::Arc<dyn crate::agent::Steering>> {
+            Some(self.0.clone())
+        }
+        fn next_turn_waits(&self) -> bool {
+            self.0.next_turn && self.0.sent()
+        }
+        fn take_steering(&mut self) -> Vec<Item> {
+            if self.0.next_turn || !self.0.sent() {
+                return Vec::new();
+            }
+            self.0
+                .text
+                .lock()
+                .unwrap()
+                .take()
+                .map(Item::user)
+                .into_iter()
+                .collect()
+        }
+    }
+
+    /// Streams half an answer and hangs, then plays the script.
+    struct HangsFirst(ScriptedTurns, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl Provider for HangsFirst {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        fn model(&self) -> &str {
+            "fake"
+        }
+        fn set_model(&mut self, _: String) {}
+        fn fork(&self) -> Box<dyn Provider> {
+            self.0.fork()
+        }
+        async fn stream(&self, req: Request<'_>, sink: EventSink<'_>) -> Result<Response> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if !self.1.load(SeqCst) {
+                sink(StreamEvent::Text("Half an ans".into()));
+                self.1.store(true, SeqCst);
+                std::future::pending::<()>().await;
+            }
+            self.0.stream(req, sink).await
+        }
+    }
+
+    /// The agent, and whether its first reply has begun.
+    fn hangs_first(script: Vec<Response>) -> (Agent, Ready) {
+        let mut agent = scripted(Vec::new());
+        agent.items.clear();
+        let begun = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        agent.provider = Box::new(HangsFirst(
+            ScriptedTurns {
+                left: std::sync::Arc::new(std::sync::Mutex::new(script)),
+            },
+            begun.clone(),
+        ));
+        let ready = move || begun.load(std::sync::atomic::Ordering::SeqCst);
+        (agent, Box::new(ready))
+    }
+
+    #[tokio::test]
+    async fn a_message_stops_the_reply_and_the_turn_goes_on_with_it() {
+        let done = Item::Assistant { text: "ok".into() };
+        let (mut agent, ready) = hangs_first(vec![reply(vec![done.clone()])]);
+        let end = agent
+            .turn(
+                Item::user("go"),
+                &mut Steers::ui("use tabs", false, ready),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(end, TurnEnd::Done));
+        let stopped = Item::Assistant {
+            text: format!("Half an ans\n\n{STEERED}"),
+        };
+        assert_eq!(
+            agent.items,
+            [Item::user("go"), stopped, Item::user("use tabs"), done]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_for_its_own_turn_ends_this_one() {
+        let (mut agent, ready) = hangs_first(Vec::new());
+        let mut ui = Steers::ui("look at a.png", true, ready);
+        let end = agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(end, TurnEnd::Done));
+        assert_eq!(agent.items.len(), 2, "{:?}", agent.items);
+        assert!(ui.0.text.lock().unwrap().is_some(), "left in the queue");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn a_message_moves_a_running_command_to_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = "echo before; sleep 0.05; touch started; while [ ! -e go ]; do sleep 0.02; done; echo after; sleep 30";
+        let mut agent = scripted(vec![
+            reply(vec![
+                call("a", "bash", serde_json::json!({"command": command})),
+                call("b", "bash", serde_json::json!({"command": "touch ran"})),
+            ]),
+            reply(vec![Item::Assistant { text: "ok".into() }]),
+        ]);
+        agent.cwd = dir.path().to_path_buf();
+        agent.tools = crate::tools::Registry::builtin();
+        agent.sandbox = std::sync::Arc::new(crate::sandbox::Policy {
+            mode: crate::sandbox::Mode::Off,
+            ..Default::default()
+        });
+        let cancel = CancellationToken::new();
+        let mut ui = Steers::ui("which port?", false, {
+            let started = dir.path().join("started");
+            Box::new(move || started.exists())
+        });
+        agent
+            .turn(Item::user("go"), &mut ui, cancel.clone())
+            .await
+            .unwrap();
+        let outputs = results(&agent);
+        assert!(
+            outputs[0].starts_with("before") && outputs[0].contains("moved to the background"),
+            "{outputs:?}"
+        );
+        assert_eq!(outputs[1], crate::agent::STEERED_PAST);
+        assert!(!dir.path().join("ran").exists());
+        assert!(agent.items.contains(&Item::user("which port?")));
+
+        let id = outputs[0].split("process ").nth(1).unwrap();
+        let id: u32 = id.split('.').next().unwrap().parse().unwrap();
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        let mut later = String::new();
+        for _ in 0..200 {
+            later.push_str(&crate::tools::background::read_new(id).unwrap());
+            if later.contains("after") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            later.contains("after") && !later.contains("before"),
+            "{later}"
+        );
+        // Interrupting the turn that moved it stops it.
+        cancel.cancel();
+        for _ in 0..200 {
+            later = crate::tools::background::read_new(id).unwrap();
+            if later.contains("killed") {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{later}");
+    }
+
+    #[tokio::test]
+    async fn a_request_only_the_user_can_settle_waits_for_them() {
+        struct NoCredit(std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl Provider for NoCredit {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                "fake"
+            }
+            fn set_model(&mut self, _: String) {}
+            fn fork(&self) -> Box<dyn Provider> {
+                unimplemented!()
+            }
+            async fn stream(&self, _: Request<'_>, _: EventSink<'_>) -> Result<Response> {
+                if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    return Ok(reply(vec![Item::Assistant { text: "ok".into() }]));
+                }
+                Err(crate::provider::sse::HttpError {
+                    status: 402,
+                    retry_after: None,
+                    plan_quota: false,
+                    message: "no credit".into(),
+                }
+                .into())
+            }
+        }
+        struct Answers(Option<&'static str>);
+        #[async_trait::async_trait]
+        impl Ui for Answers {
+            fn stream(&mut self, _: &StreamEvent) {}
+            fn end_message(&mut self) {}
+            fn tool_start(&mut self, _: &str, _: &str) {}
+            fn tool_end(&mut self, _: &str, _: &crate::tools::ToolOutput) {}
+            async fn approve(
+                &mut self,
+                _: &crate::agent::ApprovalRequest<'_>,
+            ) -> crate::agent::Approval {
+                crate::agent::Approval::No
+            }
+            async fn ask(&mut self, question: &str, _: &[String]) -> Option<String> {
+                assert!(question.contains("out of credits"), "{question}");
+                self.0.map(String::from)
+            }
+        }
+        for (answer, works) in [(Some(RETRY), true), (Some(END_TURN), false), (None, false)] {
+            let mut agent = scripted(Vec::new());
+            agent.provider = Box::new(NoCredit(Default::default()));
+            let end = agent
+                .turn(
+                    Item::user("go"),
+                    &mut Answers(answer),
+                    CancellationToken::new(),
+                )
+                .await;
+            assert_eq!(end.is_ok(), works, "{answer:?}");
+        }
     }
 }

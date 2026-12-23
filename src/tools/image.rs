@@ -265,6 +265,26 @@ fn resolve(cwd: &Path, raw: &str) -> PathBuf {
     cwd.join(expanded)
 }
 
+/// The image files `text` names: `@path`, or a bare path that exists.
+fn image_paths<'a>(text: &'a str, cwd: &'a Path) -> impl Iterator<Item = (&'a str, PathBuf)> {
+    text.split_whitespace().filter_map(move |token| {
+        let raw = token
+            .trim_start_matches('@')
+            .trim_matches(|c| c == '\'' || c == '"');
+        Path::new(raw)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))?;
+        let path = resolve(cwd, raw);
+        (token.starts_with('@') || path.is_file()).then_some((raw, path))
+    })
+}
+
+/// Whether a message brings an image file along.
+pub fn names_image(text: &str, cwd: &Path) -> bool {
+    image_paths(text, cwd).next().is_some()
+}
+
 /// Build a user message, attaching images referenced as `@path` or as a bare
 /// path to an existing image file (as terminals paste on drag-and-drop).
 /// Returns the message and the attached paths, or an error for an `@path`
@@ -272,20 +292,8 @@ fn resolve(cwd: &Path, raw: &str) -> PathBuf {
 pub fn user_message(text: &str, cwd: &Path) -> Result<(Item, Vec<String>)> {
     let mut images = Vec::new();
     let mut attached = Vec::new();
-    for token in text.split_whitespace() {
-        let explicit = token.starts_with('@');
-        let raw = token
-            .trim_start_matches('@')
-            .trim_matches(|c| c == '\'' || c == '"');
-        let is_image = Path::new(raw)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
-        if !is_image || attached.iter().any(|a| a == raw) {
-            continue;
-        }
-        let path = resolve(cwd, raw);
-        if !explicit && !path.is_file() {
+    for (raw, path) in image_paths(text, cwd) {
+        if attached.iter().any(|a| a == raw) {
             continue;
         }
         images.push(load(&path)?);

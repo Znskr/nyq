@@ -463,8 +463,17 @@ pub async fn read_stream_opts(
                 }
                 match data["delta"]["stop_reason"].as_str() {
                     None => {}
-                    Some("end_turn" | "tool_use" | "stop_sequence" | "pause_turn" | "refusal") => {
+                    Some("end_turn" | "tool_use" | "stop_sequence" | "pause_turn") => {
                         terminal = true;
+                    }
+                    Some("refusal") => {
+                        return Err(sse::Refused {
+                            message: format!(
+                                "{label} refused to answer this request (stop_reason refusal)"
+                            ),
+                            usage: saw_usage.then_some(usage),
+                        }
+                        .into())
                     }
                     // The output cap is a finished reply, not a protocol failure.
                     Some("max_tokens") => {
@@ -489,13 +498,13 @@ pub async fn read_stream_opts(
                     Some("api_error") => 500,
                     _ => anyhow::bail!("{}", sse::failure(&data)),
                 };
-                return Err(sse::HttpError {
+                return Err(anyhow::Error::from(sse::HttpError {
                     status,
                     retry_after: None,
                     plan_quota: false,
                     message: format!("{label}: {}", sse::failure(&data)),
-                }
-                .into());
+                })
+                .context(sse::InReply));
             }
             _ => {}
         }
@@ -530,7 +539,8 @@ pub async fn read_stream_opts(
             Block::Tool { id, name, json } => Some(Item::ToolCall {
                 id,
                 name,
-                arguments: if json.trim().is_empty() {
+                // Cut off before its arguments: left empty, so it never runs.
+                arguments: if json.trim().is_empty() && !truncated {
                     "{}".into()
                 } else {
                     json
@@ -1034,6 +1044,26 @@ mod tests {
             assert!(request.contains(header), "{header}");
         }
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_an_error_with_its_usage() {
+        let body = events(&[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":7}}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ]);
+        let (url, _requests, task) = server(vec![(200, body)]).await;
+        let req = Request {
+            system: "",
+            items: &[],
+            tools: &[],
+        };
+        let error = provider(url).stream(req, &mut |_| {}).await.unwrap_err();
+        task.await.unwrap();
+        let refused = error.downcast_ref::<sse::Refused>().unwrap();
+        let usage = refused.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 2));
     }
 
     #[tokio::test]

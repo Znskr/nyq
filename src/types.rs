@@ -116,6 +116,8 @@ pub enum StreamEvent {
     },
     /// A request failed before any output and will be retried (status text).
     Retrying(String),
+    /// An update to the last `Retrying` text while it waits (status text).
+    RetryStatus(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]

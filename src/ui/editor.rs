@@ -596,6 +596,12 @@ impl Editor {
         self.skills = skills;
     }
 
+    pub fn names_skill(&self, text: &str) -> bool {
+        self.skills
+            .iter()
+            .any(|(id, _)| crate::skill_invoke::names(id, text))
+    }
+
     /// The text after `@` in the word at the cursor, for the file picker.
     pub fn at_query(&self) -> Option<String> {
         let line = &self.lines[self.row];

@@ -297,6 +297,8 @@ impl Ui for PlainUi {
             println!();
         }
     }
+    /// No line break: the next reply goes on from here.
+    fn end_cut_message(&mut self) {}
     fn tool_start(&mut self, tool: &str, summary: &str) {
         if let Some(r) = &mut self.record {
             r.tool_start(tool, summary);

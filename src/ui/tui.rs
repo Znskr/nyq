@@ -29,7 +29,7 @@ use super::render::{
 };
 use super::statusline::{tilde, tokens};
 use super::theme::{fg, BLUE, BRIGHT, FAINT, GRAY, GREEN, MID, RED, YELLOW};
-use crate::agent::{Approval, ApprovalRequest, Approver, Ui};
+use crate::agent::{Approval, ApprovalRequest, Approver, Steering, Ui};
 use crate::instance::Id;
 use crate::models::ModelChoice;
 use crate::session::Meta;
@@ -130,6 +130,8 @@ impl Attachment {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Queued {
     Steer,
+    /// Brings an image or a skill: ends the running turn and starts the next.
+    NextTurn,
     FollowUp,
 }
 
@@ -400,6 +402,8 @@ pub struct Screen {
     frame: usize,
     pub editor: Editor,
     pub queue: Vec<(Queued, String)>,
+    /// Woken when a message is queued (see [`TuiSteering`]).
+    queued: Arc<tokio::sync::Notify>,
     approval: Option<PendingApproval>,
     question: Option<PendingQuestion>,
     /// Bumped when an approval or question is drawn, so the input task can
@@ -432,6 +436,8 @@ pub struct Screen {
     pub attachments: Vec<Attachment>,
     /// Ctrl+V asked for a clipboard image (read by the input task).
     clipboard_request: bool,
+    /// Open the model switcher during a turn; the input task does it.
+    models_request: bool,
     /// Workspace files for the `@` picker, indexed on first use.
     files: Option<Vec<String>>,
     file_selected: usize,
@@ -528,11 +534,28 @@ fn is_slash_command(text: &str) -> bool {
     text.trim_start().starts_with('/')
 }
 
-fn take_steer_texts(queue: &mut Vec<(Queued, String)>) -> Vec<String> {
-    let end = queue
+/// How many queued messages come before one that must wait for the app loop.
+fn steerable(queue: &[(Queued, String)]) -> usize {
+    queue
         .iter()
-        .position(|(_, t)| is_slash_command(t))
-        .unwrap_or(queue.len());
+        .position(|(k, t)| *k == Queued::NextTurn || is_slash_command(t))
+        .unwrap_or(queue.len())
+}
+
+/// Whether the running turn should stop what it does for a queued message.
+fn steers(queue: &[(Queued, String)]) -> bool {
+    next_turn_waits(queue)
+        || queue[..steerable(queue)]
+            .iter()
+            .any(|(k, _)| *k == Queued::Steer)
+}
+
+fn next_turn_waits(queue: &[(Queued, String)]) -> bool {
+    queue.iter().any(|(k, _)| *k == Queued::NextTurn)
+}
+
+fn take_steer_texts(queue: &mut Vec<(Queued, String)>) -> Vec<String> {
+    let end = steerable(queue);
     let (steer, rest): (Vec<_>, Vec<_>) =
         queue.drain(..end).partition(|(k, _)| *k == Queued::Steer);
     queue.splice(..0, rest);
@@ -838,6 +861,7 @@ impl Screen {
             frame: 0,
             editor,
             queue: Vec::new(),
+            queued: Arc::default(),
             approval: None,
             question: None,
             modal_gen: 0,
@@ -860,6 +884,7 @@ impl Screen {
             deferred: Vec::new(),
             attachments: Vec::new(),
             clipboard_request: false,
+            models_request: false,
             files: None,
             file_selected: 0,
             files_closed: false,
@@ -1413,6 +1438,7 @@ impl Screen {
         for (kind, text) in &self.queue {
             let tag = match kind {
                 Queued::Steer => " (steer)",
+                Queued::NextTurn => " (next)",
                 Queued::FollowUp => " (follow-up)",
             };
             let text = truncate(&one_line(text, w), w.saturating_sub(tag.len() + 3));
@@ -3402,8 +3428,40 @@ impl Screen {
     }
 
     /// Drop images whose token is no longer in `text`.
+    /// `/model` and `/effort` open their menus at once during a turn; what is
+    /// chosen applies from the next one.
+    fn open_during_turn(&mut self, command: &str) -> bool {
+        if !self.is_busy() {
+            return false;
+        }
+        match crate::slash::canonical(command.trim()) {
+            "/model" => self.models_request = true,
+            "/effort" => self.open_efforts(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Images stay while the input or a queued message has their token.
     fn prune_attachments(&mut self, text: &str) {
-        self.attachments.retain(|a| text.contains(&a.token()));
+        let queue = &self.queue;
+        self.attachments.retain(|a| {
+            let token = a.token();
+            text.contains(&token) || queue.iter().any(|(_, t)| t.contains(&token))
+        });
+    }
+
+    /// Whether a message sent during a turn brings an image or a skill, which
+    /// only the start of a turn can deliver.
+    fn needs_own_turn(&self, text: &str) -> bool {
+        let image = || {
+            self.attachments.iter().any(|a| text.contains(&a.token()))
+                || crate::tools::image::names_image(
+                    text,
+                    &std::env::current_dir().unwrap_or_default(),
+                )
+        };
+        (!is_slash_command(text) && image()) || self.editor.names_skill(text)
     }
 
     /// Remove an attachment and its token from the input.
@@ -3595,6 +3653,9 @@ impl Screen {
             }
             KeyCode::Enter => {
                 if let Some(c) = m.visible().get(m.selected).map(|c| (*c).clone()) {
+                    if self.is_busy() {
+                        self.hint = Some(format!("{} from the next turn", c.model));
+                    }
                     let _ = commands.send(Command::SetModel(c));
                     self.menu = None;
                 }
@@ -3829,10 +3890,29 @@ impl Screen {
                 return self.redraw();
             }
             Some(KeyAction::ModelMenu) => {
+                if self.open_during_turn("/model") {
+                    return self.redraw();
+                }
                 let _ = commands.send(Command::Submit("/model".into()));
                 return;
             }
             Some(KeyAction::CycleEffort) => {
+                if self.is_busy() && !self.footer.efforts.is_empty() {
+                    // The app loop repeats this step once the turn ends.
+                    let efforts = &self.footer.efforts;
+                    let next = match &self.footer.effort {
+                        None => efforts.first(),
+                        Some(e) => efforts
+                            .iter()
+                            .position(|x| x == e)
+                            .and_then(|i| efforts.get(i + 1)),
+                    }
+                    .cloned();
+                    let shown = next.as_deref().unwrap_or("auto");
+                    self.hint = Some(format!("Effort {shown} from the next turn"));
+                    self.footer.effort = next;
+                    self.redraw();
+                }
                 let _ = commands.send(Command::CycleEffort);
                 return;
             }
@@ -3919,7 +3999,7 @@ impl Screen {
                     }
                     self.editor.set_text("");
                     self.remember(&fill);
-                    if self.instance_command(&fill) {
+                    if self.instance_command(&fill) || self.open_during_turn(&fill) {
                         return self.redraw();
                     }
                     if self.is_busy() {
@@ -3987,10 +4067,16 @@ impl Screen {
                     return self.redraw();
                 }
                 self.remember(&text);
-                if self.instance_command(&text) {
+                if self.instance_command(&text) || self.open_during_turn(&text) {
                     // Done, or asked for in `request`.
                 } else if busy {
-                    self.queue.push((Queued::Steer, text));
+                    let kind = if self.needs_own_turn(&text) {
+                        Queued::NextTurn
+                    } else {
+                        Queued::Steer
+                    };
+                    self.queue.push((kind, text));
+                    self.queued.notify_waiters();
                 } else {
                     let _ = commands.send(Command::Submit(text));
                 }
@@ -4322,11 +4408,18 @@ fn apply_terminal_input(
     }
 }
 
-fn note_clipboard(screen: &Arc<Mutex<Screen>>) {
-    let take = {
+/// Start what a key asked for that needs the shared screen.
+fn note_requests(screen: &Arc<Mutex<Screen>>) {
+    let (take, models) = {
         let mut s = lock(screen);
-        std::mem::take(&mut s.clipboard_request)
+        (
+            std::mem::take(&mut s.clipboard_request),
+            std::mem::take(&mut s.models_request),
+        )
     };
+    if models {
+        open_models_on(screen);
+    }
     if !take {
         return;
     }
@@ -4342,6 +4435,19 @@ fn note_clipboard(screen: &Arc<Mutex<Screen>>) {
             Err(e) => s.hint = Some(e),
         }
         s.redraw();
+    });
+}
+
+fn open_models_on(screen: &Arc<Mutex<Screen>>) {
+    let home = {
+        let mut s = lock(screen);
+        s.open_models();
+        s.home.clone()
+    };
+    let screen = screen.clone();
+    tokio::spawn(async move {
+        let (choices, warnings) = crate::models::list(&home).await;
+        lock(&screen).set_models(choices, warnings);
     });
 }
 
@@ -4410,7 +4516,7 @@ async fn input_loop() {
                         s.on_key(key, &front.commands);
                     }
                 }
-                note_clipboard(&front.screen);
+                note_requests(&front.screen);
             }
             continue;
         };
@@ -4425,7 +4531,7 @@ async fn input_loop() {
                 instances::resized(front.id, *w, *h);
             }
         }
-        note_clipboard(&front.screen);
+        note_requests(&front.screen);
     }
     // The terminal is gone: nobody is left to answer anything.
     instances::quit();
@@ -4568,21 +4674,11 @@ impl Tui {
 
     /// Open the model switcher and fill it in the background.
     pub fn open_models(&self) {
-        if !super::menu_or_hint(
+        if super::menu_or_hint(
             "  Pick a model with /model ID|QUERY [effort] [fast|normal]; `nyq models` lists them.",
         ) {
-            return;
+            open_models_on(&self.screen);
         }
-        let home = {
-            let mut s = self.screen();
-            s.open_models();
-            s.home.clone()
-        };
-        let screen = self.screen.clone();
-        tokio::spawn(async move {
-            let (choices, warnings) = crate::models::list(&home).await;
-            lock(&screen).set_models(choices, warnings);
-        });
     }
 
     /// Show a menu titled `title` in the input area; the chosen option's
@@ -4965,6 +5061,25 @@ impl Drop for ClearApproval {
     }
 }
 
+struct TuiSteering(Arc<Mutex<Screen>>);
+
+#[async_trait::async_trait]
+impl Steering for TuiSteering {
+    async fn waiting(&self) {
+        let queued = Arc::clone(&lock(&self.0).queued);
+        loop {
+            // Listen before looking, so a message sent in between counts.
+            let woken = queued.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if steers(&lock(&self.0).queue) {
+                return;
+            }
+            woken.await;
+        }
+    }
+}
+
 pub struct TuiUi {
     screen: Arc<Mutex<Screen>>,
     cwd: PathBuf,
@@ -5002,7 +5117,7 @@ impl Ui for TuiUi {
                 s.redraw();
             }
             // Shown until output arrives (which starts a new block and label).
-            StreamEvent::Retrying(status) => {
+            StreamEvent::Retrying(status) | StreamEvent::RetryStatus(status) => {
                 s.flush_live();
                 s.set_label(status);
                 s.redraw();
@@ -5068,6 +5183,19 @@ impl Ui for TuiUi {
 
     async fn ask(&mut self, question: &str, options: &[String]) -> Option<String> {
         ask_on(&self.screen, question, options).await
+    }
+
+    /// The user watches, and can interrupt.
+    fn patience(&self) -> crate::provider::Patience {
+        crate::provider::Patience::Forever
+    }
+
+    fn steering(&self) -> Option<Arc<dyn Steering>> {
+        Some(Arc::new(TuiSteering(Arc::clone(&self.screen))))
+    }
+
+    fn next_turn_waits(&self) -> bool {
+        next_turn_waits(&self.s().queue)
     }
 
     fn take_steering(&mut self) -> Vec<Item> {
@@ -6079,6 +6207,65 @@ mod tests {
                 (Queued::Steer, "  /model x".into()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_wakes_the_turn_unless_a_command_comes_first() {
+        let mut s = screen();
+        s.editor.set_skills(vec![("pdf".into(), String::new())]);
+        s.set_busy(Some("Working"), Some(CancellationToken::new()));
+        let shared = Arc::new(Mutex::new(s));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let send = |text: &str| {
+            let mut s = lock(&shared);
+            s.editor.set_text(text);
+            s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        };
+        let waiting = || {
+            let steering = TuiSteering(shared.clone());
+            tokio::spawn(async move { steering.waiting().await })
+        };
+        let first = waiting();
+        tokio::task::yield_now().await;
+        assert!(!first.is_finished());
+        send("use tabs");
+        first.await.unwrap();
+        assert!(!next_turn_waits(&lock(&shared).queue));
+
+        lock(&shared).queue = vec![
+            (Queued::FollowUp, "later".into()),
+            (Queued::Steer, "/compact".into()),
+            (Queued::Steer, "after".into()),
+        ];
+        assert!(!steers(&lock(&shared).queue));
+        send("use the pdf skill on it");
+        let s = lock(&shared);
+        assert_eq!(s.queue.last().unwrap().0, Queued::NextTurn);
+        assert!(steers(&s.queue) && next_turn_waits(&s.queue));
+    }
+
+    #[test]
+    fn model_and_effort_menus_open_during_a_turn() {
+        let mut s = screen();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        s.footer.efforts = vec!["low".into(), "high".into()];
+        s.set_busy(Some("Working"), Some(CancellationToken::new()));
+        s.on_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(std::mem::take(&mut s.models_request) && rx.try_recv().is_err());
+        for effort in [Some("low"), Some("high"), None] {
+            s.on_key(
+                KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                &tx,
+            );
+            assert_eq!(s.footer.effort.as_deref(), effort);
+            assert!(matches!(rx.try_recv(), Ok(Command::CycleEffort)));
+        }
+        s.editor.set_text("/effort");
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(s.efforts.is_some() && s.queue.is_empty());
     }
 
     #[test]

@@ -363,16 +363,16 @@ mod tests {
             })
             .collect();
         // The newest messages and the new prompt were not summarized away;
-        // steering came after the tool step, before the next request.
+        // steering typed during the compaction goes out with the next request.
         assert_eq!(
             kinds,
             [
                 "compaction",
                 "assistant",
                 "user",
+                "user",
                 "call",
                 "result",
-                "user",
                 "assistant"
             ]
         );
@@ -385,17 +385,18 @@ mod tests {
         );
         assert_eq!(agent.items[2], Item::user("continue"));
         assert!(
-            matches!(&agent.items[4], Item::ToolResult { output, .. } if output.contains("parse.rs:42"))
+            matches!(&agent.items[5], Item::ToolResult { output, .. } if output.contains("parse.rs:42"))
         );
-        assert_eq!(agent.items[5], Item::user("Also update the changelog."));
+        assert_eq!(agent.items[3], Item::user("Also update the changelog."));
         let seen = recorder.seen.lock().unwrap().clone();
         // (The request's copy carries the per-request session note.)
-        assert!(seen[2].iter().any(|i| matches!(i, Item::User { text, .. } if text.starts_with("Also update the changelog."))));
+        assert!(seen[1].iter().any(|i| matches!(i, Item::User { text, .. } if text.starts_with("Also update the changelog."))));
         assert_paired(&agent.items);
 
         // Context is full again; the user sends another message and queues
         // steering, then interrupts while the compaction runs.
         agent.context_tokens = 900;
+        agent.context_estimated = false;
         agent.submitted = agent.items.len();
         let before = agent.items.clone();
         let cancel = CancellationToken::new();

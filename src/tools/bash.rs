@@ -203,6 +203,7 @@ impl Tool for Bash {
             Some(timeout),
             store,
             Some(&ctx.file_ledger),
+            ctx.steering.as_deref(),
         )
         .await;
         if capped_by_turn && out.content.contains("command timed out after") {
@@ -329,9 +330,12 @@ pub(crate) async fn run_shell(
     cancel: &tokio_util::sync::CancellationToken,
     timeout: Option<Duration>,
 ) -> ToolOutput {
-    run_command(command, cwd, sandbox, cancel, timeout, None, None).await
+    run_command(command, cwd, sandbox, cancel, timeout, None, None, None).await
 }
 
+/// `steering` leaves the command running in the background once a message
+/// from the user waits.
+#[allow(clippy::too_many_arguments)]
 async fn run_command(
     command: &str,
     cwd: &std::path::Path,
@@ -340,6 +344,7 @@ async fn run_command(
     timeout: Option<Duration>,
     store: Option<(std::path::PathBuf, String)>,
     file_ledger: Option<&std::sync::Arc<super::fs::FileLedger>>,
+    steering: Option<&dyn crate::agent::Steering>,
 ) -> ToolOutput {
     if let Some(error) = ci_network_git_block(command) {
         return ToolOutput::err(error);
@@ -391,23 +396,32 @@ async fn run_command(
         Exit(std::process::ExitStatus),
         Cancelled,
         TimedOut,
+        Steered,
     }
-    let outcome = match timeout {
-        Some(timeout) => tokio::select! {
-            status = child.wait() => Outcome::Exit(match status {
-                Ok(s) => s,
-                Err(e) => return ToolOutput::err(format!("bash: waiting for the command: {e}")),
-            }),
-            _ = cancel.cancelled() => Outcome::Cancelled,
-            _ = tokio::time::sleep(timeout) => Outcome::TimedOut,
-        },
-        None => tokio::select! {
-            status = child.wait() => Outcome::Exit(match status {
-                Ok(s) => s,
-                Err(e) => return ToolOutput::err(format!("bash: waiting for the command: {e}")),
-            }),
-            _ = cancel.cancelled() => Outcome::Cancelled,
-        },
+    let timed_out = async {
+        match timeout {
+            Some(timeout) => tokio::time::sleep(timeout).await,
+            None => std::future::pending().await,
+        }
+    };
+    let steered = async {
+        match steering {
+            Some(s) => s.waiting().await,
+            None => std::future::pending().await,
+        }
+        // With the table full it stays in the foreground.
+        if super::background::room().is_err() {
+            std::future::pending().await
+        }
+    };
+    let outcome = tokio::select! {
+        status = child.wait() => Outcome::Exit(match status {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::err(format!("bash: waiting for the command: {e}")),
+        }),
+        _ = cancel.cancelled() => Outcome::Cancelled,
+        _ = timed_out => Outcome::TimedOut,
+        _ = steered => Outcome::Steered,
     };
 
     let (status, timed_out) = match outcome {
@@ -443,6 +457,36 @@ async fn run_command(
             return ToolOutput::err(content);
         }
         Outcome::TimedOut => (terminate(&mut child, pid, job.as_ref()).await, true),
+        Outcome::Steered => {
+            let moved = super::background::Moved {
+                child,
+                pid,
+                job,
+                git_guard,
+                pumps,
+                started,
+            };
+            let (id, output) = super::background::adopt(moved, command, cwd, cancel, |id| {
+                let mut capture = tail.lock().unwrap_or_else(|e| e.into_inner());
+                capture.finish();
+                // What it prints from here on goes to the background process.
+                capture.forward = Some(id);
+                capture.render()
+            });
+            let mut content = crate::sandbox::first_notes_only(output);
+            push_line(
+                &mut content,
+                &format!(
+                    "[The user sent a message, so this command moved to the background as process {id}. It is still \
+                     running and has no result yet. Deal with the message first; then read the command's new output with \
+                     bash_output {{\"id\": {id}}} or stop it with kill_shell {{\"id\": {id}}}.]"
+                ),
+            );
+            return ToolOutput {
+                moved: true,
+                ..ToolOutput::ok(content)
+            };
+        }
     };
 
     if !timed_out && status.as_ref().is_some_and(|s| s.success()) {
@@ -570,10 +614,15 @@ struct Capture {
     /// The stored result's id and redacting writer once the output overflowed
     /// (the writer is None after a write error).
     stored: Option<(String, Option<super::artifacts::OpenResult>)>,
+    /// The background process the command became: its output goes there.
+    forward: Option<u32>,
 }
 
 impl Capture {
     fn push(&mut self, mut chunk: &[u8]) {
+        if let Some(id) = self.forward {
+            return super::background::push_output(id, chunk);
+        }
         if let Some((_, writer)) = &mut self.stored {
             if writer.as_mut().is_some_and(|w| w.push(chunk).is_err()) {
                 *writer = None;
@@ -825,7 +874,7 @@ pub(super) async fn finish_pumps(pumps: Vec<tokio::task::JoinHandle<()>>) {
 
 /// SIGTERM (then SIGKILL) the whole process group and reap the child.
 /// On Windows the job object kills every process assigned to it.
-async fn terminate(
+pub(super) async fn terminate(
     child: &mut Child,
     pid: u32,
     job: Option<&WinJob>,
@@ -1233,6 +1282,7 @@ mod tests {
             None,
             None,
             Some(&ctx.file_ledger),
+            None,
         )
         .await;
         assert!(!out.is_error, "{}", out.content);
@@ -1250,6 +1300,7 @@ mod tests {
             None,
             None,
             Some(&ctx.file_ledger),
+            None,
         )
         .await;
         assert!(!out.is_error, "{}", out.content);
@@ -1430,6 +1481,7 @@ mod tests {
             None,
             store,
             None,
+            None,
         )
         .await;
         assert!(!out.is_error);
@@ -1473,6 +1525,7 @@ mod tests {
             &ctx.cancel,
             None,
             store,
+            None,
             None,
         )
         .await;

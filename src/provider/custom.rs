@@ -731,6 +731,8 @@ struct CustomProvider {
     effort: Option<String>,
     /// What the connection declares about `model`.
     options: ModelOptions,
+    /// Output limit asked for after the server's own default ran out.
+    raised: Option<u64>,
     /// Notices already given, shared with forks.
     noticed: Arc<Mutex<HashSet<String>>>,
 }
@@ -743,6 +745,7 @@ impl CustomProvider {
             definition: d,
             model,
             effort: effort.filter(|e| e != "auto"),
+            raised: None,
             noticed: Arc::default(),
         }
     }
@@ -771,7 +774,7 @@ impl CustomProvider {
         if let Some(info) = metadata(d, &self.model).and_then(|m| m.anthropic) {
             provider.thinking = info.thinking;
             if let Some(max) = info.max_output {
-                provider.max_tokens = max;
+                provider.max_tokens = super::usable_output_limit(max, self.context_window());
             }
         }
         if let Some(max) = self.options.max_output_tokens {
@@ -793,7 +796,7 @@ impl CustomProvider {
             req.tools = &[];
         }
         let send_choice = d.tool_choice_mode == ToolChoiceMode::Send && !req.tools.is_empty();
-        let max_output = self.options.max_output_tokens;
+        let max_output = self.options.max_output_tokens.or(self.raised);
         let mut body = match d.protocol {
             Protocol::Openai => {
                 let mut provider = OpenAiProvider::with_label(
@@ -967,6 +970,16 @@ impl Provider for CustomProvider {
             _ => self.options.max_output_tokens,
         }
     }
+    fn raise_output_limit(&mut self, on: bool) -> Option<u64> {
+        // Anthropic requests always carry a limit.
+        let can = on
+            && self.definition.protocol != Protocol::Anthropic
+            && self.options.max_output_tokens.is_none();
+        self.raised = can.then(|| {
+            super::usable_output_limit(u64::MAX, self.context_window().or(Some(8 * 65_536)))
+        });
+        self.raised
+    }
     fn efforts(&self) -> Vec<String> {
         let known = metadata(&self.definition, &self.model);
         efforts(&self.definition, &self.model, known.as_ref())
@@ -1016,6 +1029,7 @@ impl Provider for CustomProvider {
             model: self.model.clone(),
             effort: self.effort.clone(),
             options: self.options.clone(),
+            raised: self.raised,
             noticed: Arc::clone(&self.noticed),
         })
     }
@@ -1301,6 +1315,29 @@ mod tests {
             assert!(remove(home.path(), "work").is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
         }
+    }
+
+    #[test]
+    fn the_output_limit_is_raised_only_where_none_was_set() {
+        let home = tempfile::tempdir().unwrap();
+        let req = Request {
+            system: "",
+            items: &[],
+            tools: &[],
+        };
+        let mut d = definition("work", Protocol::Openai, "https://example.test/v1", None);
+        d.model_defaults.context_window = Some(80_000);
+        let mut p = CustomProvider::new(home.path(), d.clone(), "m".into(), None);
+        let field = connection::OutputLimitField::default().name();
+        assert_eq!(p.raise_output_limit(true), Some(10_000));
+        assert_eq!(p.body(req)[field], 10_000);
+        assert_eq!(p.raise_output_limit(false), None);
+        assert!(p.body(req).get(field).is_none());
+
+        d.model_defaults.max_output_tokens = Some(500);
+        let mut p = CustomProvider::new(home.path(), d, "m".into(), None);
+        assert_eq!(p.raise_output_limit(true), None);
+        assert_eq!(p.body(req)[field], 500);
     }
 
     #[test]

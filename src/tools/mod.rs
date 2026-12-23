@@ -342,6 +342,9 @@ pub struct ToolCtx {
     pub call_id: String,
     /// The session's diagnostic log, for tools that run agents of their own.
     pub events: Option<PathBuf>,
+    /// Tells when the user sent a message, for which a running command moves
+    /// to the background. None where commands always run to their end.
+    pub steering: Option<std::sync::Arc<dyn crate::agent::Steering>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -365,6 +368,9 @@ pub struct ToolOutput {
     pub provenance: Option<Box<crate::taint::Provenance>>,
     /// A shell command failed in a way its sandbox likely caused.
     pub sandbox_denied: bool,
+    /// The command still runs: it moved to the background for a message from
+    /// the user, so this is not its outcome.
+    pub moved: bool,
 }
 
 impl ToolOutput {
