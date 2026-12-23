@@ -77,7 +77,24 @@
   such servers once more. Nothing is saved when the server refuses a new sign-in.
 - **Newer Claude models in turns with several steps.** Claude 5.1 and later refuse
   saved thinking once anything before it has changed, which could end a turn after
-  its first tool call. nyq no longer sends earlier thinking back to them.
+  its first tool call. nyq now only adds to a conversation: the session state, the
+  working set and MCP server instructions are sent once and then only when they
+  change, a changed file as a diff. Saved thinking goes back to these models as long as
+  nothing before it changed, and prompt caches of all providers reach further. After
+  compaction, a changed tool list or a resume, the thinking from before is left out.
+- **Fast mode works.** `/fast` runs Claude Opus 5.5, Fable 5.2 and Mythos 5.2 faster on
+  Anthropic's own API, at twice the price, which the cost shown includes. Choosing another
+  model turns it off. With `--model`, `--provider` or `NYQ_MODEL` it is not saved.
+  The model switcher asks for the effort and speed of the model you choose.
+- **Debug log and recordings.** `NYQ_TRACE=1` writes `~/.nyq/logs/trace.log` instead of
+  over the screen, and `NYQ_TRACE_LOG=PATH` alone turns the log on. A recording shows its
+  path, `NYQ_RECORD=PATH` replaces an existing file, and `NYQ_DEBUG_RECORD=1` records like
+  `--record`, which now also works when a recorded session is resumed.
+- **More in `/trace`.** It now writes JSON Lines with the transcript, tool calls with
+  their timing, arguments and results, the last failures of each kind, reviews of auto
+  mode, git, settings with their origin, skills, MCP servers and subagents. On macOS the
+  file itself is copied. A crash of the terminal UI saves a report, prints its path and is
+  in traces for a day.
 - **Fixes.** One wrong value in `settings.toml` no longer discards the whole file.
   `nyq mcp add NAME https://…` adds a remote server instead of a command, and
   `/mcp add NAME -- COMMAND` works. Trusted project MCP servers start in editors

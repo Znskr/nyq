@@ -1703,7 +1703,9 @@ async fn set_config_option(
                 }
             };
             let window = config::context_window_for(&choice.provider, choice.context_window);
-            // Keep the reasoning effort and fast mode when the new model has them.
+            // Keep the reasoning effort when the new model has it. Fast mode costs
+            // more, so another model starts without it.
+            let same = choice.provider == picker.provider && choice.model == picker.model;
             let effort = picker.effort.clone().filter(|e| choice.efforts.contains(e));
             let mut provider =
                 models::build(&state.home, &choice, effort.clone()).map_err(anyhow_error)?;
@@ -1714,7 +1716,7 @@ async fn set_config_option(
                 effort: effort.clone(),
                 ..picker
             };
-            next.fast = next.fast && next.fast_supported();
+            next.fast &= same;
             provider.set_fast(next.fast);
             state.remember_model(&choice, effort.as_deref());
             (Change::Provider(provider, window), next)

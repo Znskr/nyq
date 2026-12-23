@@ -3,6 +3,7 @@
 //! and traces, plus the session and workspace actions dispatched from `main`.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
@@ -272,18 +273,46 @@ pub fn toggle_yolo(home: &Path, agent: &mut Agent) {
     apply_mode(home, agent, next);
 }
 
+/// The model came from `--model`, `--provider` or the environment, so what is
+/// changed about it lasts for this run only.
+static RUN_MODEL: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_run_model(on: bool) {
+    RUN_MODEL.store(on, Ordering::Relaxed);
+}
+
 fn set_fast(home: &Path, agent: &mut Agent, on: bool) {
     if on && !agent.provider.supports_fast() {
         ui::info("  This model does not come with a fast mode.");
         return;
     }
     agent.provider.set_fast(on);
-    save(home, |s| s.fast_mode = on);
-    ui::info(if on {
-        "  Fast mode on: faster inference, at the model's higher fast-mode price."
-    } else {
-        "  Fast mode off."
-    });
+    let run_only = RUN_MODEL.load(Ordering::Relaxed);
+    if !run_only {
+        save(home, |s| s.fast_mode = on);
+    }
+    ui::info(&format!(
+        "  Fast mode {}{}.",
+        if on {
+            "on: faster inference, at the model's higher fast-mode price"
+        } else {
+            "off"
+        },
+        if run_only { " (for this run)" } else { "" }
+    ));
+}
+
+/// The user chose another model: fast mode costs more, so it does not carry
+/// over. True when it was on.
+pub(crate) fn leave_fast(home: &Path, provider: &mut dyn crate::provider::Provider) -> bool {
+    let was = provider.fast();
+    provider.set_fast(false);
+    if settings::current().fast_mode {
+        save(home, |s| s.fast_mode = false);
+    }
+    // The new model is saved as the default, so its options are too.
+    set_run_model(false);
+    was
 }
 
 /// Context for running a command.
@@ -292,6 +321,8 @@ pub struct Ctx<'a> {
     pub tui: &'a Tui,
     pub home: &'a Path,
     pub templates: &'a [Template],
+    /// Each MCP server and its state.
+    pub mcp: Vec<(String, crate::mcp::Status)>,
 }
 
 pub async fn run(cmd: &str, args: &[&str], ctx: Ctx<'_>) -> Result<()> {
@@ -300,6 +331,7 @@ pub async fn run(cmd: &str, args: &[&str], ctx: Ctx<'_>) -> Result<()> {
         tui,
         home,
         templates,
+        mcp,
     } = ctx;
     match cmd {
         "/settings" if args.first() == Some(&"startup-scrollback") => {
@@ -505,43 +537,36 @@ pub async fn run(cmd: &str, args: &[&str], ctx: Ctx<'_>) -> Result<()> {
             ));
         }
         "/trace" => {
-            let sandbox = tui.screen().footer.sandbox.clone();
-            let info = crate::diagnostics::TraceInfo {
-                provider: agent.provider.name(),
-                model: agent.provider.model(),
-                effort: agent.provider.effort(),
-                fast: agent.provider.fast(),
-                sandbox: &sandbox,
-                yolo: agent.permission_mode.is_yolo(),
-                permission_mode: agent.permission_mode.as_str(),
-                session_id: agent.session.as_ref().map(|s| s.id.as_str()),
-                context_tokens: agent.context_tokens,
-                context_window: agent.context_window,
-                usage: agent.usage,
-                records: agent
-                    .session
-                    .as_ref()
-                    .map(|s| crate::events::tail(&s.path, crate::diagnostics::RECENT_RECORDS))
-                    .unwrap_or_default(),
+            let around = crate::diagnostics::Surroundings {
+                home,
+                mcp,
+                renderer: tui.screen().diagnostics(),
             };
-            let trace = crate::diagnostics::trace(&info, &agent.items);
+            let trace = crate::diagnostics::trace(agent, &around).await;
             let path = crate::diagnostics::write_trace(home, &trace)?;
             let text = path.display().to_string();
-            tui.screen().copy_osc52(&text);
             let copied = {
                 let text = text.clone();
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    tokio::task::spawn_blocking(move || ui::tui::copy_native(&text)),
-                )
-                .await
+                let copy = move || {
+                    if crate::diagnostics::copy_file(&path) {
+                        return Some("file copied");
+                    }
+                    ui::tui::copy_native(&text).map(|_| "path copied")
+                };
+                let copy = tokio::task::spawn_blocking(copy);
+                tokio::time::timeout(std::time::Duration::from_secs(3), copy).await
             };
-            let via = if matches!(copied, Ok(Ok(Some(_)))) {
-                "path copied"
-            } else {
-                "path copied via the terminal"
+            let via = match copied {
+                Ok(Ok(Some(via))) => via,
+                _ => "path copied via the terminal",
             };
-            ui::info(&format!("  Wrote a diagnostic trace to {text} ({via}). Secrets are redacted; read it before sharing."));
+            if via != "file copied" {
+                tui.screen().copy_osc52(&text);
+            }
+            ui::info(&format!("  Wrote a diagnostic trace to {text} ({via}). It holds the conversation, file names and settings, with secrets redacted; read it before sharing."));
+            if crate::diagnostics::has_crash(&trace) {
+                ui::info("  It includes the report of the last crash.");
+            }
         }
         other => anyhow::bail!("unknown command {other}"),
     }
@@ -910,6 +935,28 @@ mod tests {
         assert_eq!(parse_effort("AUTO", &[]).unwrap(), "auto");
         let error = parse_effort("high", &[]).unwrap_err().to_string();
         assert!(error.contains("supported: auto"));
+    }
+
+    #[test]
+    fn fast_mode_is_for_this_run_when_the_model_is() {
+        let home = tempfile::tempdir().unwrap();
+        let mut agent = crate::agent::test_support::agent(Default::default(), None);
+        agent.provider = Box::new(crate::provider::hosted::HostedProvider::new(
+            crate::provider::hosted::Service::Anthropic,
+            "https://api.anthropic.com/v1".into(),
+            "sk-test".into(),
+            "claude-opus-5-5".into(),
+            None,
+            Default::default(),
+        ));
+        set_run_model(true);
+        set_fast(home.path(), &mut agent, true);
+        assert!(agent.provider.fast());
+        assert!(!home.path().join("settings.toml").exists());
+        // Another model starts without it, and what changes then is saved.
+        assert!(leave_fast(home.path(), agent.provider.as_mut()));
+        assert!(!agent.provider.fast());
+        assert!(!RUN_MODEL.load(Ordering::Relaxed));
     }
 
     #[test]

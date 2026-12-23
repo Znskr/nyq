@@ -1793,12 +1793,14 @@ impl Agent {
         self.taint
             .sync_with_mcp(projected.as_ref(), &self.cwd, self.tools.mcp_origins());
         self.taint.reconcile_context(projected.as_ref());
-        // MCP server instructions are embedded in the system prompt on every
-        // request. They are externally supplied control-plane text even when
+        // MCP server instructions are in the notes requests carry, also after
+        // the server disconnected. They are externally supplied text even when
         // the model arrived through a meta-tool rather than `mcp__server__*`.
-        // Re-arm after transcript reconciliation because system-prompt text is
-        // policy-visible rather than a User/ToolResult transcript item.
-        for (server, note) in self.tools.mcp_notes() {
+        // Re-arm after transcript reconciliation because notes are not
+        // User/ToolResult transcript items.
+        let mut instructions = self.compaction.notes.mcp.clone();
+        instructions.extend(self.tools.mcp_notes());
+        for (server, note) in instructions {
             self.taint.note_input(
                 &format!("[mcp-instructions:{server}]"),
                 vec![crate::taint::Label::Mcp(server)],
@@ -1812,7 +1814,7 @@ impl Agent {
         // detection, and promote it to a visible input only when the user or
         // model explicitly selected a deferred schema into context. Server
         // instructions above remain active because they are genuinely embedded
-        // in the system prompt; actual tool results are labeled when used.
+        // in the request's notes; actual tool results are labeled when used.
         for spec in self
             .tools
             .advertised()
@@ -2084,9 +2086,12 @@ parameters: {}",
                 None
             }
             Decision::Classify => {
+                let started = std::time::Instant::now();
                 let (review, classifier_preview) = self
                     .auto_review(id, name, arguments, &policy_args, &ctx, &taint, cancel)
                     .await;
+                let ms = started.elapsed().as_millis() as u64;
+                self.record_auto_review(id, name, &summary, &review, ms);
                 reviewed_preview = classifier_preview;
                 if let Some(usage) = review.usage {
                     self.account_usage(Some(usage), ui);
@@ -4327,6 +4332,13 @@ mod tests {
             &runs,
             vec![call(), decision("deny", "touches production"), done()],
         );
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("s.jsonl");
+        agent.events.trace = Some(crate::events::Trace {
+            path: crate::events::path_for(&log),
+            agent: "root".into(),
+            parent_call: None,
+        });
         agent.taint.trust_untrusted_for_session();
         let mut ui = ScriptUi {
             answer: Approval::Yes,
@@ -4347,6 +4359,14 @@ mod tests {
             "{:?}",
             results(&agent)
         );
+        let recorded = crate::events::tail(&log, 100);
+        let review = recorded.iter().find(|r| r["kind"] == "auto_review");
+        let review = review.expect("the review is recorded");
+        assert_eq!(
+            (&review["call_id"], &review["decision"]),
+            (&"1".into(), &"deny".into())
+        );
+        assert_eq!(review["reason"], "touches production");
 
         let runs = std::sync::Arc::new(AtomicUsize::new(0));
         let mut agent = scripted(

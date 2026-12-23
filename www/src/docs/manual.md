@@ -95,6 +95,13 @@ context windows, output caps, efforts and thinking style come from the live Mode
 API, with models.dev as the fallback (and for prices). The default model is
 `claude-opus-5-5` (or `ANTHROPIC_MODEL`).
 
+Claude 5.1 and later accept their own earlier thinking only behind an unchanged system
+prompt, tool list and conversation. nyq sends a thinking block back only when it can tell
+that nothing before it changed. It leaves out thinking from before a compaction, a new
+or removed tool (an MCP server that connects, a deferred tool that loads), a changed
+system prompt, or a resume. If a provider refuses it all the same, nyq repeats the
+request without thinking and sends that model none until you restart.
+
 ```sh
 export ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic   # nyq appends /v1 when missing
 export ANTHROPIC_AUTH_TOKEN=...   # sent as Authorization: Bearer instead of x-api-key
@@ -400,7 +407,7 @@ The input always accepts text, even while nyq is working:
 | `Alt+Enter` | while working, queue a **follow-up** (runs when the current task is done) |
 | `↑` on an empty input, `Alt+↑` | pull the newest queued message back into the input to edit; press again for the next |
 | `Esc` twice | interrupt (queued messages return to the input); when idle, clear the input |
-| `Ctrl+P` or `/model` | **model switcher**: every model from nyq Pro (when signed in), local Ollama, the configured OpenAI-compatible endpoint, each hosted provider with a key and each saved compatible provider; `Tab` switches provider tab, type to filter (words, or letters in order: `gpt55`) |
+| `Ctrl+P` or `/model` | **model switcher**: every model from nyq Pro (when signed in), local Ollama, the configured OpenAI-compatible endpoint, each hosted provider with a key and each saved compatible provider; `Tab` switches provider tab, type to filter (words, or letters in order: `gpt55`). `Enter` asks for the reasoning effort and then the speed, each only when the model offers a choice, starting at what is in use; `Esc` goes back a step. **Fast** marks a model that always runs fast, **Fast mode** one that can |
 | `/model ID\|QUERY [effort] [fast\|normal]` | switch directly: an exact id (`gpt-5.5`, `opencode/claude-sonnet-5`) or the only model matching a search; several matches open the switcher filtered by it. The effort and fast mode are checked against what the model offers (`/model gpt-5.5 high fast`). An id no provider lists is set on the current provider |
 | `/effort` or `/thinking` | open the reasoning-effort picker; without a terminal, show the current level, supported values and direct usage |
 | `/effort LEVEL` or `/thinking LEVEL` | set and remember a supported reasoning effort (case-insensitive), or `auto` for the model default; unsupported values leave the current level unchanged |
@@ -813,7 +820,7 @@ shortened (default 16384, from 1024 to 1048576); a project may set it too.
 | Setting | Values | |
 |---|---|---|
 | Model, reasoning effort | | the effort is also the default for new sessions |
-| Fast mode (`/fast`) | on/off | faster inference for models that offer it; shown as `fast` in the status line |
+| Fast mode (`/fast`) | on/off | faster inference for models that offer it (see [Fast mode](#fast-mode)); shown as `fast` in the status line |
 | Permission mode | ask/auto/yolo | ask prompts, auto lets a classifier decide, yolo never asks. Also `--permission-mode` and `/permissions`. Shown on the status line. A saved `yolo` applies only to interactive sessions; print/piped runs and ACP need an explicit flag or `NYQ_PERMISSION_MODE=yolo` |
 | Classifier model (`classifier_model`) | auto, or a listed model | the model that reviews calls in auto mode; `auto` uses the session model. Any id can be set in `settings.toml` |
 | Default sandbox | workspace-write/read-only/off | used when `--sandbox` isn't given, from the next start |
@@ -830,6 +837,17 @@ shortened (default 16384, from 1024 to 1048576); a project may set it too.
 | Prompt history | on/off | save each prompt to `~/.nyq/history` as it is sent |
 | Auto-upgrade (`auto_upgrade`) | on/off | install new releases in the background, then `Ctrl+G` reloads (default on; `NYQ_AUTO_UPGRADE=0` also turns it off). Turning it off stops the background check at once |
 | Slash menu categories (`slash_menu_categories`) | on/off | show categories and skill sources in slash-command results (default on) |
+
+### Fast mode
+
+`/fast` turns faster inference on or off (`/fast on` and `/fast off` set it). Claude
+Opus 5.5, Fable 5.2 and Mythos 5.2 offer it on Anthropic's own API, at twice the price
+for every kind of token; the cost nyq shows follows the speed each reply reports. Other
+models and compatible endpoints run at their normal speed. The choice is remembered,
+except while nyq runs a model that `--model`, `--provider`, `NYQ_PROVIDER`,
+`NYQ_BASE_URL` or `NYQ_MODEL` chose: then it lasts for this run. Choosing another
+model turns fast mode off, in editors too, unless you pick **fast** in the model
+switcher or add `fast` to `/model`.
 
 ### Themes
 
@@ -1060,10 +1078,13 @@ record: it reads a file before editing it even when its parent already did.
 
 **Working set.** `open` adds a file to the working set, `focus` shows it in full,
 `unfocus` turns it back into an outline, `close` drops it, and `workset` lists them.
-Every request shows the working set as it is on disk now: focused files in full
-with line numbers, source files as outlines (signatures and types), docs pinned in
-full. It is saved with the session. `note_intent` records what the model just did
-and why; recent intents are shown back on every request and survive compaction.
+nyq reads the set from disk for every request and shows the model each file once:
+focused files in full with line numbers, source files as outlines (signatures and
+types), docs pinned in full. When a file changes, only the change follows, usually as a
+diff. Once these updates have used as many tokens as the set itself may, a changed file is
+only named, until the next compaction. The set is saved with the session. `note_intent`
+records what the model just did and why; intents are shown back once and survive
+compaction.
 
 ```toml
 [workset]
@@ -2466,8 +2487,11 @@ deleting the token drops the image. `/images` lists pending images
 
 ## Terminal tapes and session repair
 
-Run `nyq --record` in an interactive terminal to save timestamped terminal output
-and size changes to `$NYQ_HOME/tapes/<session>.cast` (default `~/.nyq/tapes/`).
+Run `nyq --record` (or set `NYQ_DEBUG_RECORD=1`) in an interactive terminal to save
+timestamped terminal output and size changes to `$NYQ_HOME/tapes/<session>.cast`
+(default `~/.nyq/tapes/`; a session's later tapes end in `-2`, `-3` and so on).
+`NYQ_RECORD=PATH` chooses the file and replaces one that is there. nyq shows the path
+when it starts; `NYQ_DEBUG_RECORD_SILENT_BANNER=1` hides that line.
 The tape covers the whole interactive run, including session switches. Tapes use
 asciicast v2: play them with `asciinema play` or `nyq replay <tape> --speed 2`
 (default speed: 1). Recordings contain the visible conversation and tool output;
@@ -2559,13 +2583,42 @@ To turn auto-upgrade off, set `auto_upgrade = false` in `~/.nyq/settings.toml`
 ## Usage and diagnostics
 
 `/feedback` opens the [issue page](https://github.com/Znskr/nyq/issues/new).
-`/trace` writes a diagnostic bundle to `~/.nyq/traces/` (mode 0600: version,
-platform, model, settings, the last 50 conversation events as short excerpts and the
-newest diagnostic records, with keys, tokens and passwords redacted) and copies its path.
+`/trace` writes a private file to `~/.nyq/traces/` (mode 0600) and copies its path; on
+macOS it copies the file itself. **It holds your conversation, file names, commit
+messages and settings.** Keys, tokens and passwords that nyq recognizes are redacted,
+but read it before you share it.
+
+The file is JSON Lines: one record per line, whose `type` says what it holds. The first
+is `nyq_trace` with the `format_version`; the last is `end`, whose `records` counts the
+ones before it, so a trace without it was cut off. Skip types and fields you do not know.
+
+| Records | What they hold |
+|---|---|
+| `summary` | platform, terminal, model, permission mode, sandbox, workspace, session, context and tokens |
+| `problems`, `problem` | the newest three failures of each `kind`: `tool_call`, `network_call`, `compaction`, `model_catalog`, `output_limit`, `mcp_server` |
+| `tool_calls`, `tool_call`, `failed_tool_call` | the last 50 calls and the last 32 failed ones, with `call_id`, outcome, time in `ms`, arguments and result |
+| `network`, `network_call`, `failed_network_call` | model requests with time, attempts and tokens, and the last 32 failed ones |
+| `compaction`, `compaction_event`, `failed_compaction_event` | compactions and how they ended |
+| `model_catalog`, `failed_model_catalog_event` | model lists that could not be fetched |
+| `auto_reviews`, `auto_review`, `held_auto_review` | what the reviewer of auto mode decided and why, and the last 32 calls it held |
+| `turn`, `key_stops`, `key_stop` | turns, and each `Esc` or `Ctrl+C` in the input that stopped one |
+| `subagents`, `subagent`, `permissions` | the session's named subagents, and what "don't ask again" allows |
+| `last_crash`, `last_crash_record` | the last crash report, for 24 hours |
+| `git`, `setting`, `skill`, `skill_problem`, `mcp_server`, `renderer_state` | the branch, changed files and last 5 commits; settings that are not the default and where they come from; skills; servers; the screen |
+| `transcript`, `transcript_entry` | the last 400 conversation entries; long texts lose their middle |
+| `trace_log`, `trace_log_line` | the end of the [debug log](#environment-and-limits), when one is on |
+
+```bash
+jq -c 'select(.type == "failed_tool_call") | {tool, outcome, ms}' ~/.nyq/traces/trace-*.jsonl
+```
+
+When the terminal UI stops on an unexpected error, nyq saves
+`~/.nyq/diagnostics/last-crash.jsonl` (mode 0600) and prints its path. After a panic it
+holds the message and where it happened. The next crash replaces it.
 
 Each session keeps diagnostic records in `<id>.events` next to its transcript (mode
 0600, at most 4 MB, deleted with the session): turns, model requests with timing,
-retries and token counts, and each tool call with a short redacted summary and how it
+retries and token counts, compactions, reviews of auto mode, and each tool call with a short redacted summary and how it
 ended (`ok`, `failed`, `tool_error`, `denied`, `blocked`, `cancelled`, `unknown` or
 `invalid`). They hold no message text or tool output.
 `nyq session events [ID] [--limit N] [--json]` prints them.
@@ -2665,9 +2718,9 @@ compares two result files.
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `NYQ_ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` | the `anthropic` provider: key (`x-api-key`), bearer token, Anthropic-compatible endpoint, default model |
 | `NYQ_NO_OPEN_BROWSER=1` | sign-in flows print the URL instead of opening a browser (also when stdin is not a terminal) |
 | `NYQ_SOUND=off\|on\|max` | overrides the sound setting |
-| `NYQ_RECORD=PATH` | record interactive sessions to this tape, even without `--record`; `NYQ_RECORD_INPUT=1` also records keystrokes (never typed API keys) |
+| `NYQ_RECORD=PATH` | record interactive sessions to this tape, even without `--record`, replacing the file; `NYQ_DEBUG_RECORD=1` records like `--record`, `NYQ_DEBUG_RECORD_SILENT_BANNER=1` does not show the path, and `NYQ_RECORD_INPUT=1` also records keystrokes (never typed API keys) |
 | `NYQ_RECORD_REQUESTS=1` | save every model request under `~/.nyq/requests/<session>/` (see [diagnostics](#usage-and-diagnostics)) |
-| `NYQ_TRACE=1` or `NYQ_TRACE=provider,tool,mcp,acp` | live debug trace (all or some scopes) to stderr, or appended to `NYQ_TRACE_LOG=PATH` (and `nyq acp --log-file`). The file is created mode 0600, or tightened to 0600 if it already exists; a new parent directory is mode 0700; a symlink is refused. `nyq status` shows it |
+| `NYQ_TRACE=1` or `NYQ_TRACE=provider,tool,mcp,acp` | live debug trace (all or some scopes), appended to `~/.nyq/logs/trace.log`. `NYQ_TRACE_LOG=PATH` (relative to the workspace) chooses the file and turns the trace on by itself, as does `nyq acp --log-file`. The file is created mode 0600, or tightened to 0600 if it already exists; a new parent directory is mode 0700; a symlink is refused. `nyq status` shows it |
 
 `--context-limit NAME=BYTES|off` (repeatable) overrides a prompt budget for one run;
 `NAME = BYTES` or `NAME = "off"` under `[context_limits]` in settings.toml sets it permanently, and

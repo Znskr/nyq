@@ -205,12 +205,13 @@ fn own(home: &Path) -> PathBuf {
 }
 
 fn opencode_cache() -> Option<PathBuf> {
-    Some(
-        dirs::home_dir()?
-            .join(".cache")
-            .join("opencode")
-            .join("models.json"),
-    )
+    let home = dirs::home_dir()?;
+    // Unit tests never read the real home, whose copy takes long to parse;
+    // one that wants this file makes a temporary home.
+    if cfg!(test) && !home.starts_with(std::env::temp_dir()) {
+        return None;
+    }
+    Some(home.join(".cache").join("opencode").join("models.json"))
 }
 
 /// Model metadata for `provider` from the freshest local copy.

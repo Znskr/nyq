@@ -151,8 +151,7 @@ const COMPACT_INTENTS: usize = 32;
 
 /// Introduces the harness state appended to [`COMPACT_PROMPT`].
 const COMPACT_STATE: &str = "\
-The harness keeps the state below outside the conversation (in a note sent with each request, \
-which this request does not carry). Carry it into the checkpoint: the task goal and its result \
+The harness keeps the state below outside the conversation; this is its latest version. Carry it into the checkpoint: the task goal and its result \
 schema verbatim under ## Goals, the recorded intents (oldest first) under ## Intent log together \
 with what the conversation shows, and the latest build and test state under ## Build and test \
 state.";
@@ -196,6 +195,8 @@ pub(crate) struct CompactState {
     /// The last turn ended because its prompt did not fit even after
     /// compacting, and the prompt was taken out of the conversation again.
     prompt_returned: bool,
+    /// The notes requests carry beside the transcript.
+    pub(super) notes: super::note::Notes,
 }
 
 #[derive(Clone, Debug)]
@@ -207,14 +208,17 @@ struct Pruned {
 }
 
 impl CompactState {
-    /// Forget the overlay (the transcript was replaced).
+    /// Forget the overlay and the notes (the transcript was replaced).
     pub(crate) fn clear(&mut self) {
         self.overlay.clear();
+        self.notes = Default::default();
     }
 
     /// After a summary replaced `items[..split]`: entries for the kept tail
     /// move to their new positions behind the summary item.
+    /// The next request starts with the summary, so its notes start afresh too.
     fn rebase(&mut self, split: usize) {
+        self.notes = Default::default();
         self.overlay = std::mem::take(&mut self.overlay)
             .into_iter()
             .filter(|(i, _)| *i >= split)
@@ -223,7 +227,7 @@ impl CompactState {
     }
 }
 
-fn mark(item: &Item) -> u64 {
+pub(super) fn mark(item: &Item) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     std::mem::discriminant(item).hash(&mut h);
     let mut text = |s: &str| {
@@ -701,7 +705,7 @@ impl Agent {
         });
     }
 
-    /// The transcript as the next request sends it (before the trailing note).
+    /// The transcript as the next request sends it, without its notes.
     pub(super) fn projected(&self) -> Cow<'_, [Item]> {
         project(&self.items, &self.compaction)
     }
@@ -711,8 +715,9 @@ impl Agent {
     pub(super) fn estimate_request(&self) -> u64 {
         let e = self.estimator();
         let items = self.projected();
-        e.tokens(e.raw_text(&self.request_system(false)) + raw_specs(&e, &self.advertised()))
+        e.tokens(e.raw_text(&self.request_system()) + raw_specs(&e, &self.advertised()))
             + items.iter().map(|i| item_tokens(&e, i)).sum::<u64>()
+            + self.note_tokens()
     }
 
     pub(super) fn sync_estimate(&mut self) {
@@ -786,7 +791,7 @@ impl Agent {
             .map_or(usable / 5, |t| (usable / 5).min(t / 2));
         let e = self.estimator();
         let fixed =
-            e.tokens(e.raw_text(&self.request_system(false)) + raw_specs(&e, &self.advertised()));
+            e.tokens(e.raw_text(&self.request_system()) + raw_specs(&e, &self.advertised()));
         // A small window can have less than that; the newest steps still matter.
         (aim.saturating_sub(fixed) * 2 / 5).max(usable / 25)
     }
@@ -828,7 +833,9 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Result<bool> {
         let started = std::time::Instant::now();
+        let before = self.context_tokens;
         let result = self.summarize_span(split, cached, ui, cancel).await;
+        self.record_compaction(&result, before, started.elapsed().as_millis() as u64);
         match result {
             Ok(true) => ui.compacted(started.elapsed()),
             _ => ui.compacting(None),
@@ -847,7 +854,7 @@ impl Agent {
     /// changes then).
     /// The summary request's instructions: [`COMPACT_PROMPT`], plus the
     /// state the summary must preserve that is not in the transcript (it
-    /// lives in the send-only trailing note): the task's goal, result schema
+    /// lives in the notes beside it): the task's goal, result schema
     /// and checks, the latest verify state, and the intent log.
     pub(super) fn compaction_prompt(&self) -> String {
         let mut prompt = COMPACT_PROMPT.to_string();
@@ -912,7 +919,9 @@ impl Agent {
             prompt.push_str("\n\n");
             prompt.push_str(&ids);
         }
-        let mut items = self.request_items()[..split].to_vec();
+        let sent = self.request_items();
+        let mut items = self.with_notes(Cow::Borrowed(&sent[..split])).into_owned();
+        drop(sent);
         items.push(Item::user(prompt.as_str()));
         let Some(written) = self.write_summary(&items, cached, ui, cancel).await? else {
             return Ok(false);
@@ -1042,6 +1051,7 @@ impl Agent {
         };
         let plan = plan_prune(&self.items[..limit], cut, &e, &store);
         let mut saved = 0u64;
+        let mut first = None;
         for (i, item) in plan {
             let stored = &self.items[i];
             let mark = mark(stored);
@@ -1057,7 +1067,13 @@ impl Agent {
                 continue;
             }
             saved += was - now;
+            first.get_or_insert(i);
             self.compaction.overlay.insert(i, Pruned { mark, item });
+        }
+        // Later requests differ from there on anyway: drop the older notes
+        // too, and have the next one say everything once.
+        if let Some(first) = first {
+            self.compaction.notes.cut(first);
         }
         saved
     }
@@ -2149,7 +2165,7 @@ mod tests {
         assert_eq!(log.len(), 1, "one summary brings it under the threshold");
         let seen = &log[0];
         assert!(seen.tools.is_empty());
-        assert_eq!(seen.system, agent.request_system(false));
+        assert_eq!(seen.system, agent.request_system());
         // The request replays the stored prefix up to the split.
         let split = seen.items.len() - 1;
         assert_eq!(seen.items[..split], before[..split]);
@@ -2501,12 +2517,24 @@ mod tests {
         agent.push(says_done("ok"));
         agent.submitted = 2;
         agent.context_tokens = 900;
+        let logs = tempfile::tempdir().unwrap();
+        let session = logs.path().join("s.jsonl");
+        agent.events.trace = Some(crate::events::Trace {
+            path: crate::events::path_for(&session),
+            agent: "root".into(),
+            parent_call: None,
+        });
         let mut ui = NoticeCatch(Vec::new());
         let end = agent
             .turn(Item::user("go on"), &mut ui, CancellationToken::new())
             .await
             .unwrap();
         assert!(matches!(end, TurnEnd::Done));
+        let recorded = crate::events::tail(&session, 100);
+        let failed = recorded.iter().find(|r| r["kind"] == "compaction");
+        let failed = failed.expect("the attempt is recorded");
+        assert_eq!(failed["outcome"], "error");
+        assert!(failed["error"].as_str().unwrap().contains("is down"));
         assert_eq!(agent.items[0], Item::user("first"));
         assert_eq!(agent.items.last(), Some(&says_done("done")));
         // One attempt for the turn's three requests, and one notice.

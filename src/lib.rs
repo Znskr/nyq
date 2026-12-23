@@ -274,10 +274,10 @@ async fn run() -> Result<()> {
         ui::theme::disable_colors();
     }
     config::set_debug(cli.debug || config::debug_from_env());
-    trace::init_from_env();
     let home = config::home();
     let sessions_dir = home.join("sessions");
     let cwd = std::env::current_dir().context("reading current directory")?;
+    trace::init_from_env(&home, &cwd);
     let profile = profiles::resolve(&home, cli.profile.as_deref())?;
     let (mut user_settings, settings_warnings) =
         settings::load_layered_with(&home, &cwd, profile.as_ref());
@@ -492,9 +492,16 @@ async fn run() -> Result<()> {
     );
     // NYQ_RECORD names the tape file, with or without --record.
     let tape = record_tape::env_path();
-    let capture = if interactive && (l.cli.record || tape.is_some()) {
+    let capture = if interactive && (l.cli.record || tape.is_some() || record_tape::debug_env()) {
         let id = &c.agent.session.as_ref().expect("session").id;
-        Some(record_tape::Capture::start(&l.home, id, tape)?)
+        let capture = record_tape::Capture::start(&l.home, id, tape)?;
+        if !record_tape::silent_env() {
+            ui::info(&format!(
+                "Recording this terminal to {}.",
+                capture.path.display()
+            ));
+        }
+        Some(capture)
     } else {
         None
     };
@@ -537,6 +544,15 @@ async fn run() -> Result<()> {
     }
 
     let failed = finish(converse(&l, &mut c, &mut tui, &catalog, text, pick).await);
+    let mut report = None;
+    if let Some(e) = &failed {
+        let around = diagnostics::Surroundings {
+            home: &l.home,
+            mcp: mcp_states(&c.mcp, &c.servers),
+            renderer: tui.screen().diagnostics(),
+        };
+        report = Some(diagnostics::save_error(&c.agent, &around, &format!("{e:#}")).await);
+    }
     tui.failed = failed.map(|e| format!("{e:#}"));
     tui.saved = c.saved();
     let mut c = Some(c);
@@ -550,6 +566,9 @@ async fn run() -> Result<()> {
     drop(tui);
     let stuck = instances::wait_for_others(instance::FIRST, QUIT_GRACE).await;
     drop(terminal);
+    if let Some(line) = report {
+        eprintln!("{line}");
+    }
     let relaunch = instances::take_relaunch();
     let saved = instances::take_saved();
     if relaunch.is_none() {
@@ -880,10 +899,10 @@ impl Conversation {
         let Self { agent, resumed, .. } = self;
         commands::apply_startup(agent);
         // A resumed session keeps its model unless one is given on the command line.
-        if let Some(meta) = resumed
-            .as_ref()
-            .filter(|_| l.cli.model.is_none() && l.cli.provider.is_none())
-        {
+        let given = l.cli.model.is_some() || l.cli.provider.is_some();
+        let resumed = resumed.as_ref().filter(|_| !given);
+        commands::set_run_model(given || resumed.is_none() && config::env_chooses_model());
+        if let Some(meta) = resumed {
             commands::restore_prefs(home, agent, meta.prefs.as_ref());
         }
         model_flags(agent.provider.as_mut(), &l.cli)
@@ -1081,9 +1100,11 @@ async fn converse(
         };
         let line = match next {
             Some(UiCommand::Submit(t)) => t,
-            Some(UiCommand::SetModel(choice)) => {
-                switch_model(home, agent, &choice);
-                current = Some(choice);
+            Some(UiCommand::SetModel(choice, options)) => {
+                if switch_model(home, agent, &choice) {
+                    current = Some(choice);
+                    apply_model_options(home, agent, current.as_ref(), &options);
+                }
                 continue;
             }
             Some(UiCommand::Resume(id)) => {
@@ -1220,6 +1241,7 @@ async fn converse(
                     tui,
                     home,
                     templates,
+                    mcp: mcp_states(mcp, servers),
                 };
                 if let Err(e) = commands::run(cmd, &args, ctx).await {
                     ui::error(&format!("{e:#}"));
@@ -1459,6 +1481,14 @@ fn load_permissions(home: &Path, cwd: &Path) -> permissions::Permissions {
     perms
 }
 
+/// Each configured MCP server that was started, and its state.
+fn mcp_states(mcp: &mcp::McpManager, servers: &[mcp::ServerConfig]) -> Vec<(String, mcp::Status)> {
+    servers
+        .iter()
+        .filter_map(|s| Some((s.name.clone(), mcp.status(&s.name)?)))
+        .collect()
+}
+
 fn sandbox_label(policy: &sandbox::Policy) -> String {
     match policy.mode {
         sandbox::Mode::Off => "no sandbox".into(),
@@ -1512,6 +1542,9 @@ async fn model_command(
                     apply_model_options(home, agent, None, &wanted);
                 }
                 return Ok(());
+            }
+            if choice.model != agent.provider.model() {
+                commands::leave_fast(home, agent.provider.as_mut());
             }
             agent.provider.set_model(choice.model.clone());
             ui::info(&format!(
@@ -1591,10 +1624,15 @@ fn switch_model(home: &std::path::Path, agent: &mut Agent, choice: &models::Mode
         .effort()
         .map(str::to_string)
         .filter(|e| choice.efforts.contains(e));
+    let same = choice.provider == previous_provider && choice.model == agent.provider.model();
     match models::build(home, choice, effort.clone()) {
-        Ok(provider) => {
+        Ok(mut provider) => {
+            if same {
+                provider.set_fast(agent.provider.fast());
+            } else if commands::leave_fast(home, agent.provider.as_mut()) {
+                ui::info("  Fast mode off; /fast on turns it on where a model offers it.");
+            }
             agent.provider = provider;
-            agent.provider.set_fast(settings::current().fast_mode);
             agent.set_context_window(config::context_window_for(
                 &choice.provider,
                 choice.context_window,

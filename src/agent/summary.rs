@@ -162,7 +162,7 @@ impl Agent {
                 }
                 Way::Separate => (Some(self.plain_provider()), Vec::new()),
                 Way::Other => {
-                    let raw = self.raw_request(&self.request_system(false), items, &[]);
+                    let raw = self.raw_request(&self.request_system(), items, &[]);
                     let Some(other) = self.other_family(self.estimator().tokens(raw)) else {
                         break;
                     };
@@ -210,7 +210,7 @@ impl Agent {
         ui: &mut dyn Ui,
         cancel: &CancellationToken,
     ) -> Result<Option<String>> {
-        let system = self.request_system(false);
+        let system = self.request_system();
         let raw = self.raw_request(&system, items, tools);
         let own_model = provider
             .as_ref()

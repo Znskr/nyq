@@ -363,6 +363,7 @@ impl SubagentUsage {
                         .usage
                         .cache_write_tokens
                         .saturating_sub(old.cache_write_tokens),
+                    fast: false,
                 };
                 (r.turns > turns).then(|| {
                     json!({

@@ -1260,19 +1260,18 @@ fn continue_recovery_resumes_the_cut_off_answer() {
     assert_success(&out);
     assert!(String::from_utf8_lossy(&out.stdout).contains("part two"));
     let seen = seen.lock().unwrap();
-    let system = seen[1]["messages"][0]["content"].as_str().unwrap();
+    // The system prompt is the same; the note follows the cut-off answer.
+    let messages = seen[1]["messages"].as_array().unwrap();
+    assert!(!messages[0].to_string().contains("Continue from where"));
+    let last = messages.last().unwrap();
+    assert_eq!(last["role"], "user");
     assert!(
-        system.contains("Continue from where you stopped"),
-        "{system}"
+        last.to_string().contains("Continue from where you stopped"),
+        "{last}"
     );
-    // No new user message was added.
-    let users = seen[1]["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|m| m["role"] == "user")
-        .count();
-    assert_eq!(users, 1);
+    // The session has no new user message.
+    let saved = json!(session_items(home.path())).to_string();
+    assert!(!saved.contains("Continue from where"), "{saved}");
 }
 
 #[test]

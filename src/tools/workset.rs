@@ -5,13 +5,15 @@
 //!
 //! The set itself is session metadata (a `workset` line, latest wins, and one
 //! `intent` line per recorded intent), so a resumed session restores it. The
-//! rendered contents are send-only: they never enter the stored transcript,
-//! which keeps the cached prompt prefix stable.
+//! rendered contents never enter the stored transcript. A note stays in later
+//! requests as it was sent, so once a file was shown only its changes follow
+//! ([`View::update`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{json, Value};
+use similar::{udiff, Algorithm};
 
 use super::{fs, Registry, SecretRoots, Tool, ToolCtx, ToolOutput};
 use crate::types::ToolSpec;
@@ -375,7 +377,7 @@ impl Workset {
     /// Order: outlines first, focused last. When over budget, the least
     /// recently focused files demote to outlines; if still over, entries are
     /// omitted oldest-first (outlines, then pinned, then focused).
-    pub(crate) fn render(&self, budgets: &Budgets) -> String {
+    pub(crate) fn view(&self, budgets: &Budgets) -> View {
         // A zero token budget hides the file sections entirely.
         let show_files = budgets.max_tokens > 0;
         let mut sections: Vec<(usize, Mode, String)> = Vec::new();
@@ -450,22 +452,169 @@ impl Workset {
                 }
             }
         }
-        let mut out = String::new();
-        if !sections.is_empty() || !omitted.is_empty() {
-            out.push_str("[Working set]\n");
-            for &(i, mode, ref body) in &sections {
-                let e = &self.files[i];
-                out.push_str(&format!("## {} ({})\n{}\n", e.display, mode.as_str(), body));
-            }
-            if !omitted.is_empty() {
-                out.push_str(&format!(
-                    "({} files omitted: {} — call `close` to make room)\n",
-                    omitted.len(),
-                    omitted.join(", ")
+        View {
+            files: sections
+                .into_iter()
+                .map(|(i, mode, body)| Shown {
+                    display: self.files[i].display.clone(),
+                    mode,
+                    body,
+                    unseen: false,
+                })
+                .collect(),
+            omitted,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render(&self, budgets: &Budgets) -> String {
+        self.view(budgets).render()
+    }
+}
+
+/// The working set as one request shows it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct View {
+    files: Vec<Shown>,
+    /// Files left out for the token budget.
+    omitted: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct Shown {
+    display: String,
+    mode: Mode,
+    body: String,
+    /// The model was told that the file changed, not what is in it now.
+    unseen: bool,
+}
+
+/// `body` without its line numbers, which shift with every insertion.
+fn unnumbered(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    for line in body.lines() {
+        out.push_str(line.split_once('\t').map_or(line, |(_, text)| text));
+        out.push('\n');
+    }
+    out
+}
+
+impl Shown {
+    fn section(&self) -> String {
+        format!(
+            "## {} ({})\n{}\n",
+            self.display,
+            self.mode.as_str(),
+            self.body
+        )
+    }
+
+    /// What tells a model that last saw `old` about this version: a diff
+    /// when that is much shorter. None when nothing worth telling changed.
+    fn change(&self, old: Option<&Shown>) -> Option<String> {
+        let Some(old) = old.filter(|o| o.mode == self.mode) else {
+            return Some(self.section());
+        };
+        if old.body == self.body {
+            return None;
+        }
+        if old.unseen {
+            return Some(self.section());
+        }
+        let (was, now) = (unnumbered(&old.body), unnumbered(&self.body));
+        if was == now {
+            return None;
+        }
+        // An outline's own line numbers are the file's; a hunk header's are not.
+        if self.mode != Mode::Outline {
+            let diff = udiff::unified_diff(Algorithm::Myers, &was, &now, 3, None);
+            if diff.len() < self.body.len() / 2 {
+                return Some(format!(
+                    "## {} ({}), changed since it was last shown:\n{}\n",
+                    self.display,
+                    self.mode.as_str(),
+                    diff.trim_end()
                 ));
             }
         }
+        Some(self.section())
+    }
+}
+
+impl View {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.omitted.is_empty()
+    }
+
+    fn omitted_line(&self) -> String {
+        format!(
+            "({} files omitted: {} — call `close` to make room)\n",
+            self.omitted.len(),
+            self.omitted.join(", ")
+        )
+    }
+
+    pub(crate) fn render(&self) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("[Working set]\n");
+        for file in &self.files {
+            out.push_str(&file.section());
+        }
+        if !self.omitted.is_empty() {
+            out.push_str(&self.omitted_line());
+        }
         out.trim_end().to_string()
+    }
+
+    /// What to tell a model that was last shown `old`: only the files that
+    /// changed. `room` is the number of tokens all such updates may still
+    /// use; a change beyond it is named, not shown. Empty when nothing changed.
+    pub(crate) fn update(&mut self, old: &View, room: &mut u64) -> String {
+        let mut out = String::new();
+        for file in &mut self.files {
+            let before = old.files.iter().find(|o| o.display == file.display);
+            let Some(change) = file.change(before) else {
+                file.unseen = before.is_some_and(|o| o.unseen);
+                continue;
+            };
+            let size = tokens(&change);
+            if size <= *room {
+                *room -= size;
+                out.push_str(&change);
+            } else {
+                file.unseen = true;
+                out.push_str(&format!(
+                    "## {} ({})\nNew or changed text, too long to repeat here: use `read_file` to see it.\n",
+                    file.display,
+                    file.mode.as_str()
+                ));
+            }
+        }
+        let shown = |view: &View, name: &str| {
+            view.files.iter().any(|f| f.display == name) || view.omitted.iter().any(|o| o == name)
+        };
+        let gone: Vec<&str> = old
+            .files
+            .iter()
+            .map(|f| f.display.as_str())
+            .chain(old.omitted.iter().map(String::as_str))
+            .filter(|name| !shown(self, name))
+            .collect();
+        if !gone.is_empty() {
+            out.push_str(&format!(
+                "No longer in the working set: {}\n",
+                gone.join(", ")
+            ));
+        }
+        if !self.omitted.is_empty() && self.omitted != old.omitted {
+            out.push_str(&self.omitted_line());
+        }
+        if out.is_empty() {
+            return out;
+        }
+        format!("[Working set update]\n{}", out.trim_end())
     }
 }
 
@@ -516,8 +665,8 @@ impl Tool for Open {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "open".into(),
-            description: "Add a file to the session working set: its current disk contents are \
-                rendered into every request, so you always see the latest version. `mode` is \
+            description: "Add a file to the session working set: you are shown its current disk \
+                contents, and what changed whenever they change. `mode` is \
                 `focused` (full text with line numbers), `outline` (signatures and types only), \
                 or `pinned` (full text, for docs and specs). Default: outline for source files, \
                 pinned otherwise. Use `focus` to read a file in full and `close` to drop one."
@@ -869,6 +1018,55 @@ mod tests {
 
     fn run(tool: &dyn Tool, args: Value, dir: &Path, ws: &Shared) -> ToolOutput {
         futures::executor::block_on(tool.run(args, &ctx(dir, ws)))
+    }
+
+    #[test]
+    fn an_update_shows_only_what_changed_and_stays_within_its_room() {
+        let view = |body: &str, mode| View {
+            files: vec![Shown {
+                display: "a.rs".into(),
+                mode,
+                body: body.into(),
+                unseen: false,
+            }],
+            omitted: Vec::new(),
+        };
+        let numbered = |lines: &[String]| -> String {
+            let lines = lines.iter().enumerate();
+            lines.map(|(i, l)| format!("{:>6}\t{l}\n", i + 1)).collect()
+        };
+        let mut lines: Vec<String> = (0..60).map(|n| format!("let x{n} = {n};")).collect();
+        let first = view(&numbered(&lines), Mode::Focused);
+        let mut room = 100;
+        assert_eq!(first.clone().update(&first, &mut room), "");
+
+        // A new first line shifts every number, but is one line of diff.
+        lines.insert(0, "use std;".into());
+        let mut second = view(&numbered(&lines), Mode::Focused);
+        let update = second.update(&first, &mut room);
+        assert!(update.contains("+use std;"), "{update}");
+        assert!(!update.contains("let x30"), "{update}");
+        assert!(room < 100);
+
+        // Beyond the room a change is named once, and later shown whole or
+        // not at all: a diff would be against text the model never saw.
+        room = 0;
+        lines[40] = "changed".into();
+        let mut third = view(&numbered(&lines), Mode::Focused);
+        assert!(third.update(&second, &mut room).contains("read_file"));
+        let mut fourth = third.clone();
+        assert_eq!(fourth.update(&third, &mut room), "");
+        lines[41] = "changed too".into();
+        room = 10_000;
+        let update = view(&numbered(&lines), Mode::Focused).update(&fourth, &mut room);
+        assert!(update.contains("let x30"), "{update}");
+
+        // An outline whose lines only moved says nothing new.
+        let old = view("     1\tfn a() { … }\n", Mode::Outline);
+        let mut moved = view("     9\tfn a() { … }\n", Mode::Outline);
+        assert_eq!(moved.update(&old, &mut room), "");
+        let update = View::default().update(&old, &mut room);
+        assert!(update.contains("No longer in the working set: a.rs"));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! [`Response`], reporting incremental [`StreamEvent`]s along the way.
 
 pub mod anthropic;
+mod binding;
 pub mod connection;
 pub mod custom;
 pub mod deepseek;
@@ -135,9 +136,11 @@ pub fn listing(provider: &str) -> Option<Listing> {
         .cloned()
 }
 
-/// Whether the listing says `model` offers fast mode (false until listed).
+/// Whether `model` offers fast mode: known, or said by the listing once it
+/// was fetched.
 pub fn listed_fast(provider: &str, model: &str) -> bool {
-    listing(provider).is_some_and(|l| l.fast.iter().any(|m| m == model))
+    hosted::offers_fast(provider, model)
+        || listing(provider).is_some_and(|l| l.fast.iter().any(|m| m == model))
 }
 
 // Test-only override so provider timeout integration tests can use

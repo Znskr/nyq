@@ -706,8 +706,11 @@ mod tests {
                 unimplemented!()
             }
             async fn stream(&self, req: Request<'_>, _: EventSink<'_>) -> Result<Response> {
-                *self.saw.lock().unwrap() = req.system.to_string();
-                assert!(req.items.iter().all(|item| !matches!(item, Item::User { text, .. } if text.contains("Continue from where"))));
+                // The system prompt stays as it was: the note is a message.
+                assert!(!req.system.contains("Continue from where"));
+                if let Some(Item::User { text, .. }) = req.items.last() {
+                    *self.saw.lock().unwrap() = text.clone();
+                }
                 Ok(Response {
                     truncated: false,
                     items: vec![Item::Assistant {
