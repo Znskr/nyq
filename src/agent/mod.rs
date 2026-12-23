@@ -14,6 +14,7 @@ mod note;
 mod permission_rules;
 mod record;
 mod step;
+mod summary;
 mod task;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -23,7 +24,7 @@ mod ui;
 // `crate::agent::X` path. Some are only used by tests or by other
 // workstreams' code, hence the `allow`.
 pub use ask::{AskUserTool, ASK_USER};
-pub use compact::set_auto_compact_percent;
+pub use compact::{set_auto_compact_percent, start_auto_compact};
 pub use diligence::{describe_effort, effort_setting};
 pub(crate) use journal::is_pure_read;
 #[allow(unused_imports)]
@@ -44,6 +45,7 @@ pub use step::{describe_step_limit, describe_time_limit, step_limit, time_limit}
 pub use task::TaskRuntime;
 #[cfg(test)]
 pub(crate) use test_support::test_agent;
+pub(crate) use ui::{compacted_line, short_time};
 pub use ui::{Approval, ApprovalRequest, Approver, Ui};
 
 use std::collections::{HashMap, HashSet};

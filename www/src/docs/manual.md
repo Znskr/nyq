@@ -732,7 +732,7 @@ shows both lists.
 | Permission mode | ask/auto/yolo | ask prompts, auto lets a classifier decide, yolo never asks. Also `--permission-mode` and `/permissions`. Shown on the status line. A saved `yolo` applies only to interactive sessions; print/piped runs and ACP need an explicit flag or `NYQ_PERMISSION_MODE=yolo` |
 | Classifier model (`classifier_model`) | auto, or a listed model | the model that reviews calls in auto mode; `auto` uses the session model. Any id can be set in `settings.toml` |
 | Default sandbox | workspace-write/read-only/off | used when `--sandbox` isn't given, from the next start |
-| Auto-compact at | off, 50–90% | share of the context window that triggers compaction |
+| Auto-compact at (`auto_compact`) | off, 10–90% | share of the context window that triggers compaction. `NYQ_AUTO_COMPACT_PERCENT` (10 to 80) wins over it; nyq does not start with any other value there |
 | Sound level (`/sound [on\|off\|max]`) | off/on/max | a system chime (macOS sounds, or the freedesktop theme via `paplay` in a local desktop session; otherwise the terminal bell) when a long turn ends or nyq waits for an approval or answer, which also always rings the bell; `max` sounds after every turn |
 | Desktop notifications (`/notifications [on\|off\|after N]`) | on/off | `notify-send`/`osascript` in a local desktop session, otherwise the terminal's OSC 9 / OSC 777 notification (passed through tmux) |
 | Long turn after | seconds | threshold for the bell and notifications |
@@ -2062,12 +2062,30 @@ names them (and sessions over 64 MB) with a recovery hint.
 When a request uses 80% of the context window (the "Auto-compact at" setting), nyq
 compacts, cheapest step first: it prunes old tool output from the request (long
 results, superseded file reads, old errors and images; no model call), and only if
-that isn't enough asks the model to summarize the oldest messages while the newest
-stay verbatim. The summary keeps the intent log, the task's goal and schema, and the
+that isn't enough asks the model to summarize the oldest messages while up to four of
+the newest turns stay verbatim, as far as they fit in 40% of the room compaction aims
+for (a fifth of the window, or half the threshold if that is less, without the system
+prompt and tools). The summary keeps the intent log, the task's goal and schema, and the
 latest build state. nyq adds your own messages word for word (the first and as many of
 the newest as fit in 12,000 characters), so your instructions don't depend on the
-model's paraphrase. A request the provider rejects as too long compacts and retries
-once, and compaction never switches itself off. `/compact` summarizes on demand. The
+model's paraphrase.
+
+`/compact` summarizes on demand and keeps the newest turns in the same way. While a
+summary is written, the working line shows how much of it is there, such as
+`Compacting 66% (15s)`, and the turn's own clock stands still; `✓ Context compacted
+(2m10s)` stays in the transcript. With OpenAI and Anthropic models `/compact` first warns
+that the model's saved thinking may be lost.
+
+Automatic compaction asks for the summary with the turn's own request (same tools and
+effort), so the provider can use its prompt cache. `/compact`, a retry, and compaction
+after a rejected request send a separate request without tools and with the model's
+lowest effort. If that fails too, nyq asks one model of another family, when the
+same connection lists one that costs no more. Summaries never use fast mode. After a
+failure that may already have been billed nyq sends nothing more. A compaction that fails
+leaves the conversation as it was and the turn goes on.
+
+A request the provider rejects as too long compacts and retries once. If it is still too
+long, the turn ends and your message returns to the input to be shortened. The
 window defaults to the model's listed context window, else 128k (32k for Ollama); set
 `NYQ_CONTEXT_WINDOW` to match your model (0 disables automatic compaction).
 Resumed sessions start from the latest summary, with the working set and intents

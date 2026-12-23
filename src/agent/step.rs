@@ -316,6 +316,8 @@ impl Agent {
         self.task.turn_deadline = max_seconds
             .and_then(|secs| turn_started.checked_add(std::time::Duration::from_secs(secs)));
         self.task.time_final = false;
+        self.compaction.retry_at = 0;
+        self.take_prompt_returned();
         // A Stop hook may keep the turn going once.
         let mut stop_continued = false;
         // Failing calls by (tool, arguments), to stop the model looping on one.
@@ -467,8 +469,11 @@ impl Agent {
                     match self.recover_overflow(raw, ui, &cancel).await? {
                         Reduced::Cancelled => return Ok(TurnEnd::Cancelled),
                         Reduced::Smaller => continue,
-                        Reduced::Unchanged => return Err(e),
+                        Reduced::Unchanged => return Err(self.still_too_long(e)),
                     }
+                }
+                Err(e) if super::compact::is_context_overflow(&e) => {
+                    return Err(self.still_too_long(e))
                 }
                 Err(e) => return Err(e),
             };

@@ -55,6 +55,12 @@
   the notice names subagents that stopped too.
 - **Your messages survive compaction word for word.** nyq adds them to the summary
   itself instead of relying on the model's paraphrase.
+- **Calmer compaction.** The working line shows `Compacting 66%` with its own time.
+  Up to four of the newest turns stay word for word, also with `/compact`. Automatic
+  summaries reuse the prompt cache; others run without reasoning, and fall back once to a
+  model of another family on the same connection. A failed compaction no longer ends the
+  turn, and a message that is too long even afterwards returns to the input.
+  `NYQ_AUTO_COMPACT_PERCENT` (10 to 80) sets the threshold for one run.
 - **Images that don't break requests.** nyq sends an image only when it is at most
   3.75 MiB and 8,000 pixels per side, keeps a request within 30 MiB and 100 images, and
   retries with fewer when a provider still refuses the size. What it leaves out becomes a

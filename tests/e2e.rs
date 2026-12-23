@@ -327,8 +327,7 @@ fn headless_yolo_workspace_reads_and_local_commands_do_not_hit_the_boundary() {
 fn auto_compaction_and_resume_discard_earlier_tool_output() {
     let work = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
-    // Larger than the newest ~16% of the window that a summary keeps
-    // verbatim, so the summary has to cover the tool output too.
+    // Larger than the part of the window that a summary keeps verbatim, so the summary has to cover the tool output too.
     let notes = format!(
         "earlier unique tool output\n{}",
         "filler line\n".repeat(300)
@@ -359,7 +358,8 @@ fn auto_compaction_and_resume_discard_earlier_tool_output() {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
         let compact = &seen[1];
-        assert!(compact.get("tools").is_none());
+        // The same tools as the turn, so that the prompt cache still applies.
+        assert_eq!(compact["tools"], seen[0]["tools"]);
         let messages = compact["messages"].as_array().unwrap();
         assert_eq!(messages[messages.len() - 2]["role"], "tool");
         assert_eq!(messages[messages.len() - 2]["tool_call_id"], "call_1");

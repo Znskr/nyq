@@ -393,6 +393,9 @@ pub struct Screen {
     /// stops), and when the current wait began.
     paused: Duration,
     pause_start: Option<Instant>,
+    /// The running compaction: the share written and when it began. The turn
+    /// clock stops meanwhile.
+    compacting: Option<(u8, Instant)>,
     /// This turn's tool calls by kind, and its tokens (in, out).
     tally: Vec<(&'static str, usize)>,
     turn_tokens: (u64, u64),
@@ -832,6 +835,7 @@ impl Screen {
             busy: None,
             paused: Duration::ZERO,
             pause_start: None,
+            compacting: None,
             tally: Vec::new(),
             turn_tokens: (0, 0),
             thinking_since: None,
@@ -1363,14 +1367,21 @@ impl Screen {
             rows.push(self.classic_working_line(label, *start));
         } else if let Some((label, start)) = &self.busy {
             let mut facts = vec![chrome::clock(self.working_time(*start).as_secs())];
-            if self.turn_tokens != (0, 0) {
+            let progress = self.compaction_progress();
+            if let Some((_, took)) = &progress {
+                facts = vec![took.clone()];
+            }
+            let label = progress.as_ref().map_or(label, |(label, _)| label);
+            if progress.is_some() {
+                // The turn's own numbers stand still.
+            } else if self.turn_tokens != (0, 0) {
                 facts.push(format!(
                     "↑{} ↓{}",
                     tokens(self.turn_tokens.0),
                     tokens(self.turn_tokens.1)
                 ));
             }
-            if !self.tally.is_empty() {
+            if progress.is_none() && !self.tally.is_empty() {
                 facts.push(tally_text(&self.tally));
             }
             let detail = if self.live_block == Block::Reasoning {
@@ -1638,14 +1649,21 @@ impl Screen {
     fn classic_working_line(&self, label: &str, start: Instant) -> String {
         let w = self.width;
         let mut parts = vec![format!("{}s", self.working_time(start).as_secs())];
-        if self.turn_tokens != (0, 0) {
+        let progress = self.compaction_progress();
+        if let Some((_, took)) = &progress {
+            parts = vec![took.clone()];
+        }
+        let label = progress.as_ref().map_or(label, |(label, _)| label);
+        if progress.is_some() {
+            // The turn's own numbers stand still.
+        } else if self.turn_tokens != (0, 0) {
             parts.push(format!(
                 "↑{} ↓{}",
                 tokens(self.turn_tokens.0),
                 tokens(self.turn_tokens.1)
             ));
         }
-        if !self.tally.is_empty() {
+        if progress.is_none() && !self.tally.is_empty() {
             parts.push(tally_text(&self.tally));
         }
         if let Some(key) = self.keys.hint(KeyAction::Interrupt) {
@@ -2317,7 +2335,8 @@ impl Screen {
 
     /// Stop the turn clock while an approval or question waits for the user.
     fn sync_clock(&mut self) {
-        let waiting = self.busy.is_some() && (self.approval.is_some() || self.question.is_some());
+        let waiting = self.busy.is_some()
+            && (self.approval.is_some() || self.question.is_some() || self.compacting.is_some());
         match (waiting, self.pause_start) {
             (true, None) => self.pause_start = Some(Instant::now()),
             (false, Some(t)) => {
@@ -2774,6 +2793,28 @@ impl Screen {
         self.redraw();
     }
 
+    /// "Compacting 66%" and its own time, unless the user is stopping it.
+    fn compaction_progress(&self) -> Option<(String, String)> {
+        let (percent, since) = self.compacting?;
+        let stopping = self.cancel.as_ref().is_some_and(|c| c.is_cancelled());
+        (!stopping).then(|| {
+            (
+                format!("Compacting {percent}%"),
+                crate::agent::short_time(since.elapsed()),
+            )
+        })
+    }
+
+    fn set_compacting(&mut self, percent: Option<u8>) {
+        self.compacting = percent.map(|percent| {
+            let since = self
+                .compacting
+                .map_or_else(Instant::now, |(_, since)| since);
+            (percent, since)
+        });
+        self.redraw();
+    }
+
     fn set_label(&mut self, label: &str) {
         // Once the user asked to stop, progress updates don't hide that the
         // turn is winding down rather than working.
@@ -2806,6 +2847,7 @@ impl Screen {
         self.busy = label.map(|l| (l.to_string(), Instant::now()));
         self.paused = Duration::ZERO;
         self.pause_start = None;
+        self.compacting = None;
         self.tally.clear();
         self.turn_tokens = (0, 0);
         if self.closing {
@@ -5082,6 +5124,19 @@ impl Ui for TuiUi {
         self.s().print_info(&format!("  {msg}"), fg(GRAY));
     }
 
+    fn compacting(&mut self, percent: Option<u8>) {
+        self.s().set_compacting(percent);
+    }
+
+    fn compacted(&mut self, took: Duration) {
+        let mut s = self.s();
+        s.set_compacting(None);
+        s.print_info(
+            &format!("  {}", crate::agent::compacted_line(took)),
+            fg(GRAY),
+        );
+    }
+
     async fn ask(&mut self, question: &str, options: &[String]) -> Option<String> {
         ask_on(&self.screen, question, options).await
     }
@@ -6935,6 +6990,22 @@ mod tests {
         s.approval = None;
         s.redraw();
         assert!(s.pause_start.is_none() && s.paused >= Duration::from_secs(4));
+
+        // A compaction shows its own progress and time; the turn's stand still.
+        s.set_compacting(Some(0));
+        s.compacting.as_mut().unwrap().1 -= Duration::from_secs(75);
+        s.set_compacting(Some(66));
+        assert!(s.pause_start.is_some());
+        let text = super::super::render::strip_ansi(&s.pane().0.join("\n"));
+        assert!(text.contains("⠋ Compacting 66% · 1m15s "), "{text}");
+        chrome::test_style(false);
+        let text = super::super::render::strip_ansi(&s.pane().0.join("\n"));
+        assert!(text.contains("• Compacting 66% (1m15s · "), "{text}");
+        chrome::test_style(true);
+        s.set_compacting(None);
+        assert!(s.pause_start.is_none());
+        let text = super::super::render::strip_ansi(&s.pane().0.join("\n"));
+        assert!(text.contains("⠋ Running bash"), "{text}");
         assert_eq!(tally_text(&[("edit", 2), ("tool", 1)]), "2 edited, 1 tool");
     }
 
