@@ -314,6 +314,12 @@ async fn run() -> Result<()> {
     if let Err(e) = themes::check(&home, &user_settings.theme) {
         color_warnings.push(format!("theme: {e:#}; using nyq's own colors"));
     }
+    let named = std::env::var("NYQ_THEME").unwrap_or_default();
+    if !named.trim().is_empty() {
+        if let Err(e) = themes::check(&home, named.trim()) {
+            color_warnings.push(format!("NYQ_THEME: {e:#}; using the theme setting"));
+        }
+    }
     let trust_repo = cli.trust_repo || user_settings.ci_trust_repo;
     settings::install(user_settings);
     prompt::configure_ci_instructions(profiles::is_ci(), trust_repo);

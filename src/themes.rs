@@ -9,7 +9,8 @@ use clap::Subcommand;
 use nu_ansi_term::Color;
 use serde_json::{json, Value};
 
-use crate::ui::theme::{parse as parse_mode, Theme, ROLES};
+use crate::settings::schema::closest;
+use crate::ui::theme::{parse as parse_mode, Theme, OFF, ROLES};
 
 /// Role colors in `ROLES` order; None keeps nyq's own color.
 pub type Colors = [Option<Color>; ROLES.len()];
@@ -62,6 +63,9 @@ const SYNTAX: [(&str, &str); 3] = [
 ];
 const MAX_BYTES: u64 = 1024 * 1024;
 
+/// The endings of two files that are one theme.
+const PAIRS: [(&str, &str); 2] = [("-dark", "-light"), ("_dark", "_light")];
+
 pub fn dir(home: &Path) -> PathBuf {
     home.join("themes")
 }
@@ -109,13 +113,15 @@ pub fn load(home: &Path, name: &str) -> Result<Named> {
     if exists(&file("")) {
         return read(&file(""));
     }
-    let (dark, light) = (file("-dark"), file("-light"));
-    if exists(&dark) && exists(&light) {
-        let (d, l) = (read(&dark)?, read(&light)?);
-        return Ok(Named {
-            dark: d.dark.or(d.light),
-            light: l.light.or(l.dark),
-        });
+    for (dark, light) in PAIRS {
+        let (dark, light) = (file(dark), file(light));
+        if exists(&dark) && exists(&light) {
+            let (d, l) = (read(&dark)?, read(&light)?);
+            return Ok(Named {
+                dark: d.dark.or(d.light),
+                light: l.light.or(l.dark),
+            });
+        }
     }
     builtin(name).with_context(|| {
         format!(
@@ -128,22 +134,59 @@ pub fn load(home: &Path, name: &str) -> Result<Named> {
 
 /// Read one theme file.
 pub fn read(path: &Path) -> Result<Named> {
-    let load = || -> Result<Named> {
-        let meta = std::fs::metadata(path)?;
-        if !meta.is_file() || meta.len() > MAX_BYTES {
-            bail!("not a regular file under 1 MB");
-        }
-        parse(&std::fs::read_to_string(path)?)
-    };
-    load().with_context(|| format!("theme file {}", path.display()))
+    read_text(path)
+        .and_then(|text| parse(&text))
+        .with_context(|| format!("theme file {}", path.display()))
+}
+
+fn read_text(path: &Path) -> Result<String> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        bail!("not a regular file under 1 MB");
+    }
+    Ok(std::fs::read_to_string(path)?)
 }
 
 fn parse(text: &str) -> Result<Named> {
-    let v: Value = serde_json::from_str(&strip_jsonc(text)).context("not valid JSON")?;
+    let (theme, problems) = examine(text);
+    match problems.into_iter().find(|p| p.error) {
+        Some(p) => bail!("{}", p.message),
+        None => Ok(theme),
+    }
+}
+
+/// Something wrong in a theme file. An error keeps it from loading.
+#[derive(Debug, PartialEq)]
+struct Problem {
+    error: bool,
+    message: String,
+}
+
+/// Everything a theme file says, and everything wrong with it.
+fn examine(text: &str) -> (Named, Vec<Problem>) {
+    let mut problems = Vec::new();
+    let mut note = |error, message| problems.push(Problem { error, message });
+    let v: Value = match serde_json::from_str(&strip_jsonc(text)) {
+        Ok(v) => v,
+        Err(e) => {
+            note(true, format!("not valid JSON: {e}"));
+            return (Named::default(), problems);
+        }
+    };
+    let background = match color(&v["colors"]["editor.background"], None) {
+        Some(Color::Rgb(r, g, b)) => Some((r, g, b)),
+        _ => None,
+    };
     let mode = match v["type"].as_str().or(v["uiTheme"].as_str()) {
-        None | Some("dark" | "hc" | "hcDark" | "vs-dark" | "hc-black") => Theme::Dark,
+        // Files that do not say are for the background they were made on.
+        None => background.map_or(Theme::Dark, crate::ui::theme::from_rgb),
+        Some("dark" | "hc" | "hcDark" | "vs-dark" | "hc-black") => Theme::Dark,
         Some("light" | "hcLight" | "vs" | "hc-light") => Theme::Light,
-        Some(other) => bail!("type must be \"dark\" or \"light\", not `{other}`"),
+        Some(other) => {
+            let message = format!("type must be \"dark\" or \"light\", not `{other}`");
+            note(true, message);
+            Theme::Dark
+        }
     };
     let mut colors: Colors = [None; ROLES.len()];
     for (i, keys) in KEYS.iter().enumerate() {
@@ -160,14 +203,32 @@ fn parse(text: &str) -> Result<Named> {
             })
             .or_else(|| keys[1..].iter().find_map(named));
         if let Some((at, value)) = found {
-            colors[i] =
-                Some(color(value).with_context(|| format!("{at}: expected a color, got {value}"))?);
+            colors[i] = color(value, background);
+            if colors[i].is_none() {
+                note(true, format!("{at}: expected a color, got {value}"));
+            }
         }
     }
-    if colors.iter().all(Option::is_none) {
-        bail!("no colors nyq can use (expected `colors` with names such as `blue` or `terminal.ansiBlue`)");
+    // VS Code files have hundreds of names nyq does not use. A plain word is
+    // more likely a misspelled role.
+    for key in v["colors"].as_object().into_iter().flat_map(|c| c.keys()) {
+        let plain = key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c == '_' || c == '-');
+        if plain && key != "foreground" && !ROLES.iter().any(|r| r.0 == key) {
+            let near = closest(key, ROLES.iter().map(|r| r.0))
+                .map(|r| format!(" (did you mean {r}?)"))
+                .unwrap_or_default();
+            note(false, format!("colors.{key} is not a color nyq uses{near}"));
+        }
     }
-    Ok(match mode {
+    if colors.iter().all(Option::is_none) && !problems.iter().any(|p| p.error) {
+        problems.push(Problem {
+            error: true,
+            message: "no colors nyq can use (expected `colors` with names such as `blue` or `terminal.ansiBlue`)".into(),
+        });
+    }
+    let theme = match mode {
         Theme::Dark => Named {
             dark: Some(colors),
             light: None,
@@ -176,7 +237,8 @@ fn parse(text: &str) -> Result<Named> {
             dark: None,
             light: Some(colors),
         },
-    })
+    };
+    (theme, problems)
 }
 
 /// The VS Code token color whose scope is `scope` or the closest below it.
@@ -206,20 +268,35 @@ fn token<'a>(v: &'a Value, scope: &str) -> Option<&'a Value> {
         .map(|(_, c)| c)
 }
 
-/// `#rgb`, `#rrggbb`, `#rrggbbaa` (alpha ignored) or a color index 0-255.
-fn color(v: &Value) -> Option<Color> {
+/// `#rgb`, `#rrggbb`, a color index 0-255, or either hex form with alpha,
+/// which is mixed with `background` when that is known.
+fn color(v: &Value, background: Option<(u8, u8, u8)>) -> Option<Color> {
     let Some(hex) = v.as_str().and_then(|s| s.trim().strip_prefix('#')) else {
         return crate::ui::theme::parse_color(v);
     };
     if !hex.is_ascii() {
         return None;
     }
-    let hex = match hex.len() {
-        3 | 4 => hex[..3].chars().flat_map(|c| [c, c]).collect(),
-        8 => hex[..6].to_string(),
+    let hex: String = match hex.len() {
+        3 | 4 => hex.chars().flat_map(|c| [c, c]).collect(),
         _ => hex.to_string(),
     };
-    crate::ui::theme::parse_color(&Value::from(format!("#{hex}")))
+    let (rgb, alpha) = match hex.len() {
+        8 => (&hex[..6], u16::from_str_radix(&hex[6..], 16).ok()?),
+        _ => (hex.as_str(), 255),
+    };
+    let found = crate::ui::theme::parse_color(&Value::from(format!("#{rgb}")))?;
+    let (Color::Rgb(r, g, b), Some(under)) = (found, background) else {
+        return Some(found);
+    };
+    let mix = |over: u8, under: u8| {
+        ((u16::from(over) * alpha + u16::from(under) * (255 - alpha)) / 255) as u8
+    };
+    Some(Color::Rgb(
+        mix(r, under.0),
+        mix(g, under.1),
+        mix(b, under.2),
+    ))
 }
 
 /// VS Code themes may have comments and trailing commas; JSON may not.
@@ -285,11 +362,13 @@ pub fn list(home: &Path) -> Vec<Entry> {
         .collect();
     stems.sort();
     let paired = |stem: &str| {
-        let family = stem
-            .strip_suffix("-dark")
-            .or_else(|| stem.strip_suffix("-light"))?;
-        let has = |suffix| stems.contains(&format!("{family}{suffix}"));
-        (has("-dark") && has("-light")).then(|| family.to_string())
+        PAIRS.iter().find_map(|(dark, light)| {
+            let family = stem
+                .strip_suffix(dark)
+                .or_else(|| stem.strip_suffix(light))?;
+            let has = |suffix| stems.contains(&format!("{family}{suffix}"));
+            (has(dark) && has(light)).then(|| family.to_string())
+        })
     };
     let mut user: Vec<String> = stems
         .iter()
@@ -316,7 +395,7 @@ pub fn list(home: &Path) -> Vec<Entry> {
 
 /// Every value the `theme` setting can take, broken files left out.
 pub fn names(home: &Path) -> Vec<String> {
-    ["auto", "dark", "light"]
+    ["auto", "dark", "light", OFF]
         .into_iter()
         .map(String::from)
         .chain(
@@ -330,7 +409,7 @@ pub fn names(home: &Path) -> Vec<String> {
 
 /// Whether the `theme` setting may be `name`.
 pub fn check(home: &Path, name: &str) -> Result<()> {
-    if name == "auto" || parse_mode(name).is_some() {
+    if name == "auto" || name == OFF || parse_mode(name).is_some() {
         return Ok(());
     }
     load(home, name).map(|_| ())
@@ -344,16 +423,178 @@ pub enum ThemeCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Print the theme in use.
+    /// Print the theme in use, what chose it and the background it is for.
     Show {
         /// Print JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Check that a theme file loads.
-    Check { path: PathBuf },
+    /// Check that a theme loads and list everything wrong with it.
+    Check {
+        /// A theme's name, or a file.
+        #[arg(value_name = "NAME|FILE")]
+        theme: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Save the theme, as `nyq config set theme NAME` does.
-    Set { name: String },
+    Set {
+        name: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a JSON Schema of theme files, for editors.
+    Schema,
+}
+
+/// The files of the theme called `name`; none for a built-in one.
+fn files(home: &Path, name: &str) -> Vec<PathBuf> {
+    let file = |suffix: &str| dir(home).join(format!("{name}{suffix}.json"));
+    let found = |suffixes: &[&str]| {
+        let paths: Vec<PathBuf> = suffixes.iter().map(|s| file(s)).collect();
+        paths.iter().all(|p| p.is_file()).then_some(paths)
+    };
+    if !valid_name(name) {
+        return Vec::new();
+    }
+    found(&[""])
+        .or_else(|| PAIRS.iter().find_map(|(d, l)| found(&[d, l])))
+        .unwrap_or_default()
+}
+
+/// `nyq theme check`: every problem of a theme's files.
+fn check_command(home: &Path, theme: &str, as_json: bool) -> Result<()> {
+    let path = Path::new(theme);
+    let paths = if theme.contains(std::path::MAIN_SEPARATOR) || path.is_file() {
+        vec![path.to_path_buf()]
+    } else {
+        // An unknown name fails here.
+        if files(home, theme).is_empty() {
+            check(home, theme)?;
+        }
+        files(home, theme)
+    };
+    let mut ok = true;
+    let mut reports = Vec::new();
+    let mut out = String::new();
+    for path in &paths {
+        let (found, mut problems) = match read_text(path) {
+            Ok(text) => examine(&text),
+            Err(e) => {
+                let message = format!("{e:#}");
+                let error = true;
+                (Named::default(), vec![Problem { error, message }])
+            }
+        };
+        problems.sort_by_key(|p| !p.error);
+        let loads = !problems.iter().any(|p| p.error);
+        ok &= loads;
+        let colors = found.dark.as_ref().or(found.light.as_ref());
+        let missing: Vec<&str> = ROLES
+            .iter()
+            .zip(colors.into_iter().flatten())
+            .filter(|(_, c)| loads && c.is_none())
+            .map(|((name, _), _)| *name)
+            .collect();
+        if as_json {
+            let problems: Vec<Value> = problems
+                .iter()
+                .map(|p| {
+                    let severity = if p.error { "error" } else { "warning" };
+                    json!({"severity": severity, "message": p.message})
+                })
+                .collect();
+            reports.push(json!({"path": path, "ok": loads, "problems": problems,
+                "background": loads.then(|| modes(&found)), "missing": missing}));
+            continue;
+        }
+        out.push_str(&if loads {
+            let background = modes(&found);
+            format!("{}: loads, for a {background} background\n", path.display())
+        } else {
+            format!("{}: does not load\n", path.display())
+        });
+        for p in &problems {
+            let severity = if p.error { "error" } else { "warning" };
+            out.push_str(&format!("  {severity}: {}\n", p.message));
+        }
+        if !missing.is_empty() {
+            let missing = missing.join(", ");
+            out.push_str(&format!("nyq's own colors are used for: {missing}\n"));
+        }
+    }
+    if as_json {
+        println!("{:#}", json!({"theme": theme, "ok": ok, "files": reports}));
+        if !ok {
+            // The JSON already says what is wrong.
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if paths.is_empty() {
+        out = format!("{theme}: built-in\n");
+    }
+    crate::config_cli::print(&crate::textsafe::escape_controls(&out))?;
+    anyhow::ensure!(ok, "the theme does not load");
+    Ok(())
+}
+
+/// What chose the theme, its files, and the background its colors are for.
+fn describe(home: &Path, current: &str) -> Value {
+    use crate::ui::theme;
+    let setting = &crate::settings::current().theme;
+    let from_env = std::env::var("NYQ_THEME").is_ok_and(|v| v.trim() == current)
+        && check(home, current).is_ok();
+    let origin = if from_env {
+        "env:NYQ_THEME".to_string()
+    } else {
+        let all = crate::settings::dump_config();
+        all["settings"]["theme"]["source"]
+            .as_str()
+            .unwrap_or("default")
+            .to_string()
+    };
+    theme::init(setting, false);
+    let only = match load(home, current) {
+        Ok(t) => t.dark.is_none() || t.light.is_none(),
+        Err(_) => parse_mode(current).is_some(),
+    };
+    let known = if only {
+        "the theme"
+    } else if std::env::var_os("COLORFGBG").is_some() {
+        "COLORFGBG"
+    } else {
+        "assumed; the interactive UI asks the terminal"
+    };
+    json!({"theme": current, "origin": origin, "files": files(home, current),
+        "background": if theme::light_on() { "light" } else { "dark" }, "background_from": known,
+        "error": check(home, current).err().map(|e| format!("{e:#}"))})
+}
+
+/// A JSON Schema of the theme files nyq defines (VS Code's have more).
+fn schema() -> Value {
+    let color = json!({"anyOf": [
+        {"type": "string", "pattern": "^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"},
+        {"type": "integer", "minimum": 0, "maximum": 255}
+    ]});
+    let colors: serde_json::Map<String, Value> = ROLES
+        .iter()
+        .map(|(name, _)| (name.to_string(), color.clone()))
+        .collect();
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "nyq theme",
+        "type": "object",
+        "required": ["colors"],
+        "properties": {
+            "$schema": {"type": "string"},
+            "name": {"type": "string"},
+            "type": {"enum": ["dark", "light"], "description": "the background the colors are for"},
+            "colors": {"type": "object", "properties": colors},
+        },
+    })
 }
 
 /// What `theme` works on a dark and a light background.
@@ -374,6 +615,7 @@ pub fn run(home: &Path, action: Option<ThemeCommand>) -> Result<()> {
                 ("auto", "follows the terminal background"),
                 ("dark", "nyq's own colors, dark background"),
                 ("light", "nyq's own colors, light background"),
+                (OFF, "the terminal's own colors"),
             ];
             let mut out = String::new();
             if json {
@@ -408,37 +650,37 @@ pub fn run(home: &Path, action: Option<ThemeCommand>) -> Result<()> {
             crate::config_cli::print(&out)
         }
         ThemeCommand::Show { json } => {
-            let problem = check(home, &current).err().map(|e| format!("{e:#}"));
+            let shown = describe(home, &current);
             if json {
-                println!("{}", json!({"theme": current, "error": problem}));
-            } else {
-                println!("{current}");
-                if let Some(p) = problem {
-                    bail!("{p}");
-                }
+                println!("{shown}");
+                return Ok(());
             }
-            Ok(())
-        }
-        ThemeCommand::Check { path } => {
-            let theme = read(&path)?;
-            let colors = theme.dark.as_ref().or(theme.light.as_ref());
-            let missing: Vec<&str> = ROLES
-                .iter()
-                .zip(colors.into_iter().flatten())
-                .filter(|(_, c)| c.is_none())
-                .map(|((name, _), _)| *name)
-                .collect();
+            println!("{current}");
+            if let Some(p) = shown["error"].as_str() {
+                bail!("{p}");
+            }
+            let text = |key: &str| shown[key].as_str().unwrap_or_default().to_string();
+            println!("  set by: {}", text("origin"));
+            for file in files(home, &current) {
+                println!("  file: {}", file.display());
+            }
             println!(
-                "{}: loads, for a {} background",
-                path.display(),
-                modes(&theme)
+                "  background: {} ({})",
+                text("background"),
+                text("background_from")
             );
-            if !missing.is_empty() {
-                println!("nyq's own colors are used for: {}", missing.join(", "));
-            }
             Ok(())
         }
-        ThemeCommand::Set { name } => crate::config_cli::run(
+        ThemeCommand::Check { theme, json } => check_command(home, &theme, json),
+        ThemeCommand::Set { name, json } if json => {
+            check(home, &name)?;
+            let change = (vec!["theme".to_string()], Some(Value::from(name.as_str())));
+            crate::settings::file::write_changes(home, &[change])?;
+            let path = crate::settings::file::user_path(home);
+            println!("{}", json!({"theme": name, "saved_in": path}));
+            Ok(())
+        }
+        ThemeCommand::Set { name, .. } => crate::config_cli::run(
             home,
             Some(crate::config_cli::ConfigCommand::Set {
                 key: "theme".into(),
@@ -446,6 +688,7 @@ pub fn run(home: &Path, action: Option<ThemeCommand>) -> Result<()> {
                 workspace: false,
             }),
         ),
+        ThemeCommand::Schema => crate::config_cli::print(&format!("{:#}\n", schema())),
     }
 }
 
@@ -473,7 +716,10 @@ mod tests {
         assert!(t.dark.is_none());
         assert_eq!(role(&t.light, "blue"), Some(Color::Rgb(0x34, 0x47, 0x5F)));
         assert!(load(home.path(), "ink-blue").is_err());
-        assert_eq!(names(home.path())[..4], ["auto", "dark", "light", "dusk"]);
+        assert_eq!(
+            names(home.path())[..5],
+            ["auto", "dark", "light", "off", "dusk"]
+        );
     }
 
     #[test]
@@ -509,6 +755,42 @@ mod tests {
     }
 
     #[test]
+    fn every_problem_is_listed_and_words_get_a_suggestion() {
+        let (_, found) = examine(
+            r##"{"type": "blue", "colors": {"red": "azure", "blu": "#123456", "tab.border": "#fff"}}"##,
+        );
+        let text: Vec<_> = found
+            .iter()
+            .map(|p| (p.error, p.message.as_str()))
+            .collect();
+        assert_eq!(text.len(), 3, "{text:?}");
+        assert!(text[0].0 && text[0].1.starts_with("type must be"));
+        assert!(text[1].0 && text[1].1.starts_with("colors.red"));
+        assert_eq!(
+            text[2],
+            (
+                false,
+                "colors.blu is not a color nyq uses (did you mean blue?)"
+            )
+        );
+    }
+
+    #[test]
+    fn the_editor_background_sets_the_mode_and_takes_alpha() {
+        let t =
+            parse(r##"{"colors": {"editor.background": "#ffffff", "foreground": "#00000080"}}"##)
+                .unwrap();
+        assert!(t.dark.is_none());
+        assert_eq!(role(&t.light, "mid"), Some(Color::Rgb(127, 127, 127)));
+    }
+
+    #[test]
+    fn schema_covers_every_role() {
+        let colors = &schema()["properties"]["colors"]["properties"];
+        assert_eq!(colors.as_object().unwrap().len(), ROLES.len());
+    }
+
+    #[test]
     fn files_in_the_themes_folder_are_listed() {
         let home = tempfile::tempdir().unwrap();
         let theme = |mode: &str, blue: &str| {
@@ -516,6 +798,8 @@ mod tests {
         };
         write(home.path(), "sea-dark.json", &theme("dark", "#000001"));
         write(home.path(), "sea-light.json", &theme("light", "#000002"));
+        write(home.path(), "tide_dark.json", &theme("dark", "#000004"));
+        write(home.path(), "tide_light.json", &theme("light", "#000005"));
         write(home.path(), "ink.json", &theme("dark", "#000003"));
         write(home.path(), "broken.json", "{");
         write(home.path(), "notes.txt", "not a theme");
@@ -530,12 +814,16 @@ mod tests {
             ("broken", false),
             ("ink", true),
             ("sea", true),
+            ("tide", true),
         ];
         assert_eq!(all, want.map(|(n, ok)| (n.to_string(), ok)));
         assert!(!names(home.path()).contains(&"broken".to_string()));
         let sea = load(home.path(), "sea").unwrap();
         assert_eq!(role(&sea.dark, "blue"), Some(Color::Rgb(0, 0, 1)));
         assert_eq!(role(&sea.light, "blue"), Some(Color::Rgb(0, 0, 2)));
+        assert!(load(home.path(), "tide").unwrap().light.is_some());
+        assert_eq!(files(home.path(), "tide").len(), 2);
+        assert!(files(home.path(), "moss").is_empty());
         // A user's file wins over the built-in theme of that name.
         assert!(load(home.path(), "ink").unwrap().light.is_none());
     }

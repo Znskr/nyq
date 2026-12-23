@@ -31,6 +31,11 @@
   folder only, `on` and `off` for switches, and `nyq config schema` for editors. An
   optional setting that is not set prints `not set` instead of an error. Shell completion
   offers setting keys and fixed values.
+- **Themes.** `off` uses the terminal's own colors. `nyq theme check` takes a name too and
+  lists every problem with suggestions, `nyq theme show` says what chose the theme and
+  for which background, and `nyq theme schema` helps editors. `/theme` completes your own
+  themes, `NAME_dark.json` and `NAME_light.json` are a pair, a color's alpha is mixed with
+  the theme's background, and an unusable `NYQ_THEME` is reported instead of ignored.
 - New settings `context` (leave out project instruction files) and
   `max_tool_result_bytes`, and variables `NYQ_AUTO_COMPACT`, `NYQ_CLASSIFIER_MODEL` and
   `SYNC_UPDATES=off`. Context limits take `0`, stop at 64 MiB and cut text after a whole

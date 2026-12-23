@@ -1024,18 +1024,30 @@ fn arg_suggestions(line: &str) -> Vec<Suggestion> {
         (&words[1..words.len() - 1], words[words.len() - 1])
     };
     let head = &line[..line.len() - partial.len()];
-    crate::slash::arg_options(words[0], prior)
+    let suggest = |name: &str, detail: &str, more: bool| Suggestion {
+        label: name.to_string(),
+        detail: detail.to_string(),
+        tag: String::new(),
+        fill: format!("{head}{name}"),
+        run: !more,
+        arg: true,
+    };
+    let known = crate::slash::arg_options(words[0], prior);
+    let mut found: Vec<Suggestion> = known
         .iter()
         .filter(|(name, _, _)| name.starts_with(&partial.to_lowercase()))
-        .map(|(name, desc, more)| Suggestion {
-            label: name.to_string(),
-            detail: desc.to_string(),
-            tag: String::new(),
-            fill: format!("{head}{name}"),
-            run: !more,
-            arg: true,
-        })
-        .collect()
+        .map(|(name, desc, more)| suggest(name, desc, *more))
+        .collect();
+    if words[0] == "/theme" && prior.is_empty() {
+        // The themes in the themes folder too.
+        found.extend(
+            crate::themes::names(&crate::config::home())
+                .iter()
+                .filter(|name| name.starts_with(partial) && !known.iter().any(|k| k.0 == *name))
+                .map(|name| suggest(name, "your theme", false)),
+        );
+    }
+    found
 }
 
 fn normalize(text: &str) -> String {

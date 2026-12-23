@@ -746,7 +746,7 @@ shortened (default 16384, from 1024 to 1048576); a project may set it too.
 | Desktop notifications (`/notifications [on\|off\|after N]`) | on/off | `notify-send`/`osascript` in a local desktop session, otherwise the terminal's OSC 9 / OSC 777 notification (passed through tmux) |
 | Long turn after | seconds | threshold for the bell and notifications |
 | Status line segments (`/statusline [segment…]`) | on/off | effort · model, session title, provider, context, tokens, sandbox and permission mode, folder, branch |
-| Theme (`theme`) | auto/dark/light or a named theme | see [Themes](#themes); `auto` follows the background. `NYQ_THEME` overrides it |
+| Theme (`theme`) | auto/dark/light/off or a named theme | see [Themes](#themes); `auto` follows the background. `NYQ_THEME` overrides it |
 | Theme colors (`theme_colors`, file only) | role = `"#rrggbb"` or 0-255 | replace single role colors (below); a project may set these too |
 | UI style (`ui_style`) | classic/fancy | `classic` (default): plain bars and bullets; `fancy`: logo banner, rounded input box, colored status line with a context gauge, ✓/✗ tool marks and times |
 | Collapse tool calls (`collapse_tool_calls`) | on/off | show finished tool groups as their summary line only (`Ctrl+O` shows everything) |
@@ -760,12 +760,15 @@ shortened (default 16384, from 1024 to 1048576); a project may set it too.
 `/theme` opens a picker that previews each theme as you move; Enter saves it and
 Esc goes back. `/theme NAME` or `nyq theme set NAME` sets one directly. nyq ships
 `dusk`, `harbor`, `ink` and `moss`, each with colors for dark and light
-terminals; add `-dark` or `-light` to a name to use only that side.
+terminals; add `-dark` or `-light` to a name to use only that side. `off` uses nothing
+but the terminal's own 16 colors, without fills.
 
 Your own themes are files in `~/.nyq/themes`: `NAME.json`, or `NAME-dark.json` and
-`NAME-light.json` as a pair. A file has a `type` (`dark` or `light`) and `colors` by
-role (the table below); VS Code theme files work too. nyq sets text colors
-only, not the terminal background.
+`NAME-light.json` (or `_dark` and `_light`) as a pair. A file has a `type` (`dark` or
+`light`) and `colors` by role (the table below); VS Code theme files work too. Without a
+`type`, a file's `editor.background` decides. nyq sets text colors only, not the
+terminal background. Commands that nyq runs in the interactive UI get `COLORFGBG`, so
+that they can pick colors for the same background.
 
 ```json
 {"type": "dark", "colors": {"blue": "#7aa2f7", "green": "#9ece6a"}}
@@ -773,7 +776,10 @@ only, not the terminal background.
 
 ```sh
 nyq theme                          # list themes, marking the one in use
-nyq theme check my-theme.json      # does it load, and which roles does it set
+nyq theme show                     # the one in use, what set it, and the background
+nyq theme check my-theme.json      # everything wrong with it; also by name
+nyq theme set moss                 # with --json for scripts
+nyq theme schema                   # JSON Schema of theme files, for editors
 ```
 
 `theme_colors` overrides the UI's role colors, on top of any theme. Top-level entries apply to both

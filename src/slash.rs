@@ -138,6 +138,7 @@ const THEME: &[ArgOption] = &[
     ("auto", "follow the terminal background", false),
     ("dark", "colors for a dark background", false),
     ("light", "colors for a light background", false),
+    ("off", "the terminal's own colors", false),
     ("dusk", "violet and soft pastels", false),
     ("harbor", "sea blue and slate", false),
     ("ink", "nearly monochrome", false),

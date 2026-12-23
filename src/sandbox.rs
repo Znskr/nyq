@@ -1407,6 +1407,9 @@ pub fn shell_command(
     };
     let mut c = shell_process(&argv);
     c.current_dir(cwd);
+    if let Some(colors) = crate::ui::theme::colorfgbg() {
+        c.env("COLORFGBG", colors);
+    }
     // The helper process and the shell it spawns both inherit the scrubbed set.
     if policy.mode != Mode::Off {
         crate::envscrub::apply_sandbox(&mut c, &crate::envscrub::sandbox_passthrough());
