@@ -4537,13 +4537,20 @@ mod tests {
             assert!(read.status.success(), "network {network}: {read:?}");
             let read = run("/bin/cat", &[secret.as_os_str()]);
             assert!(!read.status.success(), "network {network}: {read:?}");
+            // Not `nc -zU`: it fails on macOS even without a sandbox.
             let connect = |sock: &Path| {
-                run("/usr/bin/nc", &["-zU".as_ref(), sock.as_os_str()])
-                    .status
-                    .success()
+                let script = "use IO::Socket::UNIX; \
+                    print IO::Socket::UNIX->new(Peer => shift) ? 'connected' : $!";
+                let out = run(
+                    "/usr/bin/perl",
+                    &["-e".as_ref(), script.as_ref(), sock.as_os_str()],
+                );
+                String::from_utf8_lossy(&out.stdout).into_owned()
             };
-            assert!(!connect(&hidden_sock), "network {network}");
-            assert_eq!(connect(&open_sock), network);
+            let denied = "Operation not permitted";
+            assert_eq!(connect(&hidden_sock), denied, "network {network}");
+            let expected = if network { "connected" } else { denied };
+            assert_eq!(connect(&open_sock), expected, "network {network}");
         }
     }
 
