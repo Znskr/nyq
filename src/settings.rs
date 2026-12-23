@@ -433,6 +433,10 @@ pub struct Settings {
     /// adds to the user's.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disabled_skills: Vec<String>,
+    /// Folders outside your home that linked skills may live in (absolute
+    /// paths without `..`, at most 32). A project may not set it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skill_symlink_authorities: Vec<String>,
     /// The session working set (`open`/`focus`/`close` and its trailing note).
     pub workset: Workset,
     /// The intent log shown in the trailing note.
@@ -494,6 +498,7 @@ impl Default for Settings {
             request_retries_after_send: DEFAULT_REQUEST_RETRIES_AFTER_SEND,
             provider_stream_limits: ProviderStreamLimits::default(),
             disabled_skills: Vec::new(),
+            skill_symlink_authorities: Vec::new(),
             workset: Workset::default(),
             intents: Intents::default(),
             acp: Acp::default(),

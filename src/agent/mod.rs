@@ -27,6 +27,8 @@ mod ui;
 // `crate::agent::X` path. Some are only used by tests or by other
 // workstreams' code, hence the `allow`.
 pub use ask::{AskUserTool, ASK_USER};
+pub(crate) use carry::prompt_text;
+pub(crate) use compact::is_context_overflow;
 pub use compact::{set_auto_compact_percent, start_auto_compact};
 pub(crate) use cutoff::final_answer;
 pub use cutoff::OutputLimit;
@@ -51,7 +53,7 @@ pub use task::TaskRuntime;
 #[cfg(test)]
 pub(crate) use test_support::test_agent;
 pub(crate) use ui::{compacted_line, short_time};
-pub use ui::{Approval, ApprovalRequest, Approver, Steering, Ui};
+pub use ui::{Approval, ApprovalRequest, Approver, Call, Steering, Ui};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -133,7 +135,9 @@ pub struct Agent {
     /// Nested instruction files already inserted in this conversation, keyed
     /// structurally by canonical path and content hash rather than by text in
     /// attacker-controlled tool output.
-    pub(crate) nested_instructions: HashSet<String>,
+    pub(crate) nested_instructions: HashMap<String, NestedInstructions>,
+    /// Shares the permission mode with this agent's subagents.
+    pub(crate) mode_link: ModeLink,
     /// The session working set (`open`/`focus`/`close`, plus the intent log).
     /// Contents are rendered from disk into the trailing note; membership is
     /// saved with the session (`Session::save_workset`).
@@ -143,6 +147,42 @@ pub struct Agent {
     pub task: TaskRuntime,
     /// Diagnostic records: who this agent is in them (see `crate::events`).
     pub events: crate::events::Scope,
+}
+
+/// How subagents follow the permission mode of the agent that started them:
+/// it may change while they work.
+#[derive(Default)]
+pub(crate) struct ModeLink {
+    /// This agent's mode, as a [`Mode::code`](crate::permissions::Mode::code).
+    own: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// The parent's mode, and the strictest mode asked for this agent.
+    parent: Option<ParentMode>,
+}
+
+type ParentMode = (
+    std::sync::Arc<std::sync::atomic::AtomicU8>,
+    crate::permissions::Mode,
+);
+
+impl ModeLink {
+    /// The link of a subagent whose mode is never looser than `cap`.
+    pub(crate) fn child(
+        parent: std::sync::Arc<std::sync::atomic::AtomicU8>,
+        cap: crate::permissions::Mode,
+    ) -> Self {
+        Self {
+            own: Default::default(),
+            parent: Some((parent, cap)),
+        }
+    }
+}
+
+/// A folder's instruction file the model was given.
+pub(crate) struct NestedInstructions {
+    /// The turn it was last given or mentioned in.
+    turn: String,
+    /// Exactly what was added to a tool result.
+    text: String,
 }
 
 impl Agent {
@@ -156,6 +196,7 @@ impl Agent {
             effort: self.provider.effort().map(Into::into),
             fast: self.provider.fast(),
             connection: self.provider.connection().map(|c| c.identity),
+            instructions: s.instructions().map(Into::into),
         };
         if let Err(e) = s.set_prefs(&prefs) {
             crate::ui::error(&format!("could not save session settings: {e:#}"));
@@ -224,6 +265,30 @@ impl Agent {
         if let Some(s) = &self.session {
             self.provider.set_conversation(&s.id);
         }
+    }
+
+    /// Take over a change of the parent's permission mode, and pass this
+    /// agent's on to its own subagents.
+    pub(crate) fn sync_mode(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if let Some((parent, cap)) = &self.mode_link.parent {
+            let parent = crate::permissions::Mode::from_code(parent.load(SeqCst));
+            self.permission_mode = parent.stricter(*cap);
+        }
+        self.mode_link
+            .own
+            .store(self.permission_mode.code(), SeqCst);
+    }
+
+    /// A turn without a new message, for what subagents reported since the
+    /// last one: the step loop puts that into the conversation first.
+    pub async fn report_turn(
+        &mut self,
+        ui: &mut dyn Ui,
+        cancel: CancellationToken,
+    ) -> Result<TurnEnd> {
+        self.bind_conversation();
+        self.drive(ui, cancel, false).await
     }
 
     /// Run one user turn to completion (or cancellation).
@@ -384,11 +449,22 @@ impl Agent {
             anyhow::bail!("Interrupted.");
         }
         self.bind_conversation();
-        let mut items = self.request_items().into_owned();
-        items.push(Item::user(TITLE_PROMPT));
+        let items = [Item::user(format!(
+            "{}\n\n{TITLE_PROMPT}",
+            title_source(&self.items)
+        ))];
+        // The connection's own model for titles, when it names one.
+        let small = self.provider.connection().and_then(|c| c.title_model);
+        let titles = small.map(|model| {
+            let mut provider = self.provider.fork();
+            provider.set_model(model);
+            provider.set_effort(None);
+            provider
+        });
+        let asked = titles.as_deref().unwrap_or(self.provider.as_ref());
         let specs = [];
         let req = Request {
-            system: &self.system,
+            system: "",
             items: &items,
             tools: &specs,
         };
@@ -397,10 +473,15 @@ impl Agent {
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => anyhow::bail!("Interrupted."),
-            r = crate::provider::stream_with_retry(self.provider.as_ref(), req, &mut ignore) => r?,
+            r = crate::provider::stream_with_retry(asked, req, &mut ignore) => r?,
         };
         self.stats.api_time += started.elapsed();
+        // Usage is recorded under the model that was asked.
+        let own = titles.map(|t| std::mem::replace(&mut self.provider, t));
         self.record_usage(response.usage);
+        if let Some(own) = own {
+            self.provider = own;
+        }
         let raw: String = response
             .items
             .iter()
@@ -475,6 +556,37 @@ impl Agent {
         }
         self.push(item);
     }
+}
+
+/// Messages a title is made from, and the most of them in bytes.
+const TITLE_MESSAGES: usize = 12;
+const TITLE_BYTES: usize = 4096;
+
+/// The newest messages, oldest first; what does not fit is cut from the
+/// older end.
+fn title_source(items: &[Item]) -> String {
+    let mut newest: Vec<String> = Vec::new();
+    let mut room = TITLE_BYTES;
+    let messages = items.iter().rev().filter_map(|item| match item {
+        Item::Assistant { text } if !text.trim().is_empty() => Some(("Assistant", text.trim())),
+        Item::Compaction { summary } => Some(("Summary of earlier messages", summary.trim())),
+        item => carry::prompt_text(item).map(|text| ("User", text)),
+    });
+    for (who, text) in messages.take(TITLE_MESSAGES) {
+        let mut line = format!("{who}: {text}");
+        let mut end = line.len().min(room);
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        line.truncate(end);
+        room -= end;
+        newest.push(line);
+        if room == 0 {
+            break;
+        }
+    }
+    newest.reverse();
+    newest.join("\n\n")
 }
 
 #[cfg(test)]
@@ -630,12 +742,27 @@ mod tests {
         });
         agent.items = vec![Item::user("the parser fails on quotes")];
         let before = agent.items.clone();
+        let source = title_source(&agent.items);
+        assert_eq!(source, "User: the parser fails on quotes");
         let title = agent
             .suggest_title(&CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(title, "Fix the parser bug");
         assert_eq!(agent.items, before);
+    }
+
+    #[test]
+    fn a_title_is_made_from_the_newest_messages() {
+        let items: Vec<Item> = (0..20)
+            .map(|i| Item::user(format!("message {i}")))
+            .collect();
+        let source = title_source(&items);
+        assert!(source.starts_with("User: message 8\n\n"), "{source}");
+        assert!(source.ends_with("User: message 19"));
+        let long = [Item::user("old"), Item::user("é".repeat(5000))];
+        let source = title_source(&long);
+        assert!(source.len() <= TITLE_BYTES && !source.contains("old"));
     }
 
     #[tokio::test]

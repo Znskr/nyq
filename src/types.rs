@@ -116,6 +116,9 @@ pub enum StreamEvent {
     },
     /// A request failed before any output and will be retried (status text).
     Retrying(String),
+    /// Why the retry `Retrying` just announced is needed (see
+    /// `provider::failure_cause`), for programs.
+    RetryCause(&'static str),
     /// An update to the last `Retrying` text while it waits (status text).
     RetryStatus(String),
 }

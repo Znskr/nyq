@@ -40,6 +40,20 @@ pub struct ApprovalRequest<'a> {
     pub trust_session: bool,
 }
 
+/// One tool call, as [`Ui::call_started`] and [`Ui::call_ended`] tell it.
+#[derive(Clone, Copy)]
+pub struct Call<'a> {
+    /// The model's id for it (`ID.N` for a call a shell command made).
+    pub id: &'a str,
+    pub name: &'a str,
+    pub args: &'a serde_json::Value,
+    pub summary: &'a str,
+    /// How long it ran, in milliseconds; None when it has not run.
+    pub ms: Option<u64>,
+    /// How its shell command ended, if it ran one.
+    pub exit: Option<crate::tools::CommandExit>,
+}
+
 /// "✓ Context compacted (2m10s)".
 pub(crate) fn compacted_line(took: std::time::Duration) -> String {
     format!("✓ Context compacted ({})", short_time(took))
@@ -66,6 +80,13 @@ pub trait Ui: Send {
     }
     fn tool_start(&mut self, tool: &str, summary: &str);
     fn tool_end(&mut self, tool: &str, output: &ToolOutput);
+    /// The model asked for this call; it has not been checked yet.
+    fn call_requested(&mut self, _name: &str, _arguments: &str) {}
+    /// The same calls as `tool_start` and `tool_end`, for programs: every
+    /// call the model made gets one of each, a refused one too, and calls
+    /// that run together all start before the first one ends.
+    fn call_started(&mut self, _call: &Call<'_>) {}
+    fn call_ended(&mut self, _call: &Call<'_>, _output: &ToolOutput) {}
     async fn approve(&mut self, req: &ApprovalRequest<'_>) -> Approval;
     /// A note the user attached to their last approval answer, passed to the
     /// model with the call's result (or its denial).
@@ -104,6 +125,11 @@ pub trait Ui: Send {
     /// A message queued to run once the agent would otherwise stop.
     fn take_follow_up(&mut self) -> Option<Item> {
         None
+    }
+    /// Whether this frontend starts a turn when a subagent reports, so that a
+    /// turn may end while subagents still work.
+    fn reports_start_turns(&self) -> bool {
+        false
     }
     /// Put a question to the user; None if they skipped it or can't be asked.
     async fn ask(&mut self, _question: &str, _options: &[String]) -> Option<String> {

@@ -180,6 +180,10 @@ impl Tool for Bash {
                 .unwrap_or(DEFAULT_TIMEOUT)
                 .clamp(1, MAX_TIMEOUT),
         );
+        // `ask --timeout` limits what the model may ask for.
+        if let Some(cap) = COMMAND_CAP.get() {
+            timeout = timeout.min(*cap);
+        }
         let mut capped_by_turn = false;
         if let Some(deadline) = ctx.deadline {
             let remaining = match turn_time_left(deadline) {
@@ -206,6 +210,7 @@ impl Tool for Bash {
             Some(&ctx.file_ledger),
             ctx.steering.as_deref(),
             ctx.line.as_deref(),
+            Some(&ctx.exit),
         )
         .await;
         if capped_by_turn && out.content.contains("command timed out after") {
@@ -216,6 +221,13 @@ impl Tool for Bash {
         }
         out
     }
+}
+
+/// The longest any command of this process may run (`ask --timeout`).
+static COMMAND_CAP: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+
+pub fn cap_commands(secs: u64) {
+    let _ = COMMAND_CAP.set(Duration::from_secs(secs));
 }
 
 /// A command's first line, as its row shows it.
@@ -339,7 +351,7 @@ pub(crate) async fn run_shell(
     timeout: Option<Duration>,
 ) -> ToolOutput {
     run_command(
-        command, cwd, sandbox, cancel, timeout, None, None, None, None,
+        command, cwd, sandbox, cancel, timeout, None, None, None, None, None,
     )
     .await
 }
@@ -357,6 +369,7 @@ async fn run_command(
     file_ledger: Option<&std::sync::Arc<super::fs::FileLedger>>,
     steering: Option<&dyn crate::agent::Steering>,
     line: Option<&crate::mcp_call::Line>,
+    exit_slot: Option<&std::sync::Mutex<Option<super::CommandExit>>>,
 ) -> ToolOutput {
     if let Some(error) = ci_network_git_block(command) {
         return ToolOutput::err(error);
@@ -389,6 +402,8 @@ async fn run_command(
         instance: crate::instance::current(),
         session: store.as_ref().map(|(_, key)| key.clone()),
         summary: summary_of(command),
+        member: crate::team::MEMBER.try_with(|m| m.name.clone()).ok(),
+        started,
     };
     let tail = std::sync::Arc::new(std::sync::Mutex::new(Capture {
         store,
@@ -533,6 +548,12 @@ async fn run_command(
     // and shell diagnostics are data the model is supposed to reason about.
     // The tool itself fails when it cannot run, times out, is cancelled, or
     // detects sandbox tampering.
+    if let Some(exit) = exit_slot {
+        *exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(super::CommandExit {
+            code: status.as_ref().and_then(|s| s.code()),
+            timed_out,
+        });
+    }
     let mut is_error = timed_out;
     let mut content = crate::sandbox::first_notes_only(bytes);
     if timed_out {
@@ -629,10 +650,13 @@ struct Capture {
     stored: Option<(String, Option<super::artifacts::OpenResult>)>,
     /// The background process the command became: its output goes there.
     forward: Option<u32>,
+    /// When it last wrote something.
+    wrote: Option<std::time::Instant>,
 }
 
 impl Capture {
     fn push(&mut self, mut chunk: &[u8]) {
+        self.wrote = Some(std::time::Instant::now());
         if let Some(id) = self.forward {
             return super::background::push_output(id, chunk);
         }
@@ -714,6 +738,9 @@ struct LiveKey {
     /// one instance (`nyq acp`).
     session: Option<String>,
     summary: String,
+    /// The subagent that runs it.
+    member: Option<String>,
+    started: std::time::Instant,
 }
 
 /// Lists a command's output in `RUNNING` while it runs.
@@ -736,6 +763,27 @@ impl Drop for Running {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(_, t)| !std::sync::Arc::ptr_eq(t, &self.0));
     }
+}
+
+/// The commands subagent `member` runs that have written nothing for `quiet`:
+/// when each began, what it is, and since when it is silent.
+pub(crate) fn quiet_commands(
+    member: &str,
+    quiet: std::time::Duration,
+) -> Vec<(std::time::Instant, String, std::time::Duration)> {
+    let here = crate::instance::current();
+    RUNNING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(key, _)| key.instance == here && key.member.as_deref() == Some(member))
+        .filter_map(|(key, tail)| {
+            let capture = tail.lock().unwrap_or_else(|e| e.into_inner());
+            let silent = capture.wrote.unwrap_or(key.started).elapsed();
+            (silent >= quiet && capture.forward.is_none())
+                .then(|| (key.started, key.summary.clone(), silent))
+        })
+        .collect()
 }
 
 /// The last `n` non-blank output lines of `of`'s newest running command (raw
@@ -1303,6 +1351,7 @@ mod tests {
             Some(&ctx.file_ledger),
             None,
             ctx.line.as_deref(),
+            None,
         )
         .await;
         assert!(!out.is_error, "{}", out.content);
@@ -1322,6 +1371,7 @@ mod tests {
             Some(&ctx.file_ledger),
             None,
             ctx.line.as_deref(),
+            None,
         )
         .await;
         assert!(!out.is_error, "{}", out.content);
@@ -1504,6 +1554,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
         assert!(!out.is_error);
@@ -1547,6 +1598,7 @@ mod tests {
             &ctx.cancel,
             None,
             store,
+            None,
             None,
             None,
             None,

@@ -142,7 +142,7 @@ impl SkillsMenu {
                     s.id, s.description, e.group, s.scope, s.location
                 ),
                 &words,
-            )
+            ) || matches!(words.as_slice(), [w] if crate::slash::rank(s.id.split('@').next().unwrap_or_default(), &format!("${w}")).is_some())
         })
     }
 
@@ -679,6 +679,16 @@ mod tests {
                 .any(|r| r.contains("\x1b[1;4;") && strip_ansi(r).contains("review")),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn letters_of_a_skills_folder_do_not_find_it() {
+        let t = short_tempdir();
+        let mut m = menu_in(t.path());
+        // `review@<home>/skills` is the id of the skill another one hides.
+        assert!(ids(&m).iter().any(|id| id.starts_with("review@")));
+        typed(&mut m, "eskls");
+        assert!(ids(&m).is_empty(), "{:?}", ids(&m));
     }
 
     #[test]

@@ -532,6 +532,9 @@ pub async fn stream_patiently(
             )
         };
         on_event(StreamEvent::Retrying(status(decision.delay)));
+        if let Some(cause) = failure_cause(&error) {
+            on_event(StreamEvent::RetryCause(cause));
+        }
         let mut left = decision.delay;
         while left > Duration::from_secs(1) {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -563,6 +566,87 @@ pub(crate) fn needs_user(error: &anyhow::Error) -> Option<&'static str> {
     }
 }
 
+/// Why a model request failed, in one word for programs: `offline`,
+/// `dropped`, `server`, `rate_limited`, `too_long`, `rejected`, `sign_in`,
+/// `quota` or `content_filter`. None for an error of nyq's own.
+pub(crate) fn failure_cause(error: &anyhow::Error) -> Option<&'static str> {
+    if crate::agent::is_context_overflow(error) {
+        return Some("too_long");
+    }
+    error.chain().find_map(|cause| {
+        if cause.is::<sse::Refused>() {
+            return Some("content_filter");
+        }
+        if let Some(e) = cause.downcast_ref::<sse::HttpError>() {
+            return Some(match e.status {
+                _ if e.plan_quota => "quota",
+                401 | 403 => "sign_in",
+                402 => "quota",
+                429 if e.retry_after.is_some_and(|after| after > GIVE_UP_AFTER) => "quota",
+                429 => "rate_limited",
+                500.. => "server",
+                _ => "rejected",
+            });
+        }
+        if cause.is::<sse::EmptyStream>() {
+            return Some("server");
+        }
+        if cause.is::<sse::IncompleteStream>()
+            || cause.is::<sse::StreamError>()
+            || cause.is::<crate::http::HeaderTimeout>()
+        {
+            return Some("dropped");
+        }
+        let sent = crate::http::send_failure_stage(cause.downcast_ref::<reqwest::Error>()?);
+        Some(match sent {
+            Some(crate::http::SendFailureStage::BeforeSend) => "offline",
+            _ => "dropped",
+        })
+    })
+}
+
+/// What only the user can do about a failed request, and how to say it. None
+/// when trying again later may be enough.
+pub(crate) fn need(error: &anyhow::Error) -> Option<(&'static str, &'static str)> {
+    let cause = failure_cause(error)?;
+    let message = match cause {
+        "sign_in" => "The provider refused the login.",
+        "quota" => "The account is out of credits or its usage limit is reached.",
+        "content_filter" => "The provider refused to answer.",
+        "rejected" => "The provider rejected the request.",
+        "too_long" => "The conversation is too long for the model.",
+        _ => return None,
+    };
+    Some((cause, needs_user(error).unwrap_or(message)))
+}
+
+/// The HTTP status with which the provider refused the credential.
+pub(crate) fn refused_login(error: &anyhow::Error) -> Option<u16> {
+    let e = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<sse::HttpError>())?;
+    (matches!(e.status, 401 | 403) && !e.plan_quota).then_some(e.status)
+}
+
+/// Where `provider`'s credential comes from: an environment variable, or how
+/// it was stored. Never the credential.
+pub(crate) fn credential_source(home: &std::path::Path, provider: &str) -> Option<String> {
+    if let Some(service) = hosted::Service::parse(provider) {
+        return hosted::key_source(home, service);
+    }
+    if provider == "openai" {
+        let set = std::env::var("NYQ_API_KEY").is_ok_and(|v| !v.trim().is_empty());
+        return Some(if set { "NYQ_API_KEY" } else { "model.json" }.into());
+    }
+    let definitions = custom::load(home).ok()?;
+    let definition = definitions.iter().find(|d| d.id == provider)?;
+    match definition.key_source() {
+        custom::KeySource::Stored => Some("providers.json".into()),
+        custom::KeySource::Env { name, .. } => Some(name.into()),
+        custom::KeySource::None => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,7 +666,7 @@ mod tests {
         let provider = OpenAiProvider::new(url, None, "m".into());
         let mut events = Vec::new();
         let mut sink = |e| {
-            if !matches!(e, StreamEvent::RetryStatus(_)) {
+            if !matches!(e, StreamEvent::RetryStatus(_) | StreamEvent::RetryCause(_)) {
                 events.push(e)
             }
         };

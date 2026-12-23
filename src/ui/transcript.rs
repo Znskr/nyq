@@ -2,8 +2,14 @@
 //! the whole conversation with expanded tool output and search. The `Log`
 //! records what the inline UI shows, with full tool outputs.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use chrono::{DateTime, Local};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use nu_ansi_term::{Color, Style};
+use serde_json::Value;
 use unicode_width::UnicodeWidthChar;
 
 use super::chrome::{self, Mark};
@@ -11,7 +17,10 @@ use super::render::{
     looks_like_diff, numbered_diff, sanitize_text, strip_ansi, truncate, visible_width, wrap_row,
     Markdown,
 };
+use super::statusline::tokens;
 use super::theme::{fg, on, BRIGHT, FAINT, GRAY, MID, RED, YELLOW};
+use crate::session::history::Stored;
+use crate::types::Item;
 
 /// Tool output kept per call.
 const MAX_OUTPUT: usize = 256 * 1024;
@@ -29,8 +38,141 @@ pub enum Entry {
         output: Option<String>,
         display: Option<String>,
         is_error: bool,
+        took: Option<Duration>,
     },
     Info(String),
+    /// A model call: when it finished, the model, its time and tokens.
+    Call(String),
+    /// A model call that failed.
+    Failed(String),
+}
+
+/// The entry for a model call's record (see `crate::events`), if it has one.
+pub fn call_entry(kind: &str, r: &Value, at: DateTime<Local>) -> Option<Entry> {
+    let took = || chrome::elapsed(Duration::from_millis(r["ms"].as_u64().unwrap_or(0)));
+    let error = || r["error"].as_str().unwrap_or("no reason given").to_string();
+    let tries = r["attempts"].as_u64().unwrap_or(1);
+    let day = if at.date_naive() == Local::now().date_naive() {
+        ""
+    } else {
+        "%Y-%m-%d "
+    };
+    let mut facts = vec![at.format(&format!("{day}%H:%M:%S")).to_string()];
+    Some(match kind {
+        "model_response" => {
+            facts.extend(r["model"].as_str().map(str::to_string));
+            facts.push(took());
+            if let Some(n) = r["input_tokens"].as_u64() {
+                let cached = match r["cached_tokens"].as_u64() {
+                    Some(c) if c > 0 => format!(" ({} cached)", tokens(c)),
+                    _ => String::new(),
+                };
+                facts.push(format!("{} in{cached}", tokens(n)));
+            }
+            if let Some(n) = r["output_tokens"].as_u64() {
+                facts.push(format!("{} out", tokens(n)));
+            }
+            if tries > 1 {
+                facts.push(format!("try {tries}"));
+            }
+            if r["truncated"] == true {
+                facts.push("cut off at the output limit".into());
+            }
+            Entry::Call(facts.join(" · "))
+        }
+        "model_cancelled" => {
+            facts.push(format!("model call stopped after {}", took()));
+            Entry::Call(facts.join(" · "))
+        }
+        "model_retry" => Entry::Failed(format!("Model call failed, sent again: {}", error())),
+        "model_error" => Entry::Failed(format!(
+            "Model call failed after {}{}: {}",
+            took(),
+            if tries > 1 {
+                format!(" and {tries} tries")
+            } else {
+                String::new()
+            },
+            error()
+        )),
+        _ => return None,
+    })
+}
+
+/// The entries of a saved transcript, with the model calls and tool times its
+/// events tell about, up to the one at `end`. Sessions of older versions have
+/// no such events.
+pub fn saved(parts: &[Vec<Stored>], events: &[Value], end: Option<u64>) -> Vec<Entry> {
+    let root = || events.iter().filter(|r| r["agent"] == "root");
+    let took: HashMap<&str, u64> = root()
+        .filter(|r| r["kind"] == "tool_end")
+        .filter_map(|r| Some((r["call_id"].as_str()?, r["ms"].as_u64()?)))
+        .collect();
+    let first = parts.iter().flatten().next().map_or(0, |s| s.at);
+    let mut calls = root()
+        .filter_map(|r| {
+            let at = r["at"].as_u64()?;
+            let ts = r["ts"].as_str()?.parse::<DateTime<Local>>().ok()?;
+            Some((at, call_entry(r["kind"].as_str()?, r, ts)?))
+        })
+        .filter(|(at, _)| *at > first && end.is_none_or(|end| *at <= end))
+        .peekable();
+    let mut log = Log::default();
+    let mut ids: HashMap<&str, usize> = HashMap::new();
+    // Calls whose text is being passed: their line comes after it, and
+    // before the tools they called.
+    let mut due: Vec<Entry> = Vec::new();
+    for s in parts.iter().flatten() {
+        let text = matches!(s.item, Item::Assistant { .. } | Item::Reasoning { .. });
+        let new: Vec<Entry> =
+            std::iter::from_fn(|| calls.next_if(|(at, _)| *at <= s.at).map(|c| c.1)).collect();
+        if !text || !new.is_empty() {
+            due.drain(..).for_each(|e| log.push(e));
+        }
+        due.extend(new);
+        if !text {
+            due.drain(..).for_each(|e| log.push(e));
+        }
+        match &s.item {
+            Item::User { text, .. } => log.user(text),
+            Item::Assistant { text } => log.push(Entry::Assistant(text.clone())),
+            Item::Reasoning { summary, .. } if !summary.trim().is_empty() => {
+                log.push(Entry::Reasoning(summary.clone()))
+            }
+            Item::Reasoning { .. } => {}
+            Item::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                ids.insert(id, log.entries.len());
+                log.tool_start(name, &super::args_digest(arguments));
+            }
+            Item::ToolResult {
+                id,
+                output: text,
+                is_error: failed,
+                ..
+            } => {
+                let entry = ids.get(id.as_str()).map(|i| &mut log.entries[*i]);
+                if let Some(Entry::Tool {
+                    output,
+                    is_error,
+                    took: time,
+                    ..
+                }) = entry
+                {
+                    *output = Some(capped(text));
+                    *is_error = *failed;
+                    *time = took.get(id.as_str()).copied().map(Duration::from_millis);
+                }
+            }
+            Item::Compaction { .. } => log.info("(earlier conversation compacted)"),
+        }
+    }
+    due.into_iter().for_each(|e| log.push(e));
+    calls.for_each(|(_, e)| log.push(e));
+    log.entries
 }
 
 /// Everything shown in this session, for the viewer.
@@ -41,6 +183,8 @@ pub struct Log {
     pub version: u64,
     /// The last entry is still streaming.
     open: bool,
+    /// Where turns before the first entry are saved, and in how many parts.
+    earlier: Option<(PathBuf, usize)>,
 }
 
 fn capped(s: &str) -> String {
@@ -55,7 +199,7 @@ fn capped(s: &str) -> String {
 }
 
 impl Log {
-    fn push(&mut self, e: Entry) {
+    pub fn push(&mut self, e: Entry) {
         self.open = false;
         self.entries.push(e);
         self.version += 1;
@@ -64,7 +208,41 @@ impl Log {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.open = false;
+        self.earlier = None;
         self.version += 1;
+    }
+
+    /// Show a resumed session: `entries` are the parts from `from` on.
+    pub fn resume(&mut self, session: &Path, from: usize, entries: Vec<Entry>) {
+        self.entries = entries;
+        self.open = false;
+        self.earlier = (from > 0).then(|| (session.to_path_buf(), from));
+        self.version += 1;
+    }
+
+    /// Put the turns before the ones shown in front, back to the compaction
+    /// before them. False when there are none.
+    pub fn load_earlier(&mut self) -> Result<bool, String> {
+        let Some((path, from)) = self.earlier.clone() else {
+            return Ok(false);
+        };
+        let failed = |e| format!("Earlier turns could not be loaded: {e}");
+        let history = crate::session::history::read(&path).map_err(|e| failed(format!("{e:#}")))?;
+        let part = history
+            .parts
+            .get(from - 1)
+            .ok_or_else(|| failed("the session changed".into()))?;
+        let events = crate::events::tail(&path, usize::MAX);
+        let end = history.parts.get(from).and_then(|p| p.first());
+        let mut entries = saved(std::slice::from_ref(part), &events, end.map(|s| s.at));
+        entries.append(&mut self.entries);
+        self.entries = entries;
+        self.earlier = (from > 1).then(|| (path, from - 1));
+        self.version += 1;
+        if history.damaged > 0 {
+            return Err("Some turns are damaged and left out; see nyq doctor sessions".into());
+        }
+        Ok(true)
     }
 
     pub fn user(&mut self, text: &str) {
@@ -106,11 +284,18 @@ impl Log {
             output: None,
             display: None,
             is_error: false,
+            took: None,
         });
     }
 
     /// Attach a result to the latest tool call still waiting for one.
-    pub fn tool_end(&mut self, content: &str, display: Option<&str>, is_error: bool) {
+    pub fn tool_end(
+        &mut self,
+        content: &str,
+        display: Option<&str>,
+        is_error: bool,
+        took: Option<Duration>,
+    ) {
         self.version += 1;
         let pending = self
             .entries
@@ -121,9 +306,11 @@ impl Log {
             output,
             display: d,
             is_error: err,
+            took: t,
             ..
         }) = pending
         {
+            *t = took;
             *output = Some(capped(content));
             *d = display.map(capped);
             *err = is_error;
@@ -225,6 +412,7 @@ pub fn render(entries: &[Entry], width: usize, compact: bool) -> Vec<String> {
                 output,
                 display,
                 is_error,
+                took,
             } => {
                 let mark = match (output, is_error) {
                     (None, _) => Mark::Running,
@@ -241,10 +429,12 @@ pub fn render(entries: &[Entry], width: usize, compact: bool) -> Vec<String> {
                     paint(fg(if *is_error { RED } else { BRIGHT }), name)
                 );
                 let summary = sanitize_text(summary).replace('\n', " ");
-                let room = width.saturating_sub(visible_width(&head) + 1);
+                let took = took.map_or(String::new(), |t| format!("  {}", chrome::elapsed(t)));
+                let room = width.saturating_sub(visible_width(&head) + took.len() + 1);
                 rows.push(format!(
-                    "{head} {}",
-                    paint(fg(GRAY), &truncate(&summary, room))
+                    "{head} {}{}",
+                    paint(fg(GRAY), &truncate(&summary, room)),
+                    paint(fg(FAINT), &took)
                 ));
                 let bar = paint(fg(FAINT), "  │ ");
                 let from = rows.len();
@@ -275,6 +465,15 @@ pub fn render(entries: &[Entry], width: usize, compact: bool) -> Vec<String> {
                 }
             }
             Entry::Info(t) => block(&mut rows, t, width, "", "", fg(GRAY)),
+            Entry::Call(t) => block(&mut rows, t, width, "  ", "  ", fg(FAINT)),
+            Entry::Failed(t) => {
+                let lead = if chrome::fancy() {
+                    chrome::mark(Mark::Failed, 0)
+                } else {
+                    paint(fg(RED), "●")
+                };
+                block(&mut rows, t, width, &format!("{lead} "), "  ", fg(RED));
+            }
         }
     }
     rows
@@ -341,6 +540,9 @@ pub struct Viewer {
     matches: Vec<usize>,
     current: usize,
     message: Option<String>,
+    /// Turns before the first row can be loaded, and were asked for.
+    earlier: bool,
+    wanted: bool,
 }
 
 impl Viewer {
@@ -359,6 +561,8 @@ impl Viewer {
             matches: Vec::new(),
             current: 0,
             message: None,
+            earlier: false,
+            wanted: false,
         };
         v.refresh(log, width, height);
         v.top = v.max_top();
@@ -393,6 +597,7 @@ impl Viewer {
         self.width = width;
         self.height = height;
         self.version = log.version;
+        self.earlier = log.earlier.is_some();
         self.matches = find_matches(&self.plain, &self.query);
         self.current = self.current.min(self.matches.len().saturating_sub(1));
         self.top = if at_end {
@@ -408,7 +613,23 @@ impl Viewer {
         self.scroll(if up { -3 } else { 3 });
     }
 
+    /// Whether a key went past the top since the last call, with earlier
+    /// turns to load there.
+    pub fn wants_earlier(&mut self) -> bool {
+        std::mem::take(&mut self.wanted) && self.earlier
+    }
+
+    /// The log got earlier entries in front: keep the same rows in view, and
+    /// say what went wrong, if anything did.
+    pub fn loaded_earlier(&mut self, log: &Log, problem: Option<String>) {
+        let below = self.rows.len() - self.top;
+        self.refresh(log, self.width, self.height);
+        self.top = self.rows.len().saturating_sub(below);
+        self.message = problem;
+    }
+
     fn scroll(&mut self, delta: isize) {
+        self.wanted |= delta < 0 && self.top == 0;
         self.top = (self.top as isize + delta).clamp(0, self.max_top() as isize) as usize;
     }
 
@@ -479,7 +700,10 @@ impl Viewer {
             KeyCode::Left => self.compact = true,
             KeyCode::Right => self.compact = false,
             KeyCode::Tab => self.compact = !self.compact,
-            KeyCode::Home | KeyCode::Char('g') => self.top = 0,
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.wanted |= self.top == 0;
+                self.top = 0;
+            }
             KeyCode::End | KeyCode::Char('G') => self.top = self.max_top(),
             _ => {}
         }
@@ -502,6 +726,13 @@ impl Viewer {
             paint(fg(BRIGHT).bold(), "Transcript"),
             paint(fg(GRAY), &format!("{view} · {range}"))
         );
+        if self.earlier && self.top == 0 {
+            let hint = "  · ↑ loads earlier turns";
+            head.push_str(&paint(
+                fg(GRAY),
+                &truncate(hint, w.saturating_sub(visible_width(&head))),
+            ));
+        }
         if !self.query.is_empty() {
             let pos = if self.matches.is_empty() {
                 "no matches".into()
@@ -580,9 +811,9 @@ mod tests {
         log.text("Done.", false);
         log.end_message();
         log.tool_start("bash", "cargo test");
-        log.tool_end("line one\nNEEDLE here\nline three", None, false);
+        log.tool_end("line one\nNEEDLE here\nline three", None, false, None);
         log.tool_start("read_file", "src/lib.rs");
-        log.tool_end("fn x() {}", None, false);
+        log.tool_end("fn x() {}", None, false, None);
         for i in 0..40 {
             log.info(&format!("filler {i}"));
         }
@@ -697,6 +928,95 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_session_shows_its_calls_and_loads_earlier_turns() {
+        use crate::types::Item;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::session::Session::create(dir.path(), Path::new("/w"), "m").unwrap();
+        let trace = crate::events::Trace {
+            path: crate::events::path_for(&s.path),
+            agent: "root".into(),
+            parent_call: None,
+        };
+        let say = |text: &str| Item::Assistant { text: text.into() };
+        let call = |s: &crate::session::Session, kind, mut fields: Value| {
+            fields["at"] = json!(std::fs::metadata(&s.path).unwrap().len());
+            crate::events::record(&trace, kind, fields);
+        };
+        let usage = json!({"ms": 1200, "model": "big", "input_tokens": 1500,
+            "cached_tokens": 1000, "output_tokens": 7, "attempts": 2});
+        s.append(&Item::user("one")).unwrap();
+        call(&s, "model_retry", json!({"error": "overloaded\u{1b}[2J"}));
+        call(&s, "model_response", usage.clone());
+        s.append(&say("looking")).unwrap();
+        s.append(&Item::ToolCall {
+            id: "c".into(),
+            name: "bash".into(),
+            arguments: "{\"command\":\"ls\"}".into(),
+        })
+        .unwrap();
+        crate::events::record(&trace, "tool_end", json!({"call_id": "c", "ms": 2500}));
+        s.append(&Item::ToolResult {
+            id: "c".into(),
+            output: "a.txt".into(),
+            is_error: false,
+            labels: Vec::new(),
+        })
+        .unwrap();
+        call(&s, "model_error", json!({"ms": 10, "error": "refused"}));
+        s.append(&Item::Compaction {
+            summary: "s".into(),
+        })
+        .unwrap();
+        s.append(&Item::user("two")).unwrap();
+        call(&s, "model_response", usage);
+        s.append(&say("done")).unwrap();
+
+        let history = crate::session::history::read(&s.path).unwrap();
+        let events = crate::events::tail(&s.path, 100);
+        let from = history.shown_from();
+        let mut log = Log::default();
+        log.resume(&s.path, from, saved(&history.parts[from..], &events, None));
+        let shown = |log: &Log| {
+            render(&log.entries, 100, false)
+                .iter()
+                .map(|r| strip_ansi(r))
+                .filter(|r| !r.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let rows = shown(&log);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(rows[2], "  done");
+        assert!(
+            rows[3].ends_with(" · big · 1.2s · 1.5k in (1k cached) · 7 out · try 2"),
+            "{rows:?}"
+        );
+
+        let mut v = Viewer::new(&log, 100, 10);
+        assert!(strip_ansi(&v.frame()[0]).contains("loads earlier"));
+        assert!(!v.wants_earlier());
+        v.on_key(key(KeyCode::Up));
+        assert!(v.wants_earlier() && !v.wants_earlier());
+        assert_eq!(log.load_earlier(), Ok(true));
+        v.loaded_earlier(&log, None);
+        assert_eq!(
+            strip_ansi(&v.frame()[1]),
+            "(earlier conversation compacted)"
+        );
+        v.on_key(key(KeyCode::Home));
+        assert!(!strip_ansi(&v.frame()[0]).contains("loads earlier"));
+        let rows = shown(&log);
+        assert_eq!(rows[0], "› one");
+        assert_eq!(rows[1], "  looking");
+        assert!(rows[2].contains("Model call failed, sent again: overloaded"));
+        assert!(rows.iter().all(|r| !r.contains('\u{1b}')), "{rows:?}");
+        assert!(rows[3].contains(" · big · "), "{rows:?}");
+        assert_eq!(rows[4], "✓ bash ls  2.5s");
+        assert!(rows[6].contains("failed after 0.0s: refused"), "{rows:?}");
+        assert_eq!(log.load_earlier(), Ok(false));
+    }
+
+    #[test]
     fn compact_view_folds_output_and_wheel_scrolls() {
         let mut l = log();
         l.tool_start("bash", "seq 10");
@@ -707,12 +1027,14 @@ mod tests {
                 .join("\n"),
             None,
             false,
+            None,
         );
         l.tool_start("edit_file", "a.rs");
         l.tool_end(
             "Edited a.rs.",
             Some("--- a/a.rs\n+++ b/a.rs\n@@ -3,2 +3,2 @@\n ctx\n-old\n+new\n"),
             false,
+            None,
         );
         let full: Vec<String> = render(&l.entries, 60, false)
             .iter()

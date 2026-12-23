@@ -551,8 +551,8 @@ enum Scope {
     Local,
 }
 
-const ALLOWLIST_USAGE: &str = "usage: /allowlist [view [effective|local|user]] | [local|user] add command|tool|url PATTERN | \
-                               [local|user] remove N|KIND PATTERN | [local|user] reset [commands|tools|urls|all]";
+const ALLOWLIST_USAGE: &str = "usage: /allowlist [view [effective|workspace|global]] | [workspace|global] add command|tool|url|web-fetch-domain PATTERN | \
+                               [workspace|global] remove N|KIND PATTERN | [workspace|global] reset [commands|tools|urls|all]";
 
 fn kind_filter(arg: Option<&str>) -> Result<Option<TrustKind>, String> {
     match arg {
@@ -561,6 +561,29 @@ fn kind_filter(arg: Option<&str>) -> Result<Option<TrustKind>, String> {
             .map(Some)
             .ok_or_else(|| ALLOWLIST_USAGE.to_string()),
     }
+}
+
+/// The rule for `KIND PATTERN`. The pattern may be in quotes as a whole.
+fn rule_of(kind: &str, pattern: &[&str]) -> Result<String, String> {
+    let trust = TrustKind::parse(kind).ok_or_else(|| ALLOWLIST_USAGE.to_string())?;
+    let text = pattern.join(" ");
+    let whole = |q: char| {
+        text.strip_prefix(q)?
+            .strip_suffix(q)
+            .filter(|inner| !inner.is_empty() && !inner.contains(q))
+    };
+    let text = whole('"').or_else(|| whole('\'')).unwrap_or(&text);
+    if kind == "web-fetch-domain" {
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '.';
+        if text.is_empty() || !text.chars().all(plain) {
+            return Err("web-fetch-domain takes a host name, such as docs.rs".into());
+        }
+        return Ok(permissions::canonical_rule(
+            trust,
+            &format!("https://{text}/*"),
+        ));
+    }
+    Ok(permissions::canonical_rule(trust, text))
 }
 
 fn scoped_lines(title: &str, rules: &[String]) -> Vec<String> {
@@ -579,26 +602,26 @@ pub fn allowlist(
     args: &[&str],
 ) -> Result<Vec<String>, String> {
     let (scope, rest) = match args.first() {
-        Some(&"local") => (Some(Scope::Local), &args[1..]),
-        Some(&"user") => (Some(Scope::User), &args[1..]),
+        Some(&("workspace" | "local")) => (Some(Scope::Local), &args[1..]),
+        Some(&("global" | "user")) => (Some(Scope::User), &args[1..]),
         _ => (None, args),
     };
     match (scope, rest) {
         (None, [] | ["view"] | ["view", "effective"]) => {
             Ok(permissions::allowlist_lines(perms, session))
         }
-        (None, ["view", "local"]) | (Some(Scope::Local), []) => Ok(scoped_lines(
+        (None, ["view", "workspace" | "local"]) | (Some(Scope::Local), []) => Ok(scoped_lines(
             &format!("This workspace ({})", perms.workspace),
             &perms.local,
         )),
-        (None, ["view", "user"]) | (Some(Scope::User), []) => Ok(scoped_lines(
+        (None, ["view", "global" | "user"]) | (Some(Scope::User), []) => Ok(scoped_lines(
             &format!("Every workspace ({})", perms.path.display()),
             &perms.allow,
         )),
         (_, ["add", kind, pattern @ ..]) if !pattern.is_empty() => {
-            let kind = TrustKind::parse(kind).ok_or_else(|| ALLOWLIST_USAGE.to_string())?;
-            let rule = permissions::canonical_rule(kind, &pattern.join(" "));
-            let result = match scope.unwrap_or(Scope::User) {
+            let rule = rule_of(kind, pattern)?;
+            // The narrower one, unless the user asks for more.
+            let result = match scope.unwrap_or(Scope::Local) {
                 Scope::User => perms.save_allow(&rule).map(|_| "permissions.json"),
                 Scope::Local => save_local(perms, &rule).map(|_| "this workspace"),
             };
@@ -609,8 +632,7 @@ pub fn allowlist(
             permissions::allowlist_remove(perms, session, rest).map(|m| vec![m])
         }
         (Some(scope), ["remove", kind, pattern @ ..]) if !pattern.is_empty() => {
-            let kind = TrustKind::parse(kind).ok_or_else(|| ALLOWLIST_USAGE.to_string())?;
-            let rule = permissions::canonical_rule(kind, &pattern.join(" "));
+            let rule = rule_of(kind, pattern)?;
             let removed = match scope {
                 Scope::User => perms.remove_allow(&rule),
                 Scope::Local => remove_local(perms, &rule),
@@ -759,7 +781,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, ["Trusted `bash:make test` (this workspace)."]);
-        allowlist(&mut p, &mut session, &["add", "tool", "mcp__wiki__ask"]).unwrap();
+        allowlist(
+            &mut p,
+            &mut session,
+            &["global", "add", "tool", "mcp__wiki__ask"],
+        )
+        .unwrap();
         let bash = json!({"command": "make test"});
         let decide = |p: &Permissions| {
             p.decide(
@@ -812,6 +839,22 @@ mod tests {
     }
 
     #[test]
+    fn a_trusted_entry_is_for_this_workspace_unless_told_otherwise() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut p = perms(home.path(), cwd.path());
+        let mut add = |args: &[&str]| allowlist(&mut p, &mut HashSet::new(), args);
+        add(&["add", "command", "\"git", "status\""]).unwrap();
+        add(&["workspace", "add", "command", "echo", "\"a\"", "\"b\""]).unwrap();
+        add(&["global", "add", "web-fetch-domain", "docs.rs"]).unwrap();
+        for bad in ["https://docs.rs", "*", "a/b"] {
+            assert!(add(&["add", "web-fetch-domain", bad]).is_err(), "{bad}");
+        }
+        assert_eq!(p.local, ["bash:git status", "bash:echo \"a\" \"b\""]);
+        assert_eq!(p.allow, ["web_fetch:https://docs.rs/*"]);
+    }
+
+    #[test]
     fn skill_tools_can_be_trusted() {
         let home = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
@@ -829,8 +872,13 @@ mod tests {
             )
         };
         assert_eq!(decide(&p), permissions::Decision::Ask { forced: None });
-        allowlist(&mut p, &mut session, &["add", "tool", "install_skill"]).unwrap();
-        allowlist(&mut p, &mut session, &["add", "tool", "skill"]).unwrap();
+        allowlist(
+            &mut p,
+            &mut session,
+            &["global", "add", "tool", "install_skill"],
+        )
+        .unwrap();
+        allowlist(&mut p, &mut session, &["global", "add", "tool", "skill"]).unwrap();
         assert_eq!(decide(&p), permissions::Decision::Run);
         assert_eq!(
             perms(home.path(), cwd.path()).allow,

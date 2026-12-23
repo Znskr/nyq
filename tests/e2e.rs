@@ -876,6 +876,133 @@ fn ask_json_reports_answer_tools_and_session() {
     assert_image(&seen[0]["messages"][1]);
 }
 
+/// The JSON lines on stdout.
+fn events(out: &std::process::Output) -> Vec<Value> {
+    let text = String::from_utf8(out.stdout.clone()).unwrap();
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect()
+}
+
+#[test]
+fn stream_events_prints_each_call_and_the_result() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("notes.txt"), "hello\n").unwrap();
+    let (url, _seen) = fake_server(vec![
+        vec![
+            delta(json!({"content": "Let me look."})),
+            tool_call("read_file", json!({"path": "notes.txt"})),
+        ],
+        vec![tool_call(
+            "write_file",
+            json!({"path": "x.txt", "content": "x", "api_key": "hunter2hunter2"}),
+        )],
+        vec![delta(json!({"content": "It says hello."}))],
+    ]);
+    let out = ask_command(work.path(), home.path(), &url)
+        .args(["--json", "--stream-events", "what is in notes"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let lines = events(&out);
+    let kinds: Vec<&str> = lines.iter().map(|l| l["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "turn_start",
+            "tool_start",
+            "tool_end",
+            "tool_start",
+            "tool_end",
+            "result"
+        ]
+    );
+    assert_eq!(lines[0]["model"], "fake-model");
+    assert_eq!(lines[0]["provider"], "openai");
+    assert_eq!(lines[1]["target"], "notes.txt");
+    assert_eq!(lines[1]["call_id"], lines[2]["call_id"]);
+    assert_eq!(lines[2]["status"], "completed");
+    // Nobody could be asked for the write.
+    assert_eq!(lines[4]["name"], "write_file");
+    assert_ne!(lines[4]["status"], "completed");
+    assert!(lines[4]["error"].is_string());
+    let result = &lines[5];
+    assert_eq!(result["session_id"], lines[0]["session_id"]);
+    assert_eq!(result["final_output"], "It says hello.");
+    assert_eq!(result["exit_code"], 0);
+    let read = &result["tool_calls"][0];
+    assert_eq!(read["status"], "ok");
+    assert_eq!(read["arguments"]["path"], "notes.txt");
+    assert!(read["started_at"].is_string() && read["duration_ms"].is_u64());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("hunter2"));
+}
+
+#[test]
+fn ask_timeout_caps_what_the_model_asks_for() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (url, _seen) = fake_server(vec![
+        vec![tool_call(
+            "bash",
+            json!({"command": "sleep 60", "timeout_secs": 50}),
+        )],
+        vec![delta(json!({"content": "Too slow."}))],
+    ]);
+    let out = ask_command(work.path(), home.path(), &url)
+        .args(["--yolo", "--timeout", "1", "--json", "wait"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let call = &v["tool_calls"][0];
+    assert_eq!(call["status"], "error", "{v}");
+    assert_eq!(call["command_result"]["timed_out"], true);
+    assert!(call["output"]
+        .as_str()
+        .unwrap()
+        .contains("timed out after 1s"));
+}
+
+#[test]
+fn a_refused_login_is_told_apart_in_the_result() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let mut len = 0;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let _ = reader.read_exact(&mut vec![0; len]);
+            let _ = reader.get_mut().write_all(
+                b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+        }
+    });
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let out = ask_command(work.path(), home.path(), &url)
+        .env("NYQ_API_KEY", "wrong")
+        .args(["--json", "hi"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["auth_failure"],
+        json!({"source": "NYQ_API_KEY", "reason": "unauthorized", "http_status": 401})
+    );
+    assert_eq!(v["recovery"]["state"], "need_user", "{v}");
+    assert_eq!(v["recovery"]["need"], "sign_in");
+    assert!(v.get("partial").is_none());
+}
+
 #[test]
 fn ask_json_reports_startup_errors_and_no_save_keeps_nothing() {
     let work = tempfile::tempdir().unwrap();
@@ -1007,6 +1134,35 @@ fn signals_interrupt_print_mode_with_conventional_exit_codes() {
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(v["exit_code"], code);
     }
+}
+
+/// A stopped run keeps the lines it wrote and adds no result.
+#[test]
+#[cfg(unix)]
+fn stopped_event_streams_have_no_result() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (url, connected) = silent_server();
+    let child = ask_command(work.path(), home.path(), &url)
+        .args(["--stream-events", "wait"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    connected
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap();
+    assert!(Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(143));
+    let lines = events(&out);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["type"], "turn_start");
 }
 
 #[test]

@@ -5,6 +5,7 @@
 //! and what they printed until they are shown. Lock order: a screen may take
 //! the roster's lock, never the other way round, and nobody holds two screens.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -16,12 +17,20 @@ use crate::instance::Id;
 /// Conversations open at once; the list's number keys reach all of them.
 pub const MAX: usize = 9;
 
-type Launcher = Arc<dyn Fn(Tui) + Send + Sync>;
+/// Windows whose conversations are remembered.
+const GROUPS_KEPT: usize = 100;
+
+type Launcher = Arc<dyn Fn(Tui, Option<String>) + Send + Sync>;
 
 /// What a conversation is doing, as the list shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Idle,
+    /// The last turn ended while the conversation was off screen: done,
+    /// with an error, or interrupted.
+    Finished,
+    Failed,
+    Stopped,
     Working,
     Approval,
     Question,
@@ -39,6 +48,8 @@ impl State {
 pub struct Row {
     pub id: Id,
     pub title: String,
+    /// The model and its effort.
+    pub model: String,
     pub state: State,
     /// When it entered this state.
     pub since: Instant,
@@ -48,6 +59,9 @@ impl Row {
     pub fn status(&self) -> String {
         match self.state {
             State::Idle => "idle".into(),
+            State::Finished => "finished".into(),
+            State::Failed => "failed".into(),
+            State::Stopped => "stopped".into(),
             State::Working => format!(
                 "working {}",
                 super::chrome::clock(self.since.elapsed().as_secs())
@@ -63,6 +77,8 @@ struct Entry {
     row: Row,
     screen: Arc<Mutex<Screen>>,
     commands: mpsc::UnboundedSender<Command>,
+    /// Its saved session.
+    session: Option<String>,
     /// It ended. Its screen stays, so that late output still has a place to
     /// go that is not the terminal.
     gone: bool,
@@ -83,6 +99,8 @@ struct Roster {
     changed: u64,
     quitting: bool,
     launcher: Option<Launcher>,
+    /// Where the groups are kept, once a conversation has a saved session.
+    home: Option<PathBuf>,
     /// Saved sessions of the conversations that ended.
     saved: Vec<String>,
     /// Why the last one ended, when nobody was left to tell.
@@ -98,6 +116,7 @@ static ROSTER: Mutex<Roster> = Mutex::new(Roster {
     changed: 0,
     quitting: false,
     launcher: None,
+    home: None,
     saved: Vec::new(),
     failed: None,
     relaunch: None,
@@ -110,7 +129,73 @@ fn roster() -> MutexGuard<'static, Roster> {
     ROSTER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Which saved sessions share a window: one list per window, latest last.
+fn read_groups(home: &Path) -> Vec<Vec<String>> {
+    std::fs::read(groups_path(home))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn groups_path(home: &Path) -> PathBuf {
+    home.join("windows.json")
+}
+
+/// The other sessions of the window `session` was in, in order.
+pub fn group_of(home: &Path, session: &str) -> Vec<String> {
+    let mut groups = read_groups(home);
+    let at = groups.iter().rposition(|g| g.iter().any(|s| s == session));
+    let mut group = at.map(|i| groups.swap_remove(i)).unwrap_or_default();
+    group.retain(|s| s != session);
+    group
+}
+
+/// Remember that `ids` share a window. A session is in one group only.
+fn save_group(home: &Path, ids: &[String]) {
+    let before = read_groups(home);
+    let mut groups = before.clone();
+    groups.retain(|g| !g.iter().any(|s| ids.contains(s)));
+    if ids.len() > 1 {
+        groups.push(ids.to_vec());
+    }
+    let extra = groups.len().saturating_sub(GROUPS_KEPT);
+    groups.drain(..extra);
+    if groups == before {
+        return;
+    }
+    // Only a convenience: without it, each session still resumes alone.
+    if let Ok(bytes) = serde_json::to_vec(&groups) {
+        let _ = crate::session::write_private(&groups_path(home), &bytes);
+    }
+}
+
+/// The saved session of a conversation, None before its first message.
+pub fn set_session(home: &Path, id: Id, session: Option<String>) {
+    let mut r = roster();
+    let Some(e) = r.entries.iter_mut().find(|e| e.row.id == id) else {
+        return;
+    };
+    if e.session == session {
+        return;
+    }
+    e.session = session;
+    r.home = Some(home.to_path_buf());
+    r.keep_group();
+}
+
 impl Roster {
+    /// Save which sessions are open together. Not while quitting: then they
+    /// end one by one, but belong together.
+    fn keep_group(&self) {
+        let Some(home) = self.home.as_ref().filter(|_| !self.quitting) else {
+            return;
+        };
+        let ids: Vec<String> = self.open().filter_map(|e| e.session.clone()).collect();
+        if !ids.is_empty() {
+            save_group(home, &ids);
+        }
+    }
+
     fn find(&self, id: Id) -> Option<&Entry> {
         self.entries.iter().find(|e| e.row.id == id)
     }
@@ -138,11 +223,13 @@ pub fn add(id: Id, screen: Arc<Mutex<Screen>>, commands: mpsc::UnboundedSender<C
         row: Row {
             id,
             title: String::new(),
+            model: String::new(),
             state: State::Idle,
             since: Instant::now(),
         },
         screen,
         commands,
+        session: None,
         gone: false,
     });
     r.front.get_or_insert(id);
@@ -156,6 +243,7 @@ pub fn clear() {
     r.entries.clear();
     r.front = None;
     r.launcher = None;
+    r.home = None;
 }
 
 /// The screen of the conversation this thread works for.
@@ -185,19 +273,20 @@ pub fn changed() -> u64 {
     roster().changed
 }
 
-/// A screen's title and state, as shown to the others.
-pub fn publish(id: Id, title: &str, state: State) {
+/// A screen's title, model and state, as shown to the others.
+pub fn publish(id: Id, title: &str, model: &str, state: State) {
     let mut r = roster();
     let Some(e) = r.entries.iter_mut().find(|e| e.row.id == id) else {
         return;
     };
-    if e.row.title == title && e.row.state == state {
+    if e.row.title == title && e.row.model == model && e.row.state == state {
         return;
     }
     if e.row.state != state {
         e.row.since = Instant::now();
     }
     e.row.title = title.to_string();
+    e.row.model = model.to_string();
     e.row.state = state;
     r.changed += 1;
 }
@@ -243,12 +332,13 @@ pub fn resized(front: Id, width: u16, height: u16) {
 }
 
 /// How `/launch` starts a conversation on the [`Tui`] it is given.
-pub fn set_launcher(f: impl Fn(Tui) + Send + Sync + 'static) {
+pub fn set_launcher(f: impl Fn(Tui, Option<String>) + Send + Sync + 'static) {
     roster().launcher = Some(Arc::new(f));
 }
 
-/// Start another conversation, off screen. It runs on its own from here on.
-pub fn launch() -> Result<Id, String> {
+/// Start another conversation, or the saved one `resume`, off screen. It runs
+/// on its own from here on.
+pub fn launch(resume: Option<String>) -> Result<Id, String> {
     let (id, launcher) = {
         let mut r = roster();
         let Some(launcher) = r.launcher.clone().filter(|_| !r.quitting) else {
@@ -262,7 +352,7 @@ pub fn launch() -> Result<Id, String> {
         r.last += 1;
         (Id(r.last), launcher)
     };
-    launcher(Tui::another(id));
+    launcher(Tui::another(id), resume);
     Ok(id)
 }
 
@@ -299,6 +389,8 @@ pub fn leave(id: Id, saved: Option<String>, failed: Option<String>) {
         if let Some(e) = r.entries.iter_mut().find(|e| e.row.id == id) {
             e.gone = true;
         }
+        // Closed on its own, it does not come back with the others.
+        r.keep_group();
         let new = saved.iter().filter(|s| !r.saved.contains(s)).cloned();
         let new: Vec<String> = new.collect();
         r.saved.extend(new);
@@ -410,6 +502,9 @@ pub fn summary(mut others: Vec<Row>, me: Id, key: Option<&str>) -> Option<(Strin
             State::Approval => format!("{} waits for approval", r.id),
             State::Question => format!("{} waits for your answer", r.id),
             State::Working => format!("{} works", r.id),
+            State::Finished => format!("{} finished", r.id),
+            State::Failed => format!("{} failed", r.id),
+            State::Stopped => format!("{} stopped", r.id),
             State::Closing => format!("{} closes", r.id),
             State::Idle => return None,
         })
@@ -432,9 +527,29 @@ mod tests {
         Row {
             id: Id(n),
             title: String::new(),
+            model: String::new(),
             state,
             since: Instant::now(),
         }
+    }
+
+    #[test]
+    fn a_window_comes_back_as_a_group() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let ids = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        save_group(home, &ids(&["a", "b", "c"]));
+        save_group(home, &ids(&["x", "y"]));
+        assert_eq!(group_of(home, "b"), ["a", "c"]);
+        // One moved to another window, and one that was left alone.
+        save_group(home, &ids(&["c", "d"]));
+        assert_eq!(group_of(home, "c"), ["d"]);
+        assert!(group_of(home, "a").is_empty());
+        save_group(home, &ids(&["x"]));
+        assert!(group_of(home, "y").is_empty());
+        // A damaged file is no group.
+        std::fs::write(groups_path(home), "{").unwrap();
+        assert!(group_of(home, "c").is_empty());
     }
 
     #[test]

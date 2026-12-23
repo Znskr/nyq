@@ -78,6 +78,9 @@ pub struct Record {
         skip_serializing_if = "crate::taint::Ledger::is_empty"
     )]
     pub taint: crate::taint::Ledger,
+    /// The agent profile it was created with, as it was then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<crate::agent_profiles::Profile>,
 }
 
 impl Record {
@@ -98,6 +101,7 @@ impl Record {
             worktree: None,
             delegation: None,
             taint: Default::default(),
+            profile: None,
         }
     }
 
@@ -177,10 +181,11 @@ pub fn load(dir: &Path, name: &str) -> Result<Option<Record>> {
 /// Copy the named subagents of one session to another (`/fork`). Queued tasks
 /// stay with the original, so nothing runs twice.
 pub fn copy_all(from: &Path, to: &Path) -> Result<()> {
-    let (from, to) = (store_dir(from), store_dir(to));
-    let Ok(entries) = std::fs::read_dir(&from) else {
+    let from_dir = store_dir(from);
+    let Ok(entries) = std::fs::read_dir(&from_dir) else {
         return Ok(());
     };
+    let mut names = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path
@@ -190,11 +195,39 @@ pub fn copy_all(from: &Path, to: &Path) -> Result<()> {
         else {
             continue;
         };
+        names.push(name.to_string());
+    }
+    copy(from, to, &names)
+}
+
+/// The same for some of them.
+pub fn copy(from: &Path, to: &Path, names: &[String]) -> Result<()> {
+    let (from, to) = (store_dir(from), store_dir(to));
+    for name in names {
         if let Some(record) = load(&from, name)? {
             save(&to, &record)?;
         }
     }
     Ok(())
+}
+
+/// The named subagents a conversation had started before item `at` and has
+/// not used since: the saved ones are as they were then.
+pub fn as_of(session: &Path, items: &[Item], at: usize) -> Vec<String> {
+    let uses = |items: &[Item], name: &str| {
+        items.iter().any(|item| {
+            let Item::ToolCall { arguments, .. } = item else {
+                return false;
+            };
+            let args: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
+            args["name"] == name || args["id"] == name
+        })
+    };
+    list(&store_dir(session))
+        .into_iter()
+        .map(|r| r.name)
+        .filter(|name| uses(&items[..at], name) && !uses(&items[at..], name))
+        .collect()
 }
 
 pub fn save(dir: &Path, record: &Record) -> Result<()> {
@@ -218,39 +251,189 @@ pub fn list(dir: &Path) -> Vec<Record> {
     all
 }
 
-pub fn delete(dir: &Path, name: &str) -> Result<()> {
-    if dir.join("orchestration.jsonl").exists()
-        && crate::orchestration::store(dir)?
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .jobs
-            .iter()
-            .any(|j| j.name == name && matches!(j.state.as_str(), "queued" | "running"))
-    {
-        bail!("Stop `{name}` and its queued tasks before deleting it");
+/// How many subagents a session may keep.
+pub const MAX_OPEN: usize = 256;
+
+/// An error when a session has no room for another subagent.
+pub fn check_room(dir: &Path) -> Result<()> {
+    let open = std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .count()
+    });
+    anyhow::ensure!(
+        open < MAX_OPEN,
+        "this session already has {MAX_OPEN} subagents; close those that are done first"
+    );
+    Ok(())
+}
+
+/// What the parent is told about a subagent with each request.
+#[derive(Clone, Deserialize)]
+struct Brief {
+    name: String,
+    mode: String,
+    #[serde(default)]
+    description: String,
+    created: DateTime<Utc>,
+    status: Status,
+    #[serde(default)]
+    profile: Option<crate::agent_profiles::Profile>,
+}
+
+/// The [`Brief`] in a record's file, read again only when the file changed:
+/// a record holds a whole conversation.
+fn brief(path: &Path) -> Option<Brief> {
+    type Seen = (std::time::SystemTime, u64, Brief);
+    static SEEN: Mutex<std::collections::BTreeMap<PathBuf, Seen>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    let meta = std::fs::metadata(path).ok()?;
+    let at = (meta.modified().ok()?, meta.len());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((modified, len, brief)) = seen.get(path) {
+        if (*modified, *len) == at {
+            return Some(brief.clone());
+        }
     }
-    if load(dir, name)?.is_none() {
+    let brief: Brief = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    seen.insert(path.to_path_buf(), (at.0, at.1, brief.clone()));
+    Some(brief)
+}
+
+/// The note that lists a session's subagents for its main agent ("" without
+/// any): what each is doing and what it is for.
+pub fn roster(dir: &Path) -> String {
+    const SHOWN: usize = 30;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return String::new();
+    };
+    let mut all: Vec<Brief> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| brief(&p))
+        .collect();
+    if all.is_empty() {
+        return String::new();
+    }
+    all.sort_by_key(|b| b.created);
+    let mut out = String::from(
+        "- Your subagents (send related work to one that has the context; close one you no longer need):",
+    );
+    let more = all.len().saturating_sub(SHOWN);
+    for b in &all[more..] {
+        let state = match b.status {
+            _ if is_live(&key(dir, &b.name)) => "working",
+            Status::Running | Status::Interrupted => "cut short",
+            s => s.label(),
+        };
+        let profile = b
+            .profile
+            .as_ref()
+            .map(|p| format!(", profile {}", p.name))
+            .unwrap_or_default();
+        out.push_str(&format!("\n  - {} ({}{profile}): {state}", b.name, b.mode));
+        if !b.description.is_empty() {
+            out.push_str(&format!(" · {}", flat(&b.description, 100)));
+        }
+    }
+    if more > 0 {
+        out.push_str(&format!("\n  - and {more} older ones (action list)"));
+    }
+    out
+}
+
+/// Remove a subagent for good, stopping it first if it is working. When the
+/// user does it, the parent is told about work it was waiting for.
+pub fn close(dir: &Path, name: &str, by_user: bool) -> Result<String> {
+    let Some(record) = load(dir, name)? else {
         bail!("No subagent named `{name}` in this session.");
+    };
+    let mut lost = String::new();
+    if dir.join("orchestration.jsonl").exists() {
+        let owed = crate::orchestration::matching(dir, &[name.to_string()])?
+            .iter()
+            .any(|j| matches!(j.state.as_str(), "queued" | "running"));
+        lost = dropped(crate::orchestration::cancel(dir, name)?);
+        if owed && by_user {
+            crate::orchestration::post(
+                dir,
+                name,
+                "The user closed this subagent; its work was cancelled.",
+                Vec::new(),
+            )?;
+        }
     }
-    if is_live(&key(dir, name)) {
-        bail!("`{name}` is working; stop it first.");
+    if cancel_live(&key(dir, name), true) {
+        return Ok(format!(
+            "Closing `{name}`; its current work is cancelled.{lost}"
+        ));
     }
-    // An unmerged worktree goes with its child.
-    if let Some(wt) = load(dir, name)?.and_then(|r| r.worktree) {
+    forget(dir, record)?;
+    Ok(format!("Closed `{name}`.{lost}"))
+}
+
+/// " 2 waiting messages were dropped." or nothing.
+fn dropped(messages: usize) -> String {
+    match messages {
+        0 => String::new(),
+        1 => " 1 waiting message was dropped.".into(),
+        n => format!(" {n} waiting messages were dropped."),
+    }
+}
+
+/// Delete a subagent's files, with an unmerged worktree.
+pub(crate) fn forget(dir: &Path, record: Record) -> Result<()> {
+    if let Some(wt) = record.worktree {
         wt.remove()?;
     }
-    std::fs::remove_file(path(dir, name)).with_context(|| format!("deleting subagent {name}"))
+    std::fs::remove_file(path(dir, &record.name))
+        .with_context(|| format!("deleting subagent {}", record.name))
+}
+
+/// Cancel all subagents of a conversation the user is leaving. Returns how
+/// many tasks that cut short.
+pub fn leave(session: &Path) -> usize {
+    let dir = store_dir(session);
+    let cut = crate::orchestration::leave(&dir).unwrap_or_else(|e| {
+        crate::ui::error(&format!("{e:#}"));
+        0
+    });
+    let prefix = key(&dir, "");
+    for l in live().iter() {
+        if l.key.as_ref().is_some_and(|k| k.starts_with(&prefix)) {
+            l.cancel.cancel();
+        }
+    }
+    cut
+}
+
+/// Returns once a subagent of `session` has reported or sent a message.
+pub async fn news(session: Option<&Path>) {
+    let Some(dir) = session.map(store_dir) else {
+        return std::future::pending().await;
+    };
+    while !crate::orchestration::has_news(&dir) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether conversation `of` has subagents at work.
+pub fn working(of: crate::instance::Id) -> bool {
+    live().iter().any(|l| l.instance == of)
 }
 
 /// Mark a subagent stopped, cancelling it if it is working.
 pub fn stop(dir: &Path, name: &str) -> Result<String> {
-    if dir.join("orchestration.jsonl").exists() {
-        crate::orchestration::cancel(dir, name)?;
-    }
     let Some(mut record) = load(dir, name)? else {
         bail!("No subagent named `{name}` in this session.");
     };
-    let was_live = cancel_live(&key(dir, name));
+    let mut lost = String::new();
+    if dir.join("orchestration.jsonl").exists() {
+        lost = dropped(crate::orchestration::cancel(dir, name)?);
+    }
+    let was_live = cancel_live(&key(dir, name), false);
     let mut removed = String::new();
     if !was_live {
         record.status = Status::Stopped;
@@ -264,11 +447,11 @@ pub fn stop(dir: &Path, name: &str) -> Result<String> {
         save(dir, &record)?;
     }
     Ok(if was_live {
-        format!("Stopping `{name}`; its current work is cancelled.")
+        format!("Stopping `{name}`; its current work is cancelled.{lost}")
     } else if record.isolation.is_some() {
-        format!("Stopped `{name}`.{removed}")
+        format!("Stopped `{name}`.{removed}{lost}")
     } else {
-        format!("Stopped `{name}`. Resume it to send it more messages.")
+        format!("Stopped `{name}`. Resume it to send it more messages.{lost}")
     })
 }
 
@@ -313,8 +496,22 @@ struct Live {
     started: Instant,
     calls: usize,
     last: String,
+    /// When the call named in `last` began, while it runs.
+    call: Option<Instant>,
     cancel: CancellationToken,
     stopped: bool,
+    /// Its record goes once it has wound down.
+    closed: bool,
+}
+
+impl Live {
+    /// The call it is in, for how long: `bash npm test for 4m12s`.
+    fn in_call(&self) -> Option<String> {
+        self.call.map(|at| {
+            let took = crate::agent::short_time(at.elapsed());
+            format!("{} for {took}", self.last)
+        })
+    }
 }
 
 static LIVE: Mutex<Vec<Live>> = Mutex::new(Vec::new());
@@ -332,11 +529,24 @@ pub fn is_live(key: &str) -> bool {
     live().iter().any(|l| l.key.as_deref() == Some(key))
 }
 
-fn cancel_live(key: &str) -> bool {
+/// What the running subagent `name` is doing: `working, in bash npm test for
+/// 4m12s`; None when it isn't running.
+pub fn activity(dir: &Path, name: &str) -> Option<String> {
+    let key = key(dir, name);
+    let all = live();
+    let l = all.iter().find(|l| l.key.as_ref() == Some(&key))?;
+    Some(match l.in_call() {
+        Some(call) => format!("working, in {call}"),
+        None => "working".into(),
+    })
+}
+
+fn cancel_live(key: &str, close: bool) -> bool {
     let mut all = live();
     let mut hit = false;
     for l in all.iter_mut().filter(|l| l.key.as_deref() == Some(key)) {
         l.stopped = true;
+        l.closed |= close;
         l.cancel.cancel();
         hit = true;
     }
@@ -362,8 +572,10 @@ impl LiveGuard {
             started: Instant::now(),
             calls: 0,
             last: String::new(),
+            call: None,
             cancel,
             stopped: false,
+            closed: false,
         });
         Some(Self(id))
     }
@@ -371,8 +583,22 @@ impl LiveGuard {
     pub fn tool(&self, tool: &str, summary: &str) {
         if let Some(l) = live().iter_mut().find(|l| l.id == self.0) {
             l.calls += 1;
-            l.last = format!("{tool} {summary}").trim().to_string();
+            let shown = format!("{tool} {summary}");
+            l.last = crate::tools::redact::scrub(shown.trim()).into_owned();
+            l.call = Some(Instant::now());
         }
+    }
+
+    /// The call [`Self::tool`] named has ended.
+    pub fn tool_done(&self) {
+        if let Some(l) = live().iter_mut().find(|l| l.id == self.0) {
+            l.call = None;
+        }
+    }
+
+    /// Whether it was closed while it worked.
+    pub fn closed(&self) -> bool {
+        live().iter().any(|l| l.id == self.0 && l.closed)
     }
 
     /// Whether `stop` cancelled it.
@@ -398,10 +624,11 @@ pub fn live_lines(of: crate::instance::Id) -> Vec<String> {
                 1 => "1 tool call".to_string(),
                 n => format!("{n} tool calls"),
             };
-            let last = if l.last.is_empty() {
-                String::new()
-            } else {
-                format!(" · {}", l.last)
+            let long = |at: &Instant| at.elapsed().as_secs() >= 60;
+            let last = match l.in_call().filter(|_| l.call.as_ref().is_some_and(long)) {
+                Some(call) => format!(" · {call}"),
+                None if l.last.is_empty() => String::new(),
+                None => format!(" · {}", l.last),
             };
             format!(
                 "{} · {calls}{last} ({}s)",
@@ -415,7 +642,7 @@ pub fn live_lines(of: crate::instance::Id) -> Vec<String> {
 // ------------------------------------------------------------ /agents
 
 pub const USAGE: &str =
-    "Usage: /agents [list|show NAME|send NAME MESSAGE|resume NAME|stop NAME|delete NAME]";
+    "Usage: /agents [list|show NAME|send NAME MESSAGE|resume NAME|stop NAME|close NAME]";
 
 pub(crate) fn ago(t: DateTime<Utc>) -> String {
     let s = (Utc::now() - t).num_seconds().max(0);
@@ -529,6 +756,9 @@ pub fn show_lines(dir: &Path, name: &str, max_items: usize) -> Result<Vec<String
             _ => None,
         })
         .collect();
+    if let Some(doing) = activity(dir, name) {
+        lines.push(format!("  {doing}"));
+    }
     if digest.len() > max_items {
         lines.push(format!("  … {} earlier entries", digest.len() - max_items));
     }
@@ -564,9 +794,11 @@ pub fn command(session_path: Option<&Path>, args: &[&str]) -> Result<Vec<String>
             }
             let args = serde_json::json!({"action":"send", "name":name, "task":message.join(" "), "mode":record.mode});
             let id = crate::orchestration::enqueue(&dir, name, &args)?;
-            vec![format!(
-                "Queued task {id} for `{name}`; it starts on the next parent turn."
-            )]
+            vec![if is_live(&key(&dir, name)) {
+                format!("Task {id}: `{name}` reads it at its next step.")
+            } else {
+                format!("Queued task {id} for `{name}`.")
+            }]
         }
         ["resume", name] => {
             let mut record =
@@ -581,10 +813,7 @@ pub fn command(session_path: Option<&Path>, args: &[&str]) -> Result<Vec<String>
             )]
         }
         ["stop", name] => vec![stop(&dir, name)?],
-        ["delete" | "remove", name] => {
-            delete(&dir, name)?;
-            vec![format!("Deleted subagent `{name}`.")]
-        }
+        ["close" | "delete" | "remove", name] => vec![close(&dir, name, true)?],
         _ => vec![USAGE.into()],
     })
 }
@@ -608,6 +837,31 @@ pub(crate) fn checkpoint(items: &[Item]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fork_takes_subagents_unchanged_since_its_prompt() {
+        let t = tempfile::tempdir().unwrap();
+        let (from, to) = (t.path().join("a.jsonl"), t.path().join("b.jsonl"));
+        for name in ["early", "both", "late"] {
+            save(&store_dir(&from), &Record::new(name, "explore", "")).unwrap();
+        }
+        let call = |name: &str| Item::ToolCall {
+            id: name.into(),
+            name: "subagent".into(),
+            arguments: serde_json::json!({ "name": name }).to_string(),
+        };
+        let items = [
+            call("early"),
+            call("both"),
+            Item::user("x"),
+            call("both"),
+            call("late"),
+        ];
+        let names = as_of(&from, &items, 2);
+        assert_eq!(names, ["early"]);
+        copy(&from, &to, &names).unwrap();
+        assert_eq!(list(&store_dir(&to)).len(), 1);
+    }
 
     #[test]
     fn an_interrupted_turn_names_the_subagents_it_cut_short() {
@@ -708,7 +962,7 @@ mod tests {
         assert!(live_lines(crate::instance::FIRST)
             .iter()
             .any(|l| l.starts_with("w: task · 1 tool call · read_file src/a.rs")));
-        assert!(cancel_live(&k));
+        assert!(cancel_live(&k, false));
         assert!(cancel.is_cancelled() && guard.stopped());
         drop(guard);
         assert!(!is_live(&k));

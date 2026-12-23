@@ -109,7 +109,11 @@ fn hits(text: &str, words: &[String]) -> Vec<bool> {
 
 /// `text` in `base`, with the characters that match the filter `words` in `hit`.
 pub fn highlight(text: &str, words: &[String], base: Style, hit: Style) -> String {
-    let marks = hits(text, words);
+    highlight_at(text, hits(text, words), base, hit)
+}
+
+/// `text` in `base`, with the characters marked in `marks` in `hit`.
+pub fn highlight_at(text: &str, marks: Vec<bool>, base: Style, hit: Style) -> String {
     let mut out = String::new();
     let mut run = String::new();
     let mut on = false;

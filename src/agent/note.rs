@@ -90,6 +90,10 @@ impl Agent {
                     .into(),
             );
         }
+        if let Some(session) = &self.session {
+            let roster = crate::subagents::roster(&crate::subagents::store_dir(&session.path));
+            notes.extend((!roster.is_empty()).then_some(roster));
+        }
         let procs = crate::tools::background::context_lines();
         if !procs.is_empty() {
             notes.push(format!(

@@ -13,7 +13,7 @@ use crate::session::{self, Session};
 use crate::settings::{self, Category, Id, Segment};
 use crate::skills::Skill;
 use crate::templates::Template;
-use crate::ui::{self, tui::Tui};
+use crate::ui::{self, picker::Choice, tui::Tui};
 use crate::workspace;
 
 pub const COMMANDS: &[(&str, &str)] = &[
@@ -168,6 +168,7 @@ pub fn apply_setting(
 pub fn cycle_permission_mode(agent: &mut Agent) {
     let mode = agent.permission_mode.next();
     agent.permission_mode = mode;
+    agent.sync_mode();
     ui::info(&format!(
         "  Permission mode for this session: {} ({}).",
         mode.label(),
@@ -177,6 +178,7 @@ pub fn cycle_permission_mode(agent: &mut Agent) {
 
 fn apply_mode(home: &Path, agent: &mut Agent, mode: crate::permissions::Mode) {
     agent.permission_mode = mode;
+    agent.sync_mode();
     save(home, |s| s.permission_mode = mode.as_str().into());
     ui::info(&format!(
         "  Permission mode: {} ({}).",
@@ -227,6 +229,7 @@ pub async fn permissions(agent: &mut Agent, tui: &Tui, home: &Path, args: &[&str
             list_rules(agent);
         }
         ["rules"] => list_rules(agent),
+        ["full", "access"] => apply_mode(home, agent, crate::permissions::Mode::Yolo),
         [name] => match crate::permissions::Mode::parse(name) {
             Some(mode) => apply_mode(home, agent, mode),
             None => ui::error(&format!(
@@ -299,6 +302,19 @@ pub async fn run(cmd: &str, args: &[&str], ctx: Ctx<'_>) -> Result<()> {
         templates,
     } = ctx;
     match cmd {
+        "/settings" if args.first() == Some(&"startup-scrollback") => {
+            let on = match args[1..] {
+                [] => !settings::current().startup_scrollback,
+                ["on"] => true,
+                ["off"] => false,
+                _ => anyhow::bail!("Use: /settings startup-scrollback [on|off]."),
+            };
+            persist(home, |s| s.startup_scrollback = on)?;
+            ui::info(&format!(
+                "  Startup scrollback {}.",
+                if on { "on" } else { "off" }
+            ));
+        }
         "/settings" if ui::menu_or_hint(SETTINGS_HINT) => tui.screen().open_settings(Category::All),
         "/settings" => {}
         "/statusline" if args.is_empty() && ui::menu_or_hint(SETTINGS_HINT) => {
@@ -542,6 +558,10 @@ pub fn sync_prompt(agent: &mut Agent, skills: &[Skill]) {
             .system
             .push_str(&format!("\n\n{}", crate::skills::prompt_section(skills)));
     }
+    let profiles = crate::agent_profiles::section(agent);
+    if !profiles.is_empty() {
+        agent.system.push_str(&format!("\n\n{profiles}"));
+    }
 }
 
 pub fn apply_dirs(agent: &mut Agent, skills: &[Skill], dirs: Vec<std::path::PathBuf>) {
@@ -550,11 +570,81 @@ pub fn apply_dirs(agent: &mut Agent, skills: &[Skill], dirs: Vec<std::path::Path
     sync_prompt(agent, skills);
 }
 
-/// `/fork`: go on in a new session that starts with this conversation.
-pub fn fork(agent: &mut Agent, sessions_dir: &Path) -> Result<()> {
+/// `/fork`: go on in a new session that starts with this conversation, or
+/// with what came before a chosen prompt, which goes back to the input.
+pub async fn fork(agent: &mut Agent, tui: &Tui, sessions_dir: &Path, args: &[&str]) -> Result<()> {
     anyhow::ensure!(!agent.items.is_empty(), "nothing to fork yet");
+    anyhow::ensure!(matches!(args, [] | ["all"]), "usage: /fork [all]");
+    let prompts: Vec<(usize, String)> = agent
+        .items
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(i, item)| Some((i, crate::agent::prompt_text(item)?.to_string())))
+        .collect();
+    let mut cut = None;
+    if args.is_empty() && !prompts.is_empty() && ui::menus_available() {
+        let row = |label: &str, tag: &str| Choice {
+            label: label.into(),
+            tag: tag.into(),
+        };
+        let mut rows = vec![row("The whole conversation", "copy it all")];
+        rows.extend(prompts.iter().map(|(_, text)| row(text, "")));
+        match tui.choose("Fork from before", "Fork", rows).await {
+            None => return Ok(()),
+            Some(0) => {}
+            Some(n) => cut = prompts.into_iter().nth(n - 1),
+        }
+    }
+    let Some((at, prompt)) = cut else {
+        return fork_at(agent, sessions_dir, None);
+    };
+    let agents = agent
+        .session
+        .as_ref()
+        .map(|s| crate::subagents::as_of(&s.path, &agent.items, at))
+        .unwrap_or_default();
+    let mut keep = Vec::new();
+    if !agents.is_empty() {
+        let names = agents.join(", ");
+        let options = [format!("Bring {names}"), "Fork without".to_string()];
+        let question = "They had started by that prompt and have done nothing since.";
+        match tui.pick("Subagents", question, &options).await {
+            Some(0) => keep = agents,
+            Some(_) => {}
+            None => return Ok(()),
+        }
+    }
+    // Images sent with the prompt are the last ones it has, in the order of
+    // their tokens.
+    let images = match &agent.items[at] {
+        crate::types::Item::User { images, .. } => images.clone(),
+        _ => Vec::new(),
+    };
+    let ids = ui::editor::image_ids(&prompt);
+    let own = images.len().saturating_sub(ids.len());
+    let images = ids
+        .into_iter()
+        .zip(images.into_iter().skip(own))
+        .map(|(id, image)| (id, format!("image {id}"), image))
+        .collect();
+    fork_at(agent, sessions_dir, Some((at, keep)))?;
+    let text = prompt;
+    tui.screen()
+        .restore(vec![crate::session::history::Unsent { text, images }]);
+    Ok(())
+}
+
+/// Copy the first items, up to `before` (with the subagents to bring), or
+/// everything.
+fn fork_at(
+    agent: &mut Agent,
+    sessions_dir: &Path,
+    before: Option<(usize, Vec<String>)>,
+) -> Result<()> {
+    let end = before.as_ref().map_or(agent.items.len(), |(at, _)| *at);
     let mut copy = Session::create(sessions_dir, &agent.cwd, agent.provider.model())?;
-    for item in &agent.items {
+    for item in &agent.items[..end] {
         copy.append(item)?;
     }
     copy.flush()?;
@@ -562,9 +652,22 @@ pub fn fork(agent: &mut Agent, sessions_dir: &Path) -> Result<()> {
         copy.copy_state(old)?;
         crate::tools::artifacts::copy_session(&crate::config::home(), &old.id, &copy.id)
             .context("copying stored tool results")?;
-        crate::subagents::copy_all(&old.path, &copy.path)?;
+        match &before {
+            Some((_, names)) => crate::subagents::copy(&old.path, &copy.path, names)?,
+            None => crate::subagents::copy_all(&old.path, &copy.path)?,
+        }
     }
     let old = agent.session.replace(copy);
+    if before.is_some() {
+        agent.items.truncate(end);
+        // Files read after that point are not known to the model any more.
+        agent.tools.file_ledger().clear();
+        agent.adopt_transcript();
+        ui::replay(
+            agent.session.as_ref().map(|s| s.path.as_path()),
+            &agent.items,
+        );
+    }
     agent.sync_prefs();
     if let (Some(ext), Some(s)) = (agent.hooks.extensions(), &agent.session) {
         ext.set_session(&s.id);

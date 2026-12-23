@@ -145,7 +145,7 @@ pub fn init(setting: &str, query: bool) {
     if !truecolor(env) {
         bits |= NO_TRUECOLOR;
     }
-    if env("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+    if colors_disabled() || env("NO_COLOR").is_some_and(|v| !v.is_empty()) {
         bits |= NO_COLOR;
     }
     if !utf8_locale(env) {
@@ -156,6 +156,17 @@ pub fn init(setting: &str, query: bool) {
     if query {
         SHOWN.store(true, Ordering::Relaxed);
     }
+}
+
+/// `--no-color`.
+static COLORS_DISABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn disable_colors() {
+    COLORS_DISABLED.store(true, Ordering::Relaxed);
+}
+
+pub fn colors_disabled() -> bool {
+    COLORS_DISABLED.load(Ordering::Relaxed)
 }
 
 /// Whether the UI is on screen, so that the background is really known.
