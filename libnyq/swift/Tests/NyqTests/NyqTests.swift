@@ -374,7 +374,7 @@ final class NyqTests: XCTestCase {
         options.sandbox = "off"
         let good = try check(options)
         XCTAssertTrue(good.ok)
-        XCTAssertEqual(good.version, version)
+        XCTAssertEqual(good.version, Nyq.version)
         options.providers = [["id": "x"]]
         XCTAssertEqual(try check(options).error?.code, "bad_config")
     }
