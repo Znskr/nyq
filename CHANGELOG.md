@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Newer Claude models in turns with several steps.** Claude 5.1 and later refuse
+  saved thinking once anything before it has changed, which could end a turn after
+  its first tool call. nyq no longer sends earlier thinking back to them.
 - **Fixes.** One wrong value in `settings.toml` no longer discards the whole file.
   `nyq mcp add NAME https://…` adds a remote server instead of a command, and
   `/mcp add NAME -- COMMAND` works. Trusted project MCP servers start in editors

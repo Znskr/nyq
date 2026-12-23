@@ -125,7 +125,22 @@ impl AnthropicProvider {
     }
 
     pub(super) fn body(&self, req: Request<'_>) -> Value {
-        let mut messages = wire_messages(req.items, Reasoning::Signed);
+        // Every request ends with a note the next one no longer has, so these
+        // models would refuse the thinking that followed it with a 400. They
+        // accept a conversation without any of it.
+        let unbound: Vec<Item>;
+        let items = if binds_thinking(&self.model) {
+            unbound = req
+                .items
+                .iter()
+                .filter(|item| !is_signed_thinking(item))
+                .cloned()
+                .collect();
+            unbound.as_slice()
+        } else {
+            req.items
+        };
+        let mut messages = wire_messages(items, Reasoning::Signed);
         // Cache the conversation prefix up to the newest message, and up to
         // the previous user message (where the last request's breakpoint
         // was), so long tool rounds still find it. With the system prompt
@@ -972,6 +987,38 @@ mod tests {
             body["thinking"],
             json!({"type":"enabled","budget_tokens":16384})
         );
+    }
+
+    #[test]
+    fn models_that_bind_thinking_are_not_sent_earlier_thinking() {
+        let thinking = |id: &str| Item::Reasoning {
+            id: Some(id.into()),
+            summary: "hm".into(),
+            encrypted: Some("sig".into()),
+        };
+        let items = [
+            Item::user("go"),
+            thinking(THINKING),
+            thinking(REDACTED),
+            Item::ToolCall {
+                id: "t1".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            },
+            Item::user("more"),
+        ];
+        let mut p = provider("https://a.test/v1".into());
+        let mut blocks = |model: &str| {
+            p.model = model.into();
+            let body = p.body(Request {
+                system: "",
+                items: &items,
+                tools: &[],
+            });
+            body["messages"][1]["content"].as_array().unwrap().len()
+        };
+        assert_eq!(blocks("claude-opus-5-6"), 1);
+        assert_eq!(blocks("claude-opus-4-6"), 3);
     }
 
     #[tokio::test]
