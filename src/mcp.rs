@@ -1382,22 +1382,31 @@ impl McpManager {
         Box::pin(async move {
             let name = &cfg.name;
             loop {
-                if self.epoch(name) != epoch {
-                    return;
-                }
-                let Some(delay) = self.next_try(name, cfg.options.restart_limit) else {
-                    let failure = self.give_up(name).await;
-                    return crate::ui::error(&failure);
+                let done = || {
+                    self.epoch(name) != epoch
+                        || self.peer(name).is_some_and(|p| !p.is_transport_closed())
                 };
-                let why = match self.status(name) {
-                    Some(Status::Failed(why) | Status::Retrying(why)) => why,
-                    _ => "the server stopped".into(),
+                let delay = {
+                    // A call that met the same stop may be restarting the
+                    // server: one stop counts once.
+                    let _one = self.shared.restart_lock.lock().await;
+                    if done() {
+                        return;
+                    }
+                    let Some(delay) = self.next_try(name, cfg.options.restart_limit) else {
+                        let failure = self.give_up(name).await;
+                        return crate::ui::error(&failure);
+                    };
+                    let why = match self.status(name) {
+                        Some(Status::Failed(why) | Status::Retrying(why)) => why,
+                        _ => "the server stopped".into(),
+                    };
+                    self.set_status(name, Status::Retrying(why));
+                    delay
                 };
-                self.set_status(name, Status::Retrying(why));
                 tokio::time::sleep(delay).await;
                 let _one = self.shared.restart_lock.lock().await;
-                let up = self.peer(name).is_some_and(|p| !p.is_transport_closed());
-                if up || self.epoch(name) != epoch {
+                if done() {
                     return;
                 }
                 match self.connect_inner(&cfg, None).await {
@@ -1902,11 +1911,20 @@ impl McpManager {
                     Some(Status::NeedsAuth(_)) => {
                         bail!("MCP server '{server}' needs sign-in: run /mcp login {server}")
                     }
-                    _ => bail!("MCP server '{server}' is not connected"),
+                    _ => return Err(self.not_connected(server)),
                 }
             }
         }
         self.restart(server).await
+    }
+
+    fn not_connected(&self, server: &str) -> anyhow::Error {
+        match self.status(server) {
+            Some(Status::Failed(why)) => anyhow!(
+                "MCP server '{server}' is not connected ({why}); try again with /mcp connect {server}"
+            ),
+            _ => anyhow!("MCP server '{server}' is not connected"),
+        }
     }
 
     async fn restart(&self, server: &str) -> Result<Peer<RoleClient>> {
@@ -1920,8 +1938,10 @@ impl McpManager {
         let cfg = lock(&self.shared.configs)
             .get(server)
             .cloned()
-            .ok_or_else(|| anyhow!("MCP server '{server}' is not connected"))?;
-        if !idle {
+            .ok_or_else(|| self.not_connected(server))?;
+        // Then `revive` has counted this stop and only waits to try again.
+        let waiting = matches!(self.status(server), Some(Status::Retrying(_)));
+        if !idle && !waiting {
             if self.next_try(server, cfg.options.restart_limit).is_none() {
                 bail!(self.give_up(server).await);
             }
@@ -1931,7 +1951,7 @@ impl McpManager {
         let tools = match self.connect_inner(&cfg, None).await {
             Ok(tools) => tools,
             Err(e) => {
-                if self.worth_retrying(server, &e) {
+                if !waiting && self.worth_retrying(server, &e) {
                     self.track(tokio::spawn(self.clone().revive(cfg, epoch)));
                 }
                 return Err(e);
@@ -4585,7 +4605,7 @@ for line in sys.stdin:
             .run(serde_json::json!({}), &ctx)
             .await;
         assert!(
-            out.is_error && out.content.contains("gave up restarting it"),
+            out.is_error && out.content.contains("try again with /mcp connect live"),
             "{}",
             out.content
         );

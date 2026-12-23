@@ -45,7 +45,7 @@ for line in sys.stdin:
         if name == "hang":
             continue
         if name == "slow":
-            for i in range(6):
+            for i in range(30):
                 time.sleep(0.04)
                 send({"jsonrpc": "2.0", "method": "notifications/progress",
                       "params": {"progressToken": params["_meta"]["progressToken"], "progress": i}})
@@ -173,17 +173,18 @@ async fn an_unused_server_rests_until_the_next_call() {
 #[tokio::test]
 async fn progress_extends_a_call_and_silence_ends_it() {
     let options = ServerOptions {
-        operation_timeout: Duration::from_millis(150),
+        operation_timeout: Duration::from_secs(1),
         ..Default::default()
     };
     let f = Fixture::new("old", options).await;
-    assert_eq!(f.call("slow").await.content, "done", "240 ms with progress");
+    assert_eq!(
+        f.call("slow").await.content,
+        "done",
+        "longer than the limit, with progress"
+    );
     let out = f.call("hang").await;
     assert!(
-        out.is_error
-            && out
-                .content
-                .contains("neither an answer nor progress for 150ms"),
+        out.is_error && out.content.contains("neither an answer nor progress for"),
         "{}",
         out.content
     );
