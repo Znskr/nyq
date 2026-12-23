@@ -55,6 +55,12 @@
   the notice names subagents that stopped too.
 - **Your messages survive compaction word for word.** nyq adds them to the summary
   itself instead of relying on the model's paraphrase.
+- **Images that don't break requests.** nyq sends an image only when it is at most
+  3.75 MiB and 8,000 pixels per side, keeps a request within 30 MiB and 100 images, and
+  retries with fewer when a provider still refuses the size. What it leaves out becomes a
+  note with the path of a saved copy. Dragging image files into the terminal attaches
+  them, paths with spaces work, `read_file` shows images, and `ask` mode asks before
+  images go to another model for a description.
 - **Diagnostic records.** `nyq session events` shows a session's turns, model requests,
   retries and tool outcomes; `/trace` includes the newest. `NYQ_RECORD_REQUESTS=1`
   also saves each full model request.

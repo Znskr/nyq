@@ -7,6 +7,7 @@ mod compact;
 mod diligence;
 mod dispatch;
 mod drift;
+mod images;
 mod journal;
 mod naming;
 mod note;
@@ -280,10 +281,7 @@ impl Agent {
 
     /// Whether the session model cannot read images (see `tools::image::VISION`).
     fn text_only(&self) -> bool {
-        if let Some(reads) = self.provider.connection().and_then(|c| c.image_input) {
-            return !reads;
-        }
-        crate::tools::image::text_only(self.provider.pricing_provider(), self.provider.model())
+        !crate::tools::image::reads_images(self.provider.as_ref())
     }
 
     /// The tools offered on the next request: `vision` replaces `view_image`
@@ -327,6 +325,7 @@ impl Agent {
         self.context_tokens = 0;
         self.context_estimated = false;
         self.compaction.clear();
+        self.compaction.image_limits.clear();
         self.submitted = 0;
         self.undo = Default::default();
         crate::tools::workset::lock(&self.workset).clear();
@@ -356,6 +355,7 @@ impl Agent {
         self.context_tokens = 0;
         self.context_estimated = false;
         self.compaction.clear();
+        self.compaction.image_limits.clear();
         self.submitted = 0;
         self.undo = Default::default();
         self.tools.file_ledger().clear();
@@ -371,7 +371,7 @@ impl Agent {
             anyhow::bail!("Interrupted.");
         }
         self.bind_conversation();
-        let mut items = self.items.clone();
+        let mut items = self.request_items().into_owned();
         items.push(Item::user(TITLE_PROMPT));
         let specs = [];
         let req = Request {

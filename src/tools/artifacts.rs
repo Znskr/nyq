@@ -53,7 +53,13 @@ pub(crate) fn remove_session(home: &Path, session_id: &str) {
 /// copied transcript still work.
 pub(crate) fn copy_session(home: &Path, from: &str, to: &str) -> std::io::Result<()> {
     let (from, to) = (dir(home, &safe(from)), dir(home, &safe(to)));
-    let entries = match std::fs::read_dir(&from) {
+    copy_files(&from, &to)?;
+    copy_files(&from.join("images"), &to.join("images"))
+}
+
+/// Copy the files directly in `from`, if it exists.
+fn copy_files(from: &Path, to: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(from) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
@@ -65,7 +71,7 @@ pub(crate) fn copy_session(home: &Path, from: &str, to: &str) -> std::io::Result
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(&to)?;
+    builder.create(to)?;
     for entry in entries {
         let entry = entry?;
         if entry.file_type()?.is_file() {
@@ -339,8 +345,11 @@ mod tests {
         let folder = dir(home.path(), "old");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("r1.txt"), "stored").unwrap();
+        std::fs::create_dir_all(folder.join("images")).unwrap();
+        std::fs::write(folder.join("images/a.png"), "image").unwrap();
         copy_session(home.path(), "old", "new").unwrap();
         remove_session(home.path(), "old");
+        assert!(dir(home.path(), "new").join("images/a.png").is_file());
         let copied = dir(home.path(), "new").join("r1.txt");
         assert_eq!(std::fs::read_to_string(copied).unwrap(), "stored");
     }

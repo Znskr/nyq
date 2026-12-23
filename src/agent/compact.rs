@@ -150,6 +150,9 @@ pub(crate) struct CompactState {
     /// Request-time replacements for stored items, by index.
     overlay: BTreeMap<usize, Pruned>,
     estimator: Estimator,
+    /// What each model's requests may carry in images, once a provider
+    /// refused a request for its size; kept until a new conversation.
+    pub(super) image_limits: HashMap<String, super::images::Limit>,
 }
 
 #[derive(Clone, Debug)]
@@ -788,7 +791,7 @@ impl Agent {
                 "\n\nAdditional instructions for this summary:\n{extra}"
             ));
         }
-        let mut items = self.projected()[..split].to_vec();
+        let mut items = self.request_items()[..split].to_vec();
         items.push(Item::user(prompt));
         let system = self.request_system(false);
         let raw = self.raw_request(&system, &items, &[]);
@@ -861,7 +864,7 @@ impl Agent {
         }
         // The user's words come after what was labelled above: they stay the
         // user's, whatever else the summary condenses.
-        let carried = self.carried_messages(&self.items[..split]);
+        let carried = self.carried_messages(&self.fit_images(Cow::Borrowed(&self.items[..split])));
         if !carried.is_empty() {
             summary.push_str("\n\n");
             summary.push_str(&carried);

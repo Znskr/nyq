@@ -3394,6 +3394,23 @@ impl Screen {
         self.redraw();
     }
 
+    /// Insert pasted text, or attach the image files it names when a terminal
+    /// pasted dragged files. A shell or slash command gets the path itself.
+    fn paste(&mut self, text: &str) {
+        let command = self.editor.text().trim_start().starts_with(['!', '/']);
+        match crate::tools::image::dropped(text).filter(|_| !command) {
+            Some(images) => {
+                for (image, label) in images {
+                    self.attach(image, &label);
+                }
+            }
+            None => {
+                self.editor.paste(text);
+                self.redraw();
+            }
+        }
+    }
+
     /// Files matching the `@word` at the cursor while the picker is open.
     fn file_matches(&self) -> Option<Vec<String>> {
         let query = self.editor.at_query().filter(|_| !self.files_closed)?;
@@ -4297,8 +4314,7 @@ fn apply_terminal_input(
                     secret.text.push_str(text.trim());
                     s.redraw();
                 } else if !modal_blocks_editor(s) {
-                    s.editor.paste(text);
-                    s.redraw();
+                    s.paste(text);
                 }
             }
             Event::Mouse(m) => {
@@ -7216,6 +7232,22 @@ mod tests {
         assert_eq!(s.editor.text(), "[Image #2]");
         s.on_key(key(KeyCode::Enter), &tx);
         assert_eq!(s.attachments.len(), 1, "sent with the message");
+
+        // A dragged image file is attached; in a command its path is text.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("my shot.png");
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\n\0\0").unwrap();
+        let dragged = format!("'{}' ", file.display());
+        s.attachments.clear();
+        s.editor.set_text("");
+        s.paste(&dragged);
+        assert_eq!(s.editor.text(), "[Image #1] ");
+        assert_eq!(s.attachments[0].label, "my shot.png");
+        s.attachments.clear();
+        s.editor.set_text("!file ");
+        s.paste(&dragged);
+        assert!(s.attachments.is_empty() && s.editor.text().contains("my shot.png"));
+        s.editor.set_text("");
 
         // Alt+Up takes queued messages back one at a time, newest first.
         s.queue = vec![

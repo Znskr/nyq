@@ -1509,6 +1509,12 @@ impl Agent {
                 needs_approval = false;
             }
         }
+        // `vision` sends the images to another model.
+        if name == crate::tools::image::VISION
+            && self.permission_mode == crate::permissions::Mode::Ask
+        {
+            needs_approval = true;
+        }
         // Shell commands: read-only pipelines run without asking (and run as
         // the rebuilt, hardened command); auto mode skips the classifier for
         // known reversible dev commands.

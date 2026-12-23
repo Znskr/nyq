@@ -74,6 +74,9 @@ impl SecretRoots {
 
     /// `Some` when `user_path` or `resolved` lands in a credential location.
     pub(crate) fn reject(&self, user_path: &str, resolved: &Path) -> Option<&'static str> {
+        if image::is_saved(resolved) {
+            return None;
+        }
         let hit = self.blocks_path(resolved)
             || expand_tilde(user_path).is_some_and(|p| self.blocks_path(&p));
         hit.then_some("refusing to read credential files")
@@ -255,7 +258,9 @@ pub(crate) fn outside_workspace(cwd: &Path, user_path: &str) -> bool {
 /// installed skills (`~/.nyq/skills`) can be read without asking.
 pub(crate) fn outside_path_arg(cwd: &Path, args: &Value) -> bool {
     let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    outside_workspace(cwd, path) && !in_installed_skills(path)
+    outside_workspace(cwd, path)
+        && !in_installed_skills(path)
+        && !(Path::new(path).is_absolute() && image::is_saved(Path::new(path)))
 }
 
 fn in_installed_skills(path: &str) -> bool {

@@ -2075,14 +2075,29 @@ restored.
 
 ## Images
 
-Mention an image as `@path/to/shot.png` (or paste/drag a path to an existing
-image) to attach it to your message. The model can also look at workspace images
-with `view_image`. PNG, JPEG, GIF and WebP up to 20 MB. When the models.dev catalog
-says the current model can't read images, attached images are saved under
-`~/.nyq/artifacts/<session>/images/` and the model gets a `vision` tool instead of
+Mention an image as `@path/to/shot.png` (put a path with spaces in quotes:
+`@"My shot.png"`), or drag image files into the terminal, to attach them to your
+message. The model can also look at workspace images with `read_file` or `view_image`.
+Attachments can be PNG, JPEG, GIF or WebP files up to 20 MB.
+
+An image is sent when it is at most 3.75 MiB and 8,000 pixels per side, or 2,000 pixels
+per side in a request with more than 20 images. For a larger one the model gets a note
+instead and can make a smaller copy. nyq saves every attached image under
+`~/.nyq/artifacts/<session>/images/` and tells the model the path. The model's file
+tools can open those copies; sandboxed commands can't read them, so a command
+that shrinks one needs your approval to run outside the sandbox.
+
+One request carries at most 30 MiB of images and 100 of them. Beyond that the oldest are
+left out, a block of up to 25 images or 7.5 MiB at a time, each replaced by a note with
+its path. The saved conversation keeps them. If a provider still refuses a request as too
+large, nyq retries with fewer images and stays at the lower limit for that model until you
+start a new conversation or restart.
+
+When the models.dev catalog
+says the current model can't read images, the model gets a `vision` tool instead of
 `view_image`: it sends the images and a question to a vision-capable model of the same
 provider (the connection's `vision_model`, `NYQ_VISION_MODEL`, or the catalog model with
-the most similar name) and returns its description.
+the most similar name) and returns its description. In `ask` mode nyq asks you first.
 
 `/image PATH` attaches an image to your next message (as do `@path`, `/paste`
 and `Ctrl+V`). An attached image shows as an `[Image #N]` token in the input;

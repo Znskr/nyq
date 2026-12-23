@@ -453,10 +453,12 @@ fn prompt_attaches_workspace_image() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert_image(&seen[0]["messages"][1]);
-    assert_eq!(
-        without_note(&seen[0]["messages"][1]["content"][0]["text"]),
-        "describe @shot.png"
-    );
+    // The model also learns where nyq saved the image.
+    let text = without_note(&seen[0]["messages"][1]["content"][0]["text"]);
+    let (typed, saved) = text.split_once("\n\n[Attached, and saved at: ").unwrap();
+    assert_eq!(typed, "describe @shot.png");
+    let saved = std::fs::read(saved.strip_suffix(']').unwrap()).unwrap();
+    assert_eq!(saved, std::fs::read(work.path().join("shot.png")).unwrap());
 }
 
 #[test]

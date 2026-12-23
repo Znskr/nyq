@@ -42,8 +42,13 @@ fn prompt_text(item: &Item) -> Option<&str> {
         || !labels.is_empty()
         || !crate::taint::is_user_message(item)
         || HARNESS_NOTES.iter().any(|p| text.starts_with(p))
-        || (text.starts_with('[') && text.contains("image(s) returned by the tool calls above]"));
+        || is_tool_images(text);
     (!note).then_some(text)
+}
+
+/// Whether a user-role message only hands over images a tool returned.
+pub(super) fn is_tool_images(text: &str) -> bool {
+    text.starts_with('[') && text.contains("image(s) returned by the tool calls above]")
 }
 
 /// Make text unable to pass for the carried section or a message in it: only

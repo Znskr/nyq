@@ -377,9 +377,12 @@ impl Agent {
             // W9: `submit` for a typed task; the `intent` field.
             self.task_specs(&mut specs);
             let system = self.request_system(continue_note);
-            // Older items as pruned by compaction (tier 1), then the note.
+            // Older items as pruned by compaction (tier 1), with the images
+            // that fit, then the note.
             let projected = super::compact::project(&self.items, &self.compaction);
+            let projected = self.fit_images(projected);
             let items = with_trailing_note(&projected, &self.trailing_note());
+            let sent_images = super::images::carried(&items);
             if let Some(notice) = self.provider.take_notice() {
                 ui.notice(&notice);
             }
@@ -451,6 +454,13 @@ impl Agent {
             self.record_failed_attempt(&result, &partial);
             let response = match result {
                 Ok(response) => response,
+                // Refused for its size: leave out images before compacting.
+                Err(e)
+                    if super::images::is_size_rejection(&e) && self.fewer_images(sent_images) =>
+                {
+                    ui.notice("The provider refused the request as too large; retrying with fewer images.");
+                    continue;
+                }
                 // Too long for the context window: compact, then retry once.
                 Err(e) if !overflow_retried && super::compact::is_context_overflow(&e) => {
                     overflow_retried = true;
