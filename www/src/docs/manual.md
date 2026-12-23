@@ -2175,8 +2175,8 @@ A saved Yolo mode starts as Ask here. Start it with `"args": ["acp", "--yolo"]` 
 An editor cannot switch the session to Yolo afterwards unless your own `settings.toml` (not a project's `.nyq/settings.toml`) sets `acp.allow_bypass_modes = true`.
 HTTP and SSE servers the editor passes are trusted the same way as stdio servers: nyq shows the name, URL and headers and asks before connecting, including in Yolo.
 Opening a session fails with `-32602` when an entry in `mcpServers` cannot be used: a
-relative `command` path (a bare name is looked up in `PATH`), a `url` that is neither
-https nor on this machine, or two servers with one name. `_meta.nyq.profileMcpServers` set
+relative `command` path (a bare name is looked up in `PATH`), a `url` that is not
+https (plain http works on this machine and on private networks), or two servers with one name. `_meta.nyq.profileMcpServers` set
 to `false` leaves out your own servers.
 Flags such as `--sandbox` and `--model` work before or after `acp`.
 

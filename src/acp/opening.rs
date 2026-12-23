@@ -143,13 +143,24 @@ fn server_config(server: &acp::McpServer, cwd: &Path) -> Result<ServerConfig, St
         return Err("an MCP server has no name".into());
     }
     if let Transport::Http { url, .. } | Transport::Sse { url, .. } = &transport {
-        if !crate::http::secure_url(url) {
+        if !usable_url(url) {
             return Err(format!(
-                "MCP server `{name}`: url must be https, or http on this machine"
+                "MCP server `{name}`: url must be https, or http on this machine or a private network"
             ));
         }
     }
     Ok(ServerConfig::new(name.clone(), transport, Scope::Profile))
+}
+
+/// https anywhere, or plain http on this machine or a private network.
+fn usable_url(url: &str) -> bool {
+    crate::http::secure_url(url)
+        || reqwest::Url::parse(url).is_ok_and(|u| {
+            u.scheme() == "http"
+                && u.host_str().is_some_and(|host| {
+                    crate::provider::connection::private_host(host) == Some(true)
+                })
+        })
 }
 
 /// The instructions a client adds to a new session: `systemPrompt`, or
@@ -204,6 +215,8 @@ mod tests {
             json!([]),
             json!([stdio("a", "npx"), http("https://example.com/mcp")]),
             json!([http("http://127.0.0.1:9/mcp")]),
+            json!([http("http://192.168.1.5:9/mcp")]),
+            json!([http("http://tools.lan/mcp")]),
         ] {
             assert!(check(good.clone()).is_ok(), "{good}");
         }
@@ -215,6 +228,8 @@ mod tests {
             (json!([stdio("a", "./server")]), "absolute"),
             (json!([stdio(" ", "npx")]), "no name"),
             (json!([http("http://example.com/mcp")]), "https"),
+            (json!([http("http://8.8.8.8/mcp")]), "https"),
+            (json!([http("ftp://192.168.1.5/mcp")]), "https"),
             (json!([{"type": "http", "name": "x"}]), "not a stdio"),
         ] {
             let e = check(bad.clone()).unwrap_err();
