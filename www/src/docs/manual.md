@@ -165,21 +165,25 @@ turn unbounded. Model listings, sign-in/whoami calls and update checks keep
 their own short timeouts.
 
 A request that fails before anything was streamed is retried with exponential
-backoff and jitter, at most three times in all. The full budget is used when
-the request cannot have duplicated provider-side work: connect/DNS/TLS
-failures and explicit server refusals (HTTP 429, 503, Anthropic's 529
-overload, and the standard proxy retryables 502/504, including the same errors
-reported inside the stream). After the request may have been submitted — a
+backoff and jitter. While no server has accepted it — connect/DNS/TLS failures and
+explicit refusals (HTTP 429, 503 and Anthropic's 529 overload) — nyq keeps trying:
+in the terminal until it works or you press `Esc` twice, in print mode, editors and
+libnyq for five minutes (but only briefly when nothing listens at an address on this
+computer, since no one is there to start that server). Every other failure is retried at most three times in all.
+That full budget covers the proxy errors 502 and 504 and an overload reported inside
+the stream. After the request may have been submitted — a
 response-header timeout, a post-upload reset, a stream that goes idle or ends
 before output, an empty reply, or HTTP 500 — the smaller
 `request_retries_after_send` budget applies (default 1; 0 disables it). The
 provider may already be processing and billing that request, and these
 streaming endpoints do not offer an idempotency key, so the notice says such a
 retry may duplicate the request. The server's `Retry-After` is honored exactly
-up to one minute; the status line shows `Retrying in Ns`. A `Retry-After` over
+up to one minute; the status line counts down `Retrying in Ns`. A `Retry-After` over
 a minute (a spent quota) is reported at once, and Zalthar's
 `plan_quota_exceeded` 429 is never retried: the message says when the plan
-window resets. If the retries are exhausted the error says how many attempts
+window resets. For those, an account without credit (402) and a refused login (401)
+the terminal asks whether to send the request again or end the turn, so you can top
+up first and lose nothing; elsewhere the turn ends with the error. If the retries are exhausted the error says how many attempts
 were made and the next step (check the network or endpoint, or try again later);
 when the after-send budget stops a retry, it also says nyq stopped rather than
 risking another duplicate request. Errors with a JSON body read like `API access
@@ -386,7 +390,7 @@ The input always accepts text, even while nyq is working:
 
 | Key | Action |
 |---|---|
-| `Enter` | send; while working, queue as **steering** (delivered after the current step) |
+| `Enter` | send; while working, **steer**: nyq stops the reply it is writing, moves a running command to the background, and answers your message next ([steering](#steering-a-running-turn)) |
 | `Alt+Enter` | while working, queue a **follow-up** (runs when the current task is done) |
 | `Alt+↑` | pull the newest queued message back into the input to edit; press again for the next |
 | `Esc` twice | interrupt (queued messages return to the input); when idle, clear the input |
@@ -395,6 +399,7 @@ The input always accepts text, even while nyq is working:
 | `/effort` or `/thinking` | open the reasoning-effort picker; without a terminal, show the current level, supported values and direct usage |
 | `/effort LEVEL` or `/thinking LEVEL` | set and remember a supported reasoning effort (case-insensitive), or `auto` for the model default; unsupported values leave the current level unchanged |
 | `Ctrl+T` | cycle and remember reasoning effort (auto → each level the current model supports → auto) |
+| `/model`, `/effort`, `Ctrl+P`, `Ctrl+T` while working | open at once; the choice applies from the next turn |
 | `Shift+Tab` | cycle the permission mode for this session only (ask → auto → full access → ask); `/permissions MODE` also saves it |
 | `Ctrl+L` | redraw the input area |
 | `Ctrl+O` or `/transcript` | **full transcript**: the whole conversation with expanded tool output, full screen; `↑↓`/`PgUp`/`PgDn`/`Home`/`End` or the mouse wheel scroll, `←`/`→` (or `Tab`) switch between the compact and full view, `/` or `Ctrl+F` searches, `n`/`N` jump between matches, `q`/`Esc` closes |
@@ -444,6 +449,23 @@ prints plain text instead. Menus (`/skills`, `/tools`, `/settings`, `/model`, `/
 `/help`, `/permissions`) open only when stdin and stdout are terminals; otherwise
 these commands print a list or name the subcommand that does the same.
 
+### Steering a running turn
+
+A message sent with `Enter` while nyq works is answered as soon as possible, without
+ending the turn:
+
+- While the model writes, the reply stops. What it wrote stays, marked
+  `[stopped here: the user sent a new message]`, and your message goes out next.
+- While a command runs, it moves to the background with the output so far. The model
+  gets your message, and can read the rest with `bash_output` or stop the command with
+  `kill_shell`. Calls that had not started are skipped and marked so. Interrupting the
+  turn (`Esc` twice) still stops the moved command, but its `timeout` no longer does. Other tools finish first, and so do
+  commands in a session with parallel child agents.
+- A message with an image or a skill gets a turn of its own: the
+  running one ends and the message is sent right after it.
+
+Use `Alt+Enter` for a message that should wait until the task is done.
+
 ### Several conversations
 
 One nyq window can hold up to nine conversations. `nyq --instances 3` starts with
@@ -484,7 +506,7 @@ notices to stderr. Options (after `ask`, or with `-p`):
 
 | Option | |
 |---|---|
-| `--json` | print one JSON object instead of streaming: `output` (all assistant text), `final_output` (the text after the last tool call), `exit_code`, `model`, `session_id`, `steps` (model requests), `tool_calls` (`name`, `summary`, `status` ok/error/denied, `output`), `notices` (e.g. reaching the step limit), and `error` when it failed — also for failures before the model runs, such as missing credentials |
+| `--json` | print one JSON object instead of streaming: `output` (all assistant text), `final_output` (the text after the last tool call), `exit_code`, `model`, `session_id`, `steps` (model requests), `stop_reason` (`done`, `cancelled`, `step_limit`, `time_limit`, `cost_limit`, `output_limit`, `refused` or `error`; only `done` is a finished answer), `tool_calls` (`name`, `summary`, `status` ok/error/denied, `output`), `notices` (e.g. reaching the step limit), and `error` when it failed — also for failures before the model runs, such as missing credentials |
 | `--quiet` | don't print the answer (with `--json`, only the JSON) |
 | `--system TEXT` | replace the built-in base system prompt for this run, ignoring `system.md`/`append-system.md` ([system prompt](#system-prompt)); tools, skills, project instructions and environment details still follow |
 | `--no-save` | don't create or save a session (not with `-r`/`-c`) |
@@ -1002,7 +1024,18 @@ background processes are running, with any server URL they printed). Pressing Es
 streams keeps the partial text, marked `[interrupted by the user]`. Interrupting a running
 command ends its processes but keeps the output it printed, and its result says it may have
 partly completed; calls that had not started are marked as not run. The status reads
-**Stopping** until that is done. An interactive turn
+**Stopping** until that is done.
+
+A reply that reaches the output limit is not taken for a finished answer. nyq keeps
+what was written, runs the tool calls that were complete, never runs one that was cut
+off, and asks the model to go on from there or to work in smaller steps; a notice says
+so. After three cut replies in a row the turn ends with an error (`output_limit`). For
+a compatible provider without a configured `max_output_tokens`, nyq also asks for a
+larger limit after the first cut. A reply withheld by the provider's content filter, or
+refused by the model, ends the turn as `refused`; it is not sent again, because it was
+already processed. Rephrase the message and send it again.
+
+An interactive turn
 has no step limit by default: it runs until the model finishes, you press Esc twice, or a task
 budget ends it. Headless/print turns default to 200 model steps. With a cap
 (`max_agent_steps` / `NYQ_MAX_AGENT_STEPS`; 0 is unlimited) nyq tells the model at 80%
@@ -1998,6 +2031,12 @@ commands. Other terminal commands are not available in the editor.
 Saved sessions can be listed and reopened from the editor with the model, effort and
 fast mode they last used (unless `--model` or `--provider` is given), and
 `session/resume` reconnects without replaying history.
+
+A turn's stop reason is `end_turn` only for a finished answer. It is `max_tokens` when the
+reply kept reaching the output limit, `max_turn_requests` for a step, time or cost limit
+(`_meta.nyq.limit` says which), `refusal` when the provider withheld the answer, and
+`cancelled`. nyq's own messages arrive as thought chunks with `_meta.nyq.notice` set to
+`true`.
 `--add-dir`, `--no-additional-dirs` and the directories saved with `nyq workspace`
 apply to each session's folder. `nyq acp --log-file PATH` appends request and error
 logs to a file, since stdout carries the protocol. `ask_user_question` is not
@@ -2034,7 +2073,11 @@ directory or id.
 `/rename Title` stores a title on the session (a metadata line in the JSONL) so
 `nyq sessions` and the resume picker show it. `/rename` with no title asks the
 model for a 3–6 word name. `/continue` asks the model to resume an interrupted
-or cut-off response, without adding a new user message. `/reset` clears the
+or cut-off response, without adding a new user message. When nyq was stopped in the
+middle of a turn (a crash, a closed terminal), the next start in that directory says
+`Interrupted turn · /resume to continue`, and opening the session asks whether to
+continue. nyq never continues by itself, because the last request may already have
+been answered and billed. `/reset` clears the
 transcript and stops background processes but keeps this session. `/clear` starts a
 fresh session the way `/new` does; both keep background processes running.
 
@@ -2313,7 +2356,8 @@ error rather than risking duplicated output.
 Retries distinguish failures before the request was sent from failures after it
 may have reached the provider. Connect/DNS/TLS failures and explicit server
 refusals (429, 503 and 529, plus the standard proxy retryables 502 and 504)
-use the full retry budget. A response-header timeout, a reset after upload, a
+use the full retry budget, and the terminal keeps retrying the first group and 429, 503
+and 529 for as long as they last (five minutes elsewhere). A response-header timeout, a reset after upload, a
 pre-output stall or truncation, an empty reply or a 500 uses the smaller
 after-send budget (`request_retries_after_send`, default 1). Those cases are
 ambiguous: the provider may already be processing and billing the first request,

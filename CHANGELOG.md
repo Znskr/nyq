@@ -21,8 +21,24 @@
   computer are not affected. A session stops with an explanation, instead of going
   elsewhere, when its connection was removed or its URL, protocol or auth changed.
 - `nyq status --json` has `provider_endpoint`. Reasoning tokens that a server counts
-  only in its total are now included in output and reasoning usage. An OpenAI
-  Responses reply that hits the output limit is kept instead of failing.
+  only in its total are now included in output and reasoning usage.
+- **Cut-off replies are continued.** A reply that hits the output limit no longer
+  passes for a finished answer: nyq keeps the text, runs only complete tool calls and
+  asks the model to go on. After three in a row the turn ends with an error.
+- **How a turn ended is reported truthfully.** `nyq ask --json` has `stop_reason`.
+  Editors and libnyq get `max_tokens`, `max_turn_requests` or `refusal` instead of
+  `end_turn`, and libnyq has a `notice` event for nyq's own messages. A reply
+  withheld by a content filter is reported as refused.
+- **Steering takes effect at once.** A message sent while nyq works stops the reply
+  being written, and moves a running command to the background, instead of waiting for
+  the step to end. A message with an image or a skill gets its own turn right after.
+  `/model`, `/effort`, `Ctrl+P` and `Ctrl+T` work during a turn and apply to the next.
+- **Longer waits for a provider.** While a provider cannot be reached or turns requests
+  away (429, 503, 529), the terminal keeps retrying with a countdown, and print mode,
+  editors and libnyq do for five minutes. Out of credits, over a usage limit or with a
+  refused login, the terminal asks whether to try again.
+- **Interrupted turns are pointed out.** After a crash nyq says that a turn was
+  interrupted, and asks whether to continue it when you open the session.
 - **libnyq: nyq as a library.** A small C interface with packages for Python,
   TypeScript, Swift and Kotlin: streaming turns, saved sessions, permission
   callbacks and tools written in the host language. See `libnyq/README.md`.
