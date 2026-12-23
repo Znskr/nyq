@@ -157,6 +157,7 @@ impl Agent {
             effort: self.provider.effort().map(Into::into),
             fast: self.provider.fast(),
             connection: self.provider.connection().map(|c| c.identity),
+            instructions: s.instructions().map(Into::into),
         };
         if let Err(e) = s.set_prefs(&prefs) {
             crate::ui::error(&format!("could not save session settings: {e:#}"));

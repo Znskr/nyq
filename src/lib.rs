@@ -2425,7 +2425,15 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["nyq", "acp", "--log-file", "/tmp/x.log"]).command,
-            Some(Command::Acp { log_file: Some(_) })
+            Some(Command::Acp {
+                log_file: Some(_),
+                ..
+            })
+        ));
+        // What `authMethods` tells editors to add to their command.
+        assert!(matches!(
+            parse(&["nyq", "acp", "--login"]).command,
+            Some(Command::Acp { login: true, .. })
         ));
         assert!(matches!(
             parse(&["nyq", "workspace"]).command,

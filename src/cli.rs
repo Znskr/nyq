@@ -359,6 +359,9 @@ pub enum Command {
         /// Append request and error logs to this file (stdout carries the protocol).
         #[arg(long, value_name = "PATH")]
         log_file: Option<PathBuf>,
+        /// Sign in to nyq Pro and exit; editors run this in a terminal.
+        #[arg(long)]
+        login: bool,
     },
     /// Draft a pull request for the current branch with the model; publish it with gh.
     Pr {
@@ -661,7 +664,8 @@ impl Ctx<'_> {
                 no_browser,
             } => self.login(provider, api_key, no_browser).await?,
             Command::Logout { provider } => self.logout(provider).await?,
-            Command::Acp { log_file } => self.acp(log_file).await?,
+            Command::Acp { login: true, .. } => self.login(None, false, false).await?,
+            Command::Acp { log_file, .. } => self.acp(log_file).await?,
             Command::Pr {
                 publish,
                 draft,

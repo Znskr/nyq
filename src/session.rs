@@ -106,6 +106,9 @@ pub struct Prefs {
     /// only goes on while it is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<crate::provider::connection::Identity>,
+    /// Instructions the editor added to the system prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -683,6 +686,17 @@ impl Session {
         self.flush_queue()
     }
 
+    /// Add instructions to the system prompt of this session.
+    pub fn set_instructions(&mut self, text: String) -> Result<()> {
+        let mut prefs = self.prefs.clone().unwrap_or_default();
+        prefs.instructions = Some(text);
+        self.set_prefs(&prefs)
+    }
+
+    pub fn instructions(&self) -> Option<&str> {
+        self.prefs.as_ref()?.instructions.as_deref()
+    }
+
     pub fn append(&mut self, item: &Item) -> Result<()> {
         let line = serde_json::to_string(item)
             .with_context(|| format!("encoding a session item for {}", self.id))?;
@@ -1061,6 +1075,9 @@ impl Session {
         for record in from.saved_intents() {
             self.append_intent(record)?;
         }
+        if let Some(prefs) = from.prefs.as_ref().filter(|p| p.instructions.is_some()) {
+            self.set_prefs(prefs)?;
+        }
         self.save_taint(&from.saved_taint())
     }
 
@@ -1279,6 +1296,11 @@ fn cached_meta(path: &Path) -> Option<Meta> {
         let _ = write_private(&cache, &bytes);
     }
     Some(summary.meta)
+}
+
+/// The title of the session saved at `path`; None while nothing names it.
+pub(crate) fn saved_title(path: &Path) -> Option<String> {
+    read_meta(path).map(|m| m.title).filter(|t| t != UNTITLED)
 }
 
 /// Header, title, first prompt, turn count and latest prefs; `None` if the
@@ -3586,6 +3608,7 @@ mod tests {
             effort: effort.map(Into::into),
             fast,
             connection: None,
+            instructions: None,
         }
     }
 

@@ -1386,6 +1386,7 @@ mod tests {
             provider: "bound".into(),
             model: "shared".into(),
             connection: provider.connection().map(|c| c.identity),
+            instructions: None,
             ..Default::default()
         };
         assert!(blocked(home.path(), Some(&prefs)).is_none());
