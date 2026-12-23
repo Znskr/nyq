@@ -23,10 +23,11 @@ export NYQ_BASE_URL=http://127.0.0.1:$(cat "$work/port")/v1
 
 for language in "$@"; do
     echo "== $language"
+    # A Gradle daemon may keep the port of an earlier run.
     case $language in
         python) (cd "$here/python" && python3 -m unittest discover tests) ;;
         typescript) (cd "$here/typescript" && npm ci --no-audit --no-fund && npm test) ;;
-        kotlin) (cd "$here/kotlin" && "${GRADLE:-gradle}" --console=plain test) ;;
+        kotlin) (cd "$here/kotlin" && "${GRADLE:-gradle}" --console=plain --no-daemon test) ;;
         swift) (cd "$here/swift" && swift test) ;;
         *) echo "unknown language $language" >&2; exit 2 ;;
     esac
