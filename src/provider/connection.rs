@@ -97,6 +97,10 @@ pub enum Auth {
 #[serde(deny_unknown_fields)]
 pub struct FromEnv {
     pub env: String,
+    /// The value itself, for a connection an embedding program describes in
+    /// code. Never read from or written to a file.
+    #[serde(skip)]
+    pub value: Option<String>,
 }
 
 /// How long one request may wait. Unset fields keep nyq's global limits.
@@ -384,7 +388,9 @@ pub(super) fn check(d: &Definition) -> Result<()> {
                 .any(|(known, _)| known.eq_ignore_ascii_case(name)),
             "{id}.headers.{name}: this header is declared twice"
         );
-        check_env_name(&from.env, &format!("{id}.headers.{name}.env"))?;
+        if from.value.is_none() {
+            check_env_name(&from.env, &format!("{id}.headers.{name}.env"))?;
+        }
     }
     for (name, value) in [
         ("connect_ms", d.timeouts.connect_ms),
@@ -500,12 +506,16 @@ impl Credentials {
             Some(Auth::None {}) => (None, false),
             None => (d.api_key.clone(), d.protocol != Protocol::Anthropic),
         };
+        let key = crate::embed::keys::current(&d.id, key.as_deref());
         let mut secrets: Vec<String> = key.iter().cloned().collect();
         let mut has_key = key.is_some();
         let mut headers = HeaderMap::new();
         for (header, from) in &d.headers.0 {
             let what = format!("the header {header}");
-            let raw = env(&from.env, &what)?;
+            let raw = match &from.value {
+                Some(value) => value.clone(),
+                None => env(&from.env, &what)?,
+            };
             headers.insert(
                 HeaderName::from_bytes(header.as_bytes())?,
                 value(&raw, &from.env, &what)?,

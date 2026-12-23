@@ -896,6 +896,7 @@ impl Ctx<'_> {
             log_file,
             host_tools: Vec::new(),
             embedded: false,
+            library: Default::default(),
         };
         let result = acp::run(opts).await;
         tools::background::kill_all();

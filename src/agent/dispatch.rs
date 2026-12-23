@@ -987,6 +987,7 @@ impl Agent {
             return ToolOutput::err(super::NOT_DISPATCHED);
         }
         self.journal_started(&ready.id, &ready.summary);
+        ui.tool_call(id, name, &ready.args);
         ui.tool_start(name, &ready.summary);
         // Taint is sticky inside a script: its sub-calls inherit the
         // script's own taint and every label an earlier sub-call consumed.
@@ -1108,6 +1109,7 @@ impl Agent {
         };
         if let Some(ready) = alone {
             let started = std::time::Instant::now();
+            ui.tool_call(&ready.id, &ready.name, &ready.args);
             ui.tool_start(&ready.name, &ready.summary);
             let mut n = 0;
             let mut out = self
@@ -1160,6 +1162,7 @@ impl Agent {
                 outs.push(match p {
                     Prepared::Done(out) => (out.clone(), Vec::new(), None),
                     Prepared::Run(ready) => {
+                        ui.tool_call(&ready.id, &ready.name, &ready.args);
                         ui.tool_start(&ready.name, &ready.summary);
                         let next = match early.pop_front() {
                             Some(out) => Some(out),
@@ -1511,14 +1514,18 @@ impl Agent {
         };
         let mut summary = summary_of(&args);
         // Reported without running: shown as a finished row.
-        fn done(ui: &mut dyn Ui, name: &str, summary: &str, out: ToolOutput) -> Prepared {
+        let done = |ui: &mut dyn Ui, name: &str, summary: &str, args: &Value, out: ToolOutput| {
+            ui.tool_call(id, name, args);
             ui.tool_start(name, summary);
             ui.tool_end(name, &out);
             Prepared::Done(out)
-        }
+        };
 
         let session_id = ctx.session_id.clone();
         Self::normalize_builtin_args(name, &mut args);
+        if let Some(tool) = self.tools.get(name) {
+            tool.normalize(&mut args);
+        }
         let mut arguments: std::borrow::Cow<str> = std::borrow::Cow::Owned(args.to_string());
         let mut rewritten = false;
         match self
@@ -1526,7 +1533,7 @@ impl Agent {
             .pre_tool_use(name, &args, &self.cwd, session_id.as_deref(), cancel)
             .await
         {
-            Err(msg) => return done(ui, name, &summary, ToolOutput::err(msg)),
+            Err(msg) => return done(ui, name, &summary, &args, ToolOutput::err(msg)),
             Ok(Some(updated)) => {
                 // A hook rewrote the call: everything below sees the new input.
                 rewritten = updated != args;
@@ -1546,6 +1553,7 @@ impl Agent {
                     ui,
                     name,
                     &summary,
+                    &args,
                     ToolOutput::err(format!("Unknown tool `{name}`.")),
                 )
             }
@@ -1555,7 +1563,13 @@ impl Agent {
             if let Some(spec) = self.tools.spec_of(name) {
                 let problems = crate::mcp_schema::check(&spec.parameters, &args);
                 if !problems.is_empty() {
-                    return done(ui, name, &summary, ToolOutput::err(problems.join("; ")));
+                    return done(
+                        ui,
+                        name,
+                        &summary,
+                        &args,
+                        ToolOutput::err(problems.join("; ")),
+                    );
                 }
             }
         }
@@ -1809,7 +1823,7 @@ parameters: {}",
                     } else {
                         "Denied by the prompt-injection boundary: untrusted checkout content is in context,                              no person is available in the CI profile, and this side effect is not covered by a                              user-level allow rule or ci_allowed_commands. Workspace-file writes and read-only                              commands remain available; ask the user to allowlist this exact action if it is required."
                     };
-                    return done(ui, name, &summary, ToolOutput::err(message));
+                    return done(ui, name, &summary, &args, ToolOutput::err(message));
                 }
                 if self.taint.show_boundary_notice() {
                     let sources = self.taint.untrusted_sources(&self.cwd, trust).join(", ");
@@ -1891,6 +1905,7 @@ parameters: {}",
                     ui,
                     name,
                     &summary,
+                    &args,
                     ToolOutput::err(format!(
                         "This call was blocked by permissions.json rule `{rule}` and did not run. \
                          Do not retry it; find another way or ask the user."
@@ -1920,7 +1935,13 @@ parameters: {}",
                     self.account_usage(Some(usage), ui);
                 }
                 if review.cancelled {
-                    return done(ui, name, &summary, ToolOutput::err(super::NOT_DISPATCHED));
+                    return done(
+                        ui,
+                        name,
+                        &summary,
+                        &args,
+                        ToolOutput::err(super::NOT_DISPATCHED),
+                    );
                 }
                 match &review.verdict {
                     crate::classifier::Verdict::Allow { .. } => {
@@ -1950,6 +1971,7 @@ parameters: {}",
                             ui,
                             name,
                             &summary,
+                            &args,
                             ToolOutput::err(format!(
                                 "The permission classifier denied this call ({reason}) and it did not run. \
                                  Do not retry it; find another way or ask the user."
@@ -1971,7 +1993,7 @@ parameters: {}",
         // Hidden MCP tools are not callable by a remembered name. Deny rules
         // and hooks above still apply; this runs only once the call is allowed.
         if let Some(msg) = self.tools.deferred_block(name) {
-            return done(ui, name, &summary, ToolOutput::err(msg));
+            return done(ui, name, &summary, &args, ToolOutput::err(msg));
         }
         // A deferred built-in called directly: list its schema from now on.
         self.tools.note_called(name);
@@ -2035,7 +2057,13 @@ parameters: {}",
                 answer = ui.approve(&req) => Some(answer),
             };
             let Some(answer) = decision else {
-                return done(ui, name, &summary, ToolOutput::err(super::NOT_DISPATCHED));
+                return done(
+                    ui,
+                    name,
+                    &summary,
+                    &args,
+                    ToolOutput::err(super::NOT_DISPATCHED),
+                );
             };
             note = ui.approval_note();
             match answer {
@@ -2113,6 +2141,7 @@ parameters: {}",
                     ui,
                     name,
                     &summary,
+                    &args,
                     ToolOutput::err(
                         "The file changed after the approval preview was shown, so nothing was written.                          Read the file again and make a new call.",
                     ),
@@ -2154,6 +2183,7 @@ parameters: {}",
                 labels.dedup();
                 self.taint.ingest(id, labels, &out.content);
             }
+            ui.tool_call(id, name, &args);
             ui.tool_start(name, &summary);
             ui.tool_end(name, &out);
             if let Some(args) = hook_args {

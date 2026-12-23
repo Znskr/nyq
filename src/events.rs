@@ -110,6 +110,24 @@ fn clip(text: &str) -> String {
     crate::ui::one_line(&crate::diagnostics::redact(text), TEXT)
 }
 
+/// Receives every record as it is made: the session's id and the record.
+pub(crate) type Sink = std::sync::Arc<dyn Fn(&str, &Value) + Send + Sync>;
+
+static SINK: std::sync::RwLock<Option<Sink>> = std::sync::RwLock::new(None);
+
+/// Also hand records to an embedding program (None: stop).
+pub(crate) fn set_sink(sink: Option<Sink>) {
+    *SINK.write().unwrap_or_else(|e| e.into_inner()) = sink;
+}
+
+/// Tell an embedding program about a problem that is not part of a turn.
+pub(crate) fn warning(message: &str) {
+    let sink = SINK.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(sink) = sink {
+        sink("", &json!({"kind": "warning", "error": clip(message)}));
+    }
+}
+
 /// Append one record (with time and agent) to `trace`'s log. Failures are
 /// ignored: diagnostics never get in the way of the work.
 pub fn record(trace: &Trace, kind: &str, mut fields: Value) {
@@ -133,6 +151,11 @@ pub fn record(trace: &Trace, kind: &str, mut fields: Value) {
             let clipped = clip(s);
             map.insert(key.into(), json!(clipped));
         }
+    }
+    let sink = SINK.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(sink) = sink {
+        let session = trace.path.file_stem().unwrap_or_default();
+        sink(&session.to_string_lossy(), &fields);
     }
     let _ = append(&trace.path, &fields);
 }

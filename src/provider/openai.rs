@@ -82,7 +82,7 @@ impl OpenAiProvider {
             .timeout(std::time::Duration::from_secs(5))
             .build()?;
         let mut request = client.get(format!("{}/models", self.base_url.trim_end_matches('/')));
-        if let Some(key) = &self.api_key {
+        if let Some(key) = crate::embed::keys::current(&self.label, self.api_key.as_deref()) {
             request = request.bearer_auth(key);
         }
         for (k, v) in &self.headers {
@@ -232,6 +232,13 @@ impl Provider for OpenAiProvider {
     }
 
     async fn stream(&self, req: Request<'_>, on_event: EventSink<'_>) -> Result<Response> {
+        let (own, sent) = (self.api_key.as_deref(), self.send(req, on_event));
+        crate::embed::keys::for_request(&self.label, &self.model, own, sent).await
+    }
+}
+
+impl OpenAiProvider {
+    async fn send(&self, req: Request<'_>, on_event: EventSink<'_>) -> Result<Response> {
         let client = crate::http::authed_client();
         let body = self.body(req);
         let (mut request, header_timeout) = super::json_request(
@@ -241,7 +248,7 @@ impl Provider for OpenAiProvider {
             )),
             &body,
         )?;
-        if let Some(key) = &self.api_key {
+        if let Some(key) = crate::embed::keys::current(&self.label, self.api_key.as_deref()) {
             request = request.bearer_auth(key);
         }
         for (k, v) in &self.headers {

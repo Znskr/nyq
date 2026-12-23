@@ -5,14 +5,14 @@
 //! fine. No panic crosses the boundary.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use nyq::embed::Engine;
+use nyq::embed::{code_of, Engine};
 
 static NEXT: AtomicU32 = AtomicU32::new(1);
 
@@ -30,10 +30,16 @@ fn engine(handle: u32) -> Option<Arc<Engine>> {
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    static LAST_CODE: RefCell<&'static str> = const { RefCell::new("") };
+}
+
+fn fail_with(code: &'static str, message: impl std::fmt::Display) {
+    LAST_ERROR.with(|e| *e.borrow_mut() = Some(message.to_string()));
+    LAST_CODE.with(|c| *c.borrow_mut() = code);
 }
 
 fn fail(message: impl std::fmt::Display) {
-    LAST_ERROR.with(|e| *e.borrow_mut() = Some(message.to_string()));
+    fail_with("error", message);
 }
 
 /// Run `f`; a panic becomes `fallback` and the thread's last error.
@@ -89,7 +95,7 @@ pub unsafe extern "C" fn nyq_start(config_json: *const c_char) -> u32 {
                 handle
             }
             Err(e) => {
-                fail(format!("{e:#}"));
+                fail_with(code_of(&e), format!("{e:#}"));
                 0
             }
         }
@@ -104,16 +110,20 @@ pub unsafe extern "C" fn nyq_start(config_json: *const c_char) -> u32 {
 pub unsafe extern "C" fn nyq_send(handle: u32, message_json: *const c_char) -> c_int {
     guard(-1, || {
         let Some(engine) = engine(handle) else {
-            fail("the nyq engine is closed");
+            fail_with("closed", "the nyq engine is closed");
             return -1;
         };
-        let sent = unsafe { from_c(message_json) }
-            .map_err(|e| e.to_string())
-            .and_then(|m| engine.send(m).map_err(|e| format!("{e:#}")));
-        match sent {
-            Ok(()) => 0,
+        let message = match unsafe { from_c(message_json) } {
+            Ok(m) => m,
             Err(e) => {
                 fail(e);
+                return -1;
+            }
+        };
+        match engine.send(message) {
+            Ok(()) => 0,
+            Err(e) => {
+                fail_with(code_of(&e), format!("{e:#}"));
                 -1
             }
         }
@@ -169,10 +179,44 @@ pub extern "C" fn nyq_last_error() -> *mut c_char {
         .map_or(std::ptr::null_mut(), to_c)
 }
 
+/// The code of the error `nyq_last_error` returned last on this thread, such
+/// as `bad_config`; static, do not free. Empty before the first error.
+#[no_mangle]
+pub extern "C" fn nyq_last_error_code() -> *const c_char {
+    // Every code comes from the program text, so this map stays small.
+    static CODES: Mutex<BTreeMap<&'static str, CString>> = Mutex::new(BTreeMap::new());
+    let code = LAST_CODE.with(|c| *c.borrow());
+    let mut codes = CODES.lock().unwrap_or_else(|e| e.into_inner());
+    let known = codes
+        .entry(code)
+        .or_insert_with(|| CString::new(code).unwrap_or_default());
+    // The string is on the heap and never removed.
+    known.as_ptr()
+}
+
+/// Whether `nyq_start(config_json)` could work, as JSON (free it with
+/// `nyq_string_free`). Starts nothing.
+///
+/// # Safety
+/// `config_json` is NULL or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn nyq_check(config_json: *const c_char) -> *mut c_char {
+    guard(std::ptr::null_mut(), || {
+        match unsafe { from_c(config_json) } {
+            Ok(config) => to_c(Engine::check(config).to_string()),
+            Err(e) => {
+                fail(e);
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
 /// Free a string returned by this library. NULL is ignored.
 ///
 /// # Safety
-/// `text` came from `nyq_recv` or `nyq_last_error` and was not freed yet.
+/// `text` came from `nyq_recv`, `nyq_check` or `nyq_last_error` and was not
+/// freed yet.
 #[no_mangle]
 pub unsafe extern "C" fn nyq_string_free(text: *mut c_char) {
     if !text.is_null() {

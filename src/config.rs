@@ -166,9 +166,10 @@ pub(crate) fn openai_config(
 ) -> Result<(Option<String>, Option<String>, Option<String>)> {
     let file: ModelFile = read_json(&home.join("model.json"))?;
     let settings = user_settings(home)?;
+    let (url, key) = crate::embed::keys::openai();
     Ok((
-        env("NYQ_BASE_URL").or(file.base_url),
-        env("NYQ_API_KEY").or(file.api_key),
+        url.or_else(|| env("NYQ_BASE_URL")).or(file.base_url),
+        key.or_else(|| env("NYQ_API_KEY")).or(file.api_key),
         env("NYQ_MODEL")
             .or(file.model)
             .or_else(|| settings.models.get("openai").cloned()),
@@ -479,7 +480,9 @@ fn resolve(
         .unzip();
     match kind {
         Some("openai") => {
-            let base_url = env("NYQ_BASE_URL")
+            let (url, key) = crate::embed::keys::openai();
+            let base_url = url
+                .or_else(|| env("NYQ_BASE_URL"))
                 .or(model_file.base_url)
                 .context("openai provider needs NYQ_BASE_URL or base_url in model.json")?;
             let model = model_flag
@@ -490,7 +493,7 @@ fn resolve(
                 .context(
                     "openai provider needs a model: --model, NYQ_MODEL, or model in model.json",
                 )?;
-            let api_key = env("NYQ_API_KEY").or(model_file.api_key);
+            let api_key = key.or_else(|| env("NYQ_API_KEY")).or(model_file.api_key);
             Ok(Box::new(OpenAiProvider::new(base_url, api_key, model)))
         }
         Some("ollama") => {

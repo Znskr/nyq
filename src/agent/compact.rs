@@ -309,7 +309,7 @@ fn raw_request(e: &Estimator, system: &str, items: &[Item], specs: &[ToolSpec]) 
 }
 
 /// Whether `error` says the request did not fit the model's context window.
-pub(super) fn is_context_overflow(error: &anyhow::Error) -> bool {
+pub(crate) fn is_context_overflow(error: &anyhow::Error) -> bool {
     const SIGNS: [&str; 12] = [
         "context_length_exceeded",
         "maximum context length",

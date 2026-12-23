@@ -141,6 +141,41 @@ pub(crate) fn discover_with(home: &Path, user_home: Option<&Path>, cwd: &Path) -
     discover_in(&roots(home, user_home, cwd)).0
 }
 
+/// The skill in `dir`, for a program that names its skills itself.
+pub(crate) fn from_dir(dir: &Path) -> Result<Skill, String> {
+    let path = dir.join("SKILL.md");
+    let text = crate::tools::read_rooted_text(dir, &path)
+        .map_err(|e| format!("skill {}: {e}", slash_path(&path)))?;
+    front_matter(&text).map_err(|e| format!("skill {}: {e}", slash_path(&path)))?;
+    let meta = split_frontmatter(&text).0;
+    let named = meta.name.filter(|n| !n.is_empty());
+    let folder = || {
+        let name = dir.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    };
+    let name = named.unwrap_or_else(folder);
+    Ok(Skill {
+        id: name.clone(),
+        name,
+        description: sanitize(&meta.description.unwrap_or_default()).0,
+        path,
+        dir: dir.to_path_buf(),
+        root: dir.to_path_buf(),
+        scope: "user",
+        location: "given by the program".into(),
+    })
+}
+
+/// Offer exactly `skills`: nothing is looked up or installed later.
+pub(crate) fn register_given(tools: &mut crate::tools::Registry, skills: Vec<Skill>) {
+    tools.remove_names(&["skill".to_string(), "install_skill".to_string()]);
+    tools.set_skills(skills.clone());
+    tools.add(Box::new(SkillTool {
+        skills,
+        reload: None,
+    }));
+}
+
 fn discover_in(roots: &[Root]) -> (Vec<Skill>, Vec<String>) {
     let mut skills: Vec<Skill> = Vec::new();
     let mut problems = Vec::new();

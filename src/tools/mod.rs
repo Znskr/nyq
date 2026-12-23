@@ -675,6 +675,9 @@ pub trait Tool: Send + Sync {
         let _ = cwd;
         self.needs_approval(args)
     }
+    /// Put arguments the model spelled another way into the form the schema
+    /// asks for, before anything looks at them.
+    fn normalize(&self, _args: &mut Value) {}
     /// One-line human summary of a call, e.g. `src/main.rs` or `cargo test`.
     fn summary(&self, args: &Value) -> String;
     /// Optional preview shown in the approval prompt (e.g. the diff an edit
@@ -813,6 +816,15 @@ pub fn unknown_tool_names(names: &[String]) -> Vec<String> {
 }
 
 impl Registry {
+    /// The names a host can leave out: every tool nyq offers by itself.
+    /// `skill` and the MCP ones only exist for what the host passes.
+    pub(crate) fn names() -> Vec<String> {
+        let builtin = Self::all_builtin();
+        let own = builtin.tools.iter().map(|e| e.spec.name.clone());
+        let other = ["install_skill", crate::agent::ASK_USER].map(String::from);
+        own.chain(other).collect()
+    }
+
     /// The built-in workspace tools: read_file, write_file, edit_file, bash,
     /// glob, grep, list_dir, view_image, web_fetch, web_search, subagent,
     /// memory, bash_output, kill_shell, read_tool_result. Tools named in the

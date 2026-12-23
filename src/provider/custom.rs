@@ -113,8 +113,13 @@ impl Definition {
             Some(Auth::Bearer { env }) => Some(env.as_str()),
             _ => None,
         };
-        auth.into_iter()
-            .chain(self.headers.0.iter().map(|(_, from)| from.env.as_str()))
+        auth.into_iter().chain(
+            self.headers
+                .0
+                .iter()
+                .filter(|(_, from)| from.value.is_none())
+                .map(|(_, from)| from.env.as_str()),
+        )
     }
 }
 
@@ -264,8 +269,18 @@ fn normalize(definition: &Definition, require_model: bool) -> Result<Definition>
     Ok(d)
 }
 
-/// Read the private JSON array. Invalid existing data is never silently discarded.
+/// `definition` as it would be saved, or what is wrong with it.
+pub(crate) fn checked(definition: &Definition) -> Result<Definition> {
+    normalize(definition, true)
+}
+
+/// Every connection: the saved ones, and those an embedding program gave.
 pub fn load(home: &Path) -> Result<Vec<Definition>> {
+    Ok(crate::embed::keys::with_connections(load_saved(home)?))
+}
+
+/// Read the private JSON array. Invalid existing data is never silently discarded.
+fn load_saved(home: &Path) -> Result<Vec<Definition>> {
     let path = home.join("providers.json");
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -316,7 +331,7 @@ fn persist(home: &Path, definitions: &[Definition]) -> Result<()> {
 
 pub fn save(home: &Path, definition: &Definition) -> Result<()> {
     let d = normalize(definition, true)?;
-    let mut definitions = load(home)?;
+    let mut definitions = load_saved(home)?;
     match definitions.iter_mut().find(|known| known.id == d.id) {
         Some(known) => *known = d,
         None => definitions.push(d),
@@ -326,7 +341,7 @@ pub fn save(home: &Path, definition: &Definition) -> Result<()> {
 
 pub fn remove(home: &Path, id: &str) -> Result<bool> {
     let id = normalize_id(id)?;
-    let mut definitions = load(home)?;
+    let mut definitions = load_saved(home)?;
     let before = definitions.len();
     definitions.retain(|d| d.id != id);
     let changed = definitions.len() != before;
@@ -339,7 +354,7 @@ pub fn remove(home: &Path, id: &str) -> Result<bool> {
 /// Clear only this endpoint's saved key, keeping its URL, protocol and model.
 pub fn logout(home: &Path, id: &str) -> Result<bool> {
     let id = normalize_id(id)?;
-    let mut definitions = load(home)?;
+    let mut definitions = load_saved(home)?;
     let changed = definitions
         .iter_mut()
         .find(|d| d.id == id)
@@ -401,6 +416,11 @@ pub async fn discover(definition: &Definition) -> Result<Vec<ModelChoice>> {
 }
 
 async fn discover_inner(d: &Definition) -> Result<Vec<ModelChoice>> {
+    let listed = fetch_models(d);
+    crate::embed::keys::for_request(&d.id, &d.model, d.api_key.as_deref(), listed).await
+}
+
+async fn fetch_models(d: &Definition) -> Result<Vec<ModelChoice>> {
     let client = crate::http::no_redirect_builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
@@ -1040,7 +1060,15 @@ impl Provider for CustomProvider {
         if let Ok(saved) = load(&self.home) {
             Identity::of(d).verify(&d.id, saved.iter().find(|s| s.id == d.id))?;
         }
-        let credentials = Credentials::read(d)?;
+        let sent = self.send_masked(req, on_event);
+        crate::embed::keys::for_request(&d.id, &self.model, d.api_key.as_deref(), sent).await
+    }
+}
+
+impl CustomProvider {
+    /// Send the request; errors never show a credential.
+    async fn send_masked(&self, req: Request<'_>, on_event: EventSink<'_>) -> Result<Response> {
+        let credentials = Credentials::read(&self.definition)?;
         self.send(&credentials, req, on_event)
             .await
             .map_err(|error| {

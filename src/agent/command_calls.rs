@@ -187,6 +187,7 @@ impl Agent {
             &out,
         );
         self.task_observe(&call.name, &arguments, &out, Some(call.footprint.ran()));
+        ui.tool_call(&call.id, &call.name, &call.args);
         ui.tool_start(&call.name, &call.summary);
         ui.tool_end(&call.name, &out);
         let data = match &answer {

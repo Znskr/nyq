@@ -522,6 +522,13 @@ pub struct CommandResult {
 impl Extensions {
     /// Find the extensions for `cwd` (none start yet; see [`Extensions::start`]).
     pub fn load(home: &Path, cwd: &Path, mode: Mode) -> (Self, Vec<String>) {
+        let ext = Self::none(home, cwd, mode);
+        let warnings = ext.rediscover();
+        (ext, warnings)
+    }
+
+    /// Without any extension.
+    pub(crate) fn none(home: &Path, cwd: &Path, mode: Mode) -> Self {
         let shared = Shared {
             home: home.to_path_buf(),
             cwd: cwd.to_path_buf(),
@@ -535,9 +542,7 @@ impl Extensions {
             reserved: Mutex::new(HashSet::new()),
             started: Mutex::new(None),
         };
-        let ext = Extensions(Arc::new(shared));
-        let warnings = ext.rediscover();
-        (ext, warnings)
+        Extensions(Arc::new(shared))
     }
 
     fn rediscover(&self) -> Vec<String> {
