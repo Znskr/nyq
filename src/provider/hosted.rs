@@ -312,12 +312,25 @@ pub struct HostedProvider {
     pub bearer: bool,
     pub model: String,
     pub effort: Option<String>,
+    /// Fast mode was asked for; it applies while the model offers it.
+    fast: bool,
     session: String,
     models: Arc<Models>,
     /// models.dev provider id for metadata and prices.
     catalog: String,
     /// Wire state DeepSeek remembers between requests of a conversation.
     deepseek: Arc<Mutex<deepseek::State>>,
+}
+
+/// Whether the Messages API at `base_url` offers fast mode for `model`: only
+/// Anthropic's own is known to.
+fn fast_at(base_url: &str, model: &str) -> bool {
+    host_is(base_url, "anthropic.com") && anthropic::offers_fast(model)
+}
+
+/// [`Provider::supports_fast`] for a hosted model that is not in use.
+pub(crate) fn offers_fast(provider: &str, model: &str) -> bool {
+    provider == Service::Anthropic.id() && fast_at(&Service::Anthropic.base_url(), model)
 }
 
 impl HostedProvider {
@@ -336,6 +349,7 @@ impl HostedProvider {
             bearer: false,
             model,
             effort: effort.filter(|e| e != "auto"),
+            fast: false,
             session: uuid::Uuid::new_v4().to_string(),
             models,
             catalog: service.id().into(),
@@ -724,6 +738,7 @@ impl HostedProvider {
         provider.effort = self.effort.clone();
         provider.headers = self.headers();
         provider.think_by_default = true;
+        provider.fast = self.fast();
         provider.thinking = info
             .as_ref()
             .map_or(anthropic::Thinking::Unknown, |i| i.thinking);
@@ -860,6 +875,15 @@ impl Provider for HostedProvider {
         }
         self.session = id.to_string();
     }
+    fn fast(&self) -> bool {
+        self.fast && self.supports_fast()
+    }
+    fn set_fast(&mut self, fast: bool) {
+        self.fast = fast;
+    }
+    fn supports_fast(&self) -> bool {
+        self.service == Service::Anthropic && fast_at(&self.base_url, &self.model)
+    }
     fn fork(&self) -> Box<dyn Provider> {
         let mut fork = Self::new(
             self.service,
@@ -871,6 +895,7 @@ impl Provider for HostedProvider {
         );
         fork.session = uuid::Uuid::new_v4().to_string();
         fork.bearer = self.bearer;
+        fork.fast = self.fast;
         fork.catalog = self.catalog.clone();
         Box::new(fork)
     }
@@ -1607,6 +1632,21 @@ mod tests {
             None,
             Arc::new(models),
         )
+    }
+
+    #[test]
+    fn fast_mode_needs_a_model_and_an_api_that_offer_it() {
+        let api = "https://api.anthropic.com";
+        let mut p = anthropic(api, "claude-opus-5-5", Models::new());
+        assert!(p.supports_fast() && !p.fast());
+        p.set_fast(true);
+        assert!(p.fast() && p.fork().fast());
+        p.set_model("claude-opus-5-6".into());
+        assert!(!p.supports_fast() && !p.fast());
+
+        let mut proxy = anthropic("https://llm.example.test", "claude-opus-5-5", Models::new());
+        proxy.set_fast(true);
+        assert!(!proxy.supports_fast() && !proxy.fast());
     }
 
     #[tokio::test]

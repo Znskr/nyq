@@ -77,6 +77,19 @@ pub(crate) fn is_signed_thinking(item: &Item) -> bool {
     matches!(item, Item::Reasoning { id: Some(id), encrypted: Some(_), .. } if id == THINKING || id == REDACTED)
 }
 
+/// Whether Anthropic's own API runs a model in fast mode for every account
+/// (<https://platform.claude.com/docs/en/build-with-claude/fast-mode>).
+/// Other models answer a fast request with an error.
+pub(crate) fn offers_fast(model: &str) -> bool {
+    ["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5"]
+        .iter()
+        .any(|id| {
+            let rest = model.strip_prefix(id);
+            // The model itself, or a dated version of it.
+            rest.is_some_and(|r| r.is_empty() || r.starts_with("-2"))
+        })
+}
+
 /// Efforts a model takes when the Models API has not said: the adaptive
 /// ladder for current Claude models, three budgets otherwise.
 pub fn default_efforts(model: &str) -> Vec<String> {
@@ -104,6 +117,8 @@ pub struct AnthropicProvider {
     pub thinking: Thinking,
     /// Ask adaptive models to think even when no effort is chosen.
     pub think_by_default: bool,
+    /// Fast mode, for a model that [offers it](offers_fast).
+    pub fast: bool,
     /// Output token cap per response.
     pub max_tokens: u64,
     pub headers: Vec<(String, String)>,
@@ -120,6 +135,7 @@ impl AnthropicProvider {
             effort: None,
             thinking: Thinking::Unknown,
             think_by_default: false,
+            fast: false,
             max_tokens: 32_000,
             headers: Vec::new(),
         }
@@ -166,6 +182,9 @@ impl AnthropicProvider {
             }
         }
         body["messages"] = messages.into();
+        if self.fast {
+            body["speed"] = "fast".into();
+        }
         let thinking = match self.thinking {
             Thinking::Unknown => infer_thinking(&self.model),
             known => known,
@@ -321,6 +340,7 @@ fn usage_from(usage: &Value, into: &mut Usage) {
     let get = |k: &str| usage[k].as_u64();
     let read = get("cache_read_input_tokens");
     let write = get("cache_creation_input_tokens");
+    into.fast |= usage["speed"] == "fast";
     if let Some(input) = get("input_tokens") {
         into.input_tokens = input + read.unwrap_or(0) + write.unwrap_or(0);
     }
@@ -895,6 +915,39 @@ mod tests {
         ] {
             assert!(!binds_thinking(no), "{no}");
         }
+    }
+
+    #[test]
+    fn fast_mode_is_asked_for_and_the_reply_says_whether_it_ran() {
+        for (model, offered) in [
+            ("claude-opus-5-5", true),
+            ("claude-opus-5-5-20260901", true),
+            ("claude-fable-5-2", true),
+            ("claude-opus-5-6", false),
+            ("claude-opus-5", false),
+            ("claude-opus-5-55", false),
+        ] {
+            assert_eq!(offers_fast(model), offered, "{model}");
+        }
+        let mut p = provider("unused".into());
+        let body = |p: &AnthropicProvider| {
+            p.body(Request {
+                system: "sys",
+                items: &[Item::user("hi")],
+                tools: &[],
+            })
+        };
+        assert!(body(&p).get("speed").is_none());
+        p.fast = true;
+        assert_eq!(body(&p)["speed"], "fast");
+
+        let mut usage = Usage::default();
+        usage_from(&json!({"input_tokens":3,"speed":"standard"}), &mut usage);
+        assert!(!usage.fast);
+        usage_from(&json!({"input_tokens":3,"speed":"fast"}), &mut usage);
+        // The last event of a reply may leave the speed out.
+        usage_from(&json!({"output_tokens":5}), &mut usage);
+        assert!(usage.fast);
     }
 
     #[test]

@@ -380,6 +380,13 @@ fn build_last(home: &Path, last: LastModel) -> Result<Box<dyn Provider>> {
     )
 }
 
+/// Whether the environment chooses the provider or model of this run.
+pub(crate) fn env_chooses_model() -> bool {
+    ["NYQ_PROVIDER", "NYQ_BASE_URL", "NYQ_MODEL"]
+        .iter()
+        .any(|k| env(k).is_some())
+}
+
 fn resolve(
     home: &Path,
     provider_flag: Option<&str>,
@@ -393,9 +400,7 @@ fn resolve(
     let model_file: ModelFile = read_json(&home.join("model.json"))?;
     let explicit = provider_flag.is_some()
         || model_flag.is_some()
-        || ["NYQ_PROVIDER", "NYQ_BASE_URL", "NYQ_MODEL"]
-            .iter()
-            .any(|k| env(k).is_some())
+        || env_chooses_model()
         || ["provider", "models"]
             .iter()
             .any(|k| crate::settings::cli_override(k).is_some());

@@ -3,6 +3,7 @@
 //! and traces, plus the session and workspace actions dispatched from `main`.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
@@ -269,18 +270,46 @@ pub fn toggle_yolo(home: &Path, agent: &mut Agent) {
     apply_mode(home, agent, next);
 }
 
+/// The model came from `--model`, `--provider` or the environment, so what is
+/// changed about it lasts for this run only.
+static RUN_MODEL: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_run_model(on: bool) {
+    RUN_MODEL.store(on, Ordering::Relaxed);
+}
+
 fn set_fast(home: &Path, agent: &mut Agent, on: bool) {
     if on && !agent.provider.supports_fast() {
         ui::info("  This model does not come with a fast mode.");
         return;
     }
     agent.provider.set_fast(on);
-    save(home, |s| s.fast_mode = on);
-    ui::info(if on {
-        "  Fast mode on: faster inference, at the model's higher fast-mode price."
-    } else {
-        "  Fast mode off."
-    });
+    let run_only = RUN_MODEL.load(Ordering::Relaxed);
+    if !run_only {
+        save(home, |s| s.fast_mode = on);
+    }
+    ui::info(&format!(
+        "  Fast mode {}{}.",
+        if on {
+            "on: faster inference, at the model's higher fast-mode price"
+        } else {
+            "off"
+        },
+        if run_only { " (for this run)" } else { "" }
+    ));
+}
+
+/// The user chose another model: fast mode costs more, so it does not carry
+/// over. True when it was on.
+pub(crate) fn leave_fast(home: &Path, provider: &mut dyn crate::provider::Provider) -> bool {
+    let was = provider.fast();
+    provider.set_fast(false);
+    if settings::current().fast_mode {
+        save(home, |s| s.fast_mode = false);
+    }
+    // The new model is saved as the default, so its options are too.
+    set_run_model(false);
+    was
 }
 
 /// Context for running a command.
@@ -807,6 +836,28 @@ mod tests {
         assert_eq!(parse_effort("AUTO", &[]).unwrap(), "auto");
         let error = parse_effort("high", &[]).unwrap_err().to_string();
         assert!(error.contains("supported: auto"));
+    }
+
+    #[test]
+    fn fast_mode_is_for_this_run_when_the_model_is() {
+        let home = tempfile::tempdir().unwrap();
+        let mut agent = crate::agent::test_support::agent(Default::default(), None);
+        agent.provider = Box::new(crate::provider::hosted::HostedProvider::new(
+            crate::provider::hosted::Service::Anthropic,
+            "https://api.anthropic.com/v1".into(),
+            "sk-test".into(),
+            "claude-opus-5-5".into(),
+            None,
+            Default::default(),
+        ));
+        set_run_model(true);
+        set_fast(home.path(), &mut agent, true);
+        assert!(agent.provider.fast());
+        assert!(!home.path().join("settings.toml").exists());
+        // Another model starts without it, and what changes then is saved.
+        assert!(leave_fast(home.path(), agent.provider.as_mut()));
+        assert!(!agent.provider.fast());
+        assert!(!RUN_MODEL.load(Ordering::Relaxed));
     }
 
     #[test]

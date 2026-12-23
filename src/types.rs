@@ -133,6 +133,10 @@ pub struct Usage {
     /// in `input_tokens` and billed at the cache-write rate.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_write_tokens: u64,
+    /// The provider ran this request in fast mode, at the fast-mode price.
+    /// Not kept in totals: their cost adds up from the single requests.
+    #[serde(skip)]
+    pub fast: bool,
 }
 
 fn is_zero(n: &u64) -> bool {

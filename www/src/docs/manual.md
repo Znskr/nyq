@@ -771,7 +771,7 @@ shortened (default 16384, from 1024 to 1048576); a project may set it too.
 | Setting | Values | |
 |---|---|---|
 | Model, reasoning effort | | the effort is also the default for new sessions |
-| Fast mode (`/fast`) | on/off | faster inference for models that offer it; shown as `fast` in the status line |
+| Fast mode (`/fast`) | on/off | faster inference for models that offer it (see [Fast mode](#fast-mode)); shown as `fast` in the status line |
 | Permission mode | ask/auto/yolo | ask prompts, auto lets a classifier decide, yolo never asks. Also `--permission-mode` and `/permissions`. Shown on the status line. A saved `yolo` applies only to interactive sessions; print/piped runs and ACP need an explicit flag or `NYQ_PERMISSION_MODE=yolo` |
 | Classifier model (`classifier_model`) | auto, or a listed model | the model that reviews calls in auto mode; `auto` uses the session model. Any id can be set in `settings.toml` |
 | Default sandbox | workspace-write/read-only/off | used when `--sandbox` isn't given, from the next start |
@@ -788,6 +788,16 @@ shortened (default 16384, from 1024 to 1048576); a project may set it too.
 | Prompt history | on/off | save each prompt to `~/.nyq/history` as it is sent |
 | Auto-upgrade (`auto_upgrade`) | on/off | install new releases in the background, then `Ctrl+G` reloads (default on; `NYQ_AUTO_UPGRADE=0` also turns it off). Turning it off stops the background check at once |
 | Slash menu categories (`slash_menu_categories`) | on/off | show categories and skill sources in slash-command results (default on) |
+
+### Fast mode
+
+`/fast` turns faster inference on or off (`/fast on` and `/fast off` set it). Claude
+Opus 5.5, Fable 5.2 and Mythos 5.2 offer it on Anthropic's own API, at twice the price
+for every kind of token; the cost nyq shows follows the speed each reply reports. Other
+models and compatible endpoints run at their normal speed. The choice is remembered,
+except while nyq runs a model that `--model`, `--provider`, `NYQ_PROVIDER`,
+`NYQ_BASE_URL` or `NYQ_MODEL` chose: then it lasts for this run. Choosing another
+model turns fast mode off, in editors too.
 
 ### Themes
 

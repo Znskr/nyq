@@ -22,6 +22,9 @@
   change, a changed file as a diff. Saved thinking goes back to these models as long as
   nothing before it changed, and prompt caches of all providers reach further. After
   compaction, a changed tool list or a resume, the thinking from before is left out.
+- **Fast mode works.** `/fast` runs Claude Opus 5.5, Fable 5.2 and Mythos 5.2 faster on
+  Anthropic's own API, at twice the price, which the cost shown includes. Choosing another
+  model turns it off. With `--model`, `--provider` or `NYQ_MODEL` it is not saved.
 - **Fixes.** One wrong value in `settings.toml` no longer discards the whole file.
   `nyq mcp add NAME https://…` adds a remote server instead of a command, and
   `/mcp add NAME -- COMMAND` works. Trusted project MCP servers start in editors

@@ -896,10 +896,10 @@ impl Conversation {
         let Self { agent, resumed, .. } = self;
         commands::apply_startup(agent);
         // A resumed session keeps its model unless one is given on the command line.
-        if let Some(meta) = resumed
-            .as_ref()
-            .filter(|_| l.cli.model.is_none() && l.cli.provider.is_none())
-        {
+        let given = l.cli.model.is_some() || l.cli.provider.is_some();
+        let resumed = resumed.as_ref().filter(|_| !given);
+        commands::set_run_model(given || resumed.is_none() && config::env_chooses_model());
+        if let Some(meta) = resumed {
             commands::restore_prefs(home, agent, meta.prefs.as_ref());
         }
         model_flags(agent.provider.as_mut(), &l.cli)
@@ -1442,6 +1442,9 @@ async fn model_command(
                 }
                 return Ok(());
             }
+            if choice.model != agent.provider.model() {
+                commands::leave_fast(home, agent.provider.as_mut());
+            }
             agent.provider.set_model(choice.model.clone());
             ui::info(&format!(
                 "  Model set to {} (not in the model list).",
@@ -1520,10 +1523,15 @@ fn switch_model(home: &std::path::Path, agent: &mut Agent, choice: &models::Mode
         .effort()
         .map(str::to_string)
         .filter(|e| choice.efforts.contains(e));
+    let same = choice.provider == previous_provider && choice.model == agent.provider.model();
     match models::build(home, choice, effort.clone()) {
-        Ok(provider) => {
+        Ok(mut provider) => {
+            if same {
+                provider.set_fast(agent.provider.fast());
+            } else if commands::leave_fast(home, agent.provider.as_mut()) {
+                ui::info("  Fast mode off; /fast on turns it on where a model offers it.");
+            }
             agent.provider = provider;
-            agent.provider.set_fast(settings::current().fast_mode);
             agent.set_context_window(config::context_window_for(
                 &choice.provider,
                 choice.context_window,
