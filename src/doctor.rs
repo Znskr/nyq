@@ -159,6 +159,44 @@ pub fn show_agent_status(
     show_status(&value, false)
 }
 
+/// The parts `nyq doctor` checks, in report order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Area {
+    /// This nyq, any other on PATH, and the terminal
+    Install,
+    /// Settings, key bindings and the profile folder
+    Config,
+    /// The model, its credential and its endpoint
+    Auth,
+    /// Whether commands can be confined
+    Sandbox,
+    /// MCP configuration files
+    Mcp,
+    /// Saved sessions that need repair
+    Sessions,
+    /// git, and gh for nyq pr and nyq issue
+    Git,
+    /// Skill files that do not load
+    Skills,
+    /// The theme in use, and theme files that do not load
+    Themes,
+}
+impl Area {
+    fn heading(self) -> &'static str {
+        match self {
+            Area::Install => "Install",
+            Area::Config => "Config",
+            Area::Auth => "Auth and model",
+            Area::Sandbox => "Sandbox",
+            Area::Mcp => "MCP servers",
+            Area::Sessions => "Sessions",
+            Area::Git => "Git",
+            Area::Skills => "Skills",
+            Area::Themes => "Themes",
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Check {
     name: &'static str,
@@ -278,14 +316,171 @@ fn info(name: &'static str, ok: bool, detail: impl Into<String>, hint: &'static 
     }
 }
 
+/// Check `areas` (all of them when empty) and print a report.
 pub async fn doctor(
     home: &Path,
     cwd: &Path,
     provider: Option<&dyn Provider>,
     policy: &sandbox::Policy,
     facts: &Facts<'_>,
+    areas: &[Area],
     json: bool,
 ) -> Result<()> {
+    let mut report: Vec<(Area, Vec<Check>)> = Vec::new();
+    for &area in <Area as clap::ValueEnum>::value_variants() {
+        if !areas.is_empty() && !areas.contains(&area) {
+            continue;
+        }
+        let checks = match area {
+            Area::Install => install_checks(),
+            Area::Config => config_checks(home, facts),
+            Area::Auth => auth_checks(home, provider).await,
+            Area::Sandbox => sandbox_checks(policy),
+            Area::Mcp => mcp_checks(home, cwd),
+            Area::Sessions => vec![sessions_check(facts.sessions_dir)],
+            Area::Git => git_checks(cwd).await,
+            Area::Skills => vec![skills_check(home, cwd)],
+            Area::Themes => theme_checks(home),
+        };
+        report.push((area, checks));
+    }
+    let passed = report
+        .iter()
+        .flat_map(|(_, checks)| checks)
+        .all(|c| c.ok || !c.required);
+    if json {
+        let list: Vec<Value> = report
+            .iter()
+            .flat_map(|(area, checks)| checks.iter().map(move |c| (area, c)))
+            .map(|(area, c)| {
+                json!({"area": format!("{area:?}").to_lowercase(), "name": c.name, "ok": c.ok,
+                    "required": c.required, "detail": c.detail, "hint": c.hint})
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"ok": passed, "checks": list}))?
+        );
+        if !passed {
+            // The JSON already says what failed.
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    let mut lines = Vec::new();
+    for (area, checks) in &report {
+        lines.push(area.heading().to_string());
+        lines.extend(checks.iter().map(|c| format!("  {}", c.line())));
+    }
+    ui::report(&lines);
+    anyhow::ensure!(passed, "doctor found failing checks");
+    Ok(())
+}
+
+/// Other `nyq` programs on PATH than `current`, first one first.
+fn others_on_path(path: &std::ffi::OsStr, current: &Path) -> Vec<std::path::PathBuf> {
+    let name = format!("nyq{}", std::env::consts::EXE_SUFFIX);
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut seen = vec![real(current)];
+    std::env::split_paths(path)
+        .map(|dir| dir.join(&name))
+        .filter(|p| p.is_file())
+        .filter(|p| {
+            let p = real(p);
+            let new = !seen.contains(&p);
+            if new {
+                seen.push(p);
+            }
+            new
+        })
+        .collect()
+}
+
+fn install_checks() -> Vec<Check> {
+    let current = std::env::current_exe().unwrap_or_default();
+    let others = others_on_path(&std::env::var_os("PATH").unwrap_or_default(), &current);
+    let mut detail = format!("nyq {} at {}", env!("CARGO_PKG_VERSION"), current.display());
+    if !others.is_empty() {
+        let list: Vec<String> = others.iter().map(|p| p.display().to_string()).collect();
+        detail.push_str(&format!("; also on PATH: {}", list.join(", ")));
+    }
+    let mut checks = vec![info(
+        "nyq",
+        others.is_empty(),
+        detail,
+        "the first one on PATH runs when you type nyq; remove copies you do not use",
+    )];
+    let terminal = std::io::stdin().is_terminal()
+        && std::io::stderr().is_terminal()
+        && std::env::var("TERM").map_or(true, |v| v != "dumb");
+    checks.push(Check { required: false, ..check(
+        "terminal",
+        terminal,
+        if terminal {
+            "interactive terminal available"
+        } else {
+            "interactive terminal unavailable"
+        },
+        "run in an interactive terminal with TERM set appropriately; print mode remains available",
+    ) });
+    checks
+}
+
+fn config_checks(home: &Path, facts: &Facts<'_>) -> Vec<Check> {
+    let mut checks = Vec::new();
+    checks.push(check(
+        "profile",
+        writable(home),
+        "profile directory write probe",
+        "check profile directory permissions and available disk space",
+    ));
+    let (_, settings_warning) = crate::settings::load(home);
+    checks.push(info(
+        "settings",
+        settings_warning.is_none(),
+        settings_warning.unwrap_or_else(|| "settings.toml parses (or is absent)".into()),
+        "fix settings.toml; nyq uses the defaults until then",
+    ));
+    let disabled = crate::settings::current().disabled_tools;
+    let unknown = crate::tools::unknown_tool_names(&disabled);
+    checks.push(info(
+        "disabled tools",
+        unknown.is_empty(),
+        match (disabled.is_empty(), unknown.is_empty()) {
+            (true, _) => "none".to_string(),
+            (false, true) => disabled.join(", "),
+            (false, false) => format!("unknown: {}", unknown.join(", ")),
+        },
+        "check the names in disabled_tools against /tools",
+    ));
+    let (_, key_warnings) = crate::ui::keys::load(home);
+    checks.push(info(
+        "keybindings",
+        key_warnings.is_empty(),
+        if key_warnings.is_empty() {
+            "keybindings.toml parses (or is absent)".into()
+        } else {
+            key_warnings.join("; ")
+        },
+        "fix keybindings.toml; nyq skips the entries it warned about",
+    ));
+    let (steps, steps_source) = crate::agent::step_limit();
+    let (effort, effort_source) = crate::agent::effort_setting();
+    checks.push(info(
+        "agent",
+        true,
+        format!(
+            "permission mode {} · step limit {} ({steps_source}) · agent effort {} ({effort_source})",
+            facts.permission_mode.as_str(),
+            crate::agent::describe_step_limit(steps),
+            crate::agent::describe_effort(effort)
+        ),
+        "",
+    ));
+    checks
+}
+
+async fn auth_checks(home: &Path, provider: Option<&dyn Provider>) -> Vec<Check> {
     let configured = provider.is_some();
     let auth = match provider.map(Provider::name) {
         Some("ollama") => true,
@@ -360,6 +555,11 @@ pub async fn doctor(
         },
         "check endpoint configuration and network access",
     ));
+    checks
+}
+
+fn sandbox_checks(policy: &sandbox::Policy) -> Vec<Check> {
+    let mut checks = Vec::new();
     let available = sandbox::check(policy).is_ok();
     checks.push(check(
         "sandbox",
@@ -367,12 +567,11 @@ pub async fn doctor(
         sandbox::describe(policy),
         "install or enable the platform sandbox, or select --sandbox off",
     ));
-    checks.push(check(
-        "profile",
-        writable(home),
-        "profile directory write probe",
-        "check profile directory permissions and available disk space",
-    ));
+    checks
+}
+
+fn mcp_checks(home: &Path, cwd: &Path) -> Vec<Check> {
+    let mut checks = Vec::new();
     let (_, errors) = mcp::load_configs(home, cwd);
     checks.push(check(
         "MCP config",
@@ -384,61 +583,11 @@ pub async fn doctor(
         },
         "check mcp.json and .mcp.json syntax and referenced environment variables",
     ));
-    let (_, settings_warning) = crate::settings::load(home);
-    checks.push(info(
-        "settings",
-        settings_warning.is_none(),
-        settings_warning.unwrap_or_else(|| "settings.toml parses (or is absent)".into()),
-        "fix settings.toml; nyq uses the defaults until then",
-    ));
-    let disabled = crate::settings::current().disabled_tools;
-    let unknown = crate::tools::unknown_tool_names(&disabled);
-    checks.push(info(
-        "disabled tools",
-        unknown.is_empty(),
-        match (disabled.is_empty(), unknown.is_empty()) {
-            (true, _) => "none".to_string(),
-            (false, true) => disabled.join(", "),
-            (false, false) => format!("unknown: {}", unknown.join(", ")),
-        },
-        "check the names in disabled_tools against /tools",
-    ));
-    let color_warnings = crate::ui::theme::color_warnings(&crate::settings::current().theme_colors);
-    checks.push(info(
-        "theme colors",
-        color_warnings.is_empty(),
-        if color_warnings.is_empty() {
-            "theme_colors valid (or unset)".into()
-        } else {
-            color_warnings.join("; ")
-        },
-        "fix theme_colors; the entries listed keep their built-in colors",
-    ));
-    let (_, key_warnings) = crate::ui::keys::load(home);
-    checks.push(info(
-        "keybindings",
-        key_warnings.is_empty(),
-        if key_warnings.is_empty() {
-            "keybindings.toml parses (or is absent)".into()
-        } else {
-            key_warnings.join("; ")
-        },
-        "fix keybindings.toml; nyq skips the entries it warned about",
-    ));
-    checks.push(sessions_check(facts.sessions_dir));
-    let (steps, steps_source) = crate::agent::step_limit();
-    let (effort, effort_source) = crate::agent::effort_setting();
-    checks.push(info(
-        "agent",
-        true,
-        format!(
-            "permission mode {} · step limit {} ({steps_source}) · agent effort {} ({effort_source})",
-            facts.permission_mode.as_str(),
-            crate::agent::describe_step_limit(steps),
-            crate::agent::describe_effort(effort)
-        ),
-        "",
-    ));
+    checks
+}
+
+async fn git_checks(cwd: &Path) -> Vec<Check> {
+    let mut checks = Vec::new();
     let git = runs("git").await;
     checks.push(check(
         "git",
@@ -481,39 +630,62 @@ pub async fn doctor(
         },
         "install gh to publish with nyq pr and nyq issue",
     ));
-    let terminal = std::io::stdin().is_terminal()
-        && std::io::stderr().is_terminal()
-        && std::env::var("TERM").map_or(true, |v| v != "dumb");
-    checks.push(Check { required: false, ..check(
-        "terminal",
-        terminal,
-        if terminal {
-            "interactive terminal available"
-        } else {
-            "interactive terminal unavailable"
-        },
-        "run in an interactive terminal with TERM set appropriately; print mode remains available",
-    ) });
-    let passed = checks.iter().all(|c| c.ok || !c.required);
-    if json {
-        let list: Vec<Value> = checks
-            .iter()
-            .map(|c| json!({"name": c.name, "ok": c.ok, "required": c.required, "detail": c.detail, "hint": c.hint}))
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({"ok": passed, "checks": list}))?
-        );
-        if !passed {
-            // The JSON already says what failed.
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-    ui::report(&checks.iter().map(Check::line).collect::<Vec<_>>());
-    anyhow::ensure!(passed, "doctor found failing checks");
-    Ok(())
+    checks
 }
+
+fn skills_check(home: &Path, cwd: &Path) -> Check {
+    let (found, problems) = skills::discover_report(home, cwd);
+    let mut detail = format!("{} found", found.len());
+    if !problems.is_empty() {
+        detail.push_str(&format!("; {}", problems.join("; ")));
+    }
+    info(
+        "skills",
+        problems.is_empty(),
+        detail,
+        "fix the SKILL.md files listed",
+    )
+}
+
+fn theme_checks(home: &Path) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let current = ui::theme::selected(&crate::settings::current().theme);
+    let problem = crate::themes::check(home, &current).err();
+    checks.push(info(
+        "theme",
+        problem.is_none(),
+        problem.map_or(current, |e| format!("{e:#}")),
+        "choose one with nyq theme set; nyq uses its own colors until then",
+    ));
+    let broken: Vec<String> = crate::themes::list(home)
+        .into_iter()
+        .filter_map(|e| e.theme.err())
+        .map(|e| format!("{e:#}"))
+        .collect();
+    checks.push(info(
+        "theme files",
+        broken.is_empty(),
+        if broken.is_empty() {
+            "all load (or none)".into()
+        } else {
+            broken.join("; ")
+        },
+        "fix the files listed; nyq theme check FILE tests one",
+    ));
+    let color_warnings = crate::ui::theme::color_warnings(&crate::settings::current().theme_colors);
+    checks.push(info(
+        "theme colors",
+        color_warnings.is_empty(),
+        if color_warnings.is_empty() {
+            "theme_colors valid (or unset)".into()
+        } else {
+            color_warnings.join("; ")
+        },
+        "fix theme_colors; the entries listed keep their built-in colors",
+    ));
+    checks
+}
+
 /// Saved sessions: how many, which need repair (with the command for each,
 /// a few at a time), and how many are in an older format (one command
 /// migrates them all).
@@ -652,6 +824,24 @@ mod tests {
         assert!(access_token_fresh(i64::MAX, 0));
         assert_eq!(jwt_exp_ms("a.eyJleHAiOjEwfQ.c"), Some(10_000));
         assert_eq!(jwt_exp_ms("not-a-jwt"), None);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn finds_other_copies_on_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = ["a", "b", "c", "d"].map(|d| tmp.path().join(d));
+        for d in &dirs {
+            std::fs::create_dir(d).unwrap();
+        }
+        std::fs::write(dirs[0].join("nyq"), "").unwrap();
+        std::os::unix::fs::symlink(dirs[0].join("nyq"), dirs[1].join("nyq")).unwrap();
+        std::fs::write(dirs[2].join("nyq"), "").unwrap();
+        let path = std::env::join_paths(&dirs).unwrap();
+        // A link to this nyq is not another copy.
+        assert_eq!(
+            others_on_path(&path, &dirs[0].join("nyq")),
+            [dirs[2].join("nyq")]
+        );
     }
     #[test]
     fn check_formatting() {

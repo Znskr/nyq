@@ -247,6 +247,7 @@ nyq sessions                # list this directory's conversations (--all, --limi
 nyq session 3f2a            # print a transcript summary (same as `session show`; --json)
 nyq session resume 3f2a     # same as -r
 nyq session delete 3f2a     # delete a saved conversation
+nyq --instances 3           # three conversations in one window (see Several conversations)
 nyq workspace               # list additional workspace directories
 nyq workspace add ../other  # remember another directory for this folder
 nyq --add-dir ../other      # add a directory for this run only
@@ -260,10 +261,12 @@ Flags that work with every command:
 | Flag | |
 |---|---|
 | `-m, --model ID` / `--provider NAME` | model and provider for this run |
-| `--yolo`, `--permission-mode ask\|auto\|yolo` | how tool calls are approved (see [permissions](#permissions)) |
+| `--ask`, `--auto`, `--full-access` (or `--yolo`), `--permission-mode ask\|auto\|full-access` | how tool calls are approved (see [permissions](#permissions)); `yolo` is the older name of `full-access` and what settings store |
+| `--effort LEVEL`, `--fast`, `--no-fast` | reasoning effort and fast mode for this run, without saving them (chat, `ask` and `-p` only) |
 | `--sandbox MODE`, `--allow-network` | confine shell commands (see [sandbox](#sandbox)) |
 | `--add-dir PATH`, `--no-additional-dirs` | extra workspace directories for this run |
 | `-c, --continue`, `-r, --resume [ID]` | continue or resume a conversation |
+| `--instances N` | open N conversations (1 to 9) in this window; interactive only (see [several conversations](#several-conversations)) |
 | `--context-limit NAME=BYTES\|off` | override a prompt budget (see [limits](#environment-and-limits)) |
 | `--debug` | developer-only features for this run (also `NYQ_DEBUG=1`); for now the [`/tools` menu](#tools-and-approvals) |
 
@@ -294,7 +297,7 @@ the new width. The window title shows the session title and whether nyq is worki
 On exit nyq prints `Resume with: nyq -r <id>`.
 
 Colors follow the terminal's background (asked with OSC 11, else `COLORFGBG`):
-set `NYQ_THEME=light` or `dark`, or the **Theme** setting, to choose. Terminals
+set `NYQ_THEME=light` or `dark`, or the **Theme** setting, to choose, or pick a named theme with `/theme`. Terminals
 that don't announce truecolor (`COLORTERM`) get the 256-color palette.
 
 The input always accepts text, even while nyq is working:
@@ -304,25 +307,29 @@ The input always accepts text, even while nyq is working:
 | `Enter` | send; while working, queue as **steering** (delivered after the current step) |
 | `Alt+Enter` | while working, queue a **follow-up** (runs when the current task is done) |
 | `Alt+↑` | pull the newest queued message back into the input to edit; press again for the next |
-| `Esc` | interrupt (queued messages return to the input); when idle, `Esc` twice clears the input |
-| `Ctrl+L` or `/model` | **model switcher**: every model from nyq Pro (when signed in), local Ollama, the configured OpenAI-compatible endpoint, each hosted provider with a key and each saved compatible provider; `Tab` switches provider tab, type to filter (words, or letters in order: `gpt55`) |
+| `Esc` twice | interrupt (queued messages return to the input); when idle, clear the input |
+| `Ctrl+P` or `/model` | **model switcher**: every model from nyq Pro (when signed in), local Ollama, the configured OpenAI-compatible endpoint, each hosted provider with a key and each saved compatible provider; `Tab` switches provider tab, type to filter (words, or letters in order: `gpt55`) |
 | `/model ID\|QUERY [effort] [fast\|normal]` | switch directly: an exact id (`gpt-5.5`, `opencode/claude-sonnet-5`) or the only model matching a search; several matches open the switcher filtered by it. The effort and fast mode are checked against what the model offers (`/model gpt-5.5 high fast`). An id no provider lists is set on the current provider |
 | `/effort` or `/thinking` | open the reasoning-effort picker; without a terminal, show the current level, supported values and direct usage |
 | `/effort LEVEL` or `/thinking LEVEL` | set and remember a supported reasoning effort (case-insensitive), or `auto` for the model default; unsupported values leave the current level unchanged |
-| `Shift+Tab` | cycle and remember reasoning effort (auto → each level the current model supports → auto) |
+| `Ctrl+T` | cycle and remember reasoning effort (auto → each level the current model supports → auto) |
+| `Shift+Tab` | cycle the permission mode for this session only (ask → auto → full access → ask); `/permissions MODE` also saves it |
+| `Ctrl+L` | redraw the input area |
 | `Ctrl+O` or `/transcript` | **full transcript**: the whole conversation with expanded tool output, full screen; `↑↓`/`PgUp`/`PgDn`/`Home`/`End` or the mouse wheel scroll, `←`/`→` (or `Tab`) switch between the compact and full view, `/` or `Ctrl+F` searches, `n`/`N` jump between matches, `q`/`Esc` closes |
 | `Ctrl+V` or `/paste` | attach an image from the clipboard (wl-paste, xclip, pngpaste or PowerShell) |
 | `Shift+Enter` / `Ctrl+J` / trailing `\` | newline |
-| `↑` / `↓`, `Ctrl+P` / `Ctrl+N` | move by screen row (keeping the column) in a long input; history on the first/last row, this workspace's prompts first |
+| `↑` / `↓`, `Ctrl+N` | move by screen row (keeping the column) in a long input; history on the first/last row, this workspace's prompts first |
+| `Ctrl+X`, `↓` on an empty input, or `/instances` | list the open conversations and switch between them (see [several conversations](#several-conversations)) |
+| `/launch`, `/close` | open another conversation in this folder; close this one |
 | `Ctrl+R` | search history backwards (type to refine, `Ctrl+R` again for older, `Esc` or `Ctrl+G` restores the draft) |
-| `/` | command menu: exact, then prefix, then substring matches (`/ode` finds `/model`) and aliases, scrolling over every command; after a command and a space it offers its subcommands (`/permissions `, `/mcp `, `/allowlist local `, …). `↑↓` + `Enter` runs, `Tab` completes; skills follow the commands |
+| `/` | command menu: exact, then prefix, then substring matches (`/ode` finds `/model`), then letters in order (`/mdl`) and aliases, scrolling over every command; after a command and a space it offers its subcommands (`/permissions `, `/mcp `, `/allowlist local `, …). `↑↓` + `Enter` runs, `Tab` completes; skills follow the commands |
 | `@` | **file picker**: fuzzy search over workspace files (ignore files apply); `Tab` or `Enter` inserts `@path`, `Esc` closes |
 | `$` | skill picker: inserts `$skill-name`, which sends that skill's `SKILL.md` with your message |
 | `/help` | every command by category (General, Session, Account, Model, Appearance, Security, Workspace, Media, Agents, Extensions, Product): `Tab`/`Shift+Tab` picks a category, type to filter, `Enter` runs |
 | `Ctrl+G` | when the status line says `update ready`, reload into the installed upgrade on the same conversation (see [upgrades](#upgrades)) |
 | `Ctrl+C` | copy the selection; otherwise clear the input; on an empty input, twice to quit |
 | `Ctrl+Z` | suspend to the shell (`fg` resumes; Unix) |
-| `Ctrl+D` / `/exit` | quit |
+| `Ctrl+D` / `/exit` | quit, with every conversation; asks a second time while another one is busy |
 | `/keys` | list the [key bindings](#key-bindings) (change them in `~/.nyq/keybindings.toml`) |
 
 Editing keys in the input:
@@ -354,6 +361,39 @@ unknown `/word` is reported as an unknown command. With piped input or `-p`, nyq
 prints plain text instead. Menus (`/skills`, `/tools`, `/settings`, `/model`, `/effort`, `/resume`,
 `/help`, `/permissions`) open only when stdin and stdout are terminals; otherwise
 these commands print a list or name the subcommand that does the same.
+
+### Several conversations
+
+One nyq window can hold up to nine conversations. `nyq --instances 3` starts with
+three, and `/launch` opens another in the same folder, also while a turn runs. Each
+one keeps working when it is not on screen.
+
+`Ctrl+X`, `↓` on an empty input, or `/instances` opens the list. It shows each
+conversation's title and state: working, waits for approval, has a question, or idle.
+`↑↓` and `Enter` (or its number) switch, `n` opens another, `Delete` twice closes one, `Esc` leaves the
+list. A line above the input says what the others are doing. Output of a conversation
+in the background is held back and shown when you switch to it.
+
+Keys only reach the conversation on screen. An approval or a question in the
+background waits until you switch there, and keys typed before or during the switch
+never answer it. `Ctrl+X` also works while an approval is shown, and leaves it open.
+If nyq is guarding a prompt against a paste or a burst of keys, the first `Ctrl+X`
+only ends that guard; press it again.
+
+Each conversation has its own session file, messages, model, permission mode, "always"
+answers and `/permissions remember` rules, queue, interrupt, subagents, MCP servers and
+background processes. Shared are the settings and theme, the prompt history, the
+remembered model, and `permissions.json`: an answer saved there with `s` or `l` applies
+to conversations opened later, and to the open ones after `/permissions reload`. A new
+conversation starts with the permission mode nyq was started with, not with one you
+switched to since. They all work on the same files, so two of them editing the same
+file can get in each other's way.
+
+`/close` closes the conversation on screen and leaves the others running; if it is
+busy, it asks for a second `/close`. `/exit`, `Ctrl+D` and `Ctrl+C` twice end all of
+them, and ask again when another one is still working or waiting. nyq then prints a
+`Resume with` line for each saved conversation. `/launch` takes no profile: a profile
+belongs to the whole process, so start another nyq for that.
 
 ### Print mode
 
@@ -615,7 +655,7 @@ shows both lists.
 | Desktop notifications (`/notifications [on\|off\|after N]`) | on/off | `notify-send`/`osascript` in a local desktop session, otherwise the terminal's OSC 9 / OSC 777 notification (passed through tmux) |
 | Long turn after | seconds | threshold for the bell and notifications |
 | Status line segments (`/statusline [segment…]`) | on/off | effort · model, session title, provider, context, tokens, sandbox and permission mode, folder, branch |
-| Theme (`theme`) | auto/dark/light | colors for dark or light terminals; `auto` follows the background. `NYQ_THEME` overrides it |
+| Theme (`theme`) | auto/dark/light or a named theme | see [Themes](#themes); `auto` follows the background. `NYQ_THEME` overrides it |
 | Theme colors (`theme_colors`, file only) | role = `"#rrggbb"` or 0-255 | replace single role colors (below); a project may set these too |
 | UI style (`ui_style`) | classic/fancy | `classic` (default): plain bars and bullets; `fancy`: logo banner, rounded input box, colored status line with a context gauge, ✓/✗ tool marks and times |
 | Collapse tool calls (`collapse_tool_calls`) | on/off | show finished tool groups as their summary line only (`Ctrl+O` shows everything) |
@@ -624,7 +664,28 @@ shows both lists.
 | Auto-upgrade (`auto_upgrade`) | on/off | install new releases in the background, then `Ctrl+G` reloads (default on; `NYQ_AUTO_UPGRADE=0` also turns it off). Turning it off stops the background check at once |
 | Slash menu categories (`slash_menu_categories`) | on/off | show categories and skill sources in slash-command results (default on) |
 
-`theme_colors` overrides the UI's role colors. Top-level entries apply to both
+### Themes
+
+`/theme` opens a picker that previews each theme as you move; Enter saves it and
+Esc goes back. `/theme NAME` or `nyq theme set NAME` sets one directly. nyq ships
+`dusk`, `harbor`, `ink` and `moss`, each with colors for dark and light
+terminals; add `-dark` or `-light` to a name to use only that side.
+
+Your own themes are files in `~/.nyq/themes`: `NAME.json`, or `NAME-dark.json` and
+`NAME-light.json` as a pair. A file has a `type` (`dark` or `light`) and `colors` by
+role (the table below); VS Code theme files work too. nyq sets text colors
+only, not the terminal background.
+
+```json
+{"type": "dark", "colors": {"blue": "#7aa2f7", "green": "#9ece6a"}}
+```
+
+```sh
+nyq theme                          # list themes, marking the one in use
+nyq theme check my-theme.json      # does it load, and which roles does it set
+```
+
+`theme_colors` overrides the UI's role colors, on top of any theme. Top-level entries apply to both
 themes; a `dark` or `light` table wins for that theme. Values are `"#rrggbb"` or
 an xterm color index (0-255), and terminals without truecolor get the nearest
 256-color match. Unknown roles and bad values are skipped with a warning at start
@@ -649,6 +710,19 @@ blue = "#005f87"
 | `blue` | the accent: the prompt mark and spinner; links, functions and types in code, `auto` |
 | `magenta` | keywords in code, the effort, the branch mark |
 | `orange` | numbers in code |
+
+### From the shell
+
+```sh
+nyq config list --show-origin      # every setting and the layer that set it
+nyq config get theme
+nyq config set theme dark          # checked, then saved in ~/.nyq/settings.toml
+nyq config unset theme
+eval "$(nyq completion bash)"      # or zsh; fish: nyq completion fish | source
+```
+
+`get` and `list` take `--json`. `set` keeps the file's comments and says so when
+a project's settings override the new value.
 
 ## Key bindings
 
@@ -680,20 +754,23 @@ next start.
 | Action | Default | |
 |---|---|---|
 | `reload` | `ctrl+g` | reload into an installed upgrade |
+| `instances` | `ctrl+x` | list the open conversations (with a selection in the input it cuts) |
 | `expand_tools` | `ctrl+o` | full transcript with every tool call (and the review of a pending approval); the same key closes it |
 | `paste_image` | `ctrl+v` | attach an image from the clipboard |
-| `model_menu` | `ctrl+l` | model switcher |
-| `cycle_effort` | `shift+tab` | next reasoning effort |
+| `model_menu` | `ctrl+p` | model switcher |
+| `cycle_effort` | `ctrl+t` | next reasoning effort |
+| `cycle_permissions` | `shift+tab` | next permission mode, for this session |
+| `redraw` | `ctrl+l` | redraw the input area |
 | `suspend` | `ctrl+z` | suspend to the shell (Unix) |
 | `submit` | `enter` | send (steers while working); after a trailing `\` it inserts a newline |
 | `newline` | `shift+enter`, `ctrl+j` | newline |
 | `follow_up` | `alt+enter` | while working, queue a follow-up; otherwise newline |
-| `interrupt` | `esc` | interrupt; twice on an idle input clears it |
+| `interrupt` | `esc` | twice: interrupt, or clear an idle input |
 | `clear` | `ctrl+c` | clear the input; on an empty input interrupt, or twice to quit |
 | `exit` | `ctrl+d` | quit on an empty input; otherwise delete the next character |
 | `dequeue` | `alt+up` | pull the newest queued message back into the input |
 | `history_search` | `ctrl+r` | reverse history search (again for older matches) |
-| `history_prev`, `history_next` | `up`, `ctrl+p` / `down`, `ctrl+n` | move by row; history on the first/last row |
+| `history_prev`, `history_next` | `up` / `down`, `ctrl+n` | move by row; history on the first/last row |
 | `complete` | `tab` | complete a command |
 | `undo` | `ctrl+_`, `ctrl+7`, `ctrl+-`, `super+z` | undo |
 | `redo` | `alt+_`, `ctrl+shift+z`, `super+shift+z` | redo |
@@ -839,9 +916,9 @@ the same call fails three times, the model is told to change approach. Each requ
 ends with a note that is never saved (so the cached prompt prefix stays the same):
 the task and its budget, the latest build state, the working set, recent intents,
 and the session state (permission mode, whether it can ask questions, and which
-background processes are running, with any server URL they printed). Pressing Esc while a reply
+background processes are running, with any server URL they printed). Pressing Esc twice while a reply
 streams keeps the partial text, marked `[interrupted by the user]`. An interactive turn
-has no step limit by default: it runs until the model finishes, you press Esc, or a task
+has no step limit by default: it runs until the model finishes, you press Esc twice, or a task
 budget ends it. Headless/print turns default to 200 model steps. With a cap
 (`max_agent_steps` / `NYQ_MAX_AGENT_STEPS`; 0 is unlimited) nyq tells the model at 80%
 to make its best edit now, gives it 3 more steps after the cap to finish, then stops
@@ -1787,6 +1864,12 @@ apply to each session's folder. `nyq acp --log-file PATH` appends request and er
 logs to a file, since stdout carries the protocol. `ask_user_question` is not
 available in this mode.
 
+## Embedding (libnyq)
+
+libnyq runs the same agent inside a Python, TypeScript, Swift or Kotlin program,
+or anything that can call C. See
+[libnyq/README.md](https://github.com/Znskr/nyq/blob/main/libnyq/README.md).
+
 ## Sessions
 
 Conversations are saved as JSONL under `~/.nyq/sessions/`, one item per line.
@@ -1928,7 +2011,8 @@ terminal and starts the new binary with the same flags and directory, resuming t
 same conversation (`--resume <id>`; a prompt given on the command line, `-c`, `-r`
 and `--record` are not repeated). Ctrl+G waits while a reply is streaming, prompts
 are queued, a question, approval, menu, picker or the transcript viewer is open, or
-the input holds a draft. Print mode (`-p`, `nyq ask`), `nyq acp` and binaries run
+the input holds a draft. While other conversations are open in the window it asks you to close
+them first (`/instances`), since only one is resumed. Print mode (`-p`, `nyq ask`), `nyq acp` and binaries run
 from a cargo `target/debug` or `target/release` directory never auto-upgrade.
 
 Security note: `SHA256SUMS` verifies that the archive matches the checksum file
@@ -1986,12 +2070,15 @@ saved transcript counters; historical requests without reported usage cannot be
 recovered. `/status` or `nyq status [--json]` shows the selected model, effort,
 profile, authentication sources (never credentials), sandbox, MCP servers, skills,
 permissions paths and context window. CLI status does not connect MCP servers.
-`nyq doctor` checks authentication and expiry, endpoint reachability (at most five
+`nyq doctor` checks everything; `nyq doctor AREA…` checks only the areas you name:
+`install`, `config`, `auth`, `sandbox`, `mcp`, `sessions`, `git`, `skills` or `themes`.
+It covers authentication and expiry, endpoint reachability (at most five
 seconds), sandbox, profile writes, MCP configuration, saved sessions, git and terminal capabilities;
 failed checks include hints and cause a nonzero exit. HTTP error responses still
 prove endpoint reachability; auth is checked separately. `nyq models` lists the
 same provider catalog as the picker, and `/version` shows the installed version.
-Doctor also reports settings.toml parse problems, bad `theme_colors` entries,
+Doctor also reports other `nyq` programs on PATH, settings.toml parse problems, bad
+`theme_colors` entries, skill and theme files that do not load,
 saved sessions that need `nyq session recover` or `migrate`, the permission mode
 and step limit, whether the
 folder is a git repository and whether `gh` is installed (informational).

@@ -452,6 +452,10 @@ impl Editor {
         self.paste_tainted = false;
         self.draft_pasted = false;
     }
+    /// Some text is selected.
+    pub fn selecting(&self) -> bool {
+        self.selection().is_some()
+    }
     pub fn is_empty(&self) -> bool {
         self.lines.iter().all(String::is_empty) && self.lines.len() == 1
     }
@@ -964,6 +968,11 @@ impl Editor {
                 if s.failed { " (no match)" } else { "" }
             )
         })
+    }
+
+    /// The slash commands of a conversation that opened before they were read.
+    pub fn set_commands(&mut self, commands: Vec<(String, String)>) {
+        self.commands = commands;
     }
 
     /// Replace the commands that come and go with MCP servers (`/mcp:…`).
@@ -1552,7 +1561,7 @@ mod tests {
         ctrl(&mut e, 'b');
         assert_eq!(e.pos(), (1, 1));
         ctrl(&mut e, 'f');
-        ctrl(&mut e, 'p');
+        plain(&mut e, Up);
         assert_eq!(e.pos(), (0, 2));
         ctrl(&mut e, 'n');
         assert_eq!(e.pos(), (1, 2));
@@ -1566,8 +1575,8 @@ mod tests {
         assert_eq!(e.pos(), (1, 2));
         key(&mut e, Left, M::ALT);
         assert_eq!(e.pos(), (1, 0));
-        ctrl(&mut e, 'p');
-        ctrl(&mut e, 'p');
+        plain(&mut e, Up);
+        plain(&mut e, Up);
         assert_eq!(e.text(), "old");
     }
 

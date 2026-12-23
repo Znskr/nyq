@@ -176,6 +176,10 @@ pub fn tips(keys: &Keymap) -> Vec<(String, &'static str)> {
         (key(KeyAction::ExpandTools), "opens the full transcript"),
         (key(KeyAction::ModelMenu), "switches models"),
         (key(KeyAction::CycleEffort), "cycles the reasoning effort"),
+        (
+            key(KeyAction::CyclePermissions),
+            "cycles ask, auto and full access",
+        ),
         (Some("@".into()), "mentions a file, and $ runs a skill"),
         (
             key(KeyAction::FollowUp),
@@ -198,7 +202,7 @@ pub fn tips(keys: &Keymap) -> Vec<(String, &'static str)> {
 /// One line below `WIDE_BANNER` columns; no logo in ASCII.
 pub fn banner(version: &str, f: &Footer, keys: &Keymap, width: usize, tip: usize) -> Vec<String> {
     if !fancy() {
-        return vec![classic_banner(version, keys)];
+        return vec![classic_banner(version)];
     }
     let version = format!("v{}", sanitize_text(version));
     let mut facts: Vec<String> = [&f.model, &f.provider]
@@ -259,20 +263,14 @@ pub fn banner(version: &str, f: &Footer, keys: &Keymap, width: usize, tip: usize
     rows
 }
 
-/// The classic banner: `𝒏yq v0.4 · Run /help for commands · …` on one line.
-fn classic_banner(version: &str, keys: &Keymap) -> String {
-    let hint = |action, fallback: &str| keys.hint(action).unwrap_or_else(|| fallback.into());
+/// The classic banner: `𝒏yq v0.4 · Run /help for commands`.
+fn classic_banner(version: &str) -> String {
     format!(
         "{} {}",
         paint(fg(BRIGHT).bold(), "𝒏yq"),
         paint(
             fg(GRAY),
-            &format!(
-                "v{} · Run /help for commands · {} models · {} quit",
-                sanitize_text(version),
-                hint(KeyAction::ModelMenu, "/model"),
-                hint(KeyAction::Exit, "/exit")
-            )
+            &format!("v{} · Run /help for commands", sanitize_text(version))
         )
     )
 }
@@ -514,7 +512,7 @@ pub fn working_line(
             format!(
                 "{}{}",
                 paint(fg(GRAY), k),
-                paint(fg(FAINT), " to interrupt")
+                paint(fg(FAINT), " twice to interrupt")
             )
         })
         .unwrap_or_default();
@@ -789,7 +787,7 @@ mod tests {
             "{plain}"
         );
         assert!(
-            plain.ends_with("esc to interrupt") && visible_width(&line) == 80,
+            plain.ends_with("esc twice to interrupt") && visible_width(&line) == 80,
             "{plain}"
         );
         let narrow = working_line(

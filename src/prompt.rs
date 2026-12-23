@@ -45,7 +45,7 @@ fn sandbox_guidance(policy: &crate::sandbox::Policy) -> String {
     }
 }
 
-static BASE_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static BASE_OVERRIDE: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
 /// How repository instruction files are presented for this process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,9 +109,9 @@ fn force_instruction_mode_for_test(mode: Option<InstructionMode>) {
 
 /// Replace the built-in base prompt for this run (`ask --system`), and the
 /// `system.md` / `append-system.md` files with it; tool, skill, project and
-/// environment context are still added.
-pub fn set_base(text: String) {
-    let _ = BASE_OVERRIDE.set(text);
+/// environment context are still added. None goes back to the usual prompt.
+pub fn set_base(text: Option<String>) {
+    *BASE_OVERRIDE.write().unwrap_or_else(|e| e.into_inner()) = text;
 }
 
 /// A prompt file's text when it is a regular file under `root` and not blank.
@@ -395,8 +395,12 @@ pub fn prompt_files(cwd: &Path, home: &Path) -> Vec<PathBuf> {
 /// The base prompt (built in, from `system.md`, or `ask --system`), the
 /// sandbox guidance, then any `append-system.md` text.
 fn base_prompt(cwd: &Path, home: &Path, sandbox: &crate::sandbox::Policy) -> String {
-    let (base, appends) = match BASE_OVERRIDE.get() {
-        Some(text) => (Some(text.clone()), Vec::new()),
+    let over = BASE_OVERRIDE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let (base, appends) = match over {
+        Some(text) => (Some(text), Vec::new()),
         None => {
             let (base, appends) = prompt_files_in(cwd, home);
             (base.map(|(_, text)| text), appends)

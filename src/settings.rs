@@ -375,7 +375,7 @@ pub struct Settings {
     pub max_output_tokens: Option<u64>,
     /// Show categories and skill sources in slash-command results.
     pub slash_menu_categories: bool,
-    /// `auto` (follow the terminal background), `dark` or `light`. `NYQ_THEME` overrides it.
+    /// `auto` (follow the terminal background), `dark`, `light` or a named theme (see `themes`). `NYQ_THEME` overrides it.
     pub theme: String,
     /// Role color overrides (`blue = "#5fafd7"` or a color index), for both
     /// themes at the top level or for one in a `dark`/`light` table.
@@ -521,6 +521,9 @@ pub fn classifier_model() -> Option<String> {
 /// Only the changed keys are written to the user file; an overridden change
 /// is saved but the layer's value stays in effect here.
 pub fn update(home: &Path, f: impl FnOnce(&mut Settings)) -> Result<(Settings, Option<String>)> {
+    // Several conversations of this process may save at once.
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _one = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     update_with_layers(home, &overrides(), f)
 }
 
@@ -1455,7 +1458,7 @@ pub fn options(id: Id, live: &Live) -> Vec<String> {
         Id::AutoCompact => list(&["off", "50%", "60%", "70%", "80%", "90%"]),
         Id::Sound => list(&["off", "on", "max"]),
         Id::NotifyAfter => list(&["0s", "5s", "10s", "30s", "60s", "120s"]),
-        Id::Theme => list(&["auto", "dark", "light"]),
+        Id::Theme => crate::themes::names(&crate::config::home()),
         Id::UiStyle => list(&["classic", "fancy"]),
         Id::Fast
         | Id::ReadBeforeEdit

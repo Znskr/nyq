@@ -49,6 +49,32 @@ pub(crate) fn remove_session(home: &Path, session_id: &str) {
     let _ = std::fs::remove_dir_all(dir(home, &key));
 }
 
+/// Copy one session's stored results to another (`/fork`), so the ids in the
+/// copied transcript still work.
+pub(crate) fn copy_session(home: &Path, from: &str, to: &str) -> std::io::Result<()> {
+    let (from, to) = (dir(home, &safe(from)), dir(home, &safe(to)));
+    let entries = match std::fs::read_dir(&from) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&to)?;
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            std::fs::copy(entry.path(), to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
 fn floor(s: &str, mut i: usize) -> usize {
     i = i.min(s.len());
     while !s.is_char_boundary(i) {
@@ -305,6 +331,19 @@ pub fn register(r: &mut Registry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fork_can_read_the_original_results() {
+        let home = tempfile::tempdir().unwrap();
+        copy_session(home.path(), "none", "new").unwrap();
+        let folder = dir(home.path(), "old");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("r1.txt"), "stored").unwrap();
+        copy_session(home.path(), "old", "new").unwrap();
+        remove_session(home.path(), "old");
+        let copied = dir(home.path(), "new").join("r1.txt");
+        assert_eq!(std::fs::read_to_string(copied).unwrap(), "stored");
+    }
 
     #[test]
     fn large_results_are_stored_and_paged() {

@@ -1039,6 +1039,19 @@ impl Session {
         Ok(())
     }
 
+    /// Take over what `/fork` keeps besides the transcript: the working set,
+    /// the intents and the taint ledger (signed again for this session).
+    /// Permission grants stay with the original.
+    pub fn copy_state(&mut self, from: &Session) -> Result<()> {
+        if let Some(state) = from.saved_workset() {
+            self.save_workset(state.clone())?;
+        }
+        for record in from.saved_intents() {
+            self.append_intent(record)?;
+        }
+        self.save_taint(&from.saved_taint())
+    }
+
     /// Every intent record saved with this session, oldest first.
     pub fn saved_intents(&self) -> &[serde_json::Value] {
         &self.intents
@@ -3718,6 +3731,26 @@ mod tests {
                 .contains("exceeds the 64 MiB session transcript limit"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn a_fork_keeps_workset_and_intents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Session::create(dir.path(), dir.path(), "m").unwrap();
+        old.append(&Item::user("hi")).unwrap();
+        old.save_workset(serde_json::json!({"files": ["a.rs"]}))
+            .unwrap();
+        old.append_intent(&serde_json::json!({"intent": "fix it"}))
+            .unwrap();
+        let mut copy = Session::create(dir.path(), dir.path(), "m").unwrap();
+        copy.append(&Item::user("hi")).unwrap();
+        copy.copy_state(&old).unwrap();
+        copy.flush().unwrap();
+        let (id, want) = (copy.id.clone(), old.saved_workset().cloned());
+        drop(copy);
+        let (reopened, _, _) = load(dir.path(), &id, dir.path()).unwrap();
+        assert_eq!(reopened.saved_workset().cloned(), want);
+        assert_eq!(reopened.saved_intents(), old.saved_intents());
     }
 
     #[test]

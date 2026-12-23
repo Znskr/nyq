@@ -113,9 +113,14 @@ impl Default for Policy {
     }
 }
 
-/// Helper notes already shown to the model in this process.
-static SHOWN_NOTES: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
-    std::sync::Mutex::new(None);
+/// Helper notes already shown to the model of each conversation.
+static SHOWN_NOTES: crate::instance::PerInstance<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = crate::instance::PerInstance::new(Default::default);
+
+/// Notes already printed for the user in this process.
+static PRINTED_NOTES: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// The sandbox helper prints its notes on every command. Keep each distinct
 /// operational note the first time only; `SECURITY` warnings always stay.
@@ -126,8 +131,7 @@ pub fn first_notes_only(text: String) -> String {
     if !text.contains("nyq sandbox: ") {
         return text;
     }
-    let mut shown = SHOWN_NOTES.lock().unwrap_or_else(|e| e.into_inner());
-    let shown = shown.get_or_insert_with(Default::default);
+    let mut shown = SHOWN_NOTES.get().lock().unwrap_or_else(|e| e.into_inner());
     text.split_inclusive('\n')
         .filter(|line| {
             let l = line.trim_end();
@@ -153,8 +157,7 @@ fn rustc_wrapper_is_sccache() -> bool {
 /// Print an operational sandbox note once per process. These notes explain a
 /// deliberate compatibility fallback; they are not command output.
 fn print_note_once(line: &str) {
-    let mut shown = SHOWN_NOTES.lock().unwrap_or_else(|e| e.into_inner());
-    let shown = shown.get_or_insert_with(Default::default);
+    let mut shown = PRINTED_NOTES.lock().unwrap_or_else(|e| e.into_inner());
     if shown.insert(line.to_string()) {
         eprintln!("{line}");
     }
@@ -1397,9 +1400,130 @@ fn trusted_helper(current: &Path, override_path: Option<&Path>) -> anyhow::Resul
     Ok(current.to_path_buf())
 }
 
+/// The nyq executable commands are confined with when nyq runs inside another
+/// program: re-executing that program would just start it again.
+#[cfg(target_os = "linux")]
+static EMBEDDED_HELPER: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Use `path`, or `nyq` on PATH, as the sandbox helper. An error, never an
+/// unconfined fallback, when it is missing or another version (the helper's
+/// arguments are not a stable interface).
+#[cfg(target_os = "linux")]
+pub fn set_embedded_helper(
+    path: Option<PathBuf>,
+    cwd: &Path,
+    add_dirs: &[PathBuf],
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    const FIX: &str =
+        "install the matching nyq, set helperPath to it, or set sandbox to \"off\" to run commands unconfined";
+    let path = match path {
+        Some(p) => p,
+        None => std::env::var_os("PATH")
+            .iter()
+            .flat_map(std::env::split_paths)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("nyq"))
+            .find(|p| p.is_file())
+            .with_context(|| {
+                format!("the sandbox needs the nyq executable, which is not on PATH: {FIX}")
+            })?,
+    };
+    let path = std::fs::canonicalize(&path)
+        .with_context(|| format!("sandbox helper {}", path.display()))?;
+    // Before running it: a project must not be able to supply its own jailer.
+    let policy = Policy {
+        writable: add_dirs.to_vec(),
+        ..Policy::default()
+    };
+    check_embedded_helper(&path, &writable_roots(&policy, cwd))?;
+    let version = helper_version(&path)
+        .with_context(|| format!("running the sandbox helper {}", path.display()))?;
+    let want = concat!("nyq ", env!("CARGO_PKG_VERSION"));
+    anyhow::ensure!(
+        version == want,
+        "the sandbox helper {} is `{version}`, but this library is `{want}`: {FIX}",
+        path.display()
+    );
+    *EMBEDDED_HELPER.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    Ok(())
+}
+
+/// Refuse a helper that the commands it confines, or another user, could
+/// replace.
+#[cfg(target_os = "linux")]
+fn check_embedded_helper(path: &Path, writable: &[PathBuf]) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    for root in writable {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        anyhow::ensure!(
+            !path.starts_with(&root),
+            "the sandbox helper {} is inside {}, which commands can write: install nyq elsewhere and set helperPath to it",
+            path.display(),
+            root.display()
+        );
+    }
+    let meta = std::fs::metadata(path)?;
+    // SAFETY: geteuid cannot fail.
+    let me = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        (meta.uid() == me || meta.uid() == 0) && meta.mode() & 0o002 == 0,
+        "the sandbox helper {} can be changed by another user",
+        path.display()
+    );
+    Ok(())
+}
+
+/// What `path --version` prints, waiting at most ten seconds.
+#[cfg(target_os = "linux")]
+fn helper_version(path: &Path) -> anyhow::Result<String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait()?.is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("it did not answer --version");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let mut out = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout.take(4096).read_to_end(&mut out)?;
+    }
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// Other systems confine commands without nyq's own executable.
+#[cfg(not(target_os = "linux"))]
+pub fn set_embedded_helper(
+    _path: Option<PathBuf>,
+    _cwd: &Path,
+    _add_dirs: &[PathBuf],
+) -> anyhow::Result<()> {
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn wrap(policy: &Policy, cwd: &Path, argv: Vec<String>) -> anyhow::Result<Vec<String>> {
-    let current = std::env::current_exe()?;
+    let current = match EMBEDDED_HELPER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        Some(helper) => {
+            // Again for this command: a session can have its own folder.
+            check_embedded_helper(&helper, &writable_roots(policy, cwd))?;
+            helper
+        }
+        None => std::env::current_exe()?,
+    };
     let over = std::env::var_os("NYQ_SANDBOX_HELPER").map(PathBuf::from);
     let exe = trusted_helper(&current, over.as_deref())?;
     Ok(linux::helper_args(

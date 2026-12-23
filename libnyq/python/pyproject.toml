@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "libnyq"
+version = "0.0.3"
+description = "The nyq coding agent as a Python library"
+license = "AGPL-3.0-only"
+requires-python = ">=3.9"
+
+[tool.setuptools]
+packages = ["nyq"]
+
+[tool.setuptools.package-data]
+nyq = ["py.typed", "*.so", "*.dylib", "*.dll"]

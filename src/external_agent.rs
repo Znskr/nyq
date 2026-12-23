@@ -419,8 +419,9 @@ fn on_update(state: &Mutex<Collected>, on_tool: Option<&OnTool>, update: acp::Se
     }
 }
 
-/// One external permission prompt at a time.
-static APPROVALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// One external permission prompt at a time in each conversation.
+static APPROVALS: crate::instance::PerInstance<tokio::sync::Mutex<()>> =
+    crate::instance::PerInstance::new(Default::default);
 
 fn pick(
     options: &[acp::PermissionOption],
@@ -508,7 +509,7 @@ impl Permissions {
             trust_session: false,
         };
         let answer = {
-            let _turn = APPROVALS.lock().await;
+            let _turn = APPROVALS.get().lock().await;
             approver.approve_noted(&self.origin, &request).await.0
         };
         match answer {

@@ -242,8 +242,10 @@ fn child_tools(general: bool, shared: &[Arc<dyn Tool>]) -> Registry {
     tools
 }
 
-/// One approval prompt at a time: parallel subagents may ask together.
-static APPROVALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// One approval prompt at a time: parallel subagents may ask together. Each
+/// conversation has its own turn, so one that waits never holds up another.
+static APPROVALS: crate::instance::PerInstance<tokio::sync::Mutex<()>> =
+    crate::instance::PerInstance::new(Default::default);
 
 /// How permissive a mode is; a subagent can't exceed its parent.
 fn mode_rank(mode: crate::permissions::Mode) -> u8 {
@@ -669,9 +671,10 @@ async fn as_member<F: std::future::Future>(dir: Option<&Path>, name: &str, fut: 
     }
 }
 
-/// Children running at once, across sync runs, background workers and
-/// external agents.
-static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+/// Children one conversation runs at once, across sync runs, background
+/// workers and external agents.
+static SLOTS: crate::instance::PerInstance<tokio::sync::Semaphore> =
+    crate::instance::PerInstance::new(|| tokio::sync::Semaphore::new(3));
 
 /// Run one turn of `agent` (a new message, or a continuation when `input` is
 /// None), with a live progress line and approvals forwarded to the parent.
@@ -686,7 +689,7 @@ async fn drive_child(
 ) -> Outcome {
     // Legacy synchronous children share the same execution cap.
     let _slot = tokio::select! {
-        slot = SLOTS.acquire() => slot.ok(),
+        slot = SLOTS.get().acquire() => slot.ok(),
         _ = cancel.cancelled() => None,
     };
     let mut ui = Collector {
@@ -1407,7 +1410,7 @@ where
     let live = Arc::new(live);
     let observer = live.clone();
     let _slot = tokio::select! {
-        slot = SLOTS.acquire() => slot.ok(),
+        slot = SLOTS.get().acquire() => slot.ok(),
         _ = cancel.cancelled() => None,
     };
     // What git sees before the run, to find what the agent changed.
@@ -1604,7 +1607,7 @@ impl Ui for Collector {
     async fn approve(&mut self, req: &ApprovalRequest<'_>) -> Approval {
         let (answer, note) = match &self.approver {
             Some(approver) => {
-                let _turn = APPROVALS.lock().await;
+                let _turn = APPROVALS.get().lock().await;
                 approver.approve_noted(&self.origin, req).await
             }
             None => (Approval::No, None),

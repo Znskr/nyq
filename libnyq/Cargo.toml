@@ -1,0 +1,20 @@
+[package]
+name = "libnyq"
+version = "0.0.3"
+edition = "2021"
+description = "nyq as a C library, for Python, TypeScript, Swift and Kotlin"
+license = "AGPL-3.0-only"
+repository = "https://github.com/Znskr/nyq"
+
+[lib]
+name = "nyq_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+nyq = { path = "..", default-features = false }
+
+[features]
+default = ["tls-rustls", "scripting"]
+scripting = ["nyq/scripting"]
+tls-rustls = ["nyq/tls-rustls"]
+tls-native = ["nyq/tls-native"]
