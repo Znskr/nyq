@@ -1,5 +1,9 @@
 //! Read-only status snapshots and bounded health checks; credentials never enter output.
-use crate::{config, mcp, provider::Provider, sandbox, skills, ui};
+use crate::{
+    config, mcp,
+    provider::{custom::KeySource, Provider},
+    sandbox, skills, ui,
+};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::{
@@ -29,13 +33,32 @@ fn auth_sources(home: &Path) -> Vec<String> {
     }
     if let Ok(definitions) = crate::provider::custom::load(home) {
         for definition in definitions {
-            if definition.api_key.is_some() {
-                sources.push(format!("{} key (providers.json)", definition.id));
+            match definition.key_source() {
+                KeySource::Stored => {
+                    sources.push(format!("{} key (providers.json)", definition.id))
+                }
+                KeySource::Env { name, set: true } => {
+                    sources.push(format!("{} key (${name})", definition.id))
+                }
+                _ => {}
             }
         }
     }
     sources
 }
+/// The base URL of model requests, from [`Provider::endpoint`], without
+/// anything that could be a credential.
+fn shown_endpoint(url: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(url).ok()?;
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    let url = url.to_string();
+    let url = url.trim_end_matches('/');
+    Some(url.strip_suffix("/models").unwrap_or(url).to_owned())
+}
+
 pub fn status(
     home: &Path,
     cwd: &Path,
@@ -47,6 +70,7 @@ pub fn status(
 ) -> Value {
     let (servers, connected) = mcp_state;
     json!({"version": env!("CARGO_PKG_VERSION"), "provider": provider.map(Provider::name), "model": provider.map(Provider::model),
+        "provider_endpoint": provider.and_then(Provider::endpoint).and_then(|url| shown_endpoint(&url)),
         "effort": provider.and_then(Provider::effort).unwrap_or("auto"), "profile_dir": home,
         "auth_sources": auth_sources(home), "sandbox": sandbox::describe(policy),
         "sandbox_status": sandbox::status(policy),
@@ -85,6 +109,7 @@ fn show_status_to(value: &Value, as_json: bool, report: bool) -> Result<()> {
         for key in [
             "provider",
             "model",
+            "provider_endpoint",
             "effort",
             "profile_dir",
             "auth_sources",
@@ -497,7 +522,7 @@ async fn auth_checks(home: &Path, provider: Option<&dyn Provider>) -> Vec<Check>
         Some(name) if name != "openai" => crate::provider::custom::get(home, name)
             .ok()
             .flatten()
-            .is_some(),
+            .is_some_and(|d| d.is_ready()),
         Some(_) => config::openai_config(home)
             .ok()
             .is_some_and(|(url, key, _)| {
@@ -786,7 +811,9 @@ pub fn cli_status(
         cwd,
         provider,
         policy,
-        provider.map_or(0, |p| config::context_window_for(p.name(), None)),
+        provider.map_or(0, |p| {
+            config::context_window_for(p.name(), p.context_window())
+        }),
         (&servers, &[]),
         skills::discover(home, cwd).len(),
     );
@@ -809,6 +836,7 @@ mod tests {
                 base_url: "https://work.test/v1".into(),
                 api_key: Some("never-print-this-key".into()),
                 model: "m".into(),
+                ..Default::default()
             },
         )
         .unwrap();

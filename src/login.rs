@@ -369,6 +369,7 @@ mod tests {
             base_url: "https://gateway.example/v1".into(),
             api_key: Some("custom-secret".into()),
             model: "gateway-model".into(),
+            ..Default::default()
         };
         custom::save(home, &gateway).unwrap();
         let msg = logout_all(home).await.unwrap();

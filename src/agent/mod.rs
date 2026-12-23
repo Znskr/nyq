@@ -8,6 +8,7 @@ mod diligence;
 mod dispatch;
 mod drift;
 mod journal;
+mod naming;
 mod note;
 mod permission_rules;
 mod record;
@@ -140,6 +141,7 @@ impl Agent {
             model: self.provider.model().into(),
             effort: self.provider.effort().map(Into::into),
             fast: self.provider.fast(),
+            connection: self.provider.connection().map(|c| c.identity),
         };
         if let Err(e) = s.set_prefs(&prefs) {
             crate::ui::error(&format!("could not save session settings: {e:#}"));
@@ -234,7 +236,11 @@ impl Agent {
             return Ok(TurnEnd::Done);
         };
         self.push_counted(input);
-        self.drive(ui, cancel, false).await
+        let naming = self.start_naming();
+        let end = self.drive(ui, cancel, false).await;
+        self.finish_naming(naming, matches!(end, Ok(TurnEnd::Done)))
+            .await;
+        end
     }
 
     /// Run extensions' `user_prompt` handlers: they may block the prompt
@@ -274,6 +280,9 @@ impl Agent {
 
     /// Whether the session model cannot read images (see `tools::image::VISION`).
     fn text_only(&self) -> bool {
+        if let Some(reads) = self.provider.connection().and_then(|c| c.image_input) {
+            return !reads;
+        }
         crate::tools::image::text_only(self.provider.pricing_provider(), self.provider.model())
     }
 

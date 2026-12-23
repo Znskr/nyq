@@ -767,12 +767,25 @@ async fn reopen(
         }
         old.inner.lock().await.mcp.shutdown().await;
     }
-    let provider = (state.make_provider)().map_err(anyhow_error)?;
-    // The session keeps its model unless one was given on the command line.
-    let prefs = meta
-        .prefs
-        .as_ref()
-        .filter(|_| state.opts.model.is_none() && state.opts.provider.is_none());
+    // A session on a connection that has since changed must not go elsewhere.
+    // An editor starts nyq with the same flags every time, so naming that
+    // connection there does not accept the change; naming another one does.
+    let prefs = meta.prefs.as_ref();
+    let same = prefs.filter(|p| {
+        let given = state.opts.provider.as_deref();
+        given.is_none_or(|given| given.eq_ignore_ascii_case(&p.provider))
+    });
+    let (provider, prefs) = match crate::provider::custom::blocked(&state.home, same) {
+        Some((provider, why)) => {
+            warn(why);
+            (provider, None)
+        }
+        // It keeps its model unless one was given on the command line.
+        None => (
+            (state.make_provider)().map_err(anyhow_error)?,
+            prefs.filter(|_| state.opts.model.is_none() && state.opts.provider.is_none()),
+        ),
+    };
     Ok(open(state, cx, cwd, provider, session, items, prefs, mcp_servers).await)
 }
 

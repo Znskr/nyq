@@ -380,6 +380,9 @@ impl Agent {
             // Older items as pruned by compaction (tier 1), then the note.
             let projected = super::compact::project(&self.items, &self.compaction);
             let items = with_trailing_note(&projected, &self.trailing_note());
+            if let Some(notice) = self.provider.take_notice() {
+                ui.notice(&notice);
+            }
             // To calibrate the token estimate on the reported usage.
             let raw = self.raw_request(&system, &items, &specs);
             crate::trace::log("provider", || {

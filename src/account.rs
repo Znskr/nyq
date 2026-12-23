@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::Agent;
 use crate::config;
 use crate::models::ModelChoice;
-use crate::provider::custom::{self, Definition, Protocol};
+use crate::provider::custom::{self, Definition, KeySource, Protocol};
 use crate::provider::hosted::{self, Service};
 use crate::ui::{self, tui::Tui};
 
@@ -127,10 +127,15 @@ pub fn connection(home: &Path, id: &str) -> Connection {
     let Some(id) = canonical(id) else {
         return match custom::get(home, id) {
             Ok(Some(d)) => Connection {
-                status: if d.api_key.is_some() {
-                    "endpoint configured · API key (providers.json)".into()
-                } else {
-                    "endpoint configured · no API key".into()
+                status: match d.key_source() {
+                    KeySource::Stored => "endpoint configured · API key (providers.json)".into(),
+                    KeySource::None => "endpoint configured · no API key".into(),
+                    KeySource::Env { name, set: true } => {
+                        format!("endpoint configured · API key (${name})")
+                    }
+                    KeySource::Env { name, set: false } => {
+                        format!("endpoint configured · ${name} is not set")
+                    }
                 },
                 connected: true,
             },
@@ -521,6 +526,7 @@ fn discovery_result(result: Result<Vec<ModelChoice>>) -> Result<Option<Vec<Model
         Ok(models) if !models.is_empty() => Ok(Some(models)),
         Err(e) if custom::is_auth_error(&e) => Err(e)
             .context("Access rejected; nothing saved (any existing provider/key is unchanged)"),
+        Err(e) if custom::is_insecure(&e) => Err(e).context("Nothing saved"),
         _ => Ok(None),
     }
 }
@@ -581,6 +587,7 @@ async fn add_custom(home: &Path, prompt: &ConnectionPrompt<'_>) -> Result<String
         base_url,
         api_key,
         model: String::new(),
+        ..Default::default()
     };
     let models = prompt.discover(&definition).await?;
     if let Some(models) = models {
@@ -646,6 +653,8 @@ async fn store_custom_key(
     key: Option<String>,
 ) -> Result<String> {
     definition.api_key = key;
+    // The answer replaces a key read from the environment too.
+    definition.auth = None;
     if prompt.discover(&definition).await?.is_none() {
         prompt.info("Could not verify the endpoint/key (offline or discovery unsupported); keeping its configured model.");
     }
@@ -1098,6 +1107,7 @@ mod tests {
             base_url: "http://127.0.0.1:1/v1".into(),
             api_key: key.map(String::from),
             model: "gateway-model".into(),
+            ..Default::default()
         }
     }
 
@@ -1231,6 +1241,43 @@ mod tests {
             .unwrap()
             .contains("No key stored"));
         assert!(sign_out(home, "missing").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn key_replacement_keeps_what_a_connection_declares() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut definition = compatible("work-gateway", None);
+        definition.auth = Some(crate::provider::connection::Auth::Bearer {
+            env: "NYQ_TEST_UNSET_GATEWAY_KEY".into(),
+        });
+        definition.title_model = Some("small".into());
+        custom::save(home, &definition).unwrap();
+        assert_eq!(
+            connection(home, "work-gateway").status,
+            "endpoint configured · $NYQ_TEST_UNSET_GATEWAY_KEY is not set"
+        );
+        store_custom_key(
+            home,
+            &ConnectionPrompt(None),
+            definition,
+            Some("new-key".into()),
+        )
+        .await
+        .unwrap();
+        let saved = custom::get(home, "work-gateway").unwrap().unwrap();
+        assert_eq!(saved.api_key.as_deref(), Some("new-key"));
+        assert!(saved.auth.is_none());
+        assert_eq!(saved.title_model.as_deref(), Some("small"));
+        // A key for a public host over plain HTTP is not saved.
+        let before = std::fs::read(home.join("providers.json")).unwrap();
+        let mut public = saved;
+        public.base_url = "http://203.0.113.9/v1".into();
+        let error = store_custom_key(home, &ConnectionPrompt(None), public, Some("k-3".into()))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("plain HTTP"), "{error:#}");
+        assert_eq!(std::fs::read(home.join("providers.json")).unwrap(), before);
     }
 
     #[test]

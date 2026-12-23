@@ -532,7 +532,8 @@ fn child(
             }
         },
     };
-    let context_window = crate::config::context_window_for(provider.name(), None);
+    let context_window =
+        crate::config::context_window_for(provider.name(), provider.context_window());
     let mut system = format!(
         "{}\n\n{PREAMBLE}",
         crate::prompt::system(&cwd, &ctx.sandbox)

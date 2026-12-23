@@ -146,21 +146,54 @@ fn keep(name: &OsStr, passthrough: &[String], denied: fn(&str) -> bool) -> bool 
 /// the shell as its own child, so both inherit the scrubbed set and neither
 /// sees the original ambient secrets.
 pub(crate) fn apply(cmd: &mut tokio::process::Command, passthrough: &[String]) {
-    let kept = scrub(std::env::vars_os(), passthrough);
-    cmd.env_clear();
-    cmd.envs(kept);
+    replace(cmd, passthrough, denied);
 }
 
 /// [`apply`] for a sandboxed command.
 pub(crate) fn apply_sandbox(cmd: &mut tokio::process::Command, passthrough: &[String]) {
-    let kept = scrub_with(std::env::vars_os(), passthrough, denied_in_sandbox);
+    replace(cmd, passthrough, denied_in_sandbox);
+}
+
+fn replace(cmd: &mut tokio::process::Command, passthrough: &[String], denied: fn(&str) -> bool) {
+    let connections = crate::provider::custom::env_names(&crate::config::home());
+    let vars = without(std::env::vars_os(), &connections, passthrough);
+    let kept = scrub_with(vars, passthrough, denied);
     cmd.env_clear();
     cmd.envs(kept);
+}
+
+/// Drop the variables saved connections read a key or header from: those can
+/// have any name, so the rules for names do not catch them.
+fn without(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    used: &[String],
+    passthrough: &[String],
+) -> Vec<(OsString, OsString)> {
+    let listed = |list: &[String], name: &str| list.iter().any(|n| names_equal(n, name));
+    vars.into_iter()
+        .filter(|(name, _)| {
+            name.to_str()
+                .is_none_or(|name| listed(passthrough, name) || !listed(used, name))
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variables_a_connection_reads_are_dropped_unless_allowed() {
+        let vars = || {
+            ["WORK_LOGIN", "PATH"]
+                .map(|n| (OsString::from(n), OsString::from("x")))
+                .to_vec()
+        };
+        let used = ["WORK_LOGIN".to_string()];
+        let left = |pass: &[String]| without(vars(), &used, pass).len();
+        assert_eq!(left(&[]), 1);
+        assert_eq!(left(&used), 2);
+    }
 
     fn names(vars: Vec<(&str, &str)>, pass: &[&str]) -> Vec<String> {
         let owned: Vec<(OsString, OsString)> = vars

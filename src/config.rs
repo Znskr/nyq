@@ -571,6 +571,7 @@ mod tests {
             base_url: "http://localhost:4321/gateway/messages".into(),
             api_key: Some("work-key".into()),
             model: "default-model".into(),
+            ..Default::default()
         };
         custom::save(home.path(), &d).unwrap();
         std::fs::write(

@@ -10,6 +10,19 @@
   `nyq session ID` shows control characters in saved text instead of sending
   them to the terminal. In libnyq, `provider`, `models` and `effort` in
   `settings` take effect, and choosing a model leaves the terminal's default alone.
+- **Compatible providers can say more about themselves.** In `providers.json` a
+  connection can use the OpenAI Responses API, read its key and extra headers from
+  environment variables, set its own timeouts, declare its models (context window,
+  output limit, tools, vision, named effort levels, extra request fields), and name
+  models for titles, images and reviews. Existing files work as they are. See
+  "Tell nyq more about a connection" in the manual.
+- **Safer connections.** nyq no longer sends a key over plain HTTP to a public host;
+  change that connection's `base_url` to `https://`. Private networks and this
+  computer are not affected. A session stops with an explanation, instead of going
+  elsewhere, when its connection was removed or its URL, protocol or auth changed.
+- `nyq status --json` has `provider_endpoint`. Reasoning tokens that a server counts
+  only in its total are now included in output and reasoning usage. An OpenAI
+  Responses reply that hits the output limit is kept instead of failing.
 - **libnyq: nyq as a library.** A small C interface with packages for Python,
   TypeScript, Swift and Kotlin: streaming turns, saved sessions, permission
   callbacks and tools written in the host language. See `libnyq/README.md`.

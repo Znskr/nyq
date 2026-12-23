@@ -161,7 +161,7 @@ async fn hosted(home: &Path) -> (Vec<ModelChoice>, Vec<String>) {
 
 /// User-named endpoints are independent of hosted-service and environment keys.
 async fn custom(home: &Path) -> (Vec<ModelChoice>, Vec<String>) {
-    use crate::provider::custom::{self, Protocol};
+    use crate::provider::custom;
     let definitions = match custom::load(home) {
         Ok(definitions) => definitions,
         Err(e) => {
@@ -171,38 +171,11 @@ async fn custom(home: &Path) -> (Vec<ModelChoice>, Vec<String>) {
             )
         }
     };
-    let lists = futures::future::join_all(definitions.iter().map(custom::discover)).await;
+    let lists = futures::future::join_all(definitions.iter().map(custom::models)).await;
     let (mut choices, mut warnings) = (Vec::new(), Vec::new());
-    for (definition, list) in definitions.into_iter().zip(lists) {
-        match list {
-            Ok(models) => choices.extend(models),
-            Err(e) => {
-                let rejected = custom::is_auth_error(&e);
-                warnings.push(format!(
-                    "{}: {}{}",
-                    definition.id,
-                    short(&format!("{e:#}")),
-                    if rejected {
-                        ""
-                    } else {
-                        "; using configured model"
-                    }
-                ));
-                if !rejected {
-                    let efforts = if definition.protocol == Protocol::Anthropic {
-                        crate::provider::anthropic::default_efforts(&definition.model)
-                    } else {
-                        Vec::new()
-                    };
-                    choices.push(ModelChoice {
-                        provider: definition.id,
-                        model: definition.model,
-                        efforts,
-                        ..Default::default()
-                    });
-                }
-            }
-        }
+    for (definition, (models, warning)) in definitions.iter().zip(lists) {
+        choices.extend(models);
+        warnings.extend(warning.map(|why| format!("{}: {}", definition.id, short(&why))));
     }
     (choices, warnings)
 }
@@ -358,6 +331,7 @@ mod tests {
                     base_url: url,
                     api_key: Some("isolated-key".into()),
                     model: "manual-model".into(),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -398,6 +372,7 @@ mod tests {
                 base_url: url,
                 api_key: None,
                 model: "manual-model".into(),
+                ..Default::default()
             },
         )
         .unwrap();

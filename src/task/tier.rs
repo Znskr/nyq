@@ -61,8 +61,9 @@ pub fn provider_for(
         None => {
             let mut p = base.fork();
             if tier == Tier::Low {
-                if let Some(m) =
-                    crate::settings::classifier_model().or_else(|| base.reviewer_model())
+                if let Some(m) = own_reviewer(base)
+                    .or_else(crate::settings::classifier_model)
+                    .or_else(|| base.reviewer_model())
                 {
                     p.set_model(m);
                 }
@@ -86,15 +87,24 @@ fn tier_key(t: Tier) -> &'static str {
     }
 }
 
-/// The auto-mode classifier's model: `classifier_model`, else `tier.low` when
+/// A saved connection's own reviewer model. It comes before the
+/// `classifier_model` setting, which names a model of some other provider.
+fn own_reviewer(base: &dyn Provider) -> Option<String> {
+    base.connection().and_then(|c| c.reviewer_model)
+}
+
+/// The auto-mode classifier's model: the connection's `reviewer_model`, else
+/// the `classifier_model` setting, else `tier.low` when
 /// it is on the session's provider, else None (the provider's reviewer model).
 pub fn classifier_model(base: &dyn Provider, opts: &TaskOptions) -> Option<String> {
-    crate::settings::classifier_model().or_else(|| {
-        opts.tier_low
-            .as_ref()
-            .filter(|m| m.provider.as_deref().is_none_or(|p| p == base.name()))
-            .map(|m| m.model.clone())
-    })
+    own_reviewer(base)
+        .or_else(crate::settings::classifier_model)
+        .or_else(|| {
+            opts.tier_low
+                .as_ref()
+                .filter(|m| m.provider.as_deref().is_none_or(|p| p == base.name()))
+                .map(|m| m.model.clone())
+        })
 }
 
 /// Whether the ladder's tier bump has somewhere to go: `tier.high` is set and
