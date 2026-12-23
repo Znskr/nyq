@@ -49,7 +49,13 @@ fn check_ca(path: &std::path::Path) -> anyhow::Result<()> {
 
 pub fn builder() -> reqwest::ClientBuilder {
     init();
+    // Probe a silent connection every 5 seconds: one that died with the
+    // network is noticed soon after it returns, and after 45 seconds without
+    // an answer at the latest. A server that is only thinking still answers.
     reqwest::Client::builder()
+        .tcp_keepalive(Duration::from_secs(15))
+        .tcp_keepalive_interval(Duration::from_secs(5))
+        .tcp_keepalive_retries(6)
 }
 
 #[cfg(test)]
