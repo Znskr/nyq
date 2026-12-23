@@ -28,6 +28,10 @@ pub struct Job {
         deserialize_with = "crate::taint::de_labels"
     )]
     pub labels: crate::taint::Labels,
+    /// The task a message joined: the one its child was already working on,
+    /// whose report answers for both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Entry {
@@ -43,10 +47,15 @@ pub struct Store {
     pub active: std::collections::HashSet<String>,
     pub failure: Option<String>,
     pub outputs: HashMap<String, crate::tools::ToolOutput>,
+    /// A report or message arrived while this process runs. One left over
+    /// from an earlier run waits for the user's next prompt instead.
+    pub arrived: bool,
 }
 type Shared = Arc<Mutex<Store>>;
 static STORES: OnceLock<Mutex<HashMap<PathBuf, Shared>>> = OnceLock::new();
 const MAX_RECORD: usize = 16 * 1024 * 1024;
+/// Messages that may wait for one child.
+const MAX_WAITING: usize = 64;
 impl Store {
     fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
@@ -111,6 +120,7 @@ impl Store {
             active: Default::default(),
             failure: None,
             outputs: Default::default(),
+            arrived: false,
         };
         let mut next = store.jobs.clone();
         let mut changed = false;
@@ -219,6 +229,13 @@ pub fn enqueue(dir: &Path, name: &str, args: &Value) -> Result<String> {
     if s.jobs.len() >= 1000 {
         bail!("Session orchestration limit of 1000 tasks reached");
     }
+    let waiting = s
+        .jobs
+        .iter()
+        .filter(|j| j.name == name && j.state == "queued");
+    if waiting.count() >= MAX_WAITING {
+        bail!("{MAX_WAITING} messages already wait for `{name}`; this one was not queued");
+    }
     let mut next = s.jobs.clone();
     next.push(Job {
         id: id.clone(),
@@ -228,22 +245,129 @@ pub fn enqueue(dir: &Path, name: &str, args: &Value) -> Result<String> {
         result: None,
         delivered: false,
         labels: Vec::new(),
+        joined: None,
     });
     s.commit(next)?;
     Ok(id)
 }
-pub fn cancel(dir: &Path, name: &str) -> Result<()> {
+
+/// Whether a queued job is only a message: nothing in it changes how its
+/// child runs, and it carries no tainted delegation, so it may join the turn
+/// the child is in.
+fn only_message(job: &Job) -> bool {
+    job.args.as_object().is_some_and(|args| {
+        args.iter().all(|(key, value)| {
+            value.is_null()
+                || matches!(
+                    key.as_str(),
+                    "action" | "name" | "id" | "task" | "description" | "mode" | "request_id"
+                )
+        })
+    })
+}
+
+/// Take the messages waiting for `name` into the turn it is in, in order, up
+/// to the first that needs a turn of its own.
+pub fn join(dir: &Path, name: &str) -> Result<Vec<String>> {
+    if !dir.join("orchestration.jsonl").exists() {
+        return Ok(Vec::new());
+    }
+    let shared = store(dir)?;
+    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let host = s
+        .jobs
+        .iter()
+        .find(|j| j.name == name && j.state == "running")
+        .map(|j| j.id.clone());
+    let mut next = s.jobs.clone();
+    let mut texts = Vec::new();
+    for job in next
+        .iter_mut()
+        .filter(|j| j.name == name && j.state == "queued")
+        .take_while(|j| only_message(j))
+    {
+        job.state = "joined".into();
+        job.result =
+            Some("Delivered to the child while it worked; its next report covers it.".into());
+        job.delivered = true;
+        job.joined.clone_from(&host);
+        texts.extend(job.args["task"].as_str().map(str::to_string));
+    }
+    if !texts.is_empty() {
+        s.commit(next)?;
+    }
+    Ok(texts)
+}
+
+/// Whether `name` works on a queued job right now.
+pub fn is_running(dir: &Path, name: &str) -> bool {
+    dir.join("orchestration.jsonl").exists()
+        && store(dir).is_ok_and(|shared| {
+            let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+            s.jobs
+                .iter()
+                .any(|j| j.name == name && j.state == "running")
+        })
+}
+
+/// Cancel what `name` works on and what waits for it, without a report.
+/// Returns how many messages it had not started on.
+pub fn cancel(dir: &Path, name: &str) -> Result<usize> {
     let shared = store(dir)?;
     let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
     let mut next = s.jobs.clone();
+    let mut dropped = 0;
     for j in &mut next {
         if j.name == name && matches!(j.state.as_str(), "queued" | "running") {
+            dropped += usize::from(j.state == "queued");
             j.state = "cancelled".into();
             j.result = Some("Cancelled by user".into());
             j.delivered = true;
         }
     }
-    s.commit(next)
+    s.commit(next)?;
+    Ok(dropped)
+}
+
+/// Cancel all work of a conversation that is being left, without a report.
+/// Returns how many tasks were cut short.
+pub fn leave(dir: &Path) -> Result<usize> {
+    if !dir.join("orchestration.jsonl").exists() {
+        return Ok(0);
+    }
+    let shared = store(dir)?;
+    let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
+    s.arrived = false;
+    let mut next = s.jobs.clone();
+    let mut cut = 0;
+    for j in &mut next {
+        if matches!(j.state.as_str(), "queued" | "running") {
+            j.state = "cancelled".into();
+            j.result = Some("Cancelled: the user went to another conversation".into());
+            j.delivered = true;
+            cut += 1;
+        }
+    }
+    if cut > 0 {
+        s.commit(next)?;
+    }
+    Ok(cut)
+}
+
+/// Whether a report or message came in that the parent has not seen.
+pub fn has_news(dir: &Path) -> bool {
+    // Not opened here: without work in this process there is no news.
+    let store = STORES.get().and_then(|stores| {
+        stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dir)
+            .cloned()
+    });
+    store.is_some_and(|shared| {
+        let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+        s.arrived && s.jobs.iter().any(|j| !j.delivered && j.result.is_some())
+    })
 }
 pub fn pending(dir: &Path) -> Result<bool> {
     Ok(store(dir)?
@@ -437,7 +561,8 @@ pub fn writer(cwd: &Path) -> Arc<Writer> {
 
 /// Deliver a message to the parent: an already-finished job, so the
 /// between-step delivery puts it into the parent's transcript as evidence.
-pub fn post(dir: &Path, from: &str, text: &str) -> Result<String> {
+/// `labels` is the untrusted provenance of what the sender has seen.
+pub fn post(dir: &Path, from: &str, text: &str, labels: crate::taint::Labels) -> Result<String> {
     let shared = store(dir)?;
     let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
     if s.jobs.len() >= 1000 {
@@ -452,20 +577,29 @@ pub fn post(dir: &Path, from: &str, text: &str) -> Result<String> {
         state: "succeeded".into(),
         result: Some(format!("[message from {from}] {text}")),
         delivered: false,
-        labels: Vec::new(),
+        labels,
+        joined: None,
     });
+    s.arrived = true;
     s.commit(next)?;
     Ok(id)
 }
 
-/// Jobs whose id or child name is in `ids`, in journal order.
+/// Jobs whose id or child name is in `ids`, and those such a job joined, in
+/// journal order.
 pub fn matching(dir: &Path, ids: &[String]) -> Result<Vec<Job>> {
-    Ok(store(dir)?
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let shared = store(dir)?;
+    let s = shared.lock().unwrap_or_else(|e| e.into_inner());
+    let named = |j: &Job| ids.iter().any(|i| *i == j.id || *i == j.name);
+    let hosts: Vec<&String> = s
         .jobs
         .iter()
-        .filter(|j| ids.iter().any(|i| *i == j.id || *i == j.name))
+        .filter(|j| named(j))
+        .filter_map(|j| j.joined.as_ref())
+        .collect();
+    Ok(s.jobs
+        .iter()
+        .filter(|j| named(j) || hosts.contains(&&j.id))
         .cloned()
         .collect())
 }
@@ -557,6 +691,7 @@ mod tests {
             result: None,
             delivered: false,
             labels: Vec::new(),
+            joined: None,
         };
         s.commit(vec![j("running"), j("queued")]).unwrap();
         assert!(Store::open(d.path()).is_err());
@@ -577,6 +712,7 @@ mod tests {
             result: None,
             delivered: false,
             labels: Vec::new(),
+            joined: None,
         };
         s.commit(vec![job("running"), job("queued")]).unwrap();
         drop(s);
@@ -592,7 +728,7 @@ mod tests {
     #[test]
     fn posted_message_is_a_pending_result() {
         let d = tempfile::tempdir().unwrap();
-        let id = post(d.path(), "worker", "found it").unwrap();
+        let id = post(d.path(), "worker", "found it", Vec::new()).unwrap();
         let results = results(d.path()).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].0, id);

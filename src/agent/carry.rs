@@ -39,7 +39,7 @@ const HARNESS_NOTES: &[&str] = &[
 
 /// The text of an item the user wrote: not a note nyq, a hook or an extension
 /// added, a child's result, or anything labelled as coming from elsewhere.
-pub(super) fn prompt_text(item: &Item) -> Option<&str> {
+pub(crate) fn prompt_text(item: &Item) -> Option<&str> {
     let Item::User { text, labels, .. } = item else {
         return None;
     };

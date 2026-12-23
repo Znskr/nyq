@@ -2,6 +2,58 @@
 
 ## Unreleased
 
+- **Subagents work while you do.** In the terminal a turn can end while subagents
+  still work, and their report starts the next one. `Esc` stops only those started in the
+  interrupted turn; `/new`, `/resume` and quitting stop them all. Up to eight run at once (was
+  three), without the 15-minute limit when you are there to stop them. A message to a
+  working subagent reaches it before its next step, `/agents send` starts it at once, and
+  `/agents close NAME` forgets one.
+- **Agent profiles.** `~/.nyq/agents/NAME/profile.toml` and `prompt.md` save a setup for
+  subagents: instructions, tools, MCP servers, permission mode, model and effort. A profile
+  can only narrow what a subagent may do, and a project's in `.nyq/agents` is untrusted.
+- **Skills and instruction files are found in more places.** Project skills and
+  `AGENTS.md`/`CLAUDE.md` now come from every parent folder below your home directory,
+  with or without a repository. `~/.nyq/AGENTS.md` and linked skills may live anywhere in
+  your home, such as a dotfiles folder; `skill_symlink_authorities` allows more folders. A
+  new or changed skill works in your next message, `$fixlint` finds `fix-lint`, and "don't
+  use $name" no longer loads the skill.
+- **Instruction files have a size limit.** One is cut at 64 KiB, and files over 128 KiB
+  together are left out whole, yours and the closest kept first.
+  `--context-limit project_instruction_file_bytes=off` and
+  `project_instructions_total_bytes=off` go back to no limit.
+- **More for scripts.** `nyq ask --stream-events` prints a JSON line as each tool call
+  starts and ends, and the result last. `--json` adds `partial`, `recovery`,
+  `auth_failure`, `subagents` and cache counts, and tool calls have ids, arguments and
+  times. `--timeout SECONDS` limits every shell command, and `--no-color` turns colors
+  off. On a terminal `nyq ask` names the model, shows that it is working, styles the
+  answer and asks for permissions instead of denying them; redirected runs are as before.
+- **Editors.** A message can steer the running turn, session titles and retries show in the
+  editor, and `/rename` is new. An editor that supports it offers the sign-in when none is
+  there. Tool calls show their arguments, reopened sessions their images, and editors can
+  add instructions to a session. MCP entries nyq cannot use now fail when the session opens
+  instead of being skipped.
+- **Fork where you like.** `/fork` lists your prompts: pick one to go on from before it, with
+  the prompt back in the input. `/fork all` copies everything, as before. A session that is
+  open in another nyq can be forked from the `/resume` list instead of failing.
+- **Nothing you typed is lost.** Messages still waiting when nyq stops are back in the input
+  when you resume. A session resumed in another folder now belongs to that folder.
+- **Several conversations.** `↑↓` in the instance list shows each conversation as you go and
+  `Esc` returns; `/` searches; rows name the model and say finished, failed or stopped.
+  Resuming one conversation of a window brings back the others. `/close` on the last one
+  ends nyq.
+- **`/usage` opens a panel** with periods, a filter and details per model; with a period it
+  prints as before.
+- **`/allowlist add` is for this workspace unless you say `global`** (it was for every
+  workspace). New: `web-fetch-domain`, quoted patterns, and `workspace` and `global` as scopes.
+- **Questions.** `Esc` no longer throws away an answer you typed: twice clears it.
+- **Full transcript.** The full view of `Ctrl+O` shows each model request and how long tools
+  took, and loads earlier parts of a resumed conversation as you scroll up. `/rename`
+  without a title sends only the last messages, and uses the connection's `title_model`.
+- **Keys and pickers.** `@` finds folders too: `Tab` opens one, `Enter` takes it. `Ctrl+J`
+  and `Ctrl+K` move in menus. `↑` on an empty input takes a queued message back, and goes to
+  the start of a draft before the history. New: `Alt+↑`/`Alt+↓` by paragraph, `PgUp`/`PgDn`
+  in a long input, `Ctrl+H`, `Ctrl+Backspace`, `Cmd+R` and `/resume all`. `Ctrl+C` on an
+  approval now answers no and lets the turn go on; `Esc` still stops it.
 - **MCP servers, easier to set up.** `nyq mcp add NAME URL` signs in when the server asks
   (`--no-login` skips it), `login --no-browser` works over SSH, and `show`, `approve` and
   `reject` are new; `add` and `remove` take `--project`. `/mcp` opens a menu, signing in

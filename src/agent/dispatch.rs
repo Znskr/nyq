@@ -10,16 +10,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::ask::{ask_user, questions};
 use super::permission_rules::{grant_rule_in, inside, inside_any, rule_label};
-use super::{Agent, Approval, ApprovalRequest, Ui, ASK_USER};
+use super::{Agent, Approval, ApprovalRequest, Call, Ui, ASK_USER};
 use crate::permissions::Decision;
 use crate::tools::{ToolCtx, ToolOutput};
 use crate::types::Item;
 
 /// A failing call repeated this many times gets told to change approach.
 const REPEAT_LIMIT: usize = 3;
-
-/// Nested instruction files are cut to this many characters.
-const NESTED_INSTRUCTIONS_MAX: usize = 64 * 1024;
 
 /// `p` resolved against `cwd` and normalized lexically, so different
 /// spellings of one file compare equal in the wave's conflict sets.
@@ -331,7 +328,24 @@ struct Ready {
     taint: std::collections::BTreeSet<crate::taint::Label>,
 }
 
+/// A call's arguments; null when they are not JSON.
+pub(super) fn parsed(arguments: &str) -> Value {
+    serde_json::from_str(arguments).unwrap_or_default()
+}
+
 impl Ready {
+    /// The call as the frontend is told about it once it has run.
+    pub(super) fn call(&self) -> Call<'_> {
+        Call {
+            id: &self.id,
+            name: &self.name,
+            args: &self.args,
+            summary: &self.summary,
+            ms: Some(self.ms.load(std::sync::atomic::Ordering::Relaxed)),
+            exit: *self.ctx.exit.lock().unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+
     /// Every filesystem path the call touches (its reads and its writes),
     /// for nested-instruction lookup.
     fn touched(&self) -> Vec<PathBuf> {
@@ -487,6 +501,17 @@ async fn alongside<T>(
 #[path = "command_calls.rs"]
 mod command_calls;
 
+const SEND_MESSAGE: &str = "send_message";
+const WAIT_AGENT: &str = "wait_agent";
+
+/// The numbers of the `[Image #N]` tokens in `text`.
+fn image_tokens(text: &str) -> std::collections::BTreeSet<usize> {
+    text.split("[Image #")
+        .skip(1)
+        .filter_map(|rest| rest.split_once(']')?.0.parse().ok())
+        .collect()
+}
+
 impl Agent {
     /// The call's tentative wave footprint from its raw arguments. Calls
     /// that cannot be classified (unknown tool, malformed JSON) are treated
@@ -566,7 +591,18 @@ impl Agent {
             // W9: `submit` belongs to the task engine, not the tool registry.
             if self.task_owns(&calls[i].1) {
                 let (id, name, arguments) = &calls[i];
+                let args = parsed(arguments);
+                let call = Call {
+                    id,
+                    name,
+                    args: &args,
+                    summary: "result",
+                    ms: None,
+                    exit: None,
+                };
+                ui.call_started(&call);
                 let out = self.task_submit(arguments, ui, cancel).await;
+                ui.call_ended(&call, &out);
                 self.record_tool_end(id, name, arguments, None, &out);
                 images.extend(self.record_result(id, name, out));
                 i += 1;
@@ -589,6 +625,7 @@ impl Agent {
             if crate::scripting::kind_of(&calls[i].1).is_some() {
                 let (id, name, arguments) = &calls[i];
                 let out = self.run_script_call(id, name, arguments, ui, cancel).await;
+                self.tell_ended(ui, &calls[i], None, &out);
                 self.record_tool_end(id, name, arguments, None, &out);
                 self.task_observe(name, arguments, &out, None);
                 self.drift_observe(name, arguments, &out, None);
@@ -628,19 +665,23 @@ impl Agent {
             for (j, p) in prepared.iter().enumerate() {
                 let f = p.footprint();
                 if j > start && !busy.accepts(&f) {
+                    self.tell_started(ui, &calls[i + start..], &prepared[start..j], cancel);
                     outs.extend(self.exec_wave(&prepared[start..j], ui, cancel).await);
                     busy = Busy::default();
                     start = j;
                 }
                 busy.add(&f);
             }
+            self.tell_started(ui, &calls[i + start..], &prepared[start..], cancel);
             outs.extend(self.exec_wave(&prepared[start..], ui, cancel).await);
             let moved = outs.iter().any(|(out, ..)| out.moved);
 
-            for (((id, name, arguments), p), (mut out, touched, footprint)) in
+            for ((call, p), (mut out, touched, footprint)) in
                 calls[i..end].iter().zip(&prepared).zip(outs)
             {
+                let (id, name, arguments) = call;
                 self.record_tool_end(id, name, arguments, p.ran(), &out);
+                self.tell_ended(ui, call, Some(p), &out);
                 if out.moved {
                     images.extend(self.record_result(id, name, out));
                     continue;
@@ -747,10 +788,44 @@ impl Agent {
         out.images
     }
 
+    /// Subagents don't see the user's images: put the file a named one was
+    /// saved in where the task or message says `[Image #N]`.
+    fn name_images(&self, home: &Path, args: &mut Value) {
+        for key in ["task", "text"] {
+            let Some(text) = args.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            let named: std::collections::BTreeSet<usize> = image_tokens(text);
+            if named.is_empty() {
+                continue;
+            }
+            let store =
+                crate::tools::artifacts::session_key(self.session.as_ref().map(|s| s.id.as_str()));
+            let mut text = text.to_string();
+            for n in named {
+                let token = format!("[Image #{n}]");
+                // The attached images follow those named by path, in order.
+                let image = self.items.iter().rev().find_map(|item| match item {
+                    Item::User { text, images, .. } => {
+                        let tokens = image_tokens(text);
+                        let at = tokens.iter().rev().position(|t| *t == n)?;
+                        images.get(images.len().checked_sub(at + 1)?)
+                    }
+                    _ => None,
+                });
+                let path = image.and_then(|image| crate::tools::image::store(home, &store, image));
+                if let Some(path) = path {
+                    text = text.replace(&token, &crate::tools::slash_path(&path));
+                }
+            }
+            args[key] = Value::String(text);
+        }
+    }
+
     /// After a successful call, append any `AGENTS.md` (or `CLAUDE.md`)
     /// from workspace subdirectories its touched paths (`reads`/`writes`
-    /// from the call's footprint) fall under, once per conversation (an
-    /// earlier copy in the transcript counts).
+    /// from the call's footprint) fall under: in full once per conversation,
+    /// and as a one-line reminder when a later turn comes back.
     fn add_nested_instructions(&mut self, touched: &[PathBuf], out: &mut ToolOutput) {
         let mut seen = std::collections::HashSet::new();
         let mut dirs = Vec::new();
@@ -790,29 +865,47 @@ impl Agent {
                 let shown = crate::tools::slash_path(
                     candidate.strip_prefix(&self.cwd).unwrap_or(&candidate),
                 );
-                let Ok(raw) = crate::tools::read_rooted_text(&self.cwd, &candidate) else {
+                let Ok((identity, raw)) = crate::tools::read_instructions(&at, &candidate, &at)
+                else {
                     continue;
                 };
+                let text = crate::limits::clip("project_instruction_file_bytes", raw.trim());
+                if text.is_empty() {
+                    continue;
+                }
+                let scope = crate::tools::slash_path(at.strip_prefix(&self.cwd).unwrap_or(&at));
                 // Suppression is structural state, never a substring search in
                 // tool output: a repository can echo the static marker itself.
                 // Re-show the file if either its canonical path or content changes.
-                let identity =
-                    crate::winpath::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
                 let hash = crate::hooks::content_hash(raw.as_bytes());
-                if !self
-                    .nested_instructions
-                    .insert(format!("{}\0{hash}", identity.to_string_lossy()))
-                {
+                let key = format!("{}\0{hash}", identity.to_string_lossy());
+                let turn = self.events.turn.clone();
+                if let Some(given) = self.nested_instructions.get_mut(&key) {
+                    if given.turn == turn {
+                        continue;
+                    }
+                    given.turn = turn;
+                    // A compaction may have taken it out of the conversation.
+                    let sent = super::compact::project(&self.items, &self.compaction);
+                    let there = sent.iter().any(
+                        |i| matches!(i, Item::ToolResult { output, .. } if output.contains(&given.text)),
+                    );
+                    out.content.push_str(&if there {
+                        format!(
+                            "\n\n[{shown}, given earlier, also covers this work under {scope}/.]"
+                        )
+                    } else {
+                        given.text.clone()
+                    });
                     continue;
                 }
-                let text: String = raw.trim().chars().take(NESTED_INSTRUCTIONS_MAX).collect();
-                if !text.is_empty() {
-                    let scope = crate::tools::slash_path(at.strip_prefix(&self.cwd).unwrap_or(&at));
-                    out.content.push_str(&crate::prompt::fence(&format!(
-                        "\n\n{}\n{text}",
-                        crate::prompt::nested_instruction_preamble(&shown, &scope)
-                    )));
-                }
+                let text = crate::prompt::fence(&format!(
+                    "\n\n{}\n{text}",
+                    crate::prompt::nested_instruction_preamble(&shown, &scope)
+                ));
+                out.content.push_str(&text);
+                self.nested_instructions
+                    .insert(key, super::NestedInstructions { turn, text });
             }
         }
     }
@@ -976,7 +1069,10 @@ impl Agent {
         ui: &mut dyn Ui,
         cancel: &CancellationToken,
     ) -> ToolOutput {
-        let ready = match self.prepare(id, name, arguments, ui, cancel).await {
+        let prepared = self.prepare(id, name, arguments, ui, cancel).await;
+        let call = (id.to_string(), name.to_string(), arguments.to_string());
+        self.tell_started(ui, &[call], std::slice::from_ref(&prepared), cancel);
+        let ready = match prepared {
             Prepared::Done(out) => return out,
             Prepared::Run(ready) => ready,
         };
@@ -1054,11 +1150,13 @@ impl Agent {
                     }
                     prepared.push(call);
                 }
+                self.tell_started(ui, &calls[i..end], &prepared, cancel);
                 let ran = self.exec_wave(&prepared, ui, cancel).await;
-                for (((id, name, arguments), p), (out, _, footprint)) in
-                    calls[i..end].iter().zip(&prepared).zip(ran)
+                for ((call, p), (out, _, footprint)) in calls[i..end].iter().zip(&prepared).zip(ran)
                 {
+                    let (id, name, arguments) = call;
                     self.record_tool_end(id, name, arguments, p.ran(), &out);
+                    self.tell_ended(ui, call, Some(p), &out);
                     // W9: a script's writes count like the model's own.
                     self.task_observe(
                         name,
@@ -1072,6 +1170,56 @@ impl Agent {
             }
             outs
         })
+    }
+
+    /// [`Ui::call_started`] for calls that are about to run, or were refused.
+    fn tell_started(
+        &self,
+        ui: &mut dyn Ui,
+        calls: &[(String, String, String)],
+        prepared: &[Prepared],
+        cancel: &CancellationToken,
+    ) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        for (call, p) in calls.iter().zip(prepared) {
+            self.with_call(call, Some(p), |call| {
+                ui.call_started(&Call { ms: None, ..*call })
+            });
+        }
+    }
+
+    fn tell_ended(
+        &self,
+        ui: &mut dyn Ui,
+        call: &(String, String, String),
+        prepared: Option<&Prepared>,
+        out: &ToolOutput,
+    ) {
+        self.with_call(call, prepared, |call| ui.call_ended(call, out));
+    }
+
+    /// Describe a call: with what really runs, or as the model sent it.
+    fn with_call(
+        &self,
+        (id, name, arguments): &(String, String, String),
+        prepared: Option<&Prepared>,
+        tell: impl FnOnce(&Call<'_>),
+    ) {
+        if let Some(Prepared::Run(ready)) = prepared {
+            return tell(&ready.call());
+        }
+        let args = parsed(arguments);
+        let summary = self.tools.get(name).map(|t| t.summary(&args));
+        tell(&Call {
+            id,
+            name,
+            args: &args,
+            summary: summary.as_deref().unwrap_or_default(),
+            ms: None,
+            exit: None,
+        });
     }
 
     async fn exec_wave(
@@ -1424,6 +1572,7 @@ impl Agent {
         ui: &mut dyn Ui,
         cancel: &CancellationToken,
     ) -> Prepared {
+        ui.call_requested(name, arguments);
         let meta = self.tools.is_meta(name);
         if !meta && self.tools.get(name).is_none() {
             return Prepared::Done(ToolOutput::err(format!("Unknown tool `{name}`.")));
@@ -1456,6 +1605,10 @@ impl Agent {
         if let Some(out) = self.task_prepare_call(name, &mut args) {
             return Prepared::Done(out);
         }
+        if matches!(name, crate::tools::subagent::NAME | SEND_MESSAGE) {
+            self.name_images(&crate::config::home(), &mut args);
+        }
+        self.sync_mode();
         let mut ctx = ToolCtx {
             cwd: self.cwd.clone(),
             cancel: cancel.clone(),
@@ -1463,6 +1616,7 @@ impl Agent {
             provider: Some(std::sync::Arc::from(self.provider.fork())),
             yolo: self.permission_mode.is_yolo(),
             permission_mode: self.permission_mode,
+            parent_mode: Some(self.mode_link.own.clone()),
             review_cache: std::sync::Arc::clone(&self.review_cache),
             allowed: self.allowed.clone(),
             approver: ui.approver(),
@@ -1482,16 +1636,18 @@ impl Agent {
             workset: std::sync::Arc::clone(&self.workset),
             file_ledger: self.tools.file_ledger(),
             approval_plan: Default::default(),
+            exit: Default::default(),
             delegation: None,
             deadline: self.task.turn_deadline,
             call_id: id.to_string(),
             events: self.trace().map(|t| t.path),
             // A command must not outlive its writer lease while children work.
             steering: ui.steering().filter(|_| {
-                !self
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| crate::orchestration::enabled(&s.id))
+                name == WAIT_AGENT
+                    || !self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| crate::orchestration::enabled(&s.id))
             }),
             line: None,
         };
@@ -1697,7 +1853,8 @@ parameters: {}",
         // A child delegated with tainted arguments inherits the taint: its
         // task is evidence, and only the request that authorized this turn
         // (this agent's own, or the one it was delegated under) authorizes.
-        if name == crate::tools::subagent::NAME {
+        // A message between agents is no different.
+        if matches!(name, crate::tools::subagent::NAME | SEND_MESSAGE) {
             let mut inherited = taint.labels.clone();
             // A child task is chosen by a model that can see the parent's
             // whole context. Even when it copies no untrusted text verbatim,
@@ -5017,6 +5174,29 @@ mod tests {
         assert!(results(&agent)[0].contains("changed after the approval preview"));
     }
 
+    #[test]
+    fn a_childs_task_names_the_saved_file_of_an_image() {
+        let mut agent = scripted(vec![]);
+        let image = |byte: &str| crate::types::Image {
+            media_type: "image/png".into(),
+            data: byte.into(),
+        };
+        agent.items = vec![Item::User {
+            text: "compare a.png with [Image #2] and [Image #3]".into(),
+            images: ["AAAA", "BBBB", "CCCC"].map(image).into(),
+            labels: Vec::new(),
+        }];
+        let mut args = serde_json::json!({"task": "Look at [Image #3], not [Image #7]."});
+        let home = tempfile::tempdir().unwrap();
+        agent.name_images(home.path(), &mut args);
+        let task = args["task"].as_str().unwrap();
+        let path = task
+            .strip_prefix("Look at ")
+            .and_then(|t| t.strip_suffix(", not [Image #7]."))
+            .unwrap_or_else(|| panic!("{task}"));
+        assert_eq!(std::fs::read(path).unwrap(), [8, 32, 130]);
+    }
+
     #[tokio::test]
     async fn nested_instructions_arrive_once_with_the_first_touch() {
         let dir = tempfile::tempdir().unwrap();
@@ -5050,7 +5230,28 @@ mod tests {
         );
         assert!(results[0].contains("Use tabs in sub."), "{}", results[0]);
         assert!(results[0].contains("[nyq-end-untrusted "), "{}", results[0]);
-        assert!(!results[1].contains("Instructions"), "{}", results[1]);
+        assert!(!results[1].contains("nstructions"), "{}", results[1]);
+
+        // Coming back in a later turn is a reminder, or the whole text again
+        // when the conversation no longer has it.
+        let turn = |id: &str| {
+            let done = reply(vec![Item::Assistant { text: "ok".into() }]);
+            scripted(vec![touch(id), done]).provider
+        };
+        for (id, forget) in [("c", false), ("d", true)] {
+            if forget {
+                agent.items.clear();
+            }
+            agent.provider = turn(id);
+            agent
+                .turn(Item::user("more"), &mut QuietUi, CancellationToken::new())
+                .await
+                .unwrap();
+            let all = self::results(&agent);
+            let last = all.last().unwrap();
+            assert_eq!(last.contains("Use tabs in sub."), forget, "{last}");
+            assert_eq!(last.contains("given earlier"), !forget, "{last}");
+        }
     }
 
     #[tokio::test]

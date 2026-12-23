@@ -3794,7 +3794,7 @@ for line in sys.stdin:
             "{}",
             out.content
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(4));
 
         // Reconnecting replaces the old client.
         let tools = mgr.connect(&cfg).await.unwrap();

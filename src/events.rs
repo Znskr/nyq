@@ -175,6 +175,15 @@ pub fn turn_running(session: &Path) -> Option<bool> {
     })
 }
 
+/// The transcript's length when the last turn began, for logs that say so.
+pub fn turn_began_at(session: &Path) -> Option<u64> {
+    let records = tail(session, usize::MAX);
+    let last = records
+        .iter()
+        .rfind(|r| r["agent"] == "root" && r["kind"] == "turn_start")?;
+    last["at"].as_u64()
+}
+
 /// When the session's last turn began, if it never ended: nyq stopped while
 /// it ran. None as well when the log cannot tell.
 pub fn interrupted_turn(session: &Path) -> Option<chrono::DateTime<chrono::Utc>> {

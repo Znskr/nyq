@@ -4,7 +4,7 @@
 pub(crate) mod artifacts;
 pub(crate) mod background;
 mod bash;
-pub(crate) use bash::{interrupted_run, live_tail, live_tail_of, run_shell};
+pub(crate) use bash::{cap_commands, interrupted_run, live_tail, live_tail_of, run_shell};
 mod fs;
 pub(crate) use fs::FileLedger;
 pub(crate) mod deferred;
@@ -215,6 +215,36 @@ pub(crate) const MAX_ROOTED_TEXT: u64 = 1024 * 1024;
 /// under `root`. Credential locations are refused unless `root` itself is one
 /// (user skills live under `~/.nyq`). At most [`MAX_ROOTED_TEXT`] bytes are read.
 pub(crate) fn read_rooted_text(root: &Path, path: &Path) -> Result<String, String> {
+    read_rooted(root, path, MAX_ROOTED_TEXT)
+}
+
+/// Larger instruction files are not read at all; what the model gets of one
+/// is cut much earlier.
+const MAX_INSTRUCTIONS: u64 = 64 * 1024 * 1024;
+
+/// The instruction file `path` of the folder `dir`, and where it really is. A
+/// link is followed when it leads to a file in `links`, but never to one that
+/// likely holds secrets.
+pub(crate) fn read_instructions(
+    dir: &Path,
+    path: &Path,
+    links: &Path,
+) -> Result<(PathBuf, String), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let real = crate::winpath::canonicalize(path).map_err(|e| e.to_string())?;
+    let text = if meta.file_type().is_symlink() {
+        let internal = real.components().any(|c| c.as_os_str() == ".git");
+        if internal || likely_secret_file(&real) {
+            return Err("refusing to follow a link to private data".into());
+        }
+        read_rooted(links, &real, MAX_INSTRUCTIONS)?
+    } else {
+        read_rooted(dir, path, MAX_INSTRUCTIONS)?
+    };
+    Ok((real, text))
+}
+
+fn read_rooted(root: &Path, path: &Path, max: u64) -> Result<String, String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() {
         return Err("refusing to follow a symlink".into());
@@ -236,15 +266,15 @@ pub(crate) fn read_rooted_text(root: &Path, path: &Path) -> Result<String, Strin
     if !meta.is_file() {
         return Err("not a regular file".into());
     }
-    if meta.len() > MAX_ROOTED_TEXT {
-        return Err(format!("file exceeds {MAX_ROOTED_TEXT} bytes"));
+    if meta.len() > max {
+        return Err(format!("file exceeds {max} bytes"));
     }
     let mut buf = Vec::new();
-    file.take(MAX_ROOTED_TEXT.saturating_add(1))
+    file.take(max.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| e.to_string())?;
-    if buf.len() as u64 > MAX_ROOTED_TEXT {
-        return Err(format!("file exceeds {MAX_ROOTED_TEXT} bytes"));
+    if buf.len() as u64 > max {
+        return Err(format!("file exceeds {max} bytes"));
     }
     String::from_utf8(buf).map_err(|_| "not UTF-8 text".into())
 }
@@ -329,6 +359,8 @@ pub struct ToolCtx {
     /// Files this session read or wrote, for the read-before-edit content-hash
     /// guard the mutating file tools enforce.
     pub file_ledger: std::sync::Arc<FileLedger>,
+    /// How this call's shell command ended, filled in when it has.
+    pub exit: std::sync::Arc<std::sync::Mutex<Option<CommandExit>>>,
     /// The exact file-write plan computed for this call's approval preview.
     /// File tools store it through interior mutability because preview takes
     /// `&ToolCtx`; dispatch moves this same context into execution. Type
@@ -347,6 +379,9 @@ pub struct ToolCtx {
     pub call_id: String,
     /// The session's diagnostic log, for tools that run agents of their own.
     pub events: Option<PathBuf>,
+    /// The calling agent's permission mode as it changes, which its subagents
+    /// follow. None keeps them in `permission_mode`.
+    pub parent_mode: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     /// Tells when the user sent a message, for which a running command moves
     /// to the background. None where commands always run to their end.
     pub steering: Option<std::sync::Arc<dyn crate::agent::Steering>>,
@@ -378,6 +413,14 @@ pub struct ToolOutput {
     /// The command still runs: it moved to the background for a message from
     /// the user, so this is not its outcome.
     pub moved: bool,
+}
+
+/// How a shell command that ran ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommandExit {
+    /// None when a signal ended it.
+    pub code: Option<i32>,
+    pub timed_out: bool,
 }
 
 /// What an MCP server answered.

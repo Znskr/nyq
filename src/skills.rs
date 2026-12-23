@@ -23,7 +23,8 @@ pub struct Skill {
     pub path: PathBuf,
     /// The skill's directory (its base for relative references).
     pub dir: PathBuf,
-    /// Canonical files must stay under this directory.
+    /// Canonical files must stay under this directory: its skill root, or the
+    /// folder a link in it may lead to (see [`Root::links`]).
     root: PathBuf,
     /// "project" or "user".
     pub scope: &'static str,
@@ -34,8 +35,18 @@ pub struct Skill {
     pub id: String,
 }
 
-/// One skill root: `(scan directory, containment root, scope, location label)`.
-type Root = (PathBuf, PathBuf, &'static str, String);
+/// A directory whose subdirectories are skills.
+struct Root {
+    dir: PathBuf,
+    /// Where a skill in it may really be: the first of these folders that
+    /// holds it. Its own folder, then those a linked skill may live in.
+    links: Vec<PathBuf>,
+    scope: &'static str,
+    location: String,
+}
+
+/// At most this many `skill_symlink_authorities` are used.
+const MAX_AUTHORITIES: usize = 32;
 
 /// Project skill roots, relative to the workspace, in precedence order.
 pub(crate) const PROJECT_ROOTS: &[&str] = &[
@@ -69,7 +80,8 @@ pub const SOURCES: &[&str] = &[
 
 /// The [`SOURCES`] group of the root a skill was found in.
 pub fn source(skill: &Skill) -> &'static str {
-    match skill.location.trim_start_matches("~/") {
+    let location = skill.location.trim_start_matches("~/");
+    match location.trim_start_matches("../") {
         ".agents/skills" => "Agents",
         ".claude/skills" => "Claude Code",
         ".codex/skills" => "Codex",
@@ -81,37 +93,90 @@ pub fn source(skill: &Skill) -> &'static str {
     }
 }
 
+/// The usable folders of the `skill_symlink_authorities` setting, and what is
+/// wrong with the others.
+fn authorities(listed: &[String]) -> (Vec<PathBuf>, Vec<String>) {
+    let (mut ok, mut problems) = (Vec::new(), Vec::new());
+    for raw in listed {
+        let path = Path::new(raw);
+        let parent = |c| matches!(c, std::path::Component::ParentDir);
+        if !path.is_absolute() || path.components().any(parent) {
+            problems.push(format!(
+                "skill_symlink_authorities: `{raw}` is ignored: use an absolute path without `..`"
+            ));
+        } else if ok.len() == MAX_AUTHORITIES {
+            problems.push(format!(
+                "skill_symlink_authorities: only the first {MAX_AUTHORITIES} folders are used"
+            ));
+            break;
+        } else {
+            ok.push(path.to_path_buf());
+        }
+    }
+    (ok, problems)
+}
+
 /// Skill roots in precedence order (for same-named skills, the first keeps
-/// the plain name).
-fn roots(home: &Path, user_home: Option<&Path>, cwd: &Path) -> Vec<Root> {
+/// the plain name): the project's, from the workspace upward, then the user's.
+fn roots(home: &Path, user_home: Option<&Path>, cwd: &Path, allowed: &[PathBuf]) -> Vec<Root> {
     // Started in the home directory, the project roots are the user roots.
     let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     };
     let at_home = same(&cwd.join(".nyq"), home) || user_home.is_some_and(|h| same(cwd, h));
-    let mut roots: Vec<Root> = if at_home {
-        Vec::new()
-    } else {
-        PROJECT_ROOTS.to_vec()
+    let mut roots = Vec::new();
+    if !at_home {
+        for (up, dir) in crate::prompt::project_dirs(cwd, user_home)
+            .iter()
+            .enumerate()
+        {
+            for d in PROJECT_ROOTS {
+                roots.push(Root {
+                    dir: dir.join(d),
+                    links: std::iter::once(dir.clone())
+                        .chain(allowed.iter().cloned())
+                        .collect(),
+                    scope: "project",
+                    location: format!("{}{d}", "../".repeat(up)),
+                });
+            }
+        }
     }
-    .iter()
-    .map(|d| (cwd.join(d), cwd.to_path_buf(), "project", d.to_string()))
-    .collect();
+    // nyq's own folder holds copies: links in it lead nowhere else.
     let user_skills = home.join("skills");
-    roots.push((
-        user_skills.clone(),
-        user_skills.clone(),
-        "user",
-        slash_path(&user_skills),
-    ));
+    roots.push(Root {
+        dir: user_skills.clone(),
+        links: vec![user_skills.clone()],
+        scope: "user",
+        location: slash_path(&user_skills),
+    });
     if let Some(user_home) = user_home {
         for d in USER_ROOTS {
             let dir = user_home.join(d);
-            roots.push((dir.clone(), dir, "user", format!("~/{d}")));
+            roots.push(Root {
+                // Another tool's folder is named besides the home directory
+                // because some of them also hold that tool's credentials.
+                links: std::iter::once(dir.clone())
+                    .chain(USER_ROOTS.iter().map(|d| user_home.join(d)))
+                    .chain(std::iter::once(user_home.to_path_buf()))
+                    .chain(allowed.iter().cloned())
+                    .collect(),
+                dir,
+                scope: "user",
+                location: format!("~/{d}"),
+            });
         }
     }
     roots
+}
+
+/// The folder of `links` that really holds `path`.
+fn holder<'a>(links: &'a [PathBuf], path: &Path) -> Option<&'a PathBuf> {
+    let real = crate::winpath::canonicalize(path).ok()?;
+    links
+        .iter()
+        .find(|l| crate::winpath::canonicalize(l).is_ok_and(|l| real.starts_with(l)))
 }
 
 /// Discover the skills a session offers: every skill but those named in
@@ -132,19 +197,29 @@ pub fn is_disabled(skill: &Skill) -> bool {
 /// Every skill found, disabled ones included, plus problems with SKILL.md
 /// files (for `/skills`).
 pub fn discover_report(home: &Path, cwd: &Path) -> (Vec<Skill>, Vec<String>) {
-    discover_in(&roots(home, dirs::home_dir().as_deref(), cwd))
+    let (allowed, mut problems) =
+        authorities(&crate::settings::current().skill_symlink_authorities);
+    let (skills, found) = discover_in(&roots(home, dirs::home_dir().as_deref(), cwd, &allowed));
+    problems.extend(found);
+    (skills, problems)
 }
 
 /// [`discover`] with an explicit user home (None skips the user's other tools' skills).
 #[cfg(test)]
 pub(crate) fn discover_with(home: &Path, user_home: Option<&Path>, cwd: &Path) -> Vec<Skill> {
-    discover_in(&roots(home, user_home, cwd)).0
+    discover_in(&roots(home, user_home, cwd, &[])).0
 }
 
 fn discover_in(roots: &[Root]) -> (Vec<Skill>, Vec<String>) {
     let mut skills: Vec<Skill> = Vec::new();
     let mut problems = Vec::new();
-    for (scan, root, scope, location) in roots {
+    for Root {
+        dir: scan,
+        links,
+        scope,
+        location,
+    } in roots
+    {
         let Ok(entries) = std::fs::read_dir(scan) else {
             continue;
         };
@@ -159,6 +234,14 @@ fn discover_in(roots: &[Root]) -> (Vec<Skill>, Vec<String>) {
             if std::fs::symlink_metadata(&path).is_err() {
                 continue;
             }
+            let Some(root) = holder(links, &path) else {
+                problems.push(format!(
+                    "{}: skipped: it links outside {}; list the folder it leads to in skill_symlink_authorities",
+                    slash_path(&path),
+                    if *scope == "user" { "your home folder" } else { "the project" }
+                ));
+                continue;
+            };
             let text = match crate::tools::read_rooted_text(root, &path) {
                 Ok(text) => text,
                 Err(e) => {
@@ -869,7 +952,7 @@ mod tests {
         // Malformed SKILL.md files are reported.
         write_skill(&cwd.join(".claude/skills"), "broken", "---\nname: broken\n");
 
-        let (skills, problems) = discover_in(&roots(&home, Some(&user), &cwd));
+        let (skills, problems) = discover_in(&roots(&home, Some(&user), &cwd, &[]));
         let ids: Vec<&str> = skills.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -938,7 +1021,7 @@ mod tests {
         let root = proj.join(".claude/skills");
         fs::create_dir_all(&root).unwrap();
         std::os::unix::fs::symlink(t.path().join("store/linked"), root.join("linked")).unwrap();
-        let skills = discover_in(&roots(&t.path().join("home"), None, &proj)).0;
+        let skills = discover_in(&roots(&t.path().join("home"), None, &proj, &[])).0;
         assert!(
             skills.is_empty(),
             "a skill directory symlink must not leave the project"
@@ -946,7 +1029,7 @@ mod tests {
 
         write_skill(&root, "real", &md("real", "inside"));
         std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
-        let skills = discover_in(&roots(&t.path().join("home"), None, &proj)).0;
+        let skills = discover_in(&roots(&t.path().join("home"), None, &proj, &[])).0;
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].description, "inside");
 
@@ -957,13 +1040,13 @@ mod tests {
             evil.join("SKILL.md"),
         )
         .unwrap();
-        let skills = discover_in(&roots(&t.path().join("home"), None, &proj)).0;
+        let skills = discover_in(&roots(&t.path().join("home"), None, &proj, &[])).0;
         assert!(skills.iter().all(|s| s.name != "linked"));
         if Path::new("/dev/zero").exists() {
             let huge = root.join("huge");
             fs::create_dir(&huge).unwrap();
             std::os::unix::fs::symlink("/dev/zero", huge.join("SKILL.md")).unwrap();
-            let _ = discover_in(&roots(&t.path().join("home"), None, &proj)).0;
+            let _ = discover_in(&roots(&t.path().join("home"), None, &proj, &[])).0;
         }
     }
 
@@ -1006,7 +1089,13 @@ mod tests {
         fs::write(root.join("pdf/scripts/fill.py"), "").unwrap();
         fs::write(root.join("pdf/REFERENCE.md"), "").unwrap();
         fs::write(root.join("pdf/.hidden"), "").unwrap();
-        let skills = discover_in(&roots(&t.path().join("home"), None, &t.path().join("proj"))).0;
+        let skills = discover_in(&roots(
+            &t.path().join("home"),
+            None,
+            &t.path().join("proj"),
+            &[],
+        ))
+        .0;
         let tool = tool(skills);
         assert!(!tool.needs_approval(&json!({"name": "pdf"})));
         let out = tool.run(json!({"name": "pdf"}), &ToolCtx::default()).await;
@@ -1028,6 +1117,77 @@ mod tests {
             "Unknown skill \"kubernetes-deploy\". Available skills: pdf"
         );
         assert!(tool.run(json!({}), &ToolCtx::default()).await.is_error);
+    }
+
+    #[test]
+    fn project_skills_come_from_every_folder_below_home() {
+        let t = tempfile::tempdir().unwrap();
+        let user = t.path();
+        let cwd = user.join("work/app/web");
+        fs::create_dir_all(&cwd).unwrap();
+        for (dir, about) in [("work/app", "app"), ("work", "work"), ("", "home")] {
+            write_skill(
+                &user.join(dir).join(".claude/skills"),
+                "review",
+                &md("review", about),
+            );
+        }
+        let skills = discover_with(&user.join(".nyq"), Some(user), &cwd);
+        let ids: Vec<(&str, &str, &str)> = skills
+            .iter()
+            .map(|s| (s.id.as_str(), s.scope, s.description.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("review", "project", "app"),
+                ("review@../../.claude/skills", "project", "work"),
+                ("review@~/.claude/skills", "user", "home"),
+            ]
+        );
+        assert_eq!(source(&skills[1]), "Claude Code");
+        // Outside the home directory, only the enclosing repository counts.
+        let other = tempfile::tempdir().unwrap();
+        assert!(discover_with(&other.path().join(".nyq"), Some(other.path()), &cwd).is_empty());
+        fs::create_dir(user.join("work/.git")).unwrap();
+        let skills = discover_with(&other.path().join(".nyq"), Some(other.path()), &cwd);
+        assert_eq!(skills.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_user_skills_may_live_anywhere_in_home_or_an_allowed_folder() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let (user, shared) = (t.path().join("me"), t.path().join("shared"));
+        let root = user.join(".claude/skills");
+        fs::create_dir_all(&root).unwrap();
+        write_skill(&user.join("dotfiles"), "mine", &md("mine", "d"));
+        write_skill(&shared, "team", &md("team", "d"));
+        symlink(user.join("dotfiles/mine"), root.join("mine")).unwrap();
+        symlink(shared.join("team"), root.join("team")).unwrap();
+        let cwd = user.join("p");
+        fs::create_dir(&cwd).unwrap();
+        let find = |allowed: &[PathBuf]| {
+            let (skills, problems) =
+                discover_in(&roots(&user.join(".nyq"), Some(&user), &cwd, allowed));
+            let names: Vec<_> = skills.iter().map(|s| s.name.clone()).collect();
+            assert!(skills.iter().all(|s| load_text(s).is_ok()));
+            (names, problems)
+        };
+        let (names, problems) = find(&[]);
+        assert_eq!(names, ["mine"]);
+        assert!(
+            problems[0].contains("skill_symlink_authorities"),
+            "{problems:?}"
+        );
+        let (names, problems) = find(std::slice::from_ref(&shared));
+        assert_eq!(names, ["mine", "team"]);
+        assert!(problems.is_empty(), "{problems:?}");
+
+        let (ok, problems) = authorities(&["/a/b".into(), "rel".into(), "/a/../b".into()]);
+        assert_eq!(ok, [PathBuf::from("/a/b")]);
+        assert_eq!(problems.len(), 2);
     }
 
     #[test]
@@ -1123,7 +1283,13 @@ mod tests {
         fs::write(t.path().join("proj/outside.md"), "outside").unwrap();
         let line = format!("{}\n", "x".repeat(99));
         fs::write(root.join("pdf/big.md"), line.repeat(700)).unwrap();
-        let skills = discover_in(&roots(&t.path().join("home"), None, &t.path().join("proj"))).0;
+        let skills = discover_in(&roots(
+            &t.path().join("home"),
+            None,
+            &t.path().join("proj"),
+            &[],
+        ))
+        .0;
         assert_eq!(
             skills[0].description, "PDF tools",
             "descriptions are sanitized"
@@ -1229,8 +1395,15 @@ mod tests {
         fs::write(root.join("other/notes.md"), "other notes").unwrap();
         std::os::unix::fs::symlink(root.join("other"), root.join("pdf/linked")).unwrap();
         std::os::unix::fs::symlink(root.join("other/notes.md"), root.join("pdf/notes.md")).unwrap();
-        let tool =
-            tool(discover_in(&roots(&t.path().join("home"), None, &t.path().join("proj"))).0);
+        let tool = tool(
+            discover_in(&roots(
+                &t.path().join("home"),
+                None,
+                &t.path().join("proj"),
+                &[],
+            ))
+            .0,
+        );
         for resource in ["linked/notes.md", "notes.md"] {
             let out = tool
                 .run(

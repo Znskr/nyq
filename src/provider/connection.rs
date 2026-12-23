@@ -629,7 +629,7 @@ pub(super) async fn check_transport(d: &Definition, credentials: &Credentials) -
 
 /// Whether `host` is this machine or on a private network; None when only
 /// DNS can tell.
-fn private_host(host: &str) -> Option<bool> {
+pub(crate) fn private_host(host: &str) -> Option<bool> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         return Some(private_ip(ip));

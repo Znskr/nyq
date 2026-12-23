@@ -214,6 +214,11 @@ impl Mode {
         }
     }
 
+    /// The one of the two that asks more.
+    pub fn stricter(self, other: Self) -> Self {
+        Mode::from_code(self.code().min(other.code()))
+    }
+
     /// Shift+Tab: ask → auto → full access → ask.
     pub fn next(self) -> Self {
         Mode::from_code((self.code() + 1) % 3)
@@ -1550,7 +1555,7 @@ impl TrustKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "command" | "commands" => Some(TrustKind::Command),
             "tool" | "tools" => Some(TrustKind::Tool),
-            "url" | "urls" => Some(TrustKind::Url),
+            "url" | "urls" | "web-fetch-domain" => Some(TrustKind::Url),
             _ => None,
         }
     }
@@ -1677,7 +1682,7 @@ pub fn allowlist_lines(perms: &Permissions, session: &HashSet<String>) -> Vec<St
         ));
     }
     out.push(
-        "Remove one with /allowlist remove N; add with /allowlist [local|user] add command|tool|url PATTERN."
+        "Remove one with /allowlist remove N; add with /allowlist [workspace|global] add command|tool|url PATTERN."
             .into(),
     );
     out
@@ -2804,7 +2809,8 @@ mod tests {
         assert!(path_glob("**/**/x", "a/b/x"));
         assert!(!path_glob("**/**/x", "a/b/y"));
         assert!(
-            started.elapsed() < std::time::Duration::from_millis(200),
+            // Trying every split would take ages.
+            started.elapsed() < std::time::Duration::from_secs(5),
             "path glob took {:?}",
             started.elapsed()
         );

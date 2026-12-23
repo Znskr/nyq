@@ -13,6 +13,7 @@ use clap::{Parser, Subcommand};
 
 use crate::account;
 use crate::acp;
+use crate::ask_output::Format;
 use crate::bench;
 use crate::config;
 use crate::config_cli;
@@ -122,6 +123,9 @@ pub struct Cli {
     /// Show developer-only commands (`/tools`) for this run. Also NYQ_DEBUG=1.
     #[arg(long, global = true)]
     pub debug: bool,
+    /// Print without colors. Also NO_COLOR=1 and TERM=dumb.
+    #[arg(long, global = true)]
+    pub no_color: bool,
     /// Settings profile for this run: default, minimal, ci, sdk, or a file
     /// in ~/.nyq/profiles. Also NYQ_PROFILE.
     #[arg(long, global = true, value_name = "NAME")]
@@ -160,7 +164,7 @@ impl Cli {
             return None;
         };
         let is_prompt = self.print
-            || self.ask.json
+            || self.ask.format() != Format::Text
             || self.ask.quiet
             || self.ask.no_save
             || self.continue_last
@@ -186,8 +190,11 @@ impl Cli {
 #[derive(clap::Args, Clone, Default)]
 pub struct AskOpts {
     /// Print one JSON object with the answer, tool calls and exit code (implies -p).
-    #[arg(long)]
+    #[arg(long, overrides_with = "stream_events")]
     pub json: bool,
+    /// Print a JSON line for each event as it happens, the result last (implies -p).
+    #[arg(long, overrides_with = "json")]
+    pub stream_events: bool,
     /// Don't print the assistant's text; with --json only the JSON is printed (implies -p).
     #[arg(long)]
     pub quiet: bool,
@@ -197,12 +204,16 @@ pub struct AskOpts {
     /// Don't create or save a session (implies -p; not with --resume or --continue).
     #[arg(long)]
     pub no_save: bool,
-    /// Ask y/N on the terminal for permission requests instead of denying them.
+    /// Ask y/N on the terminal for permission requests also with --json,
+    /// --stream-events or --quiet, or when the output goes elsewhere.
     #[arg(long)]
     pub prompt_permissions: bool,
     /// Attach an image to the prompt. Repeatable.
     #[arg(long, value_name = "PATH")]
     pub image: Vec<PathBuf>,
+    /// Stop a shell command after this many seconds, whatever the model asked for.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    pub timeout: Option<u64>,
     /// Continue the interrupted or cut-off response of the resumed session (with -r ID or -c).
     #[arg(long)]
     pub continue_recovery: bool,
@@ -214,7 +225,21 @@ pub struct AskOpts {
 impl AskOpts {
     /// Options that only make sense without the interactive terminal.
     pub fn print_only(&self) -> bool {
-        self.json || self.quiet || self.no_save || self.continue_recovery || self.task.is_task()
+        self.format() != Format::Text
+            || self.quiet
+            || self.no_save
+            || self.continue_recovery
+            || self.timeout.is_some()
+            || self.task.is_task()
+    }
+
+    /// How stdout reports the run.
+    pub fn format(&self) -> Format {
+        match (self.json, self.stream_events) {
+            (true, _) => Format::Json,
+            (_, true) => Format::Events,
+            _ => Format::Text,
+        }
     }
 }
 
@@ -334,6 +359,9 @@ pub enum Command {
         /// Append request and error logs to this file (stdout carries the protocol).
         #[arg(long, value_name = "PATH")]
         log_file: Option<PathBuf>,
+        /// Sign in to nyq Pro and exit; editors run this in a terminal.
+        #[arg(long)]
+        login: bool,
     },
     /// Draft a pull request for the current branch with the model; publish it with gh.
     Pr {
@@ -636,7 +664,8 @@ impl Ctx<'_> {
                 no_browser,
             } => self.login(provider, api_key, no_browser).await?,
             Command::Logout { provider } => self.logout(provider).await?,
-            Command::Acp { log_file } => self.acp(log_file).await?,
+            Command::Acp { login: true, .. } => self.login(None, false, false).await?,
+            Command::Acp { log_file, .. } => self.acp(log_file).await?,
             Command::Pr {
                 publish,
                 draft,
