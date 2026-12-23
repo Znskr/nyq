@@ -379,6 +379,11 @@ fn menu_entries(
     servers: &[ServerConfig],
 ) -> Vec<Entry> {
     let trusted = mcp_cli::trusted_project(home, cwd);
+    let entry_hash = |name: &str| {
+        mcp_cli::project_entry(cwd, name)
+            .map(|e| mcp_cli::config_hash(&e))
+            .unwrap_or_default()
+    };
     let mut entries: Vec<Entry> = servers
         .iter()
         .map(|s| {
@@ -413,6 +418,7 @@ fn menu_entries(
                 },
                 status: None,
                 runs,
+                hash: entry_hash(&s.name),
                 tools: Vec::new(),
             }
         })
@@ -434,6 +440,7 @@ fn menu_entries(
                 .filter(|_| approvable)
                 .map(|e| mcp_cli::describe_entry(&e))
                 .unwrap_or_default(),
+            hash: entry_hash(&skipped.name),
             tools: Vec::new(),
             name: skipped.name,
         });
@@ -527,8 +534,9 @@ pub async fn command(
         Ok(Some(lines)) if menu => {
             let entries = entries(mcp, servers, agent);
             tui.screen().refresh_mcp(entries);
-            if !lines.is_empty() {
-                tui.screen().menu_notice(&lines.join(" "), false);
+            // The last line says what was done.
+            if let Some(line) = lines.last() {
+                tui.screen().menu_notice(line, false);
             }
         }
         Ok(Some(lines)) if lines.len() == 1 => ui::info(&lines[0]),
@@ -578,7 +586,14 @@ async fn run(
             reload(mcp, agent, servers, false).await;
             Ok(Some(lines))
         }
-        ["approve", name] => {
+        ["approve", name, shown @ ..] if shown.len() <= 1 => {
+            // The menu passes the hash of the entry it showed: approve that
+            // one, not what the file may hold by now.
+            let now = mcp_cli::project_entry(&agent.cwd, name).map(|e| mcp_cli::config_hash(&e));
+            anyhow::ensure!(
+                shown.first().is_none_or(|h| now.as_deref() == Some(*h)),
+                "the entry of {name} in .mcp.json changed since it was shown; look at it again"
+            );
             let lines = mcp_cli::trust_slash(&home, &agent.cwd, &["approve", name])?;
             reload(mcp, agent, servers, false).await;
             Ok(Some(lines))

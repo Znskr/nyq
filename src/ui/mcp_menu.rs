@@ -25,6 +25,8 @@ pub struct Entry {
     pub status: Option<Status>,
     /// What it runs or connects to, safe to print.
     pub runs: Vec<String>,
+    /// Identifies the project entry `runs` was made from.
+    pub hash: String,
     pub tools: Vec<String>,
 }
 
@@ -66,7 +68,7 @@ impl Entry {
         let mut out = Vec::new();
         let waiting = self.fixed.as_deref() == Some(WAITING);
         if waiting {
-            out.push(("Approve", format!("/mcp approve {n}")));
+            out.push(("Approve", format!("/mcp approve {n} {}", self.hash)));
         } else if self.fixed.is_none() {
             match &self.status {
                 Some(Status::NeedsAuth(_)) => out.push(("Log in", format!("/mcp login {n}"))),
@@ -410,6 +412,7 @@ mod tests {
             fixed: None,
             status,
             runs: vec![format!("  http: https://{name}.test/mcp")],
+            hash: "h1".into(),
             tools: Vec::new(),
         }
     }
@@ -465,7 +468,7 @@ mod tests {
         assert!(text(&m).contains("--last-flag"));
         assert_eq!(
             m.on_key(key(KeyCode::Enter)),
-            Action::Run("/mcp approve proj".into())
+            Action::Run("/mcp approve proj h1".into())
         );
         m.on_key(key(KeyCode::Down));
         m.on_key(key(KeyCode::Enter));
