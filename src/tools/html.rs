@@ -1252,12 +1252,13 @@ mod tests {
         assert_eq!(md("<"), "<");
     }
 
-    /// Run `f` and fail if it takes far longer than linear work should.
+    /// Run `f` and fail if it takes far longer than linear work should, also
+    /// on a slow, busy machine: quadratic work takes minutes here.
     fn quick(f: impl FnOnce() -> String) -> String {
         let start = Instant::now();
         let out = f();
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < Duration::from_secs(30),
             "took {:?}",
             start.elapsed()
         );

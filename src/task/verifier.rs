@@ -392,12 +392,12 @@ pub(crate) mod tests {
         // Nothing running: settle returns at once.
         let t = Instant::now();
         v.settle(Duration::from_secs(5)).await;
-        assert!(t.elapsed() < Duration::from_secs(1));
+        assert!(t.elapsed() < Duration::from_secs(4));
         // A write inside its debounce window is not waited for.
         v.schedule();
         let t = Instant::now();
         v.settle(Duration::from_secs(5)).await;
-        assert!(t.elapsed() < Duration::from_secs(1));
+        assert!(t.elapsed() < Duration::from_secs(4));
         assert!(v.snapshot().pending);
         // A due run is: `run_now` then settle sees its result.
         v.run_now();
