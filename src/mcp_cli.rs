@@ -113,6 +113,14 @@ pub enum McpCommand {
         #[command(subcommand)]
         action: Option<TrustAction>,
     },
+    /// Call an MCP tool from a command that nyq's shell tool runs.
+    #[command(
+        override_usage = "nyq mcp call TOOL ['JSON'|-]\n       nyq mcp call list SERVER\n       nyq mcp call search WORDS\n       nyq mcp call help TOOL"
+    )]
+    Call {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        words: Vec<String>,
+    },
     /// Print the profile MCP config path.
     Path,
 }
@@ -1041,6 +1049,10 @@ pub async fn run(home: &Path, cwd: &Path, command: McpCommand) -> Result<()> {
     match command {
         McpCommand::List { connect, json } => list(home, cwd, connect, json).await?,
         McpCommand::Path => println!("{}", config_path(home).display()),
+        McpCommand::Call { words } => match crate::mcp_call::main(&words) {
+            0 => {}
+            status => return Err(crate::Exit(status).into()),
+        },
         McpCommand::Add {
             name,
             mut url,

@@ -31,6 +31,7 @@ use rmcp::service::{
     ClientInitializeError, ClientLifecycleMode, ClientServiceExt, PeerRequestOptions,
     RunningService,
 };
+use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::auth::{
     AuthClient, AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession,
     CredentialStore, StoredCredentials, WWWAuthenticateParams,
@@ -38,7 +39,7 @@ use rmcp::transport::auth::{
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpError,
 };
-use rmcp::transport::{IntoTransport, StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::transport::{IntoTransport, StreamableHttpClientTransport, Transport as Link};
 use rmcp::{Peer, RoleClient};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -48,7 +49,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::mcp_client::{Client, Elicitor, TerminalElicitor};
-use crate::tools::{LiveTools, Tool, ToolCtx, ToolOutput, ToolPatch};
+use crate::tools::{Answer, LiveTools, Tool, ToolCtx, ToolOutput, ToolPatch};
 use crate::types::ToolSpec;
 
 // Resolve batch-file launchers explicitly: Windows process lookup only adds .exe.
@@ -1519,11 +1520,9 @@ impl McpManager {
                 }
                 #[cfg(unix)]
                 cmd.process_group(0);
-                let (transport, _) = TokioChildProcess::builder(cmd)
-                    .stderr(Stdio::null())
-                    .spawn()
+                let transport = ChildLink::spawn(cmd)
                     .with_context(|| format!("starting MCP server '{}' ({command})", cfg.name))?;
-                let group = Group(transport.id().and_then(|id| i32::try_from(id).ok()));
+                let group = Group(transport.child.id().and_then(|id| i32::try_from(id).ok()));
                 let process = Process {
                     docker,
                     group: Some(group),
@@ -3199,6 +3198,64 @@ impl Tool for McpTool {
     }
 }
 
+/// The longest message a local server may send. A result carries its data
+/// twice (as text and structured), and rmcp skips a longer line in silence,
+/// which would leave the call waiting for its time limit.
+const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+
+/// A local server's standard input and output.
+struct ChildLink {
+    io: AsyncRwTransport<RoleClient, tokio::process::ChildStdout, tokio::process::ChildStdin>,
+    child: tokio::process::Child,
+}
+
+impl ChildLink {
+    fn spawn(mut cmd: tokio::process::Command) -> std::io::Result<Self> {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        };
+        Ok(Self {
+            io: AsyncRwTransport::new(output, input).with_max_line_length(MAX_MESSAGE),
+            child,
+        })
+    }
+}
+
+impl Link<RoleClient> for ChildLink {
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        item: rmcp::service::TxJsonRpcMessage<RoleClient>,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+        self.io.send(item)
+    }
+
+    fn receive(
+        &mut self,
+    ) -> impl std::future::Future<Output = Option<rmcp::service::RxJsonRpcMessage<RoleClient>>> + Send
+    {
+        self.io.receive()
+    }
+
+    /// Closed input asks the server to end. `Process` stops its whole group;
+    /// this is for systems without one.
+    async fn close(&mut self) -> std::io::Result<()> {
+        self.io.close().await?;
+        let end = std::time::Duration::from_secs(3);
+        if tokio::time::timeout(end, self.child.wait()).await.is_err() {
+            self.child.kill().await?;
+        }
+        Ok(())
+    }
+}
+
 fn convert(r: CallToolResult) -> ToolOutput {
     let mut images = Vec::new();
     let mut parts = Vec::new();
@@ -3236,7 +3293,21 @@ fn convert(r: CallToolResult) -> ToolOutput {
         content.push_str("Structured content:\n");
         content.push_str(&serde_json::to_string_pretty(s).unwrap_or_else(|_| s.to_string()));
     }
+    let answer = match r.structured_content {
+        // Some servers wrap a tool's text like this.
+        Some(Value::Object(mut m))
+            if m.len() == 1 && m.get("result").is_some_and(Value::is_string) =>
+        {
+            Answer::Json(Box::new(m.remove("result").unwrap_or_default()))
+        }
+        Some(v) => Answer::Json(Box::new(v)),
+        None => Answer::Text,
+    };
     ToolOutput {
+        provenance: Some(Box::new(crate::taint::Provenance {
+            answer: Some(answer),
+            ..Default::default()
+        })),
         content,
         is_error: r.is_error.unwrap_or(false),
         display: None,

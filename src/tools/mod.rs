@@ -342,6 +342,8 @@ pub struct ToolCtx {
     pub call_id: String,
     /// The session's diagnostic log, for tools that run agents of their own.
     pub events: Option<PathBuf>,
+    /// Lets a shell command call MCP tools (`nyq mcp call`) while it runs.
+    pub line: Option<std::sync::Arc<crate::mcp_call::Line>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -365,6 +367,15 @@ pub struct ToolOutput {
     pub provenance: Option<Box<crate::taint::Provenance>>,
     /// A shell command failed in a way its sandbox likely caused.
     pub sandbox_denied: bool,
+}
+
+/// What an MCP server answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Text only: the output's content.
+    Text,
+    /// Structured content; a string when it only wraps a text.
+    Json(Box<serde_json::Value>),
 }
 
 impl ToolOutput {
@@ -737,6 +748,9 @@ pub struct Registry {
     /// MCP tools picked with `mcp_select_tool` while MCP tools are deferred,
     /// keyed by structured `(server, raw tool, schema digest)` identity.
     selected: HashSet<(String, String, String)>,
+    /// The tool a shell command calls right now: callable without selecting
+    /// it, and without its schema entering the context.
+    unselected: Option<String>,
     /// Deferred built-in tools loaded with `load_tools` (or by a direct call).
     loaded: HashSet<String>,
     live: Option<LiveTools>,
@@ -1136,7 +1150,22 @@ impl Registry {
             .collect()
     }
 
-    fn mcp_specs(&self) -> Vec<ToolSpec> {
+    pub(crate) fn allow_unselected(&mut self, name: Option<&str>) {
+        self.unselected = name.map(str::to_string);
+    }
+
+    /// Like [`Self::get`], for a call that must not borrow the registry.
+    pub(crate) fn get_shared(&self, name: &str) -> Option<std::sync::Arc<dyn Tool>> {
+        if self.hidden(name) {
+            return None;
+        }
+        self.tools
+            .iter()
+            .find(|e| e.spec.name == name)
+            .map(|e| e.tool.clone())
+    }
+
+    pub(crate) fn mcp_specs(&self) -> Vec<ToolSpec> {
         self.specs()
             .into_iter()
             .filter(|s| mcp_search::is_mcp(&s.name))
@@ -1172,7 +1201,11 @@ impl Registry {
             .filter(|s| !defer_mcp || !mcp_search::is_mcp(&s.name) || self.mcp_selected(&s.name))
             .collect();
         if defer_mcp {
-            out.extend(mcp_search::meta_specs(&mcp, &self.mcp_origins));
+            let mut meta = mcp_search::meta_specs(&mcp, &self.mcp_origins);
+            if cfg!(unix) && self.get("bash").is_some() {
+                meta[0].description.push_str(mcp_search::FROM_SHELL);
+            }
+            out.extend(meta);
         }
         if !held.is_empty() {
             out.push(deferred::load_spec(&held));
@@ -1203,7 +1236,10 @@ impl Registry {
             return None;
         }
         let mcp = self.mcp_specs();
-        if !mcp_search::should_defer(&mcp) || self.mcp_selected(name) {
+        if !mcp_search::should_defer(&mcp)
+            || self.mcp_selected(name)
+            || self.unselected.as_deref() == Some(name)
+        {
             return None;
         }
         Some(format!(
@@ -1258,6 +1294,7 @@ impl Registry {
                         out.provenance = Some(Box::new(crate::taint::Provenance {
                             labels,
                             writes: Vec::new(),
+                            ..Default::default()
                         }));
                     }
                     out

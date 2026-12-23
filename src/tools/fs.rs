@@ -720,6 +720,7 @@ impl Tool for ReadFile {
                     real.to_string_lossy().into_owned(),
                 )],
                 writes: Vec::new(),
+                ..Default::default()
             }));
         }
         output

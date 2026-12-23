@@ -10,6 +10,9 @@
   stops is restarted by itself, and a local one unused for 10 minutes rests until its next
   call. A tool call may now go 5 minutes without an answer or progress (was 10 in all);
   `operation_timeout_ms` raises it. `restart_limit` defaults to 8.
+- **MCP tools in shell commands.** A command the `bash` tool runs can call
+  `nyq mcp call TOOL 'JSON' > file`, so a large result goes to a file or a filter instead of
+  to the model. Permissions and approvals are those of a direct call.
 - **MCP sign-ins.** A project server's sign-in is kept for that project only, so sign in to
   such servers once more. Nothing is saved when the server refuses a new sign-in.
 - **Fixes.** One wrong value in `settings.toml` no longer discards the whole file.

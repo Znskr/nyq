@@ -32,6 +32,7 @@ mod instance;
 mod limits;
 mod login;
 mod mcp;
+mod mcp_call;
 mod mcp_cli;
 mod mcp_client;
 mod mcp_features;
@@ -143,7 +144,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/provider", "choose the default provider for new sessions: /provider [NAME]"),
     ("/theme", "pick a color theme; /theme NAME sets it"),
     ("/fork", "continue in a copy of this conversation, leaving the original as it is"),
-    ("/mcp", "MCP servers and tools: /mcp [list|add|remove|reload|path|connect|disconnect|login|logout|trust|resource|prompt]"),
+    ("/mcp", "MCP servers: a menu, or /mcp [list|show|add|remove|login|logout|approve|reject|connect|disconnect|reload|path|trust|resource|prompt]"),
     ("/memory", "saved memories; /memory remove N forgets one"),
     (
         "/background",
@@ -295,6 +296,16 @@ async fn run() -> Result<()> {
         }
         e.exit()
     });
+    // Runs inside a sandboxed command: before anything reads or writes files.
+    if let Some(Command::Mcp {
+        action: mcp_cli::McpCommand::Call { words },
+    }) = &cli.command
+    {
+        return match mcp_call::main(words) {
+            0 => Ok(()),
+            status => Err(Exit(status).into()),
+        };
+    }
     if let Some((word, name)) = cli.misspelled_command() {
         eprintln!(
             "nyq: unknown command `{word}`; did you mean `{name}`? (`nyq ask {word}` sends it as a prompt)"

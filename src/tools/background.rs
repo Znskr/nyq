@@ -592,7 +592,8 @@ pub(crate) fn start(
     let id = t
         .allocate_id()
         .ok_or_else(|| "background process ids are exhausted".to_string())?;
-    let (mut child, job) = spawn(command, cwd, sandbox, interactive).map_err(|e| e.to_string())?;
+    let (mut child, job) =
+        spawn(command, cwd, sandbox, interactive, None).map_err(|e| e.to_string())?;
     let pid = child.id().unwrap_or(0);
     let job = job.map(Arc::new);
     let stdin = child

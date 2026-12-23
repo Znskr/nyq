@@ -1905,6 +1905,37 @@ to make one callable for the rest of the session. Servers that offer resources a
 prompt and sends its messages as your turn; `/help` lists them. A missing
 argument is reported with the server's suggestions (`completion/complete`).
 
+**Large results in shell commands.** A command that nyq's `bash` tool runs can call an
+MCP tool itself and keep the result out of the conversation; the model is told so:
+
+```sh
+nyq mcp call mcp__linear__list_issues '{"team":"ENG"}' > issues.json   # `-` reads the arguments from stdin
+jq '[.issues[] | select(.state == "open")] | length' issues.json
+nyq mcp call list linear              # also: search WORDS, help TOOL
+```
+
+It prints the tool's structured content as JSON, or else its text. When that goes to a
+file or a pipe, one line on standard error gives the size and shape: field names, list
+lengths and short values that repeat (`state: "open"|"done"`), never titles or ids.
+Each call meets the same mode, rules, hooks and approval prompt as a direct call, at that
+moment, and time spent on the prompt counts toward the command's timeout. `list`, `search`
+and `help` need no permission. What the command prints, and files it writes with `>`, count
+as text from that server for the prompt-injection boundary. It works on macOS and Linux,
+only while a foreground command runs, and also in the sandbox (no path or port is opened);
+a program that closes inherited files before it starts nyq, such as Python's `subprocess`
+without `close_fds=False`, can't use it. 16 calls run at once in one nyq process.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | the tool ran; its data is on standard output |
+| 1 | the call failed, there is no such tool, or the connection was lost |
+| 2 | wrong usage, or arguments the tool does not take |
+| 3 | not in a command nyq runs, the command ended, or another nyq version |
+| 4 | no room within 2 minutes; nothing ran |
+| 5 | permission was not granted; nothing ran |
+| 6 | the tool returned an error, shown on standard error |
+| 7 | the result is over 16 MiB; none of it came |
+
 Inside a session, `/mcp` opens a menu: servers that need you first, type to filter,
 Enter opens a server's state, tools and actions (log in or out, connect, approve,
 reject, remove). `/mcp list` prints states, permission defaults and tool names, and

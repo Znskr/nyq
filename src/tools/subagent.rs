@@ -1283,6 +1283,7 @@ async fn merge(name: &str, dir: &Path, ctx: &ToolCtx) -> ToolOutput {
                     .iter()
                     .flat_map(|f| crate::external_agent::spellings(&ctx.cwd, &wt.repo.join(f)))
                     .collect(),
+                ..Default::default()
             }));
         }
     }
@@ -1463,6 +1464,7 @@ where
     let provenance = crate::taint::Provenance {
         labels: labels.clone(),
         writes: changed.clone(),
+        ..Default::default()
     };
     let notes = notes.join("\n");
     let finish = |mut content: String, is_error: bool| {
