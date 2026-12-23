@@ -105,10 +105,19 @@ fn show_status_to(value: &Value, as_json: bool, report: bool) -> Result<()> {
     if as_json {
         println!("{}", serde_json::to_string_pretty(value)?);
     } else {
-        let mut lines = vec![format!(
+        let mut lines = Vec::new();
+        match &value["session"] {
+            // Only `/status` is about a conversation.
+            Value::Null => {}
+            s => lines.push(match s["id"].as_str() {
+                Some(id) => format!("session {id} (saved; continue it with nyq -r {id})"),
+                None => "session not saved".into(),
+            }),
+        }
+        lines.push(format!(
             "nyq {}",
             value["version"].as_str().unwrap_or_default()
-        )];
+        ));
         for key in [
             "provider",
             "model",
@@ -186,6 +195,10 @@ pub fn show_agent_status(
         skills_count,
     );
     let mut value = value;
+    value["session"] = match &agent.session {
+        Some(s) => json!({"id": s.id, "saved": true}),
+        None => json!({"id": null, "saved": false}),
+    };
     // Live state of each server (connecting, ready, needs sign-in, failed).
     if let Some(list) = value["mcp"].as_array_mut() {
         for entry in list {

@@ -140,7 +140,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/login", "sign in to nyq Pro (the only sign-in; other providers use API key env vars or /setup)"),
     ("/logout", "sign out of nyq Pro and remove sign-ins older versions stored"),
     ("/setup", "connections, default provider, credential source"),
-    ("/provider", "choose the default provider for new sessions: /provider [NAME]"),
+    ("/provider", "switch provider, here and for new sessions: /provider [NAME]"),
     ("/theme", "pick a color theme; /theme NAME sets it"),
     ("/fork", "continue in a copy of this conversation, leaving the original as it is"),
     ("/mcp", "MCP servers and tools: /mcp [list|add|remove|reload|path|connect|disconnect|login|logout|trust|resource|prompt]"),
@@ -453,6 +453,16 @@ async fn run() -> Result<()> {
     };
     if ctx.dispatch(command).await? {
         return Ok(());
+    }
+
+    if terminal {
+        let (_, provider) =
+            config::provider_with_notice(&home, cli.provider.as_deref(), cli.model.as_deref());
+        if provider.is_err_and(|e| e.is::<config::NoModel>())
+            && !account::first_start(&home).await?
+        {
+            return Ok(());
+        }
     }
 
     let pick = resume.as_deref() == Some("");
@@ -1948,10 +1958,7 @@ async fn slash(
         "/reset" => commands::reset(agent)?,
         "/fork" => commands::fork(agent, sessions_dir)?,
         "/provider" if arg.is_empty() => account::slash("/setup", &arg, agent, tui).await?,
-        "/provider" => ui::info(&format!(
-            "  {}",
-            account::set_default_provider(&config::home(), arg[0])?.0
-        )),
+        "/provider" => account::slash(cmd, &arg, agent, tui).await?,
         "/theme" => commands::theme(&arg, tui)?,
         "/continue" => commands::continue_response(agent, tui).await?,
         "/rename" => {

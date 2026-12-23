@@ -367,20 +367,75 @@ pub fn build(
 
 /// Remember the last picked model so the next launch starts with it.
 pub fn save_last(home: &Path, choice: &ModelChoice, effort: Option<&str>) -> Result<()> {
+    let path = home.join("last-model.json");
+    // A file that does not parse is replaced, as before.
+    let before = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<crate::config::LastModel>(&b).ok())
+        .unwrap_or_default();
+    let mut models = before.models;
+    if !before.model.is_empty() {
+        models.entry(before.provider).or_insert(before.model);
+    }
+    models.insert(choice.provider.clone(), choice.model.clone());
     let last = crate::config::LastModel {
         provider: choice.provider.clone(),
         model: choice.model.clone(),
         effort: effort.filter(|e| *e != "auto").map(str::to_owned),
+        models,
     };
-    crate::config::write_private(
-        &home.join("last-model.json"),
-        &serde_json::to_vec_pretty(&last)?,
-    )
+    crate::config::write_private(&path, &serde_json::to_vec_pretty(&last)?)
+}
+
+/// Change or forget the model remembered for `provider`, if there is one.
+pub(crate) fn replace_last(home: &Path, provider: &str, model: Option<&str>) -> Result<()> {
+    let path = home.join("last-model.json");
+    let Some(mut last) = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<crate::config::LastModel>(&b).ok())
+    else {
+        return Ok(());
+    };
+    if last.models.remove(provider).is_none() {
+        return Ok(());
+    }
+    if let Some(model) = model {
+        last.models.insert(provider.into(), model.into());
+    }
+    crate::config::write_private(&path, &serde_json::to_vec_pretty(&last)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_model_of_each_provider_is_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let last = |p| crate::config::last_model_for(home.path(), p);
+        assert_eq!(last("ollama"), None);
+        // As an older nyq wrote it.
+        let old = r#"{"provider": "ollama", "model": "first", "effort": null}"#;
+        std::fs::write(home.path().join("last-model.json"), old).unwrap();
+        assert_eq!(last("ollama").as_deref(), Some("first"));
+        for (provider, model) in [("work", "big"), ("work", "small")] {
+            let choice = ModelChoice {
+                provider: provider.into(),
+                model: model.into(),
+                ..Default::default()
+            };
+            save_last(home.path(), &choice, None).unwrap();
+        }
+        assert_eq!(last("ollama").as_deref(), Some("first"));
+        assert_eq!(last("work").as_deref(), Some("small"));
+        assert_eq!(last("other"), None);
+        // Replaced or removed providers do not keep an old choice.
+        replace_last(home.path(), "ollama", Some("new")).unwrap();
+        assert_eq!(last("ollama").as_deref(), Some("new"));
+        replace_last(home.path(), "ollama", None).unwrap();
+        assert_eq!(last("ollama"), None);
+        assert_eq!(last("work").as_deref(), Some("small"));
+    }
 
     #[tokio::test]
     async fn verify_tells_a_refused_key_from_a_missing_model() {
@@ -669,7 +724,9 @@ mod tests {
         };
         assert_eq!(
             read(),
-            serde_json::json!({"provider":"codex","model":"test","effort":"low"})
+            serde_json::json!({
+                "provider":"codex","model":"test","effort":"low","models":{"codex":"test"}
+            })
         );
         save_last(dir.path(), &choice, None).unwrap();
         assert!(read()["effort"].is_null());

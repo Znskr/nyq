@@ -11,8 +11,11 @@ curl -fsSL https://nyq.zalthar.com/install.sh | sh
 
 The installer picks the build for your machine from the latest
 [release](https://github.com/Znskr/nyq/releases), verifies it against the release's
-`SHA256SUMS` and installs it to `~/.local/bin`. `NYQ_VERSION=0.0.1` pins a version and
-`NYQ_INSTALL_DIR` picks another directory. Then run `nyq`, or `nyq login` to sign in
+`SHA256SUMS` and installs it to `~/.local/bin`. `| sh -s -- 0.0.1` (or
+`NYQ_VERSION=0.0.1`) pins a version and `NYQ_INSTALL_DIR` picks another directory. If
+that directory is not on your PATH, the installer adds one line to the startup file of
+your shell (zsh, bash or fish) and names the file; for other shells it prints the line.
+Then run `nyq`: without any model it asks how to connect. Or run `nyq login` to sign in
 to nyq Pro (see [Pick a model](#pick-a-model)).
 
 Prebuilt binaries cover Linux (static musl builds: no particular glibc needed) and
@@ -297,10 +300,10 @@ changing anything else, does not stop a session.
 | Command | |
 |---|---|
 | `nyq login [zalthar]`, `/login` | nyq Pro browser sign-in, the only sign-in (`--no-browser` prints the URL, `--api-key` reads a key from a hidden prompt or stdin); any other name is refused |
-| `nyq logout [zalthar]`, `/logout` | sign out of nyq Pro; without a name also delete what older versions stored for removed sign-ins. If `ZALTHAR_API_KEY` is still set, the result says it keeps applying |
+| `nyq logout [zalthar]`, `/logout` | sign out of nyq Pro; without a name also delete what older versions stored for removed sign-ins. If `ZALTHAR_API_KEY` is still set, the result says it keeps applying. `/logout` of the provider in use switches the conversation to another connected one (never to a local Ollama) |
 | `nyq credits [--json]`, `/credits` | live nyq Pro account, plan state and remaining rolling usage windows |
 | `/setup` | connections (sign in to nyq Pro, add a compatible provider, replace its key, sign it out or remove it; how to configure the others), model provider, model, credential source |
-| `nyq provider [NAME]` | set the default provider (`settings.toml` `provider` plus `last-model.json`, so the next start uses it); aliases `nyq-pro`, `claude`, `zen`, `go` work |
+| `nyq provider [NAME]` | set the default provider (`settings.toml` `provider` plus `last-model.json`, so the next start uses it); aliases `nyq-pro`, `claude`, `zen`, `go` work. `/provider NAME` also switches the running conversation if that provider is connected |
 | `nyq setup` | connections and the default; on a terminal, sign in to nyq Pro, add/remove compatible providers, sign out or choose the default |
 | `nyq permissions [--json]` | the permission mode and the allow/ask/deny rules |
 
@@ -435,7 +438,9 @@ sent in full; the placeholder moves and deletes as one unit.
 
 Switching models keeps the conversation, even across providers, and the last
 choice is remembered (`~/.nyq/last-model.json`) unless flags or `NYQ_*`
-variables say otherwise. A remembered choice (or `settings.toml` `provider`)
+variables say otherwise. The last model of each provider is remembered too, and used
+when you switch to that provider without naming a model and `models.<provider>` is not
+set. A remembered choice (or `settings.toml` `provider`)
 naming a hosted service whose API key is no longer set, or nyq Pro after
 signing out, gives way to a provider nyq can detect (the nyq Pro sign-in, then
 an API key in the environment) with a one-line notice; if there is none, its
@@ -2285,7 +2290,8 @@ saved transcript counters; historical requests without reported usage cannot be
 recovered. `/status` or `nyq status [--json]` shows the selected model, its endpoint
 (`provider_endpoint`), effort,
 profile, authentication sources (never credentials), sandbox, MCP servers, skills,
-permissions paths and context window. CLI status does not connect MCP servers.
+permissions paths and context window. `/status` starts with the id of the session. CLI
+status does not connect MCP servers.
 `nyq models` lists the same provider catalog as the picker, and `/version` shows the
 installed version.
 

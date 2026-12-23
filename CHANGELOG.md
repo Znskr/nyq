@@ -31,6 +31,12 @@
   folder only, `on` and `off` for switches, and `nyq config schema` for editors. An
   optional setting that is not set prints `not set` instead of an error. Shell completion
   offers setting keys and fixed values.
+- **Starting is easier.** Without any model, `nyq` in a terminal asks how to connect
+  instead of failing. The installer adds its folder to PATH in your shell's startup file
+  and takes a version: `… | sh -s -- 0.0.1`. `nyq upgrade` links to what changed.
+- **Providers.** nyq remembers the model you last picked for each provider.
+  `/provider NAME` switches the running conversation too, and `/logout` of the provider in
+  use moves to another connected one. `/status` starts with the session's id.
 - **Themes.** `off` uses the terminal's own colors. `nyq theme check` takes a name too and
   lists every problem with suggestions, `nyq theme show` says what chose the theme and
   for which background, and `nyq theme schema` helps editors. `/theme` completes your own

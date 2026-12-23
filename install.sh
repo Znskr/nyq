@@ -3,7 +3,8 @@
 #
 # Downloads the release archive for this machine from GitHub, verifies it
 # against the release's SHA256SUMS and copies the binary to ~/.local/bin.
-#   NYQ_VERSION=0.0.1     install that version instead of the newest
+#   sh -s -- 0.0.1        install that version instead of the newest
+#   NYQ_VERSION=0.0.1     the same
 #   NYQ_INSTALL_DIR=DIR   install somewhere other than ~/.local/bin
 set -eu
 
@@ -31,6 +32,10 @@ case "$(uname -m)" in
 esac
 
 target="$arch_part-$os_part"
+NYQ_VERSION=${1:-${NYQ_VERSION:-}}
+case "$NYQ_VERSION" in
+    *[!0-9A-Za-z.+-]*) err "bad version '$NYQ_VERSION': expected something like 0.0.1" ;;
+esac
 archive="nyq-$target.tar.gz"
 
 if [ -n "${NYQ_VERSION:-}" ]; then
@@ -92,12 +97,55 @@ chmod 0755 "$dest_dir/nyq"
 
 printf 'Installed %s to %s\n' "$version" "$dest_dir/nyq"
 
+# The file the user's shell reads at the start; none for shells not known here.
+startup_file() {
+    case "${SHELL##*/}" in
+        zsh) printf '%s\n' "${ZDOTDIR:-$HOME}/.zshrc" ;;
+        fish) printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish" ;;
+        bash)
+            if [ "$os_part" != apple-darwin ]; then
+                printf '%s\n' "$HOME/.bashrc"
+                return
+            fi
+            # A login shell reads only the first of these that exists.
+            for file in .bash_profile .bash_login .profile; do
+                if [ -f "$HOME/$file" ]; then
+                    printf '%s\n' "$HOME/$file"
+                    return
+                fi
+            done
+            printf '%s\n' "$HOME/.bash_profile"
+            ;;
+    esac
+}
+
+add_to_path() {
+    SHELL=${SHELL:-}
+    HOME=${HOME:-}
+    case "${SHELL##*/}" in
+        fish) line="set -gx PATH \"$dest_dir\" \$PATH" ;;
+        *) line="export PATH=\"$dest_dir:\$PATH\"" ;;
+    esac
+    file=
+    case "$dest_dir" in
+        # Never write a folder's name into a script where it could be code.
+        *[\"\$\`\\]*) ;;
+        /*) [ -z "$HOME" ] || file=$(startup_file) ;;
+    esac
+    if [ -n "$file" ] && grep -qxF "$line" "$file" 2>/dev/null; then
+        printf '%s already adds %s to your PATH.\n' "$file" "$dest_dir"
+    elif [ -n "$file" ] && mkdir -p "$(dirname "$file")" 2>/dev/null &&
+        { printf '\n# Added by the nyq installer\n%s\n' "$line" >> "$file"; } 2>/dev/null; then
+        printf 'Added %s to your PATH in %s, for new terminals.\n' "$dest_dir" "$file"
+    else
+        printf 'hint: %s is not on your PATH. Add this line to your shell profile:\n  %s\n' "$dest_dir" "$line"
+        return
+    fi
+    printf 'For this terminal, run:\n  %s\n' "$line"
+}
+
 case ":$PATH:" in
     *":$dest_dir:"*) ;;
-    *)
-        printf 'hint: %s is not on your PATH\n' "$dest_dir"
-        printf 'Add this line to your shell profile (~/.profile, ~/.bashrc, ...) and restart your shell:\n'
-        printf '  export PATH="%s:$PATH"\n' "$dest_dir"
-        ;;
+    *) add_to_path ;;
 esac
 printf 'Run nyq to get started. Docs: https://nyq.zalthar.com/docs\n'
