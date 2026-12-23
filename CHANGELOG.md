@@ -28,6 +28,10 @@
 - **Calmer transcript.** Tool rows read "Reading a.rs" while running and "Read
   a.rs" after; groups read "Read 2 files, ran a command". The status line starts
   with the permission mode and the model. `/mdl` finds `/model`.
+- **"Save this exact action" saves only that action.** For a shell command it
+  used to save the broader session rule, such as every `npm run` command. It now
+  saves the exact command for this workspace, and is not offered for calls
+  without an exact rule, such as file edits. Rules saved earlier are unchanged.
 
 ## v0.0.3
 

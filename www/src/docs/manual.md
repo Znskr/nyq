@@ -1182,7 +1182,7 @@ really lands outside the workspace and its extra writable roots, does not read
 the existing target before approval: the prompt and the classifier see only the
 proposed new content plus metadata such as the existing file's size, not its old
 bytes: **y** once, **a** always (this command; for a path outside the
-workspace, that directory tree; for `web_fetch`, that site; for `web_search`, that search tool in this session), **s** save the exact action to `permissions.json` (see below; for MCP tools, `web_search` and subagents this means the same structured tool identity and the same arguments only), **l** save that exact action for this workspace only, **n** deny. Number keys pick a choice too, and `↑↓`
+workspace, that directory tree; for `web_fetch`, that site; for `web_search`, that search tool in this session), **s** save the exact action to `permissions.json` (see below; for shell commands this means the same words in the same workspace, for MCP tools, `web_search` and subagents the same structured tool identity and the same arguments only; it is not offered when nyq has no exact rule for the call, as for file edits and `web_fetch`: write a broader rule yourself), **l** save that exact action for this workspace only, **n** deny. Number keys pick a choice too, and `↑↓`
 select one for `Enter` to confirm. `PgUp`/`PgDn` scroll the preview and **v**
 (or `Ctrl+O`) shows a long one full screen. **Tab** types a
 note that goes to the model with your answer ("yes, but only for the staging
@@ -1373,6 +1373,7 @@ changes ask again). Plain-terminal boundary prompts accept session-wide trust
 only when you type the full phrase `trust session`; `a`, `always`, `t` and
 `trust` are rejected there with a corrective message. Saving that rule is a person-approved
 user-level grant and continues to apply while untrusted context is present.
+Saving never falls back to a broader prefix, site or directory rule.
 Choosing `Always` remains the separate, visibly labelled broad decision to
 trust all untrusted context for the rest of the session. In the CI profile boundary side effects still fail closed even though the
 profile uses headless yolo: there is no person present and the checkout is
