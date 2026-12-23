@@ -54,7 +54,7 @@ jobs:
   # Swift ships with the macOS runner.
   libnyq-swift:
     name: libnyq (macos, swift)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -67,7 +67,7 @@ jobs:
   # lib tests and the seatbelt-profile unit tests on a real runner.
   macos:
     name: test (macos)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
