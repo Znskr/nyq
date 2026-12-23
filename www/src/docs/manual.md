@@ -210,6 +210,86 @@ compatible providers alone. Remove the entire configuration through `/setup` →
 `nyq setup`; removal requires confirmation. Custom endpoints never borrow a
 built-in provider's environment key.
 
+### Tell nyq more about a connection
+
+`~/.nyq/providers.json` is a list with one object per compatible provider. The guided
+flow writes `id`, `protocol`, `base_url`, `api_key` and `model`. Everything below is
+optional and added by editing the file:
+
+```json
+[
+  {
+    "id": "router",
+    "protocol": "openai",
+    "base_url": "https://models.example.com/v1",
+    "auth": { "type": "bearer", "env": "ROUTER_API_KEY" },
+    "api_key": null,
+    "model": "big-model",
+    "headers": { "X-Org-Id": { "env": "ROUTER_ORG_ID" } },
+    "timeouts": { "first_response_ms": 600000 },
+    "title_model": "small-model",
+    "model_defaults": { "context_window": 65536, "max_output_tokens": 4096 },
+    "model_metadata": {
+      "big-model": {
+        "context_window": 200000,
+        "max_output_tokens": 16000,
+        "request": { "temperature": 0.2 },
+        "reasoning_efforts": {
+          "low": { "reasoning_effort": "low" },
+          "high": { "reasoning_effort": "high" }
+        }
+      },
+      "small-model": {}
+    }
+  }
+]
+```
+
+| Field | |
+|---|---|
+| `protocol` | `openai` (Chat Completions; also `openai-chat-completions`), `openai-responses` (Responses, at `{base_url}/responses`; nothing is stored on the server) or `anthropic` (Messages; also `anthropic-messages`) |
+| `auth` | instead of `api_key`: `{"type": "bearer", "env": "NAME"}` sends that variable as `Authorization: Bearer`, `{"type": "none"}` sends no key |
+| `headers` | up to 16 extra headers, each `{"env": "NAME"}`. Headers nyq sets itself, such as `Authorization` and `Content-Type`, are refused; `anthropic-version` can be replaced. For an Anthropic key in a variable use `"x-api-key"` here |
+| `timeouts` | `connect_ms`, `first_response_ms` (waiting for the response to start) and `stall_ms` (silence once it has started). Unset ones follow `request_timeout_secs` and `provider_stream_limits` |
+| `title_model` | names a new session from its first prompt, while the first turn runs. The first 4000 characters of the prompt are sent to it |
+| `vision_model` | reads images for models that cannot. With it, a model reads images itself only when it has `supports_vision: true`. Used before `NYQ_VISION_MODEL` |
+| `reviewer_model` | reviews tool calls in `auto` mode. Used before `classifier_model` |
+| `tool_choice_mode` | `send` adds `tool_choice: auto` to requests with tools; `omit` (default) leaves it out |
+| `fetch_models` | whether to ask the server for its models. Unset, nyq asks only when `model_metadata` is empty. Fetched models are listed after the declared ones; when the request fails, `nyq models` shows the declared ones and says why |
+| `model_metadata` | what is known about each model, by id (at most 256) |
+| `model_defaults` | the same fields for every model that does not set them itself |
+
+Fields of a model:
+
+| Field | |
+|---|---|
+| `context_window` | tokens; decides when nyq compacts. `NYQ_CONTEXT_WINDOW` still wins |
+| `max_output_tokens` | the output limit sent with each request; must be smaller than `context_window` |
+| `output_limit_field` | Chat Completions only: `max_tokens` (default) or `max_completion_tokens` |
+| `supports_tool_use` | `false` sends no tools |
+| `supports_vision` | whether attached images go to the model itself |
+| `reasoning_efforts` | up to 16 named levels, in order, each with the request fields that choose it. The names are what `/effort`, `--effort` and the `effort` setting take. A level the model does not declare is left out of requests, and nyq says so once. Unset, nyq uses the protocol's own effort field; on `openai-responses`, no effort is sent and reasoning is not kept between turns until levels are declared |
+| `request` | extra fields for every request, such as `temperature`. The chosen level's fields win over these |
+
+`request` and each level hold at most 32 fields and 16 KiB, and cannot name a field nyq
+writes itself (`model`, `messages`, `tools`, `stream`, …): the error gives the path, like
+`router.model_metadata.big-model.request.messages`. An unknown field is an error too.
+
+Variables are read when nyq sends a request and must be set before nyq starts. If one is
+missing nothing is sent, and the error names the connection, the header and the variable.
+Keys and header values are masked in error messages, and `--profile ci` hides the
+variables from commands the model runs.
+
+A key is never sent over plain HTTP to a public host: change the `base_url` to `https://`.
+Plain HTTP keeps working for this computer, private network addresses, and names that
+resolve to them, and for connections without a key.
+
+A session stays on the connection it started on. If its `protocol`, `base_url` or kind of
+`auth` changes, or the connection is removed, nyq sends nothing more from that session and
+says so, both when you resume it and in one that is open. Change it back, pick a model with
+`/model` to go on with that one, or start a new session. Replacing a stored key, or
+changing anything else, does not stop a session.
+
 ### Accounts
 
 | Command | |
@@ -1248,7 +1328,8 @@ never covers writes under `.git` or outside the workspace, nor reads outside
 the workspace — those still ask — unless it is a path-scoped rule naming them.
 
 `auto` forks the session's provider. The classifier model is `classifier_model`
-in `settings.toml` (also **Classifier model** in `/settings`); unset (`auto`), it is the session model. The
+in `settings.toml` (also **Classifier model** in `/settings`); unset (`auto`), it is the session model. A
+compatible provider's own `reviewer_model` comes before both. The
 classifier sees the tool call (for `write_file`/`edit_file`: the path, whether
 the file existed, lines added and removed and the start of the diff; for MCP
 tools also the tool's input schema), recent tool results and your request, and
@@ -1939,8 +2020,8 @@ with `view_image`. PNG, JPEG, GIF and WebP up to 20 MB. When the models.dev cata
 says the current model can't read images, attached images are saved under
 `~/.nyq/artifacts/<session>/images/` and the model gets a `vision` tool instead of
 `view_image`: it sends the images and a question to a vision-capable model of the same
-provider (`NYQ_VISION_MODEL`, or the catalog model with the most similar name) and
-returns its description.
+provider (the connection's `vision_model`, `NYQ_VISION_MODEL`, or the catalog model with
+the most similar name) and returns its description.
 
 `/image PATH` attaches an image to your next message (as do `@path`, `/paste`
 and `Ctrl+V`). An attached image shows as an `[Image #N]` token in the input;
@@ -2067,7 +2148,8 @@ a copy of its own records in `sessions/<id>.usage`, so resuming does not rescan 
 wall time, time spent waiting on the model, and lines added and removed by
 `write_file`/`edit_file`. Resuming restores recorded usage and
 saved transcript counters; historical requests without reported usage cannot be
-recovered. `/status` or `nyq status [--json]` shows the selected model, effort,
+recovered. `/status` or `nyq status [--json]` shows the selected model, its endpoint
+(`provider_endpoint`), effort,
 profile, authentication sources (never credentials), sandbox, MCP servers, skills,
 permissions paths and context window. CLI status does not connect MCP servers.
 `nyq doctor` checks everything; `nyq doctor AREA…` checks only the areas you name:
