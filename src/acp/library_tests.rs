@@ -410,6 +410,25 @@ async fn a_turn_goes_on_in_another_process_after_yielding() {
     assert!(lock(&h.asked).is_empty());
 }
 
+/// nyq stopped after noting the message and before the prompt was saved.
+#[tokio::test]
+async fn a_message_whose_prompt_was_not_saved_runs_when_sent_again() {
+    let (mut host, h) = started(vec![say("one")]).await;
+    let first = host.prompt("first", json!({"messageId": "m1"})).await;
+    host.answer(first).await.unwrap();
+    let path = h
+        .state
+        .sessions_dir()
+        .join(format!("{}.jsonl", host.session));
+    let record = json!({"type": "message", "id": "m2", "at": length(&path)});
+    session::append_meta(&path, &record, false).unwrap();
+    let (mut host, h) = reopened(host, h, vec![say("two")]).await;
+    let second = host.prompt("second", json!({"messageId": "m2"})).await;
+    let answer = host.answer(second).await.unwrap();
+    assert!(nyq(&answer)["repeated"].is_null(), "{answer}");
+    assert_eq!(lock(&h.asked).len(), 1);
+}
+
 #[tokio::test]
 async fn a_turn_that_keeps_crashing_is_not_resumed_again() {
     let (mut host, h) = started(Vec::new()).await;

@@ -158,7 +158,10 @@ impl std::fmt::Debug for Connection {
 impl Connection {
     fn definition(&self) -> Result<Definition> {
         let mut map = snake_keys(&self.0);
-        let id = map["id"].as_str().unwrap_or_default().to_string();
+        let id = match map.get("id").and_then(Value::as_str) {
+            Some(id) => id.to_string(),
+            None => bail!("providers: every entry needs an `id`"),
+        };
         // `models`: ids, or what is known about each.
         match map.remove("models") {
             Some(Value::Array(ids)) => {
@@ -930,6 +933,10 @@ mod tests {
             (
                 serde_json::json!({"providers": [{"id": "a", "baseUrl": "http://h", "model": "m", "x": 1}]}),
                 "unknown field",
+            ),
+            (
+                serde_json::json!({"providers": [{"baseUrl": "http://h", "model": "m"}]}),
+                "needs an `id`",
             ),
             (
                 serde_json::json!({"providers": [{"id": "openai", "baseUrl": "http://h", "model": "m"}]}),

@@ -679,7 +679,8 @@ async fn turn(
     let mut result = match work {
         Work::Prompt(item, text) => {
             if let Some(id) = &message {
-                save_message(&inner.agent, json!({"type": "message", "id": id}));
+                let at = inner.agent.session.as_ref().map(|s| length(&s.path));
+                save_message(&inner.agent, json!({"type": "message", "id": id, "at": at}));
             }
             match crate::hooks::prompt_submit(&mut inner.agent, &text, token).await {
                 _ if token.is_cancelled() => Ok(TurnEnd::Cancelled),
@@ -884,6 +885,26 @@ enum Saved {
     Done(Box<acp::PromptResponse>),
 }
 
+fn length(transcript: &Path) -> u64 {
+    std::fs::metadata(transcript).map_or(0, |m| m.len())
+}
+
+/// Whether the transcript has a user message from byte `at` on.
+fn prompted_after(transcript: &Path, at: u64) -> bool {
+    let read = || -> std::io::Result<bool> {
+        let mut file = std::fs::File::open(transcript)?;
+        file.seek(std::io::SeekFrom::Start(at))?;
+        for line in std::io::BufReader::new(file).split(b'\n') {
+            let item = serde_json::from_slice::<Item>(&line?);
+            if matches!(item, Ok(Item::User { .. })) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    read().unwrap_or(false)
+}
+
 /// What an earlier process did with message `id`.
 fn saved_message(state: &State, live: &Live, id: &str) -> Saved {
     let path = state.sessions_dir().join(format!("{}.jsonl", live.id));
@@ -893,7 +914,14 @@ fn saved_message(state: &State, live: &Live, id: &str) -> Saved {
             continue;
         }
         match record["type"].as_str() {
-            Some("message") => saved = Saved::Open,
+            // Without its prompt in the conversation, for example when nyq
+            // stopped during a hook, it never got anywhere: run it now.
+            Some("message") => {
+                saved = match record["at"].as_u64() {
+                    Some(at) if !prompted_after(&path, at) => Saved::New,
+                    _ => Saved::Open,
+                }
+            }
             Some("message_done") => {
                 if let Ok(answer) = serde_json::from_value(record["answer"].clone()) {
                     let text = [("text".to_string(), record["text"].clone())];
