@@ -1056,7 +1056,7 @@ impl crate::tools::Tool for HostToolProxy {
 fn notice(cx: &ConnectionTo<Client>, session: &acp::SessionId, msg: &str) {
     let _ = cx.send_notification(acp::SessionNotification::new(
         session.clone(),
-        acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new(format!("{msg}\n").into())),
+        notice_update(msg),
     ));
 }
 
@@ -1690,6 +1690,8 @@ async fn prompt(
             cwd: live.cwd.clone(),
             mode: live.mode.clone(),
         });
+        // A command answered without a turn must not report the last one's.
+        inner.agent.events.limit = None;
         let mut ui = AcpUi::new(perms, inner.agent.context_window);
         ui.embedded = state.opts.embedded;
         // What the hooks see: the typed text, or what a command made of it.
@@ -1747,16 +1749,56 @@ async fn prompt(
             send_commands(cx, &live, inner);
         }
         ui.send_usage(inner.agent.context_tokens, inner.agent.context_window);
-        result
+        let reason = inner.agent.stop_reason(&result);
+        // These end the turn with their own stop reason; say why as well.
+        if let (Err(e), "output_limit" | "refused") = (&result, reason) {
+            ui.notice(&format!("{e:#}"));
+        }
+        result.map(|_| reason).or_else(|e| match reason {
+            "error" => Err(e),
+            _ => Ok(reason),
+        })
     };
     watcher.abort();
     lock(&live.cancels).retain(|(k, _)| *k != key);
     match result {
-        Ok(TurnEnd::Done) => Ok(acp::PromptResponse::new(acp::StopReason::EndTurn)),
-        Ok(TurnEnd::Cancelled) => Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
+        Ok(reason) => Ok(prompt_response(reason)),
         Err(_) if token.is_cancelled() => Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
         Err(e) => Err(anyhow_error(e)),
     }
+}
+
+/// The answer to `session/prompt` for a turn that ended with `reason` (see
+/// `Agent::stop_reason`). A limit is named in `_meta`, since the protocol has
+/// one stop reason for all of them.
+fn prompt_response(reason: &str) -> acp::PromptResponse {
+    let limit = matches!(reason, "step_limit" | "time_limit" | "cost_limit");
+    let response = acp::PromptResponse::new(match reason {
+        "cancelled" => acp::StopReason::Cancelled,
+        "output_limit" => acp::StopReason::MaxTokens,
+        "refused" => acp::StopReason::Refusal,
+        _ if limit => acp::StopReason::MaxTurnRequests,
+        _ => acp::StopReason::EndTurn,
+    });
+    if limit {
+        response.meta(nyq_meta(serde_json::json!({"limit": reason})))
+    } else {
+        response
+    }
+}
+
+/// `_meta` with nyq's own fields under one key.
+fn nyq_meta(fields: serde_json::Value) -> acp::Meta {
+    acp::Meta::from_iter([("nyq".to_string(), fields)])
+}
+
+/// A status message from nyq. The protocol has no update for these, so they
+/// come as a thought that `_meta` marks as not the model's.
+fn notice_update(msg: &str) -> acp::SessionUpdate {
+    acp::SessionUpdate::AgentThoughtChunk(
+        acp::ContentChunk::new(format!("{msg}\n").into())
+            .meta(nyq_meta(serde_json::json!({"notice": true}))),
+    )
 }
 
 /// What a leading slash command turned into.
@@ -2379,6 +2421,7 @@ impl Ui for AcpUi {
             StreamEvent::Reasoning(t) if !t.is_empty() => {
                 self.notify(acp::SessionUpdate::AgentThoughtChunk(chunk(t)))
             }
+            StreamEvent::Retrying(status) => self.notice(status),
             _ => {}
         }
     }
@@ -2577,9 +2620,7 @@ impl Ui for AcpUi {
     }
 
     fn notice(&mut self, msg: &str) {
-        self.notify(acp::SessionUpdate::AgentThoughtChunk(
-            acp::ContentChunk::new(format!("{msg}\n").into()),
-        ));
+        self.notify(notice_update(msg));
     }
 
     /// No ACP request asks the user a free-form question: the model is told
@@ -2726,6 +2767,31 @@ mod tests {
 
     /// Replies from a script, one response per request. `Hang` waits until
     /// the request is dropped (cancelled).
+    #[test]
+    fn stop_reasons_tell_limits_and_refusals_from_finished_answers() {
+        for (reason, wire) in [
+            ("done", "end_turn"),
+            ("cancelled", "cancelled"),
+            ("output_limit", "max_tokens"),
+            ("refused", "refusal"),
+            ("step_limit", "max_turn_requests"),
+            ("cost_limit", "max_turn_requests"),
+        ] {
+            let answer = serde_json::to_value(prompt_response(reason)).unwrap();
+            assert_eq!(answer["stopReason"], wire);
+            let limit = answer.pointer("/_meta/nyq/limit").and_then(|l| l.as_str());
+            assert_eq!(
+                limit,
+                reason
+                    .ends_with("p_limit")
+                    .then_some(reason)
+                    .or((reason == "cost_limit").then_some(reason))
+            );
+        }
+        let notice = serde_json::to_value(notice_update("Compacting…")).unwrap();
+        assert_eq!(notice["_meta"]["nyq"]["notice"], true);
+    }
+
     #[derive(Clone)]
     enum Step {
         Reply(Vec<Item>),

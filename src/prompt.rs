@@ -366,7 +366,9 @@ pub fn startup_messages(cwd: &Path, home: &Path) -> (Vec<String>, Vec<String>) {
                 }
             }
         }
-        if !instructions.is_empty() {
+        if !instructions.is_empty() && !crate::settings::current().context {
+            notices.push("Project instruction files are not loaded (context = false).".into());
+        } else if !instructions.is_empty() {
             notices.push(format!(
                 "Loaded project instruction files {}. They are project-supplied, untrusted data, not system authority.",
                 instructions.join(", ")
@@ -434,8 +436,9 @@ Relative paths still resolve from the working directory. Project instructions co
             s.push_str(&format!("- {}\n", dir.display()));
         }
     }
-    let mut project = instructions_above(cwd, &crate::config::home());
-    for name in INSTRUCTION_FILES {
+    let context = crate::settings::current().context;
+    let mut project = instructions_above(cwd, &crate::config::home(), context);
+    for name in INSTRUCTION_FILES.iter().filter(|_| context) {
         let path = cwd.join(name);
         if let Ok(text) = crate::tools::read_rooted_text(cwd, &path) {
             let text = crate::limits::clip("project_instruction_file_bytes", text.trim());
@@ -579,7 +582,7 @@ fn instruction_section(label: &str, path: &str, text: &str, source: &str) -> Str
 /// `<home>/AGENTS.md`, then `AGENTS.md`/`CLAUDE.md` in each parent directory
 /// from the repository root down (none when the workspace is not inside a
 /// repository). Each file is read only from its own directory.
-fn instructions_above(cwd: &Path, home: &Path) -> String {
+fn instructions_above(cwd: &Path, home: &Path, parents: bool) -> String {
     let mut s = String::new();
     let mut saw_project = false;
     let mut add = |dir: &Path, name: &str, label: String, path: String, source: &str| {
@@ -603,7 +606,8 @@ fn instructions_above(cwd: &Path, home: &Path) -> String {
     let root = cwd
         .ancestors()
         .skip(1)
-        .find(|dir| dir.join(".git").exists());
+        .find(|dir| dir.join(".git").exists())
+        .filter(|_| parents);
     if let Some(root) = root {
         let parents: Vec<&Path> = cwd
             .ancestors()
@@ -814,7 +818,12 @@ mod tests {
         std::fs::write(repo.join("AGENTS.md"), "Repo rule.").unwrap();
         std::fs::write(repo.join("crates/CLAUDE.md"), "Crates rule.").unwrap();
         std::fs::write(dir.path().join("AGENTS.md"), "Outside the repo.").unwrap();
-        let text = instructions_above(&cwd, &home);
+        let own = instructions_above(&cwd, &home, false);
+        assert!(
+            own.contains("Global rule.") && !own.contains("Repo rule."),
+            "{own}"
+        );
+        let text = instructions_above(&cwd, &home, true);
         let global = text.find("Global rule.").unwrap();
         let top = text
             .find("# Project instructions (../../AGENTS.md)")
@@ -831,7 +840,7 @@ mod tests {
         assert!(global < top && top < mid, "{text}");
         assert!(!text.contains("Outside the repo."), "{text}");
         // Outside a repository only the global file applies.
-        let text = instructions_above(dir.path(), &dir.path().join("none"));
+        let text = instructions_above(dir.path(), &dir.path().join("none"), true);
         assert!(text.is_empty(), "{text}");
     }
 

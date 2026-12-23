@@ -653,16 +653,8 @@ fn with_instructions(task: &str, typed: Option<&TypedRun>) -> String {
     }
 }
 
-fn last_answer(agent: &Agent) -> &str {
-    agent
-        .items
-        .iter()
-        .rev()
-        .find_map(|i| match i {
-            Item::Assistant { text } if !text.trim().is_empty() => Some(text.trim()),
-            _ => None,
-        })
-        .unwrap_or("")
+fn last_answer(agent: &Agent) -> String {
+    crate::agent::final_answer(&agent.items).trim().to_string()
 }
 
 /// Run `fut` as team member `name` when there is a team store.
@@ -742,15 +734,12 @@ async fn drive_child(
         agent.set_task(None);
     }
     if !ctx.cancel.is_cancelled() {
-        let last = agent.items.iter().rev().find_map(|i| match i {
-            Item::Assistant { text } => Some(text.as_str()),
-            _ => None,
-        });
+        let last = last_answer(agent);
         ctx.hooks
             .subagent_stop(
                 &ui.origin,
                 matches!(result, Ok(TurnEnd::Done)),
-                last.unwrap_or(""),
+                &last,
                 &ctx.cwd,
                 ctx.session_id.as_deref(),
             )
@@ -877,6 +866,9 @@ fn report(
                 TIMEOUT.as_secs() / 60
             ));
         }
+        Err(e) if e.is::<crate::agent::OutputLimit>() => {
+            return fail(format!("Subagent failed (output_limit): {e:#}{footer}"));
+        }
         Err(e) => return fail(format!("Subagent failed: {e:#}{footer}")),
         Ok(TurnEnd::Cancelled) => return fail(format!("Subagent cancelled{footer}.")),
         Ok(TurnEnd::Done) => {}
@@ -901,7 +893,8 @@ fn report(
             ..ToolOutput::ok(truncate(&content, MAX_REPORT * 2))
         };
     }
-    let report = match last_answer(agent) {
+    let answer = last_answer(agent);
+    let report = match answer.as_str() {
         "" => "(the subagent produced no report)",
         text => text,
     };
@@ -1283,6 +1276,7 @@ async fn merge(name: &str, dir: &Path, ctx: &ToolCtx) -> ToolOutput {
                     .iter()
                     .flat_map(|f| crate::external_agent::spellings(&ctx.cwd, &wt.repo.join(f)))
                     .collect(),
+                ..Default::default()
             }));
         }
     }
@@ -1463,6 +1457,7 @@ where
     let provenance = crate::taint::Provenance {
         labels: labels.clone(),
         writes: changed.clone(),
+        ..Default::default()
     };
     let notes = notes.join("\n");
     let finish = |mut content: String, is_error: bool| {

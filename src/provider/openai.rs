@@ -89,7 +89,7 @@ impl OpenAiProvider {
             request = request.header(k, v);
         }
         let catalog: Catalog = crate::http::json_body(
-            sse::checked(request.send().await?).await?,
+            sse::checked(request.send().await.map_err(crate::http::explain)?).await?,
             crate::http::JSON_BODY_CAP,
         )
         .await?;
@@ -267,6 +267,7 @@ impl OpenAiProvider {
         // Content after a finish_reason is a protocol violation. The chunk
         // that carries the reason is still applied; later chunks are not.
         let mut terminal = false;
+        let mut filtered = false;
         while let Some(event) = events.next().await {
             let event = event.map_err(sse::event_error)?;
             if event.data.trim() == "[DONE]" {
@@ -305,6 +306,11 @@ impl OpenAiProvider {
                     Some("stop" | "tool_calls" | "function_call") => Some(false),
                     // `length` means the output cap was hit; keep the text already streamed.
                     Some("length") => Some(true),
+                    // Read on: the usage comes in a later chunk.
+                    Some("content_filter") => {
+                        filtered = true;
+                        Some(false)
+                    }
                     Some(other) => {
                         anyhow::bail!("OpenAI stream stopped early: finish_reason {other}")
                     }
@@ -447,6 +453,14 @@ impl OpenAiProvider {
                 }
                 terminal = true;
             }
+        }
+        if filtered {
+            return Err(sse::Refused {
+                message: "the content filter blocked the reply (finish_reason content_filter)"
+                    .into(),
+                usage: response.usage,
+            }
+            .into());
         }
         for call in calls.into_values() {
             response.items[call.position] = Item::ToolCall {
@@ -745,8 +759,9 @@ mod tests {
             } else if reason == "tool_calls" || reason == "function_call" {
                 assert!(result.is_ok(), "{reason}: {result:?}");
             } else {
-                let err = result.unwrap_err().to_string();
-                assert!(err.contains(reason), "{err}");
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains(reason), "{err}");
+                assert!(err.is::<sse::Refused>());
             }
         }
     }

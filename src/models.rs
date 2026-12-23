@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::provider::Provider;
 
@@ -248,6 +248,75 @@ pub async fn list(home: &Path) -> (Vec<ModelChoice>, Vec<String>) {
     (choices, warnings)
 }
 
+/// What asking a provider for its models says about a key and a model.
+#[derive(Debug, PartialEq)]
+pub enum Verified {
+    /// The key works and the model is listed.
+    Listed,
+    /// The key works; the list does not have the model.
+    NotListed,
+    /// The provider refused the key.
+    Refused,
+    /// No usable list: nothing is known.
+    Unknown(String),
+}
+
+/// Ask `provider` alone (unlike [`list`]) whether the key and `model` work.
+pub async fn verify(home: &Path, provider: &str, model: &str) -> Verified {
+    let listed = async {
+        let ids = |list: Vec<ModelChoice>| list.into_iter().map(|c| c.model).collect::<Vec<_>>();
+        if let Some(service) = crate::provider::hosted::Service::parse(provider) {
+            let hosted = crate::provider::hosted::HostedProvider::configured(
+                home,
+                service,
+                model.to_string(),
+                None,
+            )?;
+            let (list, warning) = hosted.list_models_report().await;
+            // With a warning the list is only a stand-in.
+            anyhow::ensure!(warning.is_none(), "{}", warning.unwrap_or_default());
+            return list.map(ids);
+        }
+        if matches!(provider, "openai" | "ollama") {
+            use crate::{config, provider::openai::OpenAiProvider};
+            let (url, key) = if provider == "ollama" {
+                (config::ollama_url(), None)
+            } else {
+                let (url, key, _) = config::openai_config(home)?;
+                (url.context("no base URL")?, key)
+            };
+            return OpenAiProvider::with_label(provider.into(), url, key, String::new())
+                .list_models()
+                .await;
+        }
+        let definition = crate::provider::custom::get(home, provider)?
+            .ok_or_else(|| anyhow::anyhow!("no saved provider `{provider}`"))?;
+        crate::provider::custom::discover(&definition)
+            .await
+            .map(ids)
+    };
+    let limit = std::time::Duration::from_secs(8);
+    match tokio::time::timeout(limit, listed).await {
+        // Some lists add a prefix or a tag to the id that requests use.
+        Ok(Ok(ids)) if ids.is_empty() => Verified::Unknown("it lists no models".into()),
+        Ok(Ok(ids)) => {
+            let same = |id: &String| {
+                id == model
+                    || id.rsplit('/').next() == Some(model)
+                    || id.strip_suffix(":latest") == Some(model)
+            };
+            if ids.iter().any(same) {
+                Verified::Listed
+            } else {
+                Verified::NotListed
+            }
+        }
+        Ok(Err(e)) if crate::provider::custom::is_auth_error(&e) => Verified::Refused,
+        Ok(Err(e)) => Verified::Unknown(short(&format!("{e:#}"))),
+        Err(_) => Verified::Unknown("no answer within 8 seconds".into()),
+    }
+}
+
 #[allow(dead_code)] // Used by the catalog once the UI calls list.
 fn same_url(a: &str, b: &str) -> bool {
     match (
@@ -298,20 +367,114 @@ pub fn build(
 
 /// Remember the last picked model so the next launch starts with it.
 pub fn save_last(home: &Path, choice: &ModelChoice, effort: Option<&str>) -> Result<()> {
+    let path = home.join("last-model.json");
+    // A file that does not parse is replaced, as before.
+    let before = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<crate::config::LastModel>(&b).ok())
+        .unwrap_or_default();
+    let mut models = before.models;
+    if !before.model.is_empty() {
+        models.entry(before.provider).or_insert(before.model);
+    }
+    models.insert(choice.provider.clone(), choice.model.clone());
     let last = crate::config::LastModel {
         provider: choice.provider.clone(),
         model: choice.model.clone(),
         effort: effort.filter(|e| *e != "auto").map(str::to_owned),
+        models,
     };
-    crate::config::write_private(
-        &home.join("last-model.json"),
-        &serde_json::to_vec_pretty(&last)?,
-    )
+    crate::config::write_private(&path, &serde_json::to_vec_pretty(&last)?)
+}
+
+/// Change or forget the model remembered for `provider`, if there is one.
+pub(crate) fn replace_last(home: &Path, provider: &str, model: Option<&str>) -> Result<()> {
+    let path = home.join("last-model.json");
+    let Some(mut last) = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<crate::config::LastModel>(&b).ok())
+    else {
+        return Ok(());
+    };
+    if last.models.remove(provider).is_none() {
+        return Ok(());
+    }
+    if let Some(model) = model {
+        last.models.insert(provider.into(), model.into());
+    }
+    crate::config::write_private(&path, &serde_json::to_vec_pretty(&last)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_model_of_each_provider_is_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let last = |p| crate::config::last_model_for(home.path(), p);
+        assert_eq!(last("ollama"), None);
+        // As an older nyq wrote it.
+        let old = r#"{"provider": "ollama", "model": "first", "effort": null}"#;
+        std::fs::write(home.path().join("last-model.json"), old).unwrap();
+        assert_eq!(last("ollama").as_deref(), Some("first"));
+        for (provider, model) in [("work", "big"), ("work", "small")] {
+            let choice = ModelChoice {
+                provider: provider.into(),
+                model: model.into(),
+                ..Default::default()
+            };
+            save_last(home.path(), &choice, None).unwrap();
+        }
+        assert_eq!(last("ollama").as_deref(), Some("first"));
+        assert_eq!(last("work").as_deref(), Some("small"));
+        assert_eq!(last("other"), None);
+        // Replaced or removed providers do not keep an old choice.
+        replace_last(home.path(), "ollama", Some("new")).unwrap();
+        assert_eq!(last("ollama").as_deref(), Some("new"));
+        replace_last(home.path(), "ollama", None).unwrap();
+        assert_eq!(last("ollama"), None);
+        assert_eq!(last("work").as_deref(), Some("small"));
+    }
+
+    #[tokio::test]
+    async fn verify_tells_a_refused_key_from_a_missing_model() {
+        use crate::provider::custom::{self, Definition, Protocol};
+        let list = r#"{"data":[{"id":"vendor/small"},{"id":"big"}]}"#;
+        for (status, body, model, expected) in [
+            ("200 OK", list, "big", Verified::Listed),
+            ("200 OK", list, "small", Verified::Listed),
+            ("200 OK", list, "other", Verified::NotListed),
+            ("401 Unauthorized", "{}", "big", Verified::Refused),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 2048]).await.unwrap();
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let home = tempfile::tempdir().unwrap();
+            let definition = Definition {
+                id: "work".into(),
+                protocol: Protocol::Openai,
+                base_url,
+                api_key: Some("k".into()),
+                model: model.into(),
+                ..Default::default()
+            };
+            custom::save(home.path(), &definition).unwrap();
+            assert_eq!(verify(home.path(), "work", model).await, expected);
+        }
+        let home = tempfile::tempdir().unwrap();
+        let missing = verify(home.path(), "gone", "m").await;
+        assert!(matches!(missing, Verified::Unknown(_)), "{missing:?}");
+    }
 
     #[tokio::test]
     async fn custom_catalog_falls_back_except_for_rejected_credentials() {
@@ -561,7 +724,9 @@ mod tests {
         };
         assert_eq!(
             read(),
-            serde_json::json!({"provider":"codex","model":"test","effort":"low"})
+            serde_json::json!({
+                "provider":"codex","model":"test","effort":"low","models":{"codex":"test"}
+            })
         );
         save_last(dir.path(), &choice, None).unwrap();
         assert!(read()["effort"].is_null());

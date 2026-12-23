@@ -1390,10 +1390,10 @@ pub fn shell_command(
             // A read-only or missing home (containers, CI images) must not
             // break every sandboxed command: without the private cache the
             // command runs as before, with global caches unwritable.
-            match plan.prepare() {
-                Ok(()) => {
+            match plan.prepare(cwd, script) {
+                Ok(in_use) => {
                     adjusted.writable.push(plan.root.clone());
-                    cache_plan = Some(plan);
+                    cache_plan = Some((plan, in_use));
                 }
                 Err(e) => warn_cache_unavailable(&plan.root, &e),
             }
@@ -1407,6 +1407,9 @@ pub fn shell_command(
     };
     let mut c = shell_process(&argv);
     c.current_dir(cwd);
+    if let Some(colors) = crate::ui::theme::colorfgbg() {
+        c.env("COLORFGBG", colors);
+    }
     // The helper process and the shell it spawns both inherit the scrubbed set.
     if policy.mode != Mode::Off {
         crate::envscrub::apply_sandbox(&mut c, &crate::envscrub::sandbox_passthrough());
@@ -1418,7 +1421,22 @@ pub fn shell_command(
     } else if crate::envscrub::enabled() {
         crate::envscrub::apply(&mut c, &crate::envscrub::passthrough());
     }
-    if let Some(plan) = cache_plan {
+    if let Some((plan, in_use)) = cache_plan {
+        // The command and its children inherit the lock that keeps their
+        // caches from being pruned.
+        #[cfg(unix)]
+        // SAFETY: `fcntl` is async-signal-safe.
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            c.pre_exec(move || {
+                if libc::fcntl(in_use.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        #[cfg(not(unix))]
+        let () = in_use;
         // Cache redirection is part of the sandbox policy, not inheritable
         // user state: apply it after CI environment scrubbing as well. Keep
         // the original Cargo home visible to the Linux helper's credential
@@ -1931,6 +1949,7 @@ fn exec_allow_dirs(roots: &[PathBuf]) -> Vec<PathBuf> {
             dirs.push(if bin { path.join("bin") } else { path });
         }
     }
+    dirs.extend(cache::linked_sources());
     for root in roots {
         if !scratch_exec_root(root) {
             dirs.push(root.clone());

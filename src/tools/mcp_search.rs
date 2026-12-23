@@ -20,6 +20,9 @@ const MAX_RESULTS: usize = 20;
 
 pub(crate) const SEARCH: &str = "mcp_search_tools";
 pub(crate) const SELECT: &str = "mcp_select_tool";
+pub(crate) const FROM_SHELL: &str = " For a large or filtered result, call the tool from a foreground bash command \
+    instead, without selecting it: `nyq mcp call NAME '{\"arg\": 1}' > out.json`. Only what the command prints \
+    reaches you; `nyq mcp call help NAME` lists a tool's arguments.";
 
 pub(crate) fn is_mcp(name: &str) -> bool {
     name.starts_with("mcp__")
@@ -181,6 +184,35 @@ fn skill_hits(skills: &[crate::skills::Skill], terms: &[String], limit: usize) -
     out
 }
 
+/// The tools that match `query`, best first.
+pub(crate) fn ranked<'a>(
+    mcp: &'a [ToolSpec],
+    origins: &BTreeMap<String, (String, String)>,
+    query: &str,
+) -> Vec<&'a ToolSpec> {
+    let terms = words(query);
+    let mut hits: Vec<(usize, &ToolSpec)> = mcp
+        .iter()
+        .map(|s| (score(s, origins.get(&s.name), &terms), s))
+        .filter(|(n, _)| *n > 0)
+        .collect();
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    hits.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Server text on one line of at most `max` characters.
+pub(crate) fn one_line_of(text: &str, max: usize) -> String {
+    let text: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
+    }
+}
+
 /// Ranked matches for `query`, formatted for the model: MCP tools, the
 /// instructions (`notes`, by server name) of the servers that matched, then
 /// matching skills.
@@ -205,12 +237,7 @@ pub(crate) fn search(
         .and_then(Value::as_u64)
         .map_or(DEFAULT_RESULTS, |n| n as usize)
         .clamp(1, MAX_RESULTS);
-    let mut hits: Vec<(usize, &ToolSpec)> = mcp
-        .iter()
-        .map(|s| (score(s, origins.get(&s.name), &terms), s))
-        .filter(|(n, _)| *n > 0)
-        .collect();
-    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    let hits = ranked(mcp, origins, query);
     let skills = skill_hits(skills, &terms, limit);
     if hits.is_empty() {
         return Ok((
@@ -228,7 +255,7 @@ pub(crate) fn search(
     let mut out = String::new();
     let mut matched: Vec<&str> = Vec::new();
     let mut labels: Vec<Label> = Vec::new();
-    for (_, spec) in hits.into_iter().take(limit) {
+    for spec in hits.into_iter().take(limit) {
         if let Some((server, _)) = origins.get(&spec.name) {
             let label = Label::Mcp(server.clone());
             if !labels.contains(&label) {

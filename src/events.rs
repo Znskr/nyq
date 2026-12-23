@@ -164,6 +164,36 @@ pub fn tail(session: &Path, n: usize) -> Vec<Value> {
     all[all.len().saturating_sub(n)..].to_vec()
 }
 
+/// Whether a session's log says a turn is running; None without a record.
+pub fn turn_running(session: &Path) -> Option<bool> {
+    tail(session, usize::MAX).iter().rev().find_map(|r| {
+        match (r["agent"].as_str()?, r["kind"].as_str()?) {
+            ("root", "turn_start") => Some(true),
+            ("root", "turn_end") => Some(false),
+            _ => None,
+        }
+    })
+}
+
+/// When the session's last turn began, if it never ended: nyq stopped while
+/// it ran. None as well when the log cannot tell.
+pub fn interrupted_turn(session: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
+    let text = std::fs::read_to_string(path_for(session)).ok()?;
+    let last = text
+        .lines()
+        .rev()
+        .filter(|l| l.contains("\"turn_") || l.contains("\"log_full\""))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|r| match r["kind"].as_str() {
+            Some("turn_start" | "turn_end") => r["agent"] == "root",
+            kind => kind == Some("log_full"),
+        })?;
+    if last["kind"] != "turn_start" {
+        return None;
+    }
+    last["ts"].as_str()?.parse().ok()
+}
+
 /// One line per record, for `nyq session events`.
 pub fn render(records: &[Value]) -> Vec<String> {
     records
@@ -318,6 +348,21 @@ pub fn record_request(home: &Path, session: &str, r: &Recorded) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_says_whether_a_turn_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("a.jsonl");
+        assert_eq!(turn_running(&session), None);
+        let line =
+            |agent: &str, kind: &str| format!("{{\"agent\":\"{agent}\",\"kind\":\"{kind}\"}}\n");
+        let mut log = line("root", "turn_start") + &line("scout", "turn_end");
+        std::fs::write(path_for(&session), &log).unwrap();
+        assert_eq!(turn_running(&session), Some(true));
+        log += &line("root", "turn_end");
+        std::fs::write(path_for(&session), &log).unwrap();
+        assert_eq!(turn_running(&session), Some(false));
+    }
 
     #[test]
     fn outcomes_name_the_kind_of_failure() {
@@ -487,5 +532,29 @@ mod tests {
             let shown = clip(&format!("{} {key}", "x".repeat(pad)));
             assert!(!shown.contains("a1B2"), "{pad}: {shown}");
         }
+    }
+
+    #[test]
+    fn a_turn_without_an_end_was_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        assert!(interrupted_turn(&session).is_none());
+        let root = Trace {
+            path: path_for(&session),
+            agent: "root".into(),
+            parent_call: None,
+        };
+        let child = Trace {
+            agent: "subagent:x".into(),
+            ..root.clone()
+        };
+        record(&root, "turn_start", json!({"turn": "1"}));
+        record(&child, "turn_start", json!({"turn": "2"}));
+        record(&child, "turn_end", json!({"turn": "2"}));
+        record(&root, "tool_end", json!({"summary": "\"turn_end\""}));
+        let began = interrupted_turn(&session).unwrap();
+        assert!((chrono::Utc::now() - began).num_seconds() < 60);
+        record(&root, "turn_end", json!({"turn": "1"}));
+        assert!(interrupted_turn(&session).is_none());
     }
 }

@@ -104,11 +104,17 @@ data class Options(
     val onPermission: (suspend (PermissionRequest) -> PermissionAnswer)? = null,
 )
 
+/**
+ * [stopReason] is `end_turn`, `cancelled`, `max_tokens` (the reply kept reaching the
+ * output limit), `max_turn_requests` (a step, time or cost limit) or `refusal`.
+ */
 data class TurnResult(val text: String, val stopReason: String)
 
 sealed interface Event {
     data class TextDelta(val text: String) : Event
     data class ThinkingDelta(val text: String) : Event
+    /** A status message from nyq, not from the model. */
+    data class Notice(val text: String) : Event
     data class ToolCall(val data: JSONObject) : Event
     data class ToolUpdate(val data: JSONObject) : Event
     /** Any other ACP session update; its "sessionUpdate" names it. */
@@ -307,7 +313,10 @@ class Session internal constructor(val agent: Agent, val id: String) {
             events.trySend(
                 when (update.optString("sessionUpdate")) {
                     "agent_message_chunk" -> Event.TextDelta(chunk).also { answer.append(chunk) }
-                    "agent_thought_chunk" -> Event.ThinkingDelta(chunk)
+                    "agent_thought_chunk" -> {
+                        val nyq = update.optJSONObject("_meta")?.optJSONObject("nyq")
+                        if (nyq?.optBoolean("notice") == true) Event.Notice(chunk) else Event.ThinkingDelta(chunk)
+                    }
                     "tool_call" -> Event.ToolCall(update)
                     "tool_call_update" -> Event.ToolUpdate(update)
                     else -> Event.Update(update)

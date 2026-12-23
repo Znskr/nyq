@@ -534,6 +534,17 @@ mod tests {
         assert_eq!(store(d.path()).unwrap().lock().unwrap().jobs.len(), 1);
         assert!(enqueue(d.path(), "other", &args).is_err());
     }
+    /// Open a store that was just closed. A process that another test is
+    /// starting right now has a copy of the lock for a moment.
+    fn reopen(dir: &Path) -> Store {
+        for _ in 0..100 {
+            if let Ok(store) = Store::open(dir) {
+                return store;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Store::open(dir).unwrap()
+    }
     #[test]
     fn restart_marks_running_interrupted_and_preserves_queue() {
         let d = tempfile::tempdir().unwrap();
@@ -550,7 +561,7 @@ mod tests {
         s.commit(vec![j("running"), j("queued")]).unwrap();
         assert!(Store::open(d.path()).is_err());
         drop(s);
-        let s = Store::open(d.path()).unwrap();
+        let s = reopen(d.path());
         assert_eq!(s.jobs[0].state, "interrupted");
         assert_eq!(s.jobs[1].state, "queued");
     }
@@ -569,7 +580,7 @@ mod tests {
         };
         s.commit(vec![job("running"), job("queued")]).unwrap();
         drop(s);
-        let s = Store::open(d.path()).unwrap();
+        let s = reopen(d.path());
         assert!(s.jobs.iter().all(|j| j.state == "interrupted"));
         assert!(s.jobs[1]
             .result
@@ -603,7 +614,7 @@ mod tests {
         s.commit(vec![]).unwrap();
         s.file.write_all(b"{partial").unwrap();
         drop(s);
-        let mut s = Store::open(d.path()).unwrap();
+        let mut s = reopen(d.path());
         assert_eq!(s.sequence, 1);
         s.file.write_all(b"invalid\n").unwrap();
         drop(s);

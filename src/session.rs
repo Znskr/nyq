@@ -1157,6 +1157,12 @@ fn lock_session(path: &Path) -> Result<File> {
     }
 }
 
+/// Whether some nyq process has this session open.
+pub fn is_open(path: &Path) -> bool {
+    crate::tools::safeio::open_read_private(&lock_path(path), false)
+        .is_ok_and(|f| matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
 /// `<id>.jsonl` → `<id>.jsonl.lock`.
 fn lock_path(path: &Path) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
@@ -1728,6 +1734,49 @@ pub fn format_summary(meta: &Meta, items: &[Item]) -> String {
     crate::textsafe::escape_controls(&out)
 }
 
+/// The last `n` finished turns, oldest first, each as its messages and the
+/// names of the tools it called. `running`: the newest turn has not ended.
+pub fn last_turns(items: &[Item], n: usize, running: bool) -> Vec<Vec<serde_json::Value>> {
+    let mut turns: Vec<Vec<serde_json::Value>> = Vec::new();
+    for item in items {
+        let entry = match item {
+            Item::User { text, .. } => {
+                turns.push(Vec::new());
+                serde_json::json!({"user": text})
+            }
+            Item::Assistant { text } if !text.trim().is_empty() => {
+                serde_json::json!({"assistant": text.trim()})
+            }
+            Item::ToolCall { name, .. } => serde_json::json!({"tool": name}),
+            _ => continue,
+        };
+        match turns.last_mut() {
+            Some(turn) => turn.push(entry),
+            None => turns.push(vec![entry]),
+        }
+    }
+    if running {
+        turns.pop();
+    }
+    turns.split_off(turns.len().saturating_sub(n))
+}
+
+pub fn format_turns(title: &str, turns: &[Vec<serde_json::Value>]) -> String {
+    let mut out = format!("{title}\n");
+    if turns.is_empty() {
+        out.push_str("\n(no finished turns)\n");
+    }
+    for entry in turns.iter().flatten().filter_map(|e| e.as_object()) {
+        for (kind, text) in entry {
+            let text = text.as_str().unwrap_or_default();
+            let gap = if kind == "tool" { "" } else { "\n" };
+            out.push_str(&format!("{gap}{kind}: {text}\n"));
+        }
+    }
+    // Saved text must not be able to drive the terminal it is shown on.
+    crate::textsafe::escape_controls(&out)
+}
+
 fn preview_line(text: &str) -> String {
     first_line(text, 120)
 }
@@ -2050,8 +2099,6 @@ fn tail_start(items: &[Item]) -> usize {
         .map_or(0, |p| p + 1)
 }
 
-/// `nyq doctor`: how many sessions are saved, and each one that can't be
-/// resumed as is, with the command that repairs it.
 /// What [`health`] found in the sessions directory.
 #[derive(Debug, Default, PartialEq)]
 pub struct Health {
@@ -2061,20 +2108,34 @@ pub struct Health {
     pub problems: Vec<String>,
     /// Ids of readable sessions in an older format (`nyq session migrate`).
     pub outdated: Vec<String>,
+    /// Older sessions that were not read.
+    pub unread: usize,
 }
 
-pub fn health(dir: &Path) -> Health {
+/// `nyq doctor`: how many sessions are saved, and each of the `newest` that
+/// can't be resumed as is, with the command that repairs it. Stops reading
+/// after `limit`.
+pub fn health(dir: &Path, newest: usize, limit: std::time::Duration) -> Health {
     let Ok(entries) = fs::read_dir(dir) else {
         return Health::default();
     };
-    let mut count = 0;
+    let started = std::time::Instant::now();
     let mut problems = Vec::new();
     let mut outdated = Vec::new();
-    for path in entries.flatten().map(|e| e.path()) {
-        if path.extension().is_none_or(|x| x != "jsonl") {
-            continue;
+    let mut paths: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
+    let count = paths.len();
+    paths
+        .sort_by_cached_key(|p| std::cmp::Reverse(fs::metadata(p).and_then(|m| m.modified()).ok()));
+    let mut read = 0;
+    for path in paths {
+        if read == newest || started.elapsed() > limit {
+            break;
         }
-        count += 1;
+        read += 1;
         let id = path
             .file_stem()
             .unwrap_or_default()
@@ -2115,7 +2176,65 @@ pub fn health(dir: &Path) -> Health {
         count,
         problems,
         outdated,
+        unread: count - read,
     }
+}
+
+/// Files that belong to sessions whose transcript is gone, by session. Anything changed
+/// within a day, or whose session is open, is left out: a run with
+/// `--no-save` has no transcript either.
+pub fn leftovers(home: &Path, dir: &Path) -> Vec<Vec<PathBuf>> {
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    let mut found: BTreeMap<String, Option<Vec<PathBuf>>> = BTreeMap::new();
+    let parents = [
+        dir.to_path_buf(),
+        home.join("artifacts"),
+        home.join("requests"),
+    ];
+    for entry in parents.iter().flat_map(fs::read_dir).flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let id = match name.split_once('.') {
+            Some((
+                id,
+                "jsonl.lock" | "calls" | "meta" | "summary" | "usage" | "events" | "agents",
+            )) if entry.path().parent() == Some(dir) => id,
+            None if entry.path().parent() != Some(dir) => name.as_str(),
+            _ => continue,
+        };
+        let transcript = dir.join(format!("{id}.jsonl"));
+        if uuid::Uuid::parse_str(id).is_err() || transcript.symlink_metadata().is_ok() {
+            continue;
+        }
+        // One recent file means the whole session is.
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > day));
+        let files = found
+            .entry(id.to_string())
+            .or_insert_with(|| Some(Vec::new()));
+        match files {
+            Some(paths) if old && !is_open(&transcript) => paths.push(entry.path()),
+            _ => *files = None,
+        }
+    }
+    found.into_values().flatten().collect()
+}
+
+/// Remove them; returns what could not be. Links are removed, not followed.
+pub fn remove_leftovers(found: &[Vec<PathBuf>]) -> Vec<String> {
+    let mut failed = Vec::new();
+    for path in found.iter().flatten() {
+        let result = match path.symlink_metadata() {
+            Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+            Ok(_) => fs::remove_file(path),
+            Err(_) => Ok(()),
+        };
+        if let Err(e) = result {
+            failed.push(format!("{}: {e}", path.display()));
+        }
+    }
+    failed
 }
 
 /// Synthetic results for trailing tool calls that never got one, so the next
@@ -2163,6 +2282,104 @@ mod tests {
     use std::fs::OpenOptions;
 
     use super::*;
+
+    #[test]
+    fn last_turns_leave_out_the_running_one() {
+        let user = |t: &str| Item::User {
+            text: t.into(),
+            images: Vec::new(),
+            labels: Default::default(),
+        };
+        let said = |t: &str| Item::Assistant { text: t.into() };
+        let items = [
+            user("one"),
+            said("1"),
+            user("two"),
+            said("2"),
+            user("three"),
+        ];
+        let text = |n, running| format_turns("T", &last_turns(&items, n, running));
+        assert_eq!(text(1, true), "T\n\nuser: two\n\nassistant: 2\n");
+        assert_eq!(text(1, false), "T\n\nuser: three\n");
+        assert_eq!(last_turns(&items, 9, true).len(), 2);
+        assert!(text(1, true).contains("two") && last_turns(&[], 3, true).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leftovers_are_old_files_without_a_transcript() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        let [gone, kept, fresh] = std::array::from_fn(|_| uuid::Uuid::new_v4().to_string());
+        let outside = home.path().join("outside");
+        for d in [
+            dir.join(format!("{gone}.agents")),
+            home.path().join("artifacts").join(&gone),
+            outside.clone(),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let link = dir.join(format!("{gone}.agents/link"));
+        std::os::unix::fs::symlink(&outside, link).unwrap();
+        for name in [
+            format!("{gone}.meta"),
+            format!("{kept}.meta"),
+            format!("{kept}.jsonl"),
+            format!("{fresh}.meta"),
+            "notes.meta".into(),
+        ] {
+            fs::write(dir.join(name), "{}").unwrap();
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86400);
+        let age = |p: PathBuf| File::open(p).unwrap().set_modified(old).unwrap();
+        for name in ["agents", "meta"] {
+            age(dir.join(format!("{gone}.{name}")));
+        }
+        assert!(
+            leftovers(home.path(), &dir).is_empty(),
+            "its artifacts are new"
+        );
+        age(home.path().join("artifacts").join(&gone));
+        age(dir.join(format!("{kept}.meta")));
+        age(dir.join("notes.meta"));
+        let found = leftovers(home.path(), &dir);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].len(), 3);
+        assert!(found[0].iter().all(|p| p.to_string_lossy().contains(&gone)));
+        assert!(remove_leftovers(&found).is_empty());
+        assert!(leftovers(home.path(), &dir).is_empty());
+        assert!(outside.is_dir() && dir.join(format!("{fresh}.meta")).exists());
+    }
+
+    #[test]
+    fn health_reads_the_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, age) in [("old", 100), ("new", 0)] {
+            let path = dir.path().join(format!("{name}.jsonl"));
+            fs::write(&path, "broken").unwrap();
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        }
+        let found = health(dir.path(), 1, std::time::Duration::MAX);
+        assert_eq!((found.count, found.unread), (2, 1));
+        assert!(found.problems[0].starts_with("new:"), "{found:?}");
+    }
+
+    #[test]
+    fn an_open_session_is_seen_without_taking_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        assert!(!is_open(&path));
+        let held = lock_session(&path).unwrap();
+        assert!(is_open(&path));
+        drop(held);
+        assert!(!is_open(&path));
+    }
 
     fn user(t: &str) -> Item {
         Item::user(t)
@@ -2604,7 +2821,7 @@ mod tests {
         // the strict reader (`nyq doctor`) still names the damage.
         assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
         assert!(read_items(bytes.as_bytes(), &path).is_err());
-        let problems = health(dir).problems;
+        let problems = health(dir, usize::MAX, std::time::Duration::MAX).problems;
         assert!(
             problems.iter().any(|p| p.contains("corrupt lines")),
             "{problems:?}"
@@ -3129,7 +3346,10 @@ mod tests {
     fn health_names_the_repair_for_each_broken_session() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        assert_eq!(health(&dir.join("missing")), Health::default());
+        assert_eq!(
+            health(&dir.join("missing"), usize::MAX, std::time::Duration::MAX),
+            Health::default()
+        );
         let mut good = Session::create(dir, Path::new("/w"), "m").unwrap();
         good.append(&user("fine")).unwrap();
         good.flush().unwrap();
@@ -3143,7 +3363,8 @@ mod tests {
             count,
             problems,
             outdated,
-        } = health(dir);
+            ..
+        } = health(dir, usize::MAX, std::time::Duration::MAX);
         assert_eq!(count, 3);
         assert!(outdated.is_empty());
         assert_eq!(
@@ -3219,7 +3440,7 @@ mod tests {
             assert_eq!(load(dir, id, Path::new("/w")).unwrap().2, vec![user("old")]);
         }
         assert_eq!(
-            health(dir).outdated,
+            health(dir, usize::MAX, std::time::Duration::MAX).outdated,
             ["older-busy", "older-corrupt"],
             "migrated sessions are no longer flagged"
         );

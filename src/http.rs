@@ -47,9 +47,66 @@ fn check_ca(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The variables that name a proxy for `https://` requests.
+const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
+
+/// Why nyq cannot use the proxy that the variable `name` sets.
+pub fn proxy_problem(name: &str, value: &str) -> Option<String> {
+    if !PROXY_VARS.contains(&name) && !matches!(name, "HTTP_PROXY" | "http_proxy") {
+        return None;
+    }
+    let (scheme, _) = value.split_once("://")?;
+    (!scheme.eq_ignore_ascii_case("http")).then(|| {
+        format!("{name}: nyq cannot use a {scheme} proxy, only http://HOST:PORT (it carries https:// requests too)")
+    })
+}
+
+/// [`proxy_problem`] for each proxy variable that is set.
+pub fn proxy_problems() -> Vec<String> {
+    PROXY_VARS
+        .iter()
+        .filter_map(|name| proxy_problem(name, std::env::var(name).ok()?.trim()))
+        .collect()
+}
+
+fn refused_by_proxy(error: &reqwest::Error, what: &str) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(e) = source {
+        if e.to_string().starts_with("tunnel error: ") && e.to_string().contains(what) {
+            return true;
+        }
+        source = e.source();
+    }
+    false
+}
+
+/// A failed request, saying so when the proxy is what failed.
+pub fn explain(error: reqwest::Error) -> anyhow::Error {
+    let var = PROXY_VARS
+        .into_iter()
+        .find(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
+        .unwrap_or("HTTPS_PROXY");
+    let why = if refused_by_proxy(&error, "authorization required") {
+        format!("the proxy in {var} wants a name and password: http://USER:PASSWORD@HOST:PORT")
+    } else if refused_by_proxy(&error, "underlying connection") {
+        format!("cannot connect to the proxy in {var}")
+    } else if refused_by_proxy(&error, "") {
+        format!("the proxy in {var} refused the connection to this address")
+    } else {
+        return error.into();
+    };
+    anyhow::Error::new(error).context(why)
+}
+
 pub fn builder() -> reqwest::ClientBuilder {
     init();
+    // Probe a silent connection every 5 seconds: one that died with the
+    // network is noticed soon after it returns, and after 45 seconds without
+    // an answer at the latest. A server that is only thinking still answers.
     reqwest::Client::builder()
+        .tcp_keepalive(Duration::from_secs(15))
+        .tcp_keepalive_interval(Duration::from_secs(5))
+        .tcp_keepalive_retries(6)
 }
 
 #[cfg(test)]
@@ -223,7 +280,11 @@ pub enum SendFailureStage {
 /// must win first: reqwest wraps connect and request failures in the same
 /// top-level `is_request` kind. A timeout or request/body error that is not
 /// also a connect error is ambiguous and therefore treated as after-send.
+/// A proxy that wants a password will not change its mind: None.
 pub fn send_failure_stage(error: &reqwest::Error) -> Option<SendFailureStage> {
+    if refused_by_proxy(error, "authorization required") {
+        return None;
+    }
     if error.is_connect() {
         return Some(SendFailureStage::BeforeSend);
     }
@@ -240,7 +301,7 @@ pub async fn send_with_header_timeout(
     timeout: Duration,
 ) -> anyhow::Result<reqwest::Response> {
     match tokio::time::timeout(timeout, request.send()).await {
-        Ok(response) => Ok(response?),
+        Ok(response) => response.map_err(explain),
         Err(_) => Err(HeaderTimeout { timeout }.into()),
     }
 }
@@ -339,6 +400,52 @@ mod tests {
             "",
         ] {
             assert!(!secure_url(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn proxies_nyq_cannot_use_are_named_without_their_password() {
+        let p = proxy_problem("https_proxy", "socks5://me:secret@127.0.0.1:1").unwrap();
+        assert!(
+            p.starts_with("https_proxy: nyq cannot use a socks5 proxy"),
+            "{p}"
+        );
+        assert!(!p.contains("secret"));
+        assert!(proxy_problem("HTTPS_PROXY", "http://127.0.0.1:1").is_none());
+        assert!(proxy_problem("HTTPS_PROXY", "127.0.0.1:1").is_none());
+        assert!(proxy_problem("NO_PROXY", "a://b").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_refuses_is_named() {
+        for (status, says, retry) in [
+            (
+                "407 Proxy Authentication Required",
+                "wants a name and password",
+                false,
+            ),
+            ("403 Forbidden", "refused the connection", true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 1024]).await.unwrap();
+                let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let client = builder()
+                .proxy(reqwest::Proxy::https(proxy).unwrap())
+                .build()
+                .unwrap();
+            let error = client.get("https://nyq.invalid/").send().await.unwrap_err();
+            assert_eq!(send_failure_stage(&error).is_some(), retry);
+            let text = format!("{:#}", explain(error));
+            assert!(
+                text.starts_with("the proxy in ") && text.contains(says),
+                "{text}"
+            );
         }
     }
 

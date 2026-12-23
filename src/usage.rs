@@ -23,29 +23,41 @@ const COMPACT_AT: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
 pub enum Period {
+    /// Since local midnight.
+    Today,
     #[value(name = "24h")]
     Day,
     #[value(name = "7d")]
     Week,
+    /// Since the first of this month.
+    #[value(name = "month")]
+    ThisMonth,
     #[default]
     #[value(name = "30d")]
     Month,
 }
 impl Period {
-    fn hours(self) -> i64 {
+    fn start(self, now: DateTime<Utc>) -> DateTime<Utc> {
+        use chrono::Datelike;
+        let today = now.with_timezone(&chrono::Local).date_naive();
+        let midnight = |day: chrono::NaiveDate| {
+            day.and_time(chrono::NaiveTime::MIN)
+                .and_local_timezone(chrono::Local)
+                .earliest()
+                // Midnight can be missing on a day the clocks change.
+                .map_or(now - chrono::Duration::hours(24), |t| t.to_utc())
+        };
         match self {
-            Self::Day => 24,
-            Self::Week => 168,
-            Self::Month => 720,
+            Self::Today => midnight(today),
+            Self::Day => now - chrono::Duration::hours(24),
+            Self::Week => now - chrono::Duration::days(7),
+            Self::ThisMonth => midnight(today.with_day(1).unwrap_or(today)),
+            Self::Month => now - chrono::Duration::days(30),
         }
     }
     pub fn parse(s: &str) -> Result<Self> {
-        match s {
-            "24h" => Ok(Self::Day),
-            "7d" => Ok(Self::Week),
-            "30d" => Ok(Self::Month),
-            _ => anyhow::bail!("period must be 24h, 7d or 30d"),
-        }
+        <Self as clap::ValueEnum>::from_str(s, false)
+            .map_err(|_| anyhow::anyhow!("period must be today, 24h, 7d, month or 30d"))
     }
 }
 #[derive(Serialize, Deserialize, Debug)]
@@ -271,7 +283,7 @@ pub struct Report {
 }
 impl Report {
     fn add(&mut self, r: Record, period: Period, now: DateTime<Utc>) {
-        if r.ts < now - chrono::Duration::hours(period.hours()) || r.ts > now {
+        if r.ts < period.start(now) || r.ts > now {
             return;
         }
         self.push(r);
@@ -381,7 +393,7 @@ fn show_to(home: &Path, period: Period, json: bool, cli: bool) -> Result<()> {
     }
     Ok(())
 }
-/// `/usage [session|24h|7d|30d]` (also `/cost`).
+/// `/usage [session|today|24h|7d|month|30d]` (also `/cost`).
 pub fn slash(home: &Path, args: &[&str], session: Option<&str>) -> Result<()> {
     match args {
         ["session"] => {
@@ -397,10 +409,11 @@ pub fn slash(home: &Path, args: &[&str], session: Option<&str>) -> Result<()> {
         [] => show(home, Period::Month, false),
         [p] => show(
             home,
-            Period::parse(p).map_err(|_| anyhow::anyhow!("usage: /usage [session|24h|7d|30d]"))?,
+            Period::parse(p)
+                .map_err(|_| anyhow::anyhow!("usage: /usage [session|today|24h|7d|month|30d]"))?,
             false,
         ),
-        _ => anyhow::bail!("usage: /usage [session|24h|7d|30d]"),
+        _ => anyhow::bail!("usage: /usage [session|today|24h|7d|month|30d]"),
     }
 }
 
@@ -426,8 +439,11 @@ impl Report {
             }
             v
         };
+        let now = Utc::now();
+        let start = period.start(now);
         serde_json::json!({
-            "period_hours": period.hours(),
+            "period_hours": ((now - start).num_minutes() as f64 / 60.0).round() as i64,
+            "since": start.to_rfc3339(),
             "providers": self.providers.iter()
                 .map(|(p, t)| with(t.to_json(), &[("provider", p)]))
                 .collect::<Vec<_>>(),
@@ -1081,6 +1097,20 @@ pub mod tokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_periods_start_at_local_midnight() {
+        use chrono::{Datelike, Timelike};
+        let now = Utc::now();
+        let today = Period::parse("today").unwrap().start(now);
+        assert!(today <= now && now - today <= chrono::Duration::hours(25));
+        let month = Period::parse("month").unwrap().start(now);
+        let local = month.with_timezone(&chrono::Local);
+        assert_eq!((local.day(), local.minute()), (1, 0));
+        assert!(month <= today);
+        assert!(Period::parse("year").is_err());
+    }
+
     #[test]
     fn private_concurrent_append_recovers_truncated_tail() {
         let dir = tempfile::tempdir().unwrap();

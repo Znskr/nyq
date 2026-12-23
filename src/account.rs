@@ -206,13 +206,17 @@ fn read_settings(home: &Path) -> Value {
     crate::settings::file::read_user(home).map_or(Value::Null, Value::Object)
 }
 
-/// The model a provider starts with: `settings.toml` `models.<id>`, else its default.
+/// The model a provider starts with: `settings.toml` `models.<id>`, else the
+/// one last picked for it, else its default.
 fn default_model(home: &Path, id: &str) -> Option<String> {
     if let Some(m) = read_settings(home)["models"][id]
         .as_str()
         .filter(|m| !m.trim().is_empty())
     {
         return Some(m.to_string());
+    }
+    if let Some(m) = config::last_model_for(home, id) {
+        return Some(m);
     }
     match id {
         "zalthar" => Some(crate::provider::zalthar::default_model(home)),
@@ -611,6 +615,8 @@ async fn add_custom(home: &Path, prompt: &ConnectionPrompt<'_>) -> Result<String
         definition.model = model;
     }
     custom::save(home, &definition)?;
+    // A model picked for an earlier provider of this name no longer counts.
+    crate::models::replace_last(home, &definition.id, Some(&definition.model))?;
     Ok(custom_saved(&definition.id))
 }
 
@@ -632,6 +638,7 @@ fn remove_custom(home: &Path, id: &str) -> Result<String> {
     {
         std::fs::remove_file(last).context("removing the removed provider's last model")?;
     }
+    crate::models::replace_last(home, id, None)?;
     Ok(format!("Removed compatible provider `{id}` and its key. If it is active in this session, switch with /model."))
 }
 
@@ -784,12 +791,29 @@ pub async fn cli_setup(home: &Path) -> Result<()> {
 
 // --------------------------------------------------------------------- TUI
 
-/// `/login`, `/logout`, `/setup`.
+/// `/login`, `/logout`, `/setup` and `/provider NAME`.
 pub async fn slash(cmd: &str, args: &[&str], agent: &mut Agent, tui: &Tui) -> Result<()> {
     let home = config::home();
     match cmd {
         "/login" => tui_login(&home, agent, tui, args.first().copied()).await,
-        "/logout" => tui_logout(&home, args.first().copied()).await,
+        "/logout" => {
+            tui_logout(&home, args.first().copied()).await?;
+            move_on(&home, agent);
+            Ok(())
+        }
+        "/provider" => {
+            let (msg, choice) = set_default_provider(&home, args[0])?;
+            ui::info(&msg);
+            // Without credentials the conversation stays where it works.
+            if let Some(choice) = choice.filter(|c| connection(&home, &c.provider).connected) {
+                if choice.provider != agent.provider.name()
+                    || choice.model != agent.provider.model()
+                {
+                    crate::switch_model(&home, agent, &choice);
+                }
+            }
+            Ok(())
+        }
         _ => tui_setup(&home, agent, tui).await,
     }
 }
@@ -836,6 +860,81 @@ async fn tui_logout(home: &Path, name: Option<&str>) -> Result<()> {
     };
     ui::info(&msg);
     Ok(())
+}
+
+/// After signing out of the provider in use: switch to another connected one.
+fn move_on(home: &Path, agent: &mut Agent) {
+    let current = agent.provider.name();
+    if connection(home, current).connected {
+        return;
+    }
+    match next_connected(home, current) {
+        Some(choice) => {
+            crate::switch_model(home, agent, &choice);
+        }
+        None => ui::info("No other provider is connected: use /login or /setup."),
+    }
+}
+
+fn next_connected(home: &Path, current: &str) -> Option<ModelChoice> {
+    provider_ids(home)
+        .ok()?
+        .into_iter()
+        // A local server may not be running, so it is not a safe guess.
+        .filter(|id| id != current && id != "ollama" && connection(home, id).connected)
+        .find_map(|id| {
+            let model = default_model(home, &id)?;
+            Some(ModelChoice {
+                provider: id,
+                model,
+                ..Default::default()
+            })
+        })
+}
+
+/// The first interactive start without any model: choose how to connect
+/// instead of failing. False when the user left without connecting.
+pub async fn first_start(home: &Path) -> Result<bool> {
+    println!("Welcome to nyq. Connect a model to start.");
+    loop {
+        let options = [
+            "Sign in to nyq Pro in the browser",
+            "Add an OpenAI- or Anthropic-compatible provider (URL and key)",
+            "Use an API key from an environment variable",
+            "Quit",
+        ]
+        .map(String::from);
+        let result = match choose("How would you like to connect?", &options)? {
+            Some(0) => cli_login(home, None, &LoginOpts::default()).await,
+            Some(1) => add_first(home).await,
+            Some(2) => Ok(format!("{}", config::NoModel).replacen(
+                "no model configured.",
+                "Set one of these, then start nyq again:",
+                1,
+            )),
+            _ => return Ok(false),
+        };
+        match result {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => ui::error(&format!("{e:#}")),
+        }
+        if config::provider_with_notice(home, None, None).1.is_ok() {
+            return Ok(true);
+        }
+    }
+}
+
+/// Add a compatible provider and make it the default.
+async fn add_first(home: &Path) -> Result<String> {
+    let before = custom::load(home)?;
+    let msg = add_custom(home, &ConnectionPrompt(None)).await?;
+    let added = custom::load(home)?
+        .into_iter()
+        .find(|d| before.iter().all(|b| b.id != d.id));
+    match added {
+        Some(d) => Ok(set_default_provider(home, &d.id)?.0),
+        None => Ok(msg),
+    }
 }
 
 async fn tui_setup(home: &Path, agent: &mut Agent, tui: &Tui) -> Result<()> {
@@ -945,7 +1044,11 @@ async fn tui_connections(home: &Path, agent: &mut Agent, tui: &Tui) -> Result<()
         .await
     {
         Some(0) => tui_login(home, agent, tui, None).await,
-        Some(_) => tui_logout(home, Some(id)).await,
+        Some(_) => {
+            tui_logout(home, Some(id)).await?;
+            move_on(home, agent);
+            Ok(())
+        }
         None => Ok(()),
     }
 }
@@ -986,6 +1089,34 @@ async fn tui_provider(home: &Path, agent: &mut Agent, tui: &Tui) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signing_out_moves_to_a_connected_provider() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let work = |id: &str| Definition {
+            id: id.into(),
+            protocol: Protocol::Openai,
+            base_url: "https://work.test/v1".into(),
+            api_key: Some("k".into()),
+            model: "m1".into(),
+            ..Default::default()
+        };
+        custom::save(home, &work("work-a")).unwrap();
+        custom::save(home, &work("work-b")).unwrap();
+        // Keys in this environment would be connected too, and come first.
+        let connected = |id: &str| connection(home, id).connected;
+        if PROVIDERS.iter().any(|id| *id != "ollama" && connected(id)) {
+            return;
+        }
+        let next = next_connected(home, "work-a").unwrap();
+        assert_eq!(
+            (next.provider.as_str(), next.model.as_str()),
+            ("work-b", "m1")
+        );
+        custom::remove(home, "work-b").unwrap();
+        assert!(next_connected(home, "work-a").is_none());
+    }
 
     #[test]
     fn provider_names() {

@@ -8,6 +8,21 @@ use serde_json::Value;
 
 use crate::settings::{self, file, Settings};
 
+/// Where to look, instead of the values in effect here.
+#[derive(clap::Args, Default)]
+#[group(multiple = false)]
+pub struct From {
+    /// Only what your settings file sets for every folder.
+    #[arg(long)]
+    global: bool,
+    /// Only what your settings file sets for this folder.
+    #[arg(long)]
+    workspace: bool,
+    /// Only what this project's .nyq/settings.toml sets.
+    #[arg(long)]
+    project: bool,
+}
+
 #[derive(Subcommand)]
 pub enum ConfigCommand {
     /// List every setting with its value.
@@ -18,6 +33,8 @@ pub enum ConfigCommand {
         /// Print JSON.
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        from: From,
     },
     /// Print one setting.
     Get {
@@ -28,15 +45,31 @@ pub enum ConfigCommand {
         /// Print JSON.
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        from: From,
     },
     /// Save a setting in your settings file.
     Set {
         key: String,
-        /// Parsed as JSON; anything else is a string.
+        /// Parsed as JSON; anything else is a string. Switches take on and off.
         value: String,
+        /// Save it for this folder only.
+        #[arg(long)]
+        workspace: bool,
     },
     /// Remove a setting from your settings file, going back to the default.
-    Unset { key: String },
+    Unset {
+        key: String,
+        /// Remove only what is saved for this folder.
+        #[arg(long)]
+        workspace: bool,
+    },
+    /// Print a JSON Schema of settings.toml, for editors.
+    Schema {
+        /// Of a project's .nyq/settings.toml, which may set fewer keys.
+        #[arg(long)]
+        project: bool,
+    },
     /// Print the path of your settings file.
     Path,
 }
@@ -45,9 +78,14 @@ pub fn run(home: &Path, action: Option<ConfigCommand>) -> Result<()> {
     match action.unwrap_or(ConfigCommand::List {
         show_origin: false,
         json: false,
+        from: From::default(),
     }) {
-        ConfigCommand::List { show_origin, json } => {
-            let all = resolved();
+        ConfigCommand::List {
+            show_origin,
+            json,
+            from,
+        } => {
+            let all = select(home, &from)?;
             if json {
                 let out: serde_json::Map<String, Value> = all
                     .into_iter()
@@ -66,29 +104,46 @@ pub fn run(home: &Path, action: Option<ConfigCommand>) -> Result<()> {
             key,
             show_origin,
             json,
+            from,
         } => {
-            let all = resolved();
-            match all.get(&key) {
-                Some(entry) if json && show_origin => println!("{entry}"),
-                Some(entry) if json => println!("{}", entry["value"]),
-                Some(entry) => println!("{}", line(None, entry, show_origin)),
-                // Optional settings are absent until they are set.
-                None if known(&key, None).is_ok() => bail!("{key} is not set"),
-                None => return Err(unknown(&key)),
+            known(&key, None).map_err(|_| unknown(&key))?;
+            let all = select(home, &from)?;
+            // Optional settings have no value until they are set, and a
+            // table is printed as one.
+            let nothing = serde_json::json!({"value": null, "source": "default"});
+            let entry = all.get(&key).cloned().or_else(|| table(&all, &key));
+            let entry = entry.unwrap_or(nothing);
+            match &entry["value"] {
+                _ if json && show_origin => println!("{entry}"),
+                value if json => println!("{value}"),
+                Value::Null => println!("not set"),
+                _ => println!("{}", line(None, &entry, show_origin)),
             }
         }
-        ConfigCommand::Set { key, value } => {
+        ConfigCommand::Set {
+            key,
+            value,
+            workspace,
+        } => {
             let v = parse(&key, &value)?;
-            file::write_changes(home, &[(path(&key), Some(v.clone()))])?;
+            let at = place(home, &key, workspace)?;
+            file::write_changes(home, &[(at, Some(v.clone()))])?;
             println!("{key} = {}", text(&v));
-            if let Some(entry) = overriding(home, &key) {
+            if let Some(entry) = overriding(home, &key, workspace) {
                 eprintln!("note: {entry}");
             }
         }
-        ConfigCommand::Unset { key } => {
+        ConfigCommand::Unset { key, workspace } => {
             known(&key, None).map_err(|_| unknown(&key))?;
-            file::write_changes(home, &[(path(&key), None)])?;
+            file::write_changes(home, &[(place(home, &key, workspace)?, None)])?;
             println!("{key} unset");
+            if let Some(entry) = overriding(home, &key, workspace) {
+                eprintln!("note: {entry}");
+            }
+        }
+        ConfigCommand::Schema { project } => {
+            let schema = settings::schema::json_schema(project);
+            print(&(serde_json::to_string_pretty(&schema)? + "\n"))?;
         }
         ConfigCommand::Path => println!("{}", file::user_path(home).display()),
     }
@@ -105,10 +160,118 @@ pub fn print(text: &str) -> Result<()> {
 }
 
 fn resolved() -> serde_json::Map<String, Value> {
-    settings::dump_config()["settings"]
+    let mut all = settings::dump_config()["settings"]
         .as_object()
         .cloned()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    env_values(&mut all, |name| std::env::var(name).ok());
+    all
+}
+
+/// Settings that a variable overrides, and the variable. Later ones win.
+const FROM_ENV: &[(&str, &str)] = &[
+    ("agent_effort", "NYQ_AGENT_EFFORT"),
+    ("auto_compact", "NYQ_AUTO_COMPACT"),
+    ("auto_upgrade", "NYQ_AUTO_UPGRADE"),
+    ("classifier_model", "NYQ_CLASSIFIER_MODEL"),
+    ("max_agent_cost_usd", "NYQ_MAX_AGENT_COST_USD"),
+    ("max_agent_seconds", "NYQ_MAX_AGENT_SECONDS"),
+    ("max_agent_steps", "NYQ_MAX_AGENT_STEPS"),
+    ("max_output_tokens", "NYQ_MAX_OUTPUT_TOKENS"),
+    ("permission_mode", "NYQ_PERMISSION_MODE"),
+    ("provider", "NYQ_PROVIDER"),
+    (
+        "request_retries_after_send",
+        "NYQ_REQUEST_RETRIES_AFTER_SEND",
+    ),
+    ("request_timeout_secs", "NYQ_REQUEST_TIMEOUT"),
+    ("request_timeout_secs", "NYQ_REQUEST_TIMEOUT_SECS"),
+    ("sound", "NYQ_SOUND"),
+    ("theme", "NYQ_THEME"),
+    ("upgrade_require_signature", "NYQ_REQUIRE_SIGNED_UPGRADES"),
+];
+
+/// Put the values that variables set over the saved ones.
+fn env_values(all: &mut serde_json::Map<String, Value>, var: impl Fn(&str) -> Option<String>) {
+    for (key, name) in FROM_ENV {
+        let Some(raw) = var(name).filter(|v| !v.trim().is_empty()) else {
+            continue;
+        };
+        let raw = match (*key, raw.trim()) {
+            ("auto_compact", v) if v != "off" => v.trim_end_matches('%'),
+            ("auto_compact", _) => "0",
+            ("sound", "0") => "off",
+            ("sound", "1") => "on",
+            ("upgrade_require_signature" | "auto_upgrade", "1") => "true",
+            ("upgrade_require_signature" | "auto_upgrade", "0") => "false",
+            (_, v) => v,
+        };
+        // nyq ignores a value that does not fit, so it is not in effect.
+        let Ok(value) = parse(key, raw) else {
+            continue;
+        };
+        // The variable can only turn this off, and signature checks only on.
+        if (*key == "auto_upgrade" && value == true)
+            || (*key == "upgrade_require_signature" && value == false)
+        {
+            continue;
+        }
+        let entry = serde_json::json!({"value": value, "source": format!("env:{name}")});
+        all.insert((*key).into(), entry);
+    }
+}
+
+/// The settings in effect, or those one layer sets.
+fn select(home: &Path, from: &From) -> Result<serde_json::Map<String, Value>> {
+    let cwd = std::env::current_dir()?;
+    let (map, source) = if from.global {
+        let mut map = file::read_user(home).map_err(anyhow::Error::msg)?;
+        map.remove("workspaces");
+        (map, "user")
+    } else if from.workspace {
+        let user = file::read_user(home).map_err(anyhow::Error::msg)?;
+        (settings::workspace_overrides(&user, &cwd), "workspace")
+    } else if from.project {
+        let path = file::project_path(&cwd);
+        (file::read(&path).map_err(anyhow::Error::msg)?, "project")
+    } else {
+        return Ok(resolved());
+    };
+    let entry = |(key, value)| (key, serde_json::json!({"value": value, "source": source}));
+    Ok(settings::flat(&Value::Object(map))
+        .into_iter()
+        .map(entry)
+        .collect())
+}
+
+/// The entries under `key.` as one table.
+fn table(all: &serde_json::Map<String, Value>, key: &str) -> Option<Value> {
+    let prefix = format!("{key}.");
+    let inside: serde_json::Map<String, Value> = all
+        .iter()
+        .filter_map(|(k, e)| Some((k.strip_prefix(&prefix)?.to_string(), e["value"].clone())))
+        .collect();
+    let mut sources = all
+        .iter()
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .map(|(_, e)| text(&e["source"]))
+        .collect::<Vec<_>>();
+    sources.dedup();
+    (!inside.is_empty()).then(|| serde_json::json!({"value": inside, "source": sources.join(", ")}))
+}
+
+/// Where `key` is in the settings file: at the top, or under this folder.
+fn place(home: &Path, key: &str, workspace: bool) -> Result<Vec<String>> {
+    if !workspace {
+        return Ok(path(key));
+    }
+    let cwd = std::env::current_dir()?;
+    let user = file::read_user(home).map_err(anyhow::Error::msg)?;
+    let folder =
+        settings::workspace_key(&user, &cwd).unwrap_or_else(|| cwd.to_string_lossy().into_owned());
+    let mut at = vec!["workspaces".to_string(), folder];
+    at.extend(path(key));
+    Ok(at)
 }
 
 fn path(key: &str) -> Vec<String> {
@@ -177,6 +340,12 @@ fn known(key: &str, value: Option<&Value>) -> Result<()> {
 fn parse(key: &str, raw: &str) -> Result<Value> {
     known(key, None).map_err(|_| unknown(key))?;
     let mut v = serde_json::from_str(raw).unwrap_or_else(|_| Value::from(raw));
+    if let "on" | "off" = raw {
+        let switch = Value::from(raw == "on");
+        if known(key, Some(&v)).is_err() && known(key, Some(&switch)).is_ok() {
+            v = switch;
+        }
+    }
     if key == "permission_mode" {
         let mode = crate::permissions::Mode::parse(&text(&v)).with_context(|| {
             format!("permission_mode must be ask, auto or full-access, not `{raw}`")
@@ -221,14 +390,22 @@ fn check_value(key: &str, v: &Value) -> Result<()> {
     }
 }
 
-/// Why the value just saved is not the one in effect here, if so.
-fn overriding(home: &Path, key: &str) -> Option<String> {
+/// Why the value just saved (for this folder, with `workspace`) is not the
+/// one in effect here, if so.
+fn overriding(home: &Path, key: &str, workspace: bool) -> Option<String> {
     let cwd = std::env::current_dir().ok()?;
     let (s, _) = settings::load_layered(home, &cwd);
     settings::install(s);
     let source = text(&resolved().get(key)?["source"]);
-    (!matches!(source.as_str(), "user" | "default"))
-        .then(|| format!("{source} sets {key} in this directory, which wins over your settings"))
+    let fix = match source.as_str() {
+        "user" | "default" => return None,
+        "workspace" if workspace => return None,
+        "workspace" => format!(" (nyq config unset --workspace {key} removes it)"),
+        _ => String::new(),
+    };
+    Some(format!(
+        "{source} sets {key} in this directory, which wins over your settings{fix}"
+    ))
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -260,12 +437,16 @@ struct Level {
     path: String,
     subcommands: Vec<(String, String)>,
     flags: Vec<Flag>,
+    /// Words its own argument takes: setting keys, doctor areas.
+    words: Vec<String>,
 }
 
 struct Flag {
     name: String,
     help: String,
     global: bool,
+    /// The values it takes, when they are fixed.
+    values: Vec<String>,
 }
 
 fn collect(cmd: &clap::Command, path: &str, out: &mut Vec<Level>) {
@@ -292,14 +473,67 @@ fn collect(cmd: &clap::Command, path: &str, out: &mut Vec<Level>) {
                     name: a.get_long()?.to_string(),
                     help: help(a.get_help()),
                     global: a.is_global_set(),
+                    values: fixed(a),
                 })
             })
             .collect(),
+        words: match path {
+            "nyq config get" | "nyq config set" | "nyq config unset" => keys(),
+            _ => cmd.get_positionals().flat_map(fixed).collect(),
+        },
     });
     // `help` mirrors the whole tree; completing its first level is enough.
     for c in visible().filter(|c| c.get_name() != "help") {
         collect(c, &format!("{path} {}", c.get_name()), out);
     }
+}
+
+/// The fixed values of an argument; a switch has none.
+fn fixed(arg: &clap::Arg) -> Vec<String> {
+    if !arg.get_action().takes_values() {
+        return Vec::new();
+    }
+    let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect();
+    match arg.get_id().as_str() {
+        "permission_mode" => return words(&["ask", "auto", "full-access"]),
+        "effort" => return words(&["auto", "none", "low", "medium", "high", "xhigh", "max"]),
+        _ => {}
+    }
+    arg.get_possible_values()
+        .iter()
+        .filter(|v| !v.is_hide_set())
+        .map(|v| v.get_name().to_string())
+        .collect()
+}
+
+/// Every setting that `nyq config set` takes.
+fn keys() -> Vec<String> {
+    let mut keys: Vec<String> =
+        settings::flat(&serde_json::to_value(Settings::default()).unwrap_or_default())
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+    let single = |k: &&str| !keys.iter().any(|have| have.split('.').next() == Some(k));
+    let more: Vec<String> = settings::schema::KEYS
+        .iter()
+        .map(|(key, ..)| *key)
+        .filter(single)
+        .filter(|key| known(key, None).is_ok())
+        .map(str::to_string)
+        .collect();
+    keys.extend(more);
+    keys.sort();
+    keys
+}
+
+/// Setting keys with fixed values, and those.
+fn key_values() -> Vec<(String, String)> {
+    keys()
+        .into_iter()
+        .map(|key| (settings::schema::values(&key).join(" "), key))
+        .filter(|(values, _)| !values.is_empty())
+        .map(|(values, key)| (key, values))
+        .collect()
 }
 
 fn bash(levels: &[Level]) -> String {
@@ -309,6 +543,7 @@ fn bash(levels: &[Level]) -> String {
             .subcommands
             .iter()
             .map(|(n, _)| n.clone())
+            .chain(l.words.iter().cloned())
             .chain(l.flags.iter().map(|f| format!("--{}", f.name)))
             .collect();
         cases.push_str(&format!(
@@ -317,6 +552,24 @@ fn bash(levels: &[Level]) -> String {
             words.join(" ")
         ));
     }
+    let mut values: std::collections::BTreeMap<String, String> = levels
+        .iter()
+        .flat_map(|l| &l.flags)
+        .filter(|f| !f.values.is_empty())
+        .map(|f| (format!("--{}", f.name), f.values.join(" ")))
+        .collect();
+    values.extend(
+        key_values()
+            .into_iter()
+            .map(|(k, v)| (format!("set {k}"), v)),
+    );
+    let values: String = values
+        .iter()
+        .map(|(after, words)| match after.strip_prefix("set ") {
+            Some(key) => format!("        \"nyq config set {key}\") words=\"{words}\" ;;\n"),
+            None => format!("        *\" {after}\") words=\"{words}\" ;;\n"),
+        })
+        .collect();
     let paths: Vec<&str> = levels.iter().map(|l| l.path.as_str()).collect();
     format!(
         r#"_nyq() {{
@@ -327,6 +580,8 @@ fn bash(levels: &[Level]) -> String {
     done
     case "$at" in
 {cases}    esac
+    case "$at ${{COMP_WORDS[COMP_CWORD-1]}}" in
+{values}    esac
     COMPREPLY=($(compgen -W "$words" -- "$cur"))
 }}
 complete -o default -F _nyq nyq
@@ -364,17 +619,34 @@ fn fish(levels: &[Level]) -> String {
                 quote(help)
             ));
         }
+        if !l.words.is_empty() {
+            let words = quote(&l.words.join(" "));
+            out.push_str(&format!("complete -c nyq -f{when} -a {words}\n"));
+        }
         // Global flags work everywhere, so the first level covers them.
         let root = l.path == "nyq";
         for f in l.flags.iter().filter(|f| root || !f.global) {
             let when = if f.global { "" } else { when.as_str() };
+            let values = match f.values.join(" ") {
+                v if v.is_empty() => v,
+                v => format!(" -x -a {}", quote(&v)),
+            };
             out.push_str(&format!(
-                "complete -c nyq{when} -l {} -d {}
+                "complete -c nyq{when} -l {}{values} -d {}
 ",
                 f.name,
                 quote(&f.help)
             ));
         }
+    }
+    for (key, values) in key_values() {
+        let when =
+            format!("__fish_seen_subcommand_from set; and __fish_seen_subcommand_from {key}");
+        out.push_str(&format!(
+            "complete -c nyq -f -n {} -a {}\n",
+            quote(&when),
+            quote(&values)
+        ));
     }
     out
 }
@@ -410,6 +682,44 @@ mod tests {
     }
 
     #[test]
+    fn switches_take_on_and_off() {
+        assert_eq!(parse("fast_mode", "on").unwrap(), true);
+        assert_eq!(parse("statusline.model", "off").unwrap(), false);
+        // Here they are words of their own.
+        assert_eq!(parse("sound", "on").unwrap(), "on");
+        assert!(parse("auto_compact", "on").is_err());
+    }
+
+    #[test]
+    fn variables_show_over_saved_values() {
+        let vars = [
+            ("NYQ_THEME", "light"),
+            ("NYQ_MAX_OUTPUT_TOKENS", "9000"),
+            ("NYQ_AUTO_COMPACT", "70%"),
+            ("NYQ_AUTO_UPGRADE", "1"),
+            ("NYQ_SOUND", "loud"),
+        ];
+        let mut all = serde_json::Map::new();
+        env_values(&mut all, |name| {
+            let found = vars.iter().find(|(n, _)| *n == name);
+            found.map(|(_, v)| v.to_string())
+        });
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert_eq!(all["theme"]["source"], "env:NYQ_THEME");
+        assert_eq!(all["auto_compact"]["value"], 70);
+        assert_eq!(all["max_output_tokens"]["value"], 9000);
+    }
+
+    #[test]
+    fn every_listed_setting_can_be_named() {
+        for key in keys() {
+            assert!(known(&key, None).is_ok(), "{key}");
+        }
+        assert!(keys().contains(&"statusline.model".to_string()));
+        assert!(keys().contains(&"max_agent_steps".to_string()));
+    }
+
+    #[test]
     fn set_and_unset_edit_the_user_file() {
         let home = tempfile::tempdir().unwrap();
         file::write_changes(home.path(), &[(path("theme"), Some(Value::from("dark")))]).unwrap();
@@ -424,7 +734,14 @@ mod tests {
         let bash = completion(Shell::Bash);
         assert!(bash.contains("\"nyq session\") words=\"recover"), "{bash}");
         assert!(bash.contains("--permission-mode"));
+        assert!(
+            bash.contains("*\" --sandbox\") words=\"off read-only workspace-write"),
+            "{bash}"
+        );
+        assert!(bash.contains("\"nyq config set ui_style\") words=\"classic fancy\""));
+        assert!(bash.contains("\"nyq config get\") words=\"acp.allow"));
         let fish = completion(Shell::Fish);
+        assert!(fish.contains("__fish_seen_subcommand_from ui_style' -a 'classic fancy'"));
         assert!(fish.contains("-a completion"), "{fish}");
         assert!(completion(Shell::Zsh).starts_with("autoload"));
     }

@@ -57,6 +57,9 @@ pub const LIMITS: &[(&str, Option<usize>, &str)] = &[
     ),
 ];
 
+/// No limit is above this; `off` is.
+const MAX: usize = 64 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Default,
@@ -98,11 +101,12 @@ fn parse_value(name: &str, raw: &str) -> Result<Option<usize>> {
         n => n
             .parse::<usize>()
             .ok()
-            .filter(|n| *n > 0)
-            .map(Some)
+            // Text that is read in parts needs parts.
+            .filter(|n| *n > 0 || !matches!(name, "read_file_bytes" | "skill_chunk_bytes"))
+            .map(|n| Some(n.min(MAX)))
             .with_context(|| {
                 format!(
-                    "context limit {name}: expected a positive byte count or `off`, got `{raw}`"
+                    "context limit {name}: expected a byte count (0 leaves the text out) or `off`, got `{raw}`"
                 )
             }),
     }
@@ -179,14 +183,19 @@ pub fn clip(name: &str, text: &str) -> String {
     clip_to(get(name), text)
 }
 
-/// `text` cut to `max` bytes on a character boundary, with a marker.
+/// `text` cut to `max` bytes after a whole line, or on a character boundary
+/// when the last line is most of it, with a marker. Nothing for 0.
 pub fn clip_to(max: Option<usize>, text: &str) -> String {
     match max {
+        Some(0) => String::new(),
         Some(max) if text.len() > max => {
             let marker = "\n[truncated]";
             let mut end = max.saturating_sub(marker.len());
             while !text.is_char_boundary(end) {
                 end -= 1;
+            }
+            if let Some(line) = text[..end].rfind('\n').filter(|at| *at >= end / 2) {
+                end = line;
             }
             format!("{}{marker}", &text[..end])
         }
@@ -215,7 +224,14 @@ mod tests {
     fn flags_override_settings_and_defaults() {
         assert!(parse("nope=1").is_err());
         assert!(parse("skill_catalog_bytes").is_err());
-        assert!(parse("skill_catalog_bytes=0").is_err());
+        assert!(parse("skill_catalog_bytes=-1").is_err());
+        assert_eq!(parse("skill_catalog_bytes=0").unwrap().1, Some(0));
+        assert!(parse("read_file_bytes=0").is_err());
+        let huge = format!("skill_catalog_bytes={}", usize::MAX);
+        assert_eq!(parse(&huge).unwrap().1, Some(MAX));
+        assert_eq!(clip_to(Some(0), "text"), "");
+        let lines = clip_to(Some(40), "first line\nsecond line\nthird line is long");
+        assert_eq!(lines, "first line\nsecond line\n[truncated]");
         assert_eq!(
             parse("skill_catalog_bytes=off").unwrap(),
             ("skill_catalog_bytes", None)

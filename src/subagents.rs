@@ -417,7 +417,7 @@ pub fn live_lines(of: crate::instance::Id) -> Vec<String> {
 pub const USAGE: &str =
     "Usage: /agents [list|show NAME|send NAME MESSAGE|resume NAME|stop NAME|delete NAME]";
 
-fn ago(t: DateTime<Utc>) -> String {
+pub(crate) fn ago(t: DateTime<Utc>) -> String {
     let s = (Utc::now() - t).num_seconds().max(0);
     match s {
         0..60 => format!("{s}s ago"),

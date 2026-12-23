@@ -23,9 +23,10 @@
 //! missing-key error is reported. Endpoint-based choices (`openai`, `ollama`,
 //! compatible providers) are never skipped.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::provider::{
@@ -135,7 +136,30 @@ pub(crate) struct LastModel {
     pub provider: String,
     pub model: String,
     pub effort: Option<String>,
+    /// The last model picked for each provider.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, String>,
 }
+
+/// The last model picked for `provider`, by `/model` or a switch.
+pub(crate) fn last_model_for(home: &Path, provider: &str) -> Option<String> {
+    let last: LastModel = read_json(&home.join("last-model.json")).ok()?;
+    last.models
+        .get(provider)
+        .cloned()
+        .or_else(|| (last.provider == provider).then_some(last.model))
+        .filter(|m| !m.trim().is_empty())
+}
+
+/// Nothing says which model to use: nyq was not set up yet.
+#[derive(Debug)]
+pub struct NoModel;
+impl std::fmt::Display for NoModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no model configured.\n  • nyq Pro ($10/month, DeepSeek Flash V4.1): run `nyq login`\n  • Anthropic API (or a compatible endpoint): set ANTHROPIC_API_KEY [ANTHROPIC_BASE_URL=…]\n  • DeepSeek API: set DEEPSEEK_API_KEY\n  • OpenCode Go/Zen or xAI: set OPENCODE_API_KEY or XAI_API_KEY\n  • Any OpenAI-compatible API: export NYQ_BASE_URL=… NYQ_MODEL=… [NYQ_API_KEY=…]\n  • A named compatible endpoint: `nyq setup` → Connections → Add compatible provider")
+    }
+}
+impl std::error::Error for NoModel {}
 
 pub(crate) fn openai_config(
     home: &Path,
@@ -463,24 +487,36 @@ fn resolve(
                 .or_else(|| env("NYQ_MODEL"))
                 .or(model_file.model)
                 .or_else(|| settings.models.get("openai").cloned())
-                .context("openai provider needs a model: --model, NYQ_MODEL, or model in model.json")?;
+                .context(
+                    "openai provider needs a model: --model, NYQ_MODEL, or model in model.json",
+                )?;
             let api_key = env("NYQ_API_KEY").or(model_file.api_key);
             Ok(Box::new(OpenAiProvider::new(base_url, api_key, model)))
         }
         Some("ollama") => {
-            let model = model_flag.map(str::to_owned).or_else(|| env("NYQ_MODEL"))
+            let model = model_flag
+                .map(str::to_owned)
+                .or_else(|| env("NYQ_MODEL"))
                 .or_else(|| settings.models.get("ollama").cloned())
+                .or_else(|| last_model_for(home, "ollama"))
                 .context("ollama provider needs a model: --model or NYQ_MODEL")?;
-            Ok(Box::new(OpenAiProvider::with_label("ollama".into(), ollama_url(), None, model)))
+            Ok(Box::new(OpenAiProvider::with_label(
+                "ollama".into(),
+                ollama_url(),
+                None,
+                model,
+            )))
         }
         Some(other) => {
             if Service::parse(other).is_none() {
-                let definition = crate::provider::custom::find(home, other)?
-                    .ok_or_else(|| unknown_provider_in(other, source.unwrap_or(ChoiceSource::None)))?;
+                let definition = crate::provider::custom::find(home, other)?.ok_or_else(|| {
+                    unknown_provider_in(other, source.unwrap_or(ChoiceSource::None))
+                })?;
                 let model = model_flag
                     .map(str::to_owned)
                     .or_else(|| env("NYQ_MODEL"))
                     .or_else(|| settings.models.get(&definition.id).cloned())
+                    .or_else(|| last_model_for(home, &definition.id))
                     .unwrap_or(definition.model);
                 return crate::provider::custom::build(
                     home,
@@ -489,18 +525,20 @@ fn resolve(
                     settings.effort.filter(|e| e != "auto"),
                 );
             }
-            let service = Service::parse(other).ok_or_else(|| unknown_provider_in(other, source.unwrap_or(ChoiceSource::None)))?;
+            let service = Service::parse(other)
+                .ok_or_else(|| unknown_provider_in(other, source.unwrap_or(ChoiceSource::None)))?;
             let model = model_flag
                 .map(str::to_string)
                 .or_else(|| env("NYQ_MODEL"))
                 .or_else(|| settings.models.get(service.id()).cloned())
+                .or_else(|| last_model_for(home, service.id()))
                 .unwrap_or_else(|| service.default_model());
             let effort = settings.effort.filter(|e| e != "auto");
-            Ok(Box::new(HostedProvider::configured(home, service, model, effort)?))
+            Ok(Box::new(HostedProvider::configured(
+                home, service, model, effort,
+            )?))
         }
-        None => bail!(
-            "no model configured.\n  • nyq Pro ($10/month, DeepSeek Flash V4.1): run `nyq login`\n  • Anthropic API (or a compatible endpoint): set ANTHROPIC_API_KEY [ANTHROPIC_BASE_URL=…]\n  • DeepSeek API: set DEEPSEEK_API_KEY\n  • OpenCode Go/Zen or xAI: set OPENCODE_API_KEY or XAI_API_KEY\n  • Any OpenAI-compatible API: export NYQ_BASE_URL=… NYQ_MODEL=… [NYQ_API_KEY=…]\n  • A named compatible endpoint: `nyq setup` → Connections → Add compatible provider"
-        ),
+        None => Err(NoModel.into()),
     }
 }
 
