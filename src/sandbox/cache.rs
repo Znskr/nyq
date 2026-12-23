@@ -301,8 +301,20 @@ pub fn plan(policy: &Policy, cwd: &Path) -> Option<Plan> {
     if policy.mode != Mode::WorkspaceWrite || policy.shared_caches {
         return None;
     }
-    let home = super::effective_home()?;
-    Some(plan_with(&home, cwd, &|name| std::env::var_os(name)))
+    // Unit tests run commands in many throwaway workspaces. Mirroring the
+    // developer's real caches for each would take minutes and leave the copies
+    // behind in the real home.
+    #[cfg(test)]
+    {
+        static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let home = HOME.get_or_init(|| tempfile::tempdir().expect("a temporary home"));
+        Some(plan_with(home.path(), cwd, &|_| None))
+    }
+    #[cfg(not(test))]
+    {
+        let home = super::effective_home()?;
+        Some(plan_with(&home, cwd, &|name| std::env::var_os(name)))
+    }
 }
 
 fn dedup(paths: &mut Vec<PathBuf>) {
