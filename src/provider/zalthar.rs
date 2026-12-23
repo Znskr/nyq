@@ -240,6 +240,23 @@ pub fn api_key(home: &Path) -> Option<String> {
     hosted::api_key(home, Service::Zalthar)
 }
 
+/// The server refuses a longer name, or one with control characters.
+const DEVICE_NAME_CHARS: usize = 60;
+
+/// `name` as the server accepts it: letters, ASCII digits and punctuation,
+/// and spaces.
+fn clean_device_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .filter(|c| *c == ' ' || c.is_ascii_graphic() || c.is_alphabetic())
+        .collect();
+    let name: String = name.trim().chars().take(DEVICE_NAME_CHARS).collect();
+    match name.trim() {
+        "" => "nyq".into(),
+        name => name.into(),
+    }
+}
+
 /// A name for `device_name` on the authorize page: hostname when readable.
 fn device_name() -> String {
     let name = env("HOSTNAME")
@@ -251,7 +268,7 @@ fn device_name() -> String {
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| "nyq".into());
-    name.chars().take(64).collect()
+    clean_device_name(&name)
 }
 
 /// `{app}/cli/authorize` with the client, loopback callback, state and the
@@ -881,6 +898,15 @@ mod tests {
     use super::*;
     use crate::provider::sse::tests::server;
     use serde_json::json;
+
+    #[test]
+    fn device_names_fit_the_server() {
+        assert_eq!(clean_device_name(" work laptop "), "work laptop");
+        assert_eq!(clean_device_name("José's Mac"), "José's Mac");
+        assert_eq!(clean_device_name(&"x".repeat(64)), "x".repeat(60));
+        assert_eq!(clean_device_name("lab\u{202e}top\n"), "labtop");
+        assert_eq!(clean_device_name("\u{200b}"), "nyq");
+    }
 
     #[test]
     fn authorize_params() {

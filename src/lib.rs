@@ -47,11 +47,14 @@ mod notify;
 mod orchestration;
 mod outline;
 mod permissions;
+#[cfg(feature = "tls-rustls")]
+mod pq_tls;
 mod pricing;
 mod profiles;
 mod prompt;
 mod provider;
 mod record_tape;
+mod release_signature;
 mod sandbox;
 mod scripting;
 mod session;

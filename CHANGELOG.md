@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Signed upgrades.** `nyq upgrade` and automatic upgrades only install a release signed
+  by the maintainer, with an Ed25519 and a post-quantum ML-DSA-65 signature.
 - **Subagents work while you do.** In the terminal a turn can end while subagents
   still work, and their report starts the next one. `Esc` stops only those started in the
   interrupted turn; `/new`, `/resume` and quitting stop them all. Up to eight run at once (was

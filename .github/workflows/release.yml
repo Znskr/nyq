@@ -101,6 +101,9 @@ jobs:
           path: dist
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
+          # nyq refuses to upgrade to an unsigned release, and the signing keys
+          # are not on GitHub: scripts/sign-release.sh signs and publishes this.
+          draft: true
           files: |
             dist/*.tar.gz
             dist/*.zip
