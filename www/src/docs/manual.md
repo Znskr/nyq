@@ -2164,7 +2164,10 @@ available in this mode.
 ## Embedding (libnyq)
 
 libnyq runs the same agent inside a Python, TypeScript, Swift or Kotlin program,
-or anything that can call C. See
+or anything that can call C. The program gives it tools, skills, MCP servers, model
+endpoints and keys (one per user if it likes), answers its permission requests, and
+reads each turn as events. Turns can be steered, queued, cancelled one by one, and
+continued by another process after a restart. See
 [libnyq/README.md](https://github.com/Znskr/nyq/blob/main/libnyq/README.md).
 
 ## Sessions

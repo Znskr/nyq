@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **libnyq, the library.** Prompts take images and resources, wait for each other, can be
+  steered and cancelled alone, and report token usage. Keys, endpoints, effort, skills,
+  MCP servers and instructions can come from code, for the agent or one session; a
+  callback can give each user's key. `builtinTools` leaves the agent only the tools you
+  pass. Tools get a context, hear of a cancel and return images. A turn can go on in
+  another process, and `checkpoint`, `fork` and `stream` read a conversation back. Errors
+  have a `code`. All four packages have the same features. Changed: a turn you stop
+  reading keeps running in Swift and Kotlin too, and `prompt` throws in Swift.
 - **MCP servers, easier to set up.** `nyq mcp add NAME URL` signs in when the server asks
   (`--no-login` skips it), `login --no-browser` works over SSH, and `show`, `approve` and
   `reject` are new; `add` and `remove` take `--project`. `/mcp` opens a menu, signing in
