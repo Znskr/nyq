@@ -4030,6 +4030,10 @@ impl Screen {
                     }
                 }
             }
+            // As in a shell, end of input never kills a running command.
+            Action::Exit if busy => {
+                self.hint = Some("Still working: interrupt the turn before exiting".into());
+            }
             Action::Exit if !self.confirm_quit() => {}
             Action::Exit => {
                 if let Some(c) = &self.cancel {
@@ -4278,8 +4282,9 @@ fn apply_terminal_input(
                     crate::ui::admit::Incoming::Paste,
                     shield,
                 );
+                // A paste is meant for the input, not for the list over it.
                 if s.instances.is_some() {
-                    continue;
+                    s.close_instances();
                 }
                 if let Some(secret) = &mut s.secret {
                     secret.text.push_str(text.trim());

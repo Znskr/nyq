@@ -21,7 +21,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/statusline", "toggle status line segments: /statusline [model|session|provider|context|tokens|sandbox|folder|branch]"),
     ("/sound", "terminal bell for long turns and prompts: /sound [on|off|max]"),
     ("/notifications", "desktop notifications: /notifications [on|off|after SECONDS]"),
-    ("/fast", "toggle fast mode when the model supports it"),
+    ("/fast", "fast mode, when the model supports it: /fast [on|off]"),
     ("/image", "attach an image to the next message: /image PATH"),
     ("/images", "pending image attachments: /images [clear|remove N]"),
     ("/paste", "attach an image from the clipboard (also {key})"),
@@ -376,11 +376,13 @@ pub async fn run(cmd: &str, args: &[&str], ctx: Ctx<'_>) -> Result<()> {
             });
         }
         "/fast" => {
-            if agent.provider.fast() {
-                set_fast(home, agent, false);
-                return Ok(());
-            }
-            set_fast(home, agent, true);
+            let on = match args {
+                [] => !agent.provider.fast(),
+                ["on"] => true,
+                ["off"] => false,
+                _ => anyhow::bail!("Use: /fast [on|off]."),
+            };
+            set_fast(home, agent, on);
         }
         "/image" | "/img" => {
             anyhow::ensure!(!args.is_empty(), "usage: /image <path>");

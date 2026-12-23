@@ -117,6 +117,7 @@ impl Engine {
         };
         let claim = Claim::take()?;
         http::init();
+        http::check_ca_file()?;
         let opts = prepare(cfg)?;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -282,6 +283,8 @@ fn prepare(cfg: Config) -> Result<acp::Options> {
         no_additional_dirs: false,
         log_file: None,
         host_tools: cfg.tools,
+        // The user's terminal default is not the embedding program's to change.
+        remember_model: false,
     })
 }
 

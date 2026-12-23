@@ -12,7 +12,7 @@ use crate::{config, mcp_cli, mcp_features, tools};
 
 /// Whether `cfg` connects without being asked: profile servers, and project
 /// servers the user trusted (unless a profile server has the same name).
-fn starts(
+pub(crate) fn starts(
     servers: &[ServerConfig],
     trusted: &std::collections::HashSet<String>,
     cfg: &ServerConfig,
@@ -208,10 +208,14 @@ fn parse_add(args: &[&str]) -> Result<(String, serde_json::Value, bool)> {
         }
         i += 1;
     }
-    let [name, target, rest @ ..] = &args[i..] else {
-        bail!(USAGE)
+    // `NAME -- COMMAND` as in `nyq mcp add`.
+    let (name, target, rest) = match &args[i..] {
+        [name, "--", target, rest @ ..] | [name, target, rest @ ..] if *target != "--" => {
+            (name, target, rest)
+        }
+        _ => bail!(USAGE),
     };
-    let url = http || target.starts_with("http://") || target.starts_with("https://");
+    let url = http || mcp_cli::is_http_url(target);
     let entry = if url {
         anyhow::ensure!(rest.is_empty(), "an HTTP server takes only a URL; {USAGE}");
         mcp_cli::build_entry(Some(target), &[], None, &[], None, &[])?
@@ -392,5 +396,13 @@ mod tests {
         };
         assert_eq!(fingerprint(&cfg("a")), fingerprint(&cfg("a")));
         assert_ne!(fingerprint(&cfg("a")), fingerprint(&cfg("b")));
+    }
+
+    #[test]
+    fn add_takes_a_command_after_a_double_dash() {
+        let (name, entry, _) = parse_add(&["files", "--", "npx", "-y", "server"]).unwrap();
+        assert_eq!(name, "files");
+        assert_eq!(entry["command"], "npx");
+        assert!(parse_add(&["files", "--"]).is_err());
     }
 }
