@@ -376,6 +376,14 @@ impl Change {
 }
 
 impl State {
+    /// New sessions start with the model last picked at an editor. An
+    /// embedding program's choice leaves the user's default alone.
+    fn remember_model(&self, choice: &ModelChoice, effort: Option<&str>) {
+        if !self.opts.embedded {
+            let _ = models::save_last(&self.home, choice, effort);
+        }
+    }
+
     fn new(
         home: PathBuf,
         opts: Options,
@@ -919,9 +927,11 @@ async fn open(
     for w in warnings {
         warn(w);
     }
+    let trusted = crate::mcp_cli::trusted_project(&state.home, &cwd);
     let mut wanted: Vec<ServerConfig> = servers
-        .into_iter()
-        .filter(|s| s.scope == Scope::Profile && s.options.enabled)
+        .iter()
+        .filter(|s| crate::mcp_slash::starts(&servers, &trusted, s) && s.options.enabled)
+        .cloned()
         .collect();
     if crate::profiles::feature("mcp") {
         for server in client_servers {
@@ -1548,7 +1558,7 @@ async fn set_config_option(
             };
             next.fast = next.fast && next.fast_supported();
             provider.set_fast(next.fast);
-            let _ = models::save_last(&state.home, &choice, effort.as_deref());
+            state.remember_model(&choice, effort.as_deref());
             (Change::Provider(provider, window), next)
         }
         EFFORT_OPTION => {
@@ -1562,7 +1572,7 @@ async fn set_config_option(
                 model: picker.model.clone(),
                 ..Default::default()
             };
-            let _ = models::save_last(&state.home, &choice, effort.as_deref());
+            state.remember_model(&choice, effort.as_deref());
             let next = Picker {
                 effort: effort.clone(),
                 ..picker

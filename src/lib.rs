@@ -193,7 +193,8 @@ pub fn cli_main() {
         sandbox::helper_main(args[2..].to_vec());
     }
     let runtime = tokio::runtime::Runtime::new().expect("starting async runtime");
-    if let Err(e) = runtime.block_on(run()) {
+    let result = http::check_ca_file().and_then(|()| runtime.block_on(run()));
+    if let Err(e) = result {
         if let Some(Exit(code)) = e.downcast_ref::<Exit>() {
             std::process::exit(*code);
         }

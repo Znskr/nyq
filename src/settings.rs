@@ -303,6 +303,11 @@ pub struct Settings {
     /// per-workspace private caches. This weakens cross-project cache isolation;
     /// a project settings file cannot set it.
     pub sandbox_shared_caches: bool,
+    /// Secret environment names sandboxed commands may see. Empty by default.
+    /// A project settings file cannot set this; `--profile ci` uses
+    /// `ci_env_passthrough` instead.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_env_passthrough: Vec<String>,
     /// Refuse edits to files not read this session, or changed on disk since.
     pub read_before_edit: bool,
     /// Compact automatically at this share of the context window (percent; 0 = never).
@@ -456,6 +461,7 @@ impl Default for Settings {
             auto_upgrade: true,
             upgrade_require_signature: false,
             ci_env_passthrough: Vec::new(),
+            sandbox_env_passthrough: Vec::new(),
             ci_trust_repo: false,
             ci_allow_network_git: false,
             ci_allowed_commands: Vec::new(),
@@ -898,6 +904,8 @@ fn load_layered_parts(
         warnings.push(format!("{e} (ignored)"));
         Map::new()
     });
+    let (user, problems) = drop_invalid(user);
+    warnings.extend(problems.into_iter().map(|p| format!("{}: {p}", file::FILE)));
     let mut profile_map = profile.map(|p| p.settings.clone()).unwrap_or_default();
     let profile_name = profile.map(|p| p.name.clone());
     let profile_source = profile.map(|p| p.source.clone());
@@ -1045,6 +1053,34 @@ pub fn note_cli_overrides(applied: Map<String, Value>) {
     if let Some(layers) = OVERRIDES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         merge(&mut layers.cli, &applied);
     }
+}
+
+/// The value `--set` (or an embedding program) gave a top-level key.
+pub(crate) fn cli_override(key: &str) -> Option<Value> {
+    OVERRIDES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|layers| layers.cli.get(key).cloned())
+}
+
+/// `map` without the keys whose value has the wrong type, and one problem
+/// per key left out: a typo in one setting must not discard the others.
+pub(crate) fn drop_invalid(mut map: Map<String, Value>) -> (Map<String, Value>, Vec<String>) {
+    let mut problems = Vec::new();
+    if serde_json::from_value::<Settings>(Value::Object(map.clone())).is_err() {
+        map.retain(|key, value| {
+            let one = Map::from_iter([(key.clone(), value.clone())]);
+            match serde_json::from_value::<Settings>(Value::Object(one)) {
+                Ok(_) => true,
+                Err(e) => {
+                    problems.push(format!("{key}: {e} (setting ignored)"));
+                    false
+                }
+            }
+        });
+    }
+    (map, problems)
 }
 
 /// `--dump-config`: every resolved key with the layer that set it
@@ -1644,6 +1680,27 @@ mod tests {
         .unwrap();
         let (s, _) = load_layered(home.path(), cwd.path());
         assert!(s.sandbox_shared_caches);
+    }
+
+    #[test]
+    fn sandbox_env_passthrough_is_user_only() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cwd.path().join(".nyq")).unwrap();
+        let text = "sandbox_env_passthrough = [\"GITHUB_TOKEN\"]\n";
+        std::fs::write(cwd.path().join(".nyq/settings.toml"), text).unwrap();
+        let (s, warnings) = load_layered(home.path(), cwd.path());
+        assert!(s.sandbox_env_passthrough.is_empty());
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("sandbox_env_passthrough")),
+            "{warnings:?}"
+        );
+
+        std::fs::write(file::user_path(home.path()), text).unwrap();
+        let (s, _) = load_layered(home.path(), cwd.path());
+        assert_eq!(s.sandbox_env_passthrough, ["GITHUB_TOKEN"]);
     }
 
     #[test]
@@ -2362,5 +2419,15 @@ mod tests {
         assert_eq!(layers.source_of(&["theme".into()]), "cli");
         assert!(apply_set(&mut s, &["badpair".to_string()]).is_err());
         assert!(apply_set(&mut s, &["a..b=1".to_string()]).is_err());
+    }
+
+    #[test]
+    fn one_bad_value_keeps_the_other_settings() {
+        let map =
+            serde_json::json!({"provider": "anthropic", "auto_compact": "lots", "sound": "on"});
+        let (map, problems) = drop_invalid(map.as_object().unwrap().clone());
+        assert_eq!(map.keys().collect::<Vec<_>>(), ["provider", "sound"]);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].starts_with("auto_compact:"), "{problems:?}");
     }
 }

@@ -106,8 +106,8 @@ pub fn outcome(tool: &str, out: &ToolOutput) -> &'static str {
 }
 
 fn clip(text: &str) -> String {
-    let flat = crate::ui::one_line(text, TEXT);
-    crate::diagnostics::redact(&flat)
+    // Redact first: a credential cut in half would no longer be recognized.
+    crate::ui::one_line(&crate::diagnostics::redact(text), TEXT)
 }
 
 /// Append one record (with time and agent) to `trace`'s log. Failures are
@@ -478,5 +478,14 @@ mod tests {
                 && doc["items"][0]["image_base64_bytes"] == json!([100])
         );
         assert!(text.contains("[encrypted, 50 bytes]"));
+    }
+
+    #[test]
+    fn a_credential_at_the_cut_is_redacted_whole() {
+        let key = format!("sk-proj-{}", "a1B2".repeat(12));
+        for pad in TEXT - 30..TEXT {
+            let shown = clip(&format!("{} {key}", "x".repeat(pad)));
+            assert!(!shown.contains("a1B2"), "{pad}: {shown}");
+        }
     }
 }

@@ -117,6 +117,7 @@ impl Engine {
         };
         let claim = Claim::take()?;
         http::init();
+        http::check_ca_file()?;
         let opts = prepare(cfg)?;
 
         let runtime = tokio::runtime::Builder::new_multi_thread()

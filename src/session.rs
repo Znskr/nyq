@@ -1712,7 +1712,8 @@ pub fn format_summary(meta: &Meta, items: &[Item]) -> String {
     } else {
         out.push_str(&body);
     }
-    out
+    // Saved text must not be able to drive the terminal it is shown on.
+    crate::textsafe::escape_controls(&out)
 }
 
 fn preview_line(text: &str) -> String {
@@ -3887,5 +3888,20 @@ mod tests {
         assert!(out.contains("updated: "));
         assert!(out.contains("model: codex · gpt · effort high · fast"));
         assert!(out.contains("history: 25 items · 12 turns · 12 assistant · 1 tool calls"));
+    }
+
+    #[test]
+    fn a_shown_session_cannot_drive_the_terminal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = Session::create(tmp.path(), Path::new("/w"), "m").unwrap();
+        s.append(&user("hi \u{1b}]52;c;ZXZpbA==\u{7} there"))
+            .unwrap();
+        let meta = find(tmp.path(), &s.id, Path::new("/w")).unwrap();
+        let shown = format_summary(&meta, &read_stored_items(&meta.path).unwrap());
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\u{7}'),
+            "{shown:?}"
+        );
+        assert!(shown.contains("there"), "{shown}");
     }
 }

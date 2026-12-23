@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Fixes.** One wrong value in `settings.toml` no longer discards the whole file.
+  `nyq mcp add NAME https://…` adds a remote server instead of a command, and
+  `/mcp add NAME -- COMMAND` works. Trusted project MCP servers start in editors
+  too. `/fast` takes `on` and `off`. `Ctrl+D` no longer ends nyq while a turn
+  runs. An unusable `SSL_CERT_FILE` gives an error instead of a crash, and
+  `nyq session ID` shows control characters in saved text instead of sending
+  them to the terminal. In libnyq, `provider`, `models` and `effort` in
+  `settings` take effect, and choosing a model leaves the terminal's default alone.
 - **libnyq: nyq as a library.** A small C interface with packages for Python,
   TypeScript, Swift and Kotlin: streaming turns, saved sessions, permission
   callbacks and tools written in the host language. See `libnyq/README.md`.
@@ -47,6 +55,23 @@
   `$/cancelRequest` when you interrupt a call.
 - **Rewritten calls are visible.** When a hook or extension changes a call's input, the
   model is told what ran.
+- **"Save this exact action" saves only that action.** For a shell command it
+  used to save the broader session rule, such as every `npm run` command. It now
+  saves the exact command for this workspace, and is not offered for calls
+  without an exact rule, such as file edits. Rules saved earlier are unchanged.
+- **Unix sockets stay closed in the Linux sandbox** with `--allow-network` too, so
+  a command cannot use your SSH agent, keyring or Docker. Set
+  `NYQ_SANDBOX_UNIX=1` if you need them. The sandbox also hides the credentials
+  of `git`, `gh`, `glab`, `tea` and `hub` in more locations.
+- **Secret environment variables no longer reach sandboxed commands.** Names such
+  as `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY` and `SSH_AUTH_SOCK` are dropped. List the
+  ones your commands need in `sandbox_env_passthrough` in `~/.nyq/settings.toml`.
+- **Concurrent sandboxed commands no longer fail with "File exists"** when nyq
+  runs in several containers that share a temp directory. The directory used to
+  hide credentials now has a random name.
+- **`nyq login --api-key` refuses a key that cannot run inference**, such as a
+  read-only one, instead of reporting a successful sign-in. An account without a
+  verified email is told to verify it.
 
 ## v0.0.3
 

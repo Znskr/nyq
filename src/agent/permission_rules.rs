@@ -470,6 +470,22 @@ fn git_push_words(cmd: &str) -> Option<Vec<String>> {
     (words.len() >= 2 && program_base(&words[0]) == "git").then_some(words)
 }
 
+/// A `git push`, or a git command whose leading global options hide the
+/// subcommand from the prefix rules.
+fn may_push(cmd: &str) -> bool {
+    git_push_words(cmd).is_some_and(|words| words[1] == "push" || words[1].starts_with('-'))
+}
+
+/// The durable rule for exactly this shell command: its argv, or for a push
+/// the resolved target. A push nyq cannot resolve has none, because the same
+/// words could later push something else.
+pub fn exact_shell_rule(cmd: &str, cwd: &Path) -> Option<String> {
+    if may_push(cmd) {
+        return git_push_rule(cmd, cwd);
+    }
+    bash_exact_rule_in(cmd, cwd)
+}
+
 fn git_query(cwd: &Path, args: &[&str]) -> Option<String> {
     let mut c = std::process::Command::new("git");
     c.current_dir(cwd)
@@ -2502,10 +2518,8 @@ pub fn grant_rule_in(tool: &str, args: &Value, cwd: &Path, extra: &[PathBuf]) ->
         // has no plain prefix rule anyway) is granted only as a resolved
         // `gitpush:` rule, never as a `bash:git push` prefix. Other git
         // subcommands keep their ordinary prefix rules.
-        if let Some(words) = git_push_words(cmd) {
-            if words[1] == "push" || words[1].starts_with('-') {
-                return git_push_rule(cmd, cwd);
-            }
+        if may_push(cmd) {
+            return git_push_rule(cmd, cwd);
         }
         return bash_prefix(cmd)
             .filter(|p| !is_git_push_prefix(p))
