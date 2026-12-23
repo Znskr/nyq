@@ -105,6 +105,11 @@ pub trait Ui: Send {
     fn take_follow_up(&mut self) -> Option<Item> {
         None
     }
+    /// Whether this frontend starts a turn when a subagent reports, so that a
+    /// turn may end while subagents still work.
+    fn reports_start_turns(&self) -> bool {
+        false
+    }
     /// Put a question to the user; None if they skipped it or can't be asked.
     async fn ask(&mut self, _question: &str, _options: &[String]) -> Option<String> {
         None

@@ -202,6 +202,46 @@ impl Agent {
         items
     }
 
+    /// What this session's subagents run with when no call of the model starts
+    /// them. None without a session, or one that never used orchestration.
+    fn children_ctx(&self, ui: &dyn Ui, cancel: &CancellationToken) -> Option<ToolCtx> {
+        let session = self.session.as_ref()?;
+        let dir = crate::subagents::store_dir(&session.path);
+        // Avoid creating a journal for sessions which never used orchestration.
+        if !dir.join("orchestration.jsonl").exists() {
+            return None;
+        }
+        Some(ToolCtx {
+            cwd: self.cwd.clone(),
+            cancel: cancel.clone(),
+            sandbox: self.sandbox.clone(),
+            provider: Some(std::sync::Arc::from(self.provider.fork())),
+            yolo: self.permission_mode.is_yolo(),
+            permission_mode: self.permission_mode,
+            parent_mode: Some(self.mode_link.own.clone()),
+            review_cache: self.review_cache.clone(),
+            allowed: self.allowed.clone(),
+            approver: ui.approver(),
+            permissions: self.permissions.clone(),
+            session_id: Some(session.id.clone()),
+            hooks: self.hooks.clone(),
+            subagent_dir: Some(dir),
+            events: self.trace().map(|t| t.path),
+            shared_tools: self.tools.shared(),
+            file_ledger: self.tools.file_ledger(),
+            ..Default::default()
+        })
+    }
+
+    /// Start subagents on messages queued outside a turn (`/agents send`).
+    pub fn start_children(&mut self, ui: &dyn Ui) -> Result<()> {
+        self.sync_mode();
+        match self.children_ctx(ui, &CancellationToken::new()) {
+            Some(ctx) => crate::tools::subagent::pump(&ctx),
+            None => Ok(()),
+        }
+    }
+
     /// Durable child results enter only between model requests. Parent user
     /// input already collected by the frontend precedes this continuation.
     async fn child_results(
@@ -210,33 +250,10 @@ impl Agent {
         cancel: &CancellationToken,
         wait: bool,
     ) -> Result<bool> {
-        let Some(session) = &self.session else {
+        let Some(ctx) = self.children_ctx(ui, cancel) else {
             return Ok(false);
         };
-        let dir = crate::subagents::store_dir(&session.path);
-        // Avoid creating a journal for sessions which never used orchestration.
-        if !dir.join("orchestration.jsonl").exists() {
-            return Ok(false);
-        }
-        let ctx = ToolCtx {
-            cwd: self.cwd.clone(),
-            cancel: cancel.clone(),
-            sandbox: self.sandbox.clone(),
-            provider: Some(std::sync::Arc::from(self.provider.fork())),
-            yolo: self.permission_mode.is_yolo(),
-            permission_mode: self.permission_mode,
-            review_cache: self.review_cache.clone(),
-            allowed: self.allowed.clone(),
-            approver: ui.approver(),
-            permissions: self.permissions.clone(),
-            session_id: Some(session.id.clone()),
-            hooks: self.hooks.clone(),
-            subagent_dir: Some(dir.clone()),
-            events: self.trace().map(|t| t.path),
-            shared_tools: self.tools.shared(),
-            file_ledger: self.tools.file_ledger(),
-            ..Default::default()
-        };
+        let dir = ctx.subagent_dir.clone().unwrap_or_default();
         loop {
             if cancel.is_cancelled() {
                 return Ok(false);
@@ -290,6 +307,7 @@ impl Agent {
                     }
                     crate::orchestration::acknowledge(&dir, &id)?;
                 }
+                shared.lock().unwrap_or_else(|e| e.into_inner()).arrived = false;
                 return Ok(true);
             }
             if !wait || !crate::orchestration::pending(&dir)? {
@@ -370,6 +388,7 @@ impl Agent {
         let mut time_exhausted = false;
         for step in 0.. {
             self.events.step = step;
+            self.sync_mode();
             if cancel.is_cancelled() {
                 return Ok(TurnEnd::Cancelled);
             }
@@ -698,7 +717,10 @@ impl Agent {
                     }
                 }
                 if queued.is_empty() {
-                    if self.child_results(ui, &cancel, true).await? {
+                    // Where a report can start the next turn, children go on
+                    // working after this one. A typed task has no next turn.
+                    let wait = self.task_typed() || !ui.reports_start_turns();
+                    if self.child_results(ui, &cancel, wait).await? {
                         if cancel.is_cancelled() {
                             return Ok(TurnEnd::Cancelled);
                         }

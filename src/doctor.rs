@@ -505,7 +505,7 @@ pub async fn doctor(
             Area::Mcp => mcp::checks(home, cwd).await,
             Area::Sessions => session_checks(home, facts.sessions_dir, args.deep, args.fix),
             Area::Git => git_checks(cwd).await,
-            Area::Skills => vec![skills_check(home, cwd)],
+            Area::Skills => vec![skills_check(home, cwd), profiles_check(home, cwd)],
             Area::Themes => theme_checks(home),
         };
         report.push((area, checks));
@@ -973,6 +973,20 @@ fn skills_check(home: &Path, cwd: &Path) -> Check {
         problems.is_empty(),
         detail,
         "fix the SKILL.md files listed",
+    )
+}
+
+fn profiles_check(home: &Path, cwd: &Path) -> Check {
+    let (found, problems) = crate::agent_profiles::discover(home, cwd);
+    let mut detail = format!("{} found", found.len());
+    if !problems.is_empty() {
+        detail.push_str(&format!("; {}", problems.join("; ")));
+    }
+    info(
+        "agent profiles",
+        problems.is_empty(),
+        detail,
+        "fix the profile.toml files listed",
     )
 }
 

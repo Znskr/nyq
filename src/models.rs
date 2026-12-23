@@ -62,7 +62,7 @@ pub struct ModelArgs {
     pub fast: Option<bool>,
 }
 
-const EFFORT_WORDS: [&str; 9] = [
+pub(crate) const EFFORT_WORDS: [&str; 9] = [
     "auto", "none", "off", "minimal", "low", "medium", "high", "xhigh", "max",
 ];
 

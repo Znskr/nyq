@@ -409,6 +409,9 @@ pub struct Screen {
     pub queue: Vec<(Queued, String)>,
     /// Woken when a message is queued (see [`TuiSteering`]).
     queued: Arc<tokio::sync::Notify>,
+    /// Held while an approval is open: a subagent and the main agent may both
+    /// want one, and neither may replace the other's.
+    approving: Arc<tokio::sync::Mutex<()>>,
     approval: Option<PendingApproval>,
     question: Option<PendingQuestion>,
     /// Bumped when an approval or question is drawn, so the input task can
@@ -891,6 +894,7 @@ impl Screen {
             editor,
             queue: Vec::new(),
             queued: Arc::default(),
+            approving: Arc::default(),
             approval: None,
             question: None,
             modal_gen: 0,
@@ -1382,15 +1386,13 @@ impl Screen {
         }
         self.tool_rows(&mut rows, true);
         // One compact line per running subagent.
-        if self.busy.is_some() {
-            for line in crate::subagents::live_lines(self.instance) {
-                let text = truncate(&sanitize_text(&line), w.saturating_sub(5).max(1));
-                rows.push(format!(
-                    "  {} {}",
-                    paint(fg(FAINT), "↳"),
-                    paint(fg(GRAY), &text)
-                ));
-            }
+        for line in crate::subagents::live_lines(self.instance) {
+            let text = truncate(&sanitize_text(&line), w.saturating_sub(5).max(1));
+            rows.push(format!(
+                "  {} {}",
+                paint(fg(FAINT), "↳"),
+                paint(fg(GRAY), &text)
+            ));
         }
 
         // The tail of a running command's output.
@@ -2896,7 +2898,8 @@ impl Screen {
     pub fn set_busy(&mut self, label: Option<&str>, cancel: Option<CancellationToken>) {
         if label.is_none() {
             self.flush_all();
-            self.approval.take();
+            // A subagent may work on after the turn, and still wait for this.
+            self.approval = self.approval.take().filter(|a| a.origin.is_some());
             self.question.take();
         }
         self.busy = label.map(|l| (l.to_string(), Instant::now()));
@@ -4684,6 +4687,7 @@ async fn input_loop() {
 async fn tick_loop() {
     let mut tick = tokio::time::interval(Duration::from_millis(80));
     let mut shown = 0;
+    let mut working = false;
     loop {
         tick.tick().await;
         let Some(front) = instances::front() else {
@@ -4695,8 +4699,14 @@ async fn tick_loop() {
         if s.busy.is_some() && s.approval.is_none() {
             s.frame += 1;
             s.redraw();
-        } else if upgrade_changed || changed != shown {
-            s.redraw();
+        } else {
+            // Subagents may work on while the main agent is idle.
+            let before = std::mem::replace(&mut working, crate::subagents::working(s.instance));
+            s.frame += usize::from(working);
+            let second = working && s.frame.is_multiple_of(12);
+            if upgrade_changed || changed != shown || working != before || second {
+                s.redraw();
+            }
         }
         shown = changed;
     }
@@ -5092,6 +5102,8 @@ async fn approve_on(
     req: &ApprovalRequest<'_>,
 ) -> (Approval, Option<String>) {
     let (tool, summary, preview) = (req.tool, req.summary, req.preview);
+    let approving = Arc::clone(&lock(screen).approving);
+    let _one = approving.lock().await;
     let (tx, rx) = oneshot::channel();
     {
         let mut s = lock(screen);
@@ -5351,6 +5363,10 @@ impl Ui for TuiUi {
 
     fn next_turn_waits(&self) -> bool {
         next_turn_waits(&self.s().queue)
+    }
+
+    fn reports_start_turns(&self) -> bool {
+        true
     }
 
     fn take_steering(&mut self) -> Vec<Item> {
@@ -6106,6 +6122,40 @@ mod tests {
         assert!(!first.is_finished());
         assert!(w.s(0).approval.is_some(), "still waits for its own answer");
         first.abort();
+    }
+
+    #[tokio::test]
+    async fn a_subagents_approval_outlives_the_turn_and_is_not_replaced() {
+        let w = Window::new(1);
+        let screen = w.open[0].1.clone();
+        let child = tokio::spawn(async move {
+            let req = ApprovalRequest {
+                tool: "bash",
+                summary: "touch child",
+                preview: None,
+                rule: None,
+                save_rule: None,
+                needs_person: false,
+                trust_session: false,
+            };
+            approve_on(&screen, Some("subagent kid"), &req).await
+        });
+        until(|| w.s(0).approval.is_some()).await;
+        w.s(0).set_busy(None, None);
+        assert!(w.s(0).approval.is_some(), "the turn's end is no answer");
+
+        let main = w.ask(0, "touch main");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!child.is_finished(), "nor is another request");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let yes = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        w.s(0).on_key(yes, &tx);
+        assert_eq!(child.await.unwrap().0, Approval::Yes);
+        until(|| w.s(0).approval.is_some()).await;
+        assert!(!main.is_finished());
+        // The main agent's own ends with its turn.
+        w.s(0).set_busy(None, None);
+        assert_eq!(main.await.unwrap().0, Approval::No);
     }
 
     #[tokio::test]

@@ -295,7 +295,7 @@ Each isolated child leaves a worktree. Review the diff summaries, then
 | | |
 |---|---|
 | Children running at once | 3 (sync runs, spawned work, external agents and workflow tasks together) |
-| Child timeout | 15 minutes per turn |
+| Child timeout | None while a person can stop it; else 15 minutes per turn |
 | Typed retries | 1 (none for external agents) |
 | `run_code` | 120 s default, 900 s max, 64 MB heap, 200 tool calls |
 | `workflow` | 3600 s default, 4 h max, 100 tool calls, 3 tasks at a time |

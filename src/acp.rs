@@ -867,6 +867,7 @@ async fn open(
         taint: Default::default(),
         workset: Default::default(),
         nested_instructions: Default::default(),
+        mode_link: Default::default(),
         task: Default::default(),
         events: Default::default(),
     };
@@ -883,10 +884,8 @@ async fn open(
     } else {
         Vec::new()
     };
+    commands::sync_prompt(&mut agent, &skills);
     if !skills.is_empty() {
-        agent
-            .system
-            .push_str(&format!("\n\n{}", skills::prompt_section(&skills)));
         skills::register(&mut agent.tools, skills.clone(), &state.home, &cwd);
     }
     let reserved: Vec<&str> = BUILTIN_COMMANDS.iter().map(|(c, _)| *c).collect();
@@ -1698,6 +1697,9 @@ async fn prompt(
         let mut text = prompt_text(&req.prompt);
         let mut reply = None;
         if !state.opts.embedded && !token.is_cancelled() {
+            if crate::skill_install::refresh(&mut inner.agent, &mut inner.skills, &state.home) {
+                send_commands(cx, &live, inner);
+            }
             let typed = text.clone();
             match slash(inner, &typed, &mut ui, &token).await {
                 Some(Slash::Reply(msg)) => reply = Some(msg),
