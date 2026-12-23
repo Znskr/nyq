@@ -47,6 +47,8 @@ pub struct Options {
     pub no_additional_dirs: bool,
     /// `--log-file`: append request and error logs here.
     pub log_file: Option<PathBuf>,
+    /// Functions of the embedding program offered as tools (libnyq).
+    pub host_tools: Vec<crate::embed::HostTool>,
 }
 
 /// Report a problem on stderr and in the log file (`--log-file`).
@@ -81,7 +83,50 @@ type ProviderFactory = Arc<dyn Fn() -> anyhow::Result<Box<dyn Provider>> + Send 
 
 /// Run the ACP agent on stdin/stdout until the editor closes the pipe.
 pub async fn run(opts: Options) -> anyhow::Result<()> {
+    run_on(opts, tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+/// [`run`] on a host's pipes. Unlike a CLI process, which exits, the host
+/// goes on: cancel what still runs once it hangs up, and wait for it.
+pub async fn run_embedded(
+    opts: Options,
+    input: impl tokio::io::AsyncRead + Send + 'static,
+    output: impl tokio::io::AsyncWrite + Send + 'static,
+) -> anyhow::Result<()> {
+    let state = new_state(opts)?;
+    let result = serve_on(state.clone(), input, output).await;
+    let live: Vec<Arc<Live>> = lock(&state.sessions).drain().map(|(_, l)| l).collect();
+    for session in &live {
+        for (_, cancel) in lock(&session.cancels).iter() {
+            cancel.cancel();
+        }
+    }
+    for session in &live {
+        // Held by the running turn until it has stopped.
+        drop(session.inner.lock().await);
+    }
+    result
+}
+
+async fn run_on(
+    opts: Options,
+    input: impl tokio::io::AsyncRead + Send + 'static,
+    output: impl tokio::io::AsyncWrite + Send + 'static,
+) -> anyhow::Result<()> {
+    serve_on(new_state(opts)?, input, output).await
+}
+
+async fn serve_on(
+    state: Arc<State>,
+    input: impl tokio::io::AsyncRead + Send + 'static,
+    output: impl tokio::io::AsyncWrite + Send + 'static,
+) -> anyhow::Result<()> {
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+    let transport = sdk::ByteStreams::new(output.compat_write(), input.compat());
+    serve(state, transport).await
+}
+
+fn new_state(opts: Options) -> anyhow::Result<Arc<State>> {
     let home = config::home();
     if let Some(path) = &opts.log_file {
         crate::trace::to_file(path, None)
@@ -98,12 +143,7 @@ pub async fn run(opts: Options) -> anyhow::Result<()> {
             result
         })
     };
-    let state = State::new(home, opts, policy, factory, true);
-    let transport = sdk::ByteStreams::new(
-        tokio::io::stdout().compat_write(),
-        tokio::io::stdin().compat(),
-    );
-    serve(state, transport).await
+    Ok(State::new(home, opts, policy, factory, true))
 }
 
 /// The requested sandbox, or the saved setting where supported (else off, with
@@ -656,6 +696,20 @@ async fn open(
     if !items.is_empty() {
         agent.items = items;
     }
+    for tool in &state.opts.host_tools {
+        let proxy = HostToolProxy {
+            tool: tool.clone(),
+            cx: cx.clone(),
+            session: agent
+                .session
+                .as_ref()
+                .map(|s| s.id.clone())
+                .unwrap_or_default(),
+        };
+        if let Err(e) = agent.tools.try_insert(Box::new(proxy)) {
+            warn(e);
+        }
+    }
 
     ext.attach(&mut agent.tools);
     if let Some(s) = &agent.session {
@@ -736,6 +790,57 @@ async fn open(
     });
     lock(&state.sessions).insert(live.id.0.to_string(), live.clone());
     live
+}
+
+/// A tool that runs in the embedding program.
+struct HostToolProxy {
+    tool: crate::embed::HostTool,
+    cx: ConnectionTo<Client>,
+    session: String,
+}
+
+#[async_trait::async_trait]
+impl crate::tools::Tool for HostToolProxy {
+    fn spec(&self) -> crate::types::ToolSpec {
+        crate::types::ToolSpec {
+            name: self.tool.name.clone(),
+            description: self.tool.description.clone(),
+            parameters: self.tool.input_schema.clone(),
+        }
+    }
+    fn needs_approval(&self, _args: &serde_json::Value) -> bool {
+        self.tool.needs_approval
+    }
+    fn summary(&self, args: &serde_json::Value) -> String {
+        args.to_string()
+    }
+    async fn run(&self, args: serde_json::Value, _ctx: &crate::tools::ToolCtx) -> ToolOutput {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reply {
+            content: String,
+            #[serde(default)]
+            is_error: bool,
+        }
+        let params = serde_json::json!({
+            "sessionId": self.session,
+            "name": self.tool.name,
+            "arguments": args,
+        });
+        let request = match sdk::UntypedMessage::new(crate::embed::TOOL_CALL_METHOD, params) {
+            Ok(r) => r,
+            Err(e) => return ToolOutput::err(format!("tool call failed: {e}")),
+        };
+        let reply = match self.cx.send_request(request).block_task().await {
+            Ok(value) => serde_json::from_value::<Reply>(value).map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match reply {
+            Ok(r) if r.is_error => ToolOutput::err(r.content),
+            Ok(r) => ToolOutput::ok(r.content),
+            Err(e) => ToolOutput::err(format!("tool call failed: {e}")),
+        }
+    }
 }
 
 /// Send a session note before the agent itself exists (startup trust decisions).
@@ -829,8 +934,11 @@ async fn ask_editor_trust(
         acp::ToolCallUpdate::new(
             id.clone(),
             acp::ToolCallUpdateFields::new()
-                .title(title)
-                .kind(acp::ToolKind::Execute),
+                .title(title.clone())
+                .kind(acp::ToolKind::Execute)
+                .raw_input(serde_json::json!({
+                    "tool": "mcp", "summary": title, "detail": preview,
+                })),
         ),
         options,
     );
@@ -1494,6 +1602,16 @@ struct Asker {
     mode: Arc<AtomicU8>,
 }
 
+/// What a permission request is about, nothing left out: for `bash`, `detail`
+/// is the exact command.
+fn action(req: &ApprovalRequest<'_>) -> serde_json::Value {
+    serde_json::json!({
+        "tool": req.tool,
+        "summary": req.summary,
+        "detail": req.preview.filter(|p| !p.trim().is_empty()).unwrap_or(req.summary),
+    })
+}
+
 fn yolo_skips_permission_request(yolo: bool, needs_person: bool) -> bool {
     yolo && !needs_person
 }
@@ -1587,7 +1705,9 @@ impl Asker {
                 id.clone(),
                 acp::ToolCallUpdateFields::new()
                     .title(name)
-                    .kind(tool_kind(req.tool)),
+                    .kind(tool_kind(req.tool))
+                    // The title is shortened; this is the whole action.
+                    .raw_input(action(req)),
             ),
             options,
         );

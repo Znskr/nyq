@@ -1430,6 +1430,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
 
 [[package]]
+name = "libnyq"
+version = "0.0.3"
+dependencies = [
+ "nyq",
+]
+
+[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1589,6 +1596,7 @@ dependencies = [
  "sha2 0.10.9",
  "similar",
  "sse-stream",
+ "strsim",
  "tempfile",
  "tokio",
  "tokio-util",

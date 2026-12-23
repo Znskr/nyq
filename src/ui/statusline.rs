@@ -37,6 +37,25 @@ pub fn left(f: &Footer) -> Option<String> {
     Some(s)
 }
 
+/// The left part in the classic look: permission mode, model, the effort when
+/// it isn't the default, and ⚡ in fast mode. Empty when the segment is hidden,
+/// except for the mode: that always shows.
+pub fn classic_left(f: &Footer) -> Vec<String> {
+    let mut parts = Vec::new();
+    if !f.permission_mode.is_empty() {
+        let mode = crate::permissions::Mode::parse(&f.permission_mode);
+        parts.push(mode.map_or_else(|| f.permission_mode.clone(), |m| m.label().into()));
+    }
+    if f.segments.get(Segment::Model) {
+        parts.push(f.model.clone());
+        parts.extend(f.effort.clone().filter(|e| e != "auto"));
+        if f.fast {
+            parts.push(if super::theme::ascii() { "fast" } else { "⚡" }.into());
+        }
+    }
+    parts
+}
+
 /// What a right-hand segment shows, so the status line can color it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {

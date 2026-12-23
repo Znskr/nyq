@@ -7,7 +7,7 @@
 //! and every process is killed when nyq exits.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -421,10 +421,13 @@ impl Table {
     }
 }
 
-static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(Default::default);
+/// Each conversation has its own processes: another one can neither read nor
+/// stop them, and closing it stops only its own.
+static TABLE: crate::instance::PerInstance<Mutex<Table>> =
+    crate::instance::PerInstance::new(Default::default);
 
 fn table() -> std::sync::MutexGuard<'static, Table> {
-    TABLE.lock().unwrap_or_else(|e| e.into_inner())
+    TABLE.get().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn with_proc<T>(id: u32, f: impl FnOnce(&mut Proc) -> T) -> Option<T> {
@@ -1426,6 +1429,49 @@ mod tests {
         assert!(list_lines()
             .iter()
             .any(|l| l.contains(&format!("#{id}")) && l.contains("exit 3")));
+    }
+
+    #[test]
+    fn processes_belong_to_the_conversation_that_started_them() {
+        use crate::instance::{runtime, scope, Id};
+        let (a, b) = (Id(51), Id(52));
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (runtime(a).unwrap(), runtime(b).unwrap());
+        // `start` spawns onto the runtime, so its output comes from there.
+        let run = |id: Id, rt: &tokio::runtime::Runtime, cmd: &str| {
+            let _in = rt.enter();
+            scope(id, || start(cmd, dir.path(), &policy(), false).unwrap())
+        };
+        let x = run(a, &one, "echo from-a; sleep 60");
+        let y = run(b, &two, "echo from-b; sleep 60");
+        let read = |id: Id, proc: u32, want: &str| {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let out = scope(id, || read_new(proc)).unwrap();
+                if out.contains(want) {
+                    return out;
+                }
+                assert!(Instant::now() < end, "{out}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert!(!read(a, x, "from-a").contains("from-b"));
+        assert!(!read(b, y, "from-b").contains("from-a"));
+        assert_eq!(scope(a, context_lines).len(), 1);
+        // Closing one conversation leaves the other's processes alone.
+        scope(a, kill_all);
+        std::thread::sleep(Duration::from_millis(100));
+        let running = |id: Id| {
+            scope(id, || {
+                table()
+                    .procs
+                    .iter()
+                    .filter(|p| p.state == State::Running)
+                    .count()
+            })
+        };
+        assert_eq!((running(a), running(b)), (0, 1));
+        scope(b, kill_all);
     }
 
     #[tokio::test]

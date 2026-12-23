@@ -2044,12 +2044,12 @@ fn declared_effects(tool: &str, args: &Value) -> Vec<Effect> {
         crate::tools::ToolKind::FileWrite => return vec![Effect::Write],
         _ => {}
     }
-    let fx = t.effects(args);
-    if fx.exec {
+    let effects = t.effects(args);
+    if effects.exec {
         vec![Effect::Exec]
-    } else if !fx.writes.is_empty() {
+    } else if !effects.writes.is_empty() {
         vec![Effect::Write]
-    } else if fx.reads {
+    } else if effects.reads {
         vec![Effect::Read]
     } else {
         Vec::new()

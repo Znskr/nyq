@@ -2,14 +2,16 @@
 //! their dark-theme values); `color` maps them to the active theme and to the
 //! 256-color palette when the terminal lacks truecolor.
 //!
-//! The theme comes from `NYQ_THEME=light|dark`, else the `theme` setting,
-//! else the terminal background (an OSC 11 query, then `COLORFGBG`).
+//! The theme comes from `NYQ_THEME`, else the `theme` setting: `light`,
+//! `dark` or a named theme (see `themes`). `auto`, and a named theme with
+//! colors for both, follow the terminal background (an OSC 11 query, then
+//! `COLORFGBG`).
 //! The `theme_colors` setting replaces single roles, for both themes or one.
 //! `NO_COLOR` turns every role off (bold and italics stay), and a locale
 //! that isn't UTF-8 switches the UI to ASCII glyphs (see `ascii`).
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use nu_ansi_term::{Color, Style};
@@ -42,8 +44,12 @@ pub const ROLES: [(&str, Color); 10] = [
 
 /// Overridden role colors, indexed by theme and then by `ROLES` position.
 type Palette = [[Option<Color>; ROLES.len()]; 2];
+const EMPTY: Palette = [[None; ROLES.len()]; 2];
 
-static PALETTE: RwLock<Palette> = RwLock::new([[None; ROLES.len()]; 2]);
+/// The named theme's colors and the `theme_colors` that go on top of them.
+static LAYERS: Mutex<[Palette; 2]> = Mutex::new([EMPTY; 2]);
+/// Both layers merged: what `color` reads.
+static PALETTE: RwLock<Palette> = RwLock::new(EMPTY);
 /// Some role is overridden, so `PALETTE` is worth reading.
 static OVERRIDDEN: AtomicBool = AtomicBool::new(false);
 
@@ -165,19 +171,64 @@ pub fn truecolor_on() -> bool {
     bits() & (NO_TRUECOLOR | NO_COLOR) == 0
 }
 
-/// Re-apply the `theme` setting (`auto`, `light` or `dark`); `NYQ_THEME` wins.
+/// The theme in use: `NYQ_THEME` when it names one, else `setting`.
+pub fn selected(setting: &str) -> String {
+    std::env::var("NYQ_THEME")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| v != "auto" && crate::themes::check(&crate::config::home(), v).is_ok())
+        .unwrap_or_else(|| setting.trim().to_string())
+}
+
+/// The background a theme insists on (None: follow the terminal) and its colors.
+fn pick(home: &std::path::Path, name: &str) -> (Option<Theme>, Palette) {
+    if name == "auto" || parse(name).is_some() {
+        return (parse(name), EMPTY);
+    }
+    let Ok(t) = crate::themes::load(home, name) else {
+        return (None, EMPTY);
+    };
+    let only = match (&t.dark, &t.light) {
+        (Some(_), None) => Some(Theme::Dark),
+        (None, Some(_)) => Some(Theme::Light),
+        _ => None,
+    };
+    let mut palette = EMPTY;
+    palette[Theme::Dark as usize] = t.dark.unwrap_or_default();
+    palette[Theme::Light as usize] = t.light.unwrap_or_default();
+    (only, palette)
+}
+
+/// Replace one color layer (0: the named theme, 1: `theme_colors`).
+fn install(layer: usize, palette: Palette) {
+    let mut layers = LAYERS.lock().unwrap_or_else(|e| e.into_inner());
+    layers[layer] = palette;
+    let merged = merge(&layers);
+    let any = merged.iter().flatten().any(Option::is_some);
+    *PALETTE.write().unwrap_or_else(|e| e.into_inner()) = merged;
+    OVERRIDDEN.store(any, Ordering::Relaxed);
+}
+
+fn merge([theme, user]: &[Palette; 2]) -> Palette {
+    std::array::from_fn(|t| std::array::from_fn(|i| user[t][i].or(theme[t][i])))
+}
+
+/// Re-apply the `theme` setting; `NYQ_THEME` wins.
 pub fn apply_setting(setting: &str) {
+    preview(&selected(setting));
+}
+
+/// Show the theme called `name`, whatever the settings say.
+pub fn preview(name: &str) {
+    let (only, palette) = pick(&crate::config::home(), name);
+    install(0, palette);
     let bits = MODE.load(Ordering::Relaxed);
     let detected = if bits & DETECTED_LIGHT != 0 {
         Theme::Light
     } else {
         Theme::Dark
     };
-    let theme = std::env::var("NYQ_THEME")
-        .ok()
-        .and_then(|v| parse(&v))
-        .or_else(|| parse(setting))
-        .unwrap_or(detected);
+    let theme = only.unwrap_or(detected);
     let bits = if theme == Theme::Light {
         bits | LIGHT
     } else {
@@ -190,9 +241,7 @@ pub fn apply_setting(setting: &str) {
 /// warnings for the entries that were skipped.
 pub fn set_colors(settings: &Map<String, Value>) -> Vec<String> {
     let (palette, warnings) = parse_colors(settings);
-    let any = palette.iter().flatten().any(Option::is_some);
-    *PALETTE.write().unwrap_or_else(|e| e.into_inner()) = palette;
-    OVERRIDDEN.store(any, Ordering::Relaxed);
+    install(1, palette);
     warnings
 }
 
@@ -205,7 +254,7 @@ pub fn color_warnings(settings: &Map<String, Value>) -> Vec<String> {
 /// themes, the `dark` and `light` tables win for theirs. Bad entries are
 /// skipped with a warning.
 fn parse_colors(settings: &Map<String, Value>) -> (Palette, Vec<String>) {
-    let mut palette: Palette = [[None; ROLES.len()]; 2];
+    let mut palette = EMPTY;
     let mut warnings = Vec::new();
     let mut set = |path: String, role: &str, v: &Value, themes: &[Theme]| {
         let Some(i) = ROLES
@@ -254,7 +303,7 @@ fn parse_colors(settings: &Map<String, Value>) -> (Palette, Vec<String>) {
 }
 
 /// `"#rrggbb"` or an xterm color index (0-255).
-fn parse_color(v: &Value) -> Option<Color> {
+pub fn parse_color(v: &Value) -> Option<Color> {
     if let Some(n) = v.as_u64() {
         return u8::try_from(n).ok().map(Color::Fixed);
     }
@@ -586,6 +635,30 @@ mod tests {
         check(Theme::Light, FAINT, light(FAINT));
         check(Theme::Light, Color::Green, Color::Green);
         assert_eq!(resolve(BLUE, Theme::Light, true, None), light(BLUE));
+    }
+
+    #[test]
+    fn a_named_theme_goes_under_theme_colors() {
+        let home = tempfile::tempdir().unwrap();
+        let (only, theme) = pick(home.path(), "ink");
+        assert_eq!(only, None);
+        let (user, _) = colors(json!({"red": "#010203"}));
+        let p = merge(&[theme, user]);
+        assert_eq!(
+            resolve(RED, Theme::Dark, true, Some(&p)),
+            Color::Rgb(1, 2, 3)
+        );
+        assert_eq!(
+            resolve(BLUE, Theme::Dark, true, Some(&p)),
+            Color::Rgb(0xB8, 0xC4, 0xD6)
+        );
+        assert_eq!(
+            pick(home.path(), "ink-light").0,
+            Some(Theme::Light),
+            "a one-sided theme picks the background"
+        );
+        assert_eq!(pick(home.path(), "light"), (Some(Theme::Light), EMPTY));
+        assert_eq!(pick(home.path(), "no-such-theme"), (None, EMPTY));
     }
 
     #[test]

@@ -318,19 +318,19 @@ impl crate::tools::Tool for Probe {
 }
 
 /// Effects for a read-only probe.
-pub(crate) fn read_fx(_: &Value) -> crate::tools::Effects {
+pub(crate) fn read_effects(_: &Value) -> crate::tools::Effects {
     crate::tools::Effects::reads_only()
 }
 
 /// Effects for a probe that writes its `path` argument.
-pub(crate) fn write_fx(args: &Value) -> crate::tools::Effects {
+pub(crate) fn write_effects(args: &Value) -> crate::tools::Effects {
     crate::tools::Effects::writes_to(vec![PathBuf::from(
         args.get("path").and_then(Value::as_str).unwrap_or_default(),
     )])
 }
 
 /// Effects for a probe that runs a process.
-pub(crate) fn exec_fx(_: &Value) -> crate::tools::Effects {
+pub(crate) fn exec_effects(_: &Value) -> crate::tools::Effects {
     crate::tools::Effects {
         reads: false,
         writes: crate::tools::Writes::Unknown,
@@ -340,7 +340,7 @@ pub(crate) fn exec_fx(_: &Value) -> crate::tools::Effects {
 }
 
 /// Effects for an undeclared (barrier) probe.
-pub(crate) fn unknown_fx(_: &Value) -> crate::tools::Effects {
+pub(crate) fn unknown_effects(_: &Value) -> crate::tools::Effects {
     crate::tools::Effects::default()
 }
 

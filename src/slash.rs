@@ -56,11 +56,15 @@ pub fn category(cmd: &str) -> Category {
         "/help" | "/exit" | "/copy" | "/undo" | "/tools" | "/transcript" | "/keys" => {
             Category::General
         }
-        "/new" | "/clear" | "/reset" | "/continue" | "/rename" | "/resume" | "/sessions"
-        | "/compact" => Category::Session,
-        "/login" | "/logout" | "/setup" | "/usage" | "/stats" => Category::Account,
+        "/new" | "/clear" | "/reset" | "/continue" | "/fork" | "/rename" | "/resume"
+        | "/sessions" | "/compact" | "/launch" | "/instances" | "/close" => Category::Session,
+        "/login" | "/logout" | "/setup" | "/provider" | "/credits" | "/usage" | "/stats" => {
+            Category::Account
+        }
         "/model" | "/effort" | "/thinking" | "/fast" => Category::Model,
-        "/settings" | "/statusline" | "/sound" | "/notifications" => Category::Appearance,
+        "/settings" | "/theme" | "/statusline" | "/sound" | "/notifications" => {
+            Category::Appearance
+        }
         "/permissions" | "/allowlist" | "/yolo" | "/hooks" => Category::Security,
         "/workspace" | "/background" | "/memory" => Category::Workspace,
         "/image" | "/images" | "/paste" => Category::Media,
@@ -76,6 +80,7 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("/quit", "/exit"),
     ("/q", "/exit"),
     ("/cost", "/usage"),
+    ("/balance", "/credits"),
     ("/img", "/image"),
     ("/thinking", "/effort"),
 ];
@@ -97,8 +102,10 @@ pub fn canonical(cmd: &str) -> &str {
 }
 
 /// How well `query` (typed after `/`) matches `name`: 0 exact, 1 prefix,
-/// 2 substring; `None` for no match. Case-insensitive.
+/// 2 substring, 3 the letters in order (`mdl` finds `model`); `None` for no match. Case-insensitive.
 pub fn rank(name: &str, query: &str) -> Option<u8> {
+    // Skill names are long enough to contain almost any few letters in order.
+    let fuzzy = name.starts_with('/');
     let name = name.trim_start_matches(['/', '$']).to_lowercase();
     let query = query.trim_start_matches(['/', '$']).to_lowercase();
     if name == query {
@@ -108,7 +115,12 @@ pub fn rank(name: &str, query: &str) -> Option<u8> {
     } else if name.contains(&query) {
         Some(2)
     } else {
-        None
+        let mut rest = name.chars();
+        query
+            .chars()
+            .all(|c| rest.any(|n| n == c))
+            .then_some(3)
+            .filter(|_| fuzzy)
     }
 }
 
@@ -122,10 +134,20 @@ pub fn needs_args(cmd: &str) -> bool {
 /// whether more input must follow it.
 pub type ArgOption = (&'static str, &'static str, bool);
 
+const THEME: &[ArgOption] = &[
+    ("auto", "follow the terminal background", false),
+    ("dark", "colors for a dark background", false),
+    ("light", "colors for a light background", false),
+    ("dusk", "violet and soft pastels", false),
+    ("harbor", "sea blue and slate", false),
+    ("ink", "nearly monochrome", false),
+    ("moss", "greens and earth tones", false),
+];
+
 const PERMISSIONS: &[ArgOption] = &[
     ("ask", "ask before risky tool calls", false),
     ("auto", "the classifier allows, asks or denies", false),
-    ("yolo", "never ask; deny rules still block", false),
+    ("full-access", "never ask; deny rules still block", false),
     ("rules", "list rules and session grants", false),
     ("reload", "re-read permissions.json", false),
     (
@@ -318,6 +340,7 @@ pub fn arg_options(cmd: &str, prior: &[&str]) -> &'static [ArgOption] {
             ("allow", "allow this exact call", true),
             ("deny", "deny this exact call", true),
         ],
+        ("/theme", []) => THEME,
         ("/sound", []) => SOUND,
         ("/notifications", []) => NOTIFICATIONS,
         ("/statusline", _) => STATUSLINE,
@@ -402,6 +425,9 @@ mod tests {
         assert_eq!(rank("/model", "/mo"), Some(1));
         assert_eq!(rank("/model", "/ode"), Some(2));
         assert_eq!(rank("/model", "/MOD"), Some(1));
+        assert_eq!(rank("/model", "/mdl"), Some(3));
+        assert_eq!(rank("/model", "/ldm"), None);
+        assert_eq!(rank("$my-code-helper", "/mdl"), None);
         assert_eq!(rank("/model", "/x"), None);
         assert_eq!(rank("/model", "/"), Some(1));
     }

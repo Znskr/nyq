@@ -51,6 +51,18 @@ cargo test
 `cargo build --release --no-default-features --features tls-rustls` leaves it
 out for a smaller binary.
 
+## Embed it
+
+[libnyq](libnyq/README.md) is nyq as a library, for Python, TypeScript, Swift,
+Kotlin and C:
+
+```python
+import nyq
+
+with nyq.Agent() as agent:
+    print(agent.session().prompt("What does this repo do?").result().text)
+```
+
 ## License
 
 nyq is free software under the [GNU Affero General Public License v3.0](LICENSE)

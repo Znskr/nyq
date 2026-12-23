@@ -7,6 +7,10 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/Znskr/nyq"
 homepage = "https://nyq.zalthar.com"
 
+[workspace]
+members = ["libnyq"]
+default-members = ["."]
+
 [features]
 default = ["tls-rustls", "scripting"]
 # `run_code` and `workflow`: an embedded QuickJS engine (about 0.8 MB).
@@ -19,6 +23,12 @@ tls-native = ["reqwest/native-tls"]
 # Deliberately absent: a `outline-tree-sitter` feature for grammar-based file
 # outlines. src/outline.rs is a hand-rolled scanner because tree-sitter grammars
 # cost megabytes against the binary-size budget (size-budget.json).
+
+# libnyq runs inside other programs: a panic there must unwind to the C
+# boundary, not abort the host.
+[profile.libnyq]
+inherits = "release"
+panic = "unwind"
 
 [profile.release]
 opt-level = "z"
@@ -62,6 +72,7 @@ unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
 toml_edit = { version = "0.25.17", default-features = false, features = ["parse", "display"] }
 sha1 = "0.10.6"
+strsim = "0.11"
 unicode-normalization = "=0.1.24"
 
 [target.'cfg(unix)'.dependencies]

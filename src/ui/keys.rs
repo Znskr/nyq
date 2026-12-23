@@ -25,6 +25,9 @@ pub enum KeyAction {
     PasteImage,
     ModelMenu,
     CycleEffort,
+    CyclePermissions,
+    Instances,
+    Redraw,
     Suspend,
     Submit,
     Newline,
@@ -108,15 +111,36 @@ pub const SPECS: &[Spec] = &[
         A::ModelMenu,
         "model_menu",
         Global,
-        &["ctrl+l"],
+        &["ctrl+p"],
         "Switch model (/model)",
     ),
     spec(
         A::CycleEffort,
         "cycle_effort",
         Global,
-        &["shift+tab"],
+        &["ctrl+t"],
         "Next reasoning effort",
+    ),
+    spec(
+        A::CyclePermissions,
+        "cycle_permissions",
+        Global,
+        &["shift+tab"],
+        "Next permission mode for this session: ask, auto, full access",
+    ),
+    spec(
+        A::Instances,
+        "instances",
+        Global,
+        &["ctrl+x"],
+        "List the open conversations and switch (/instances); with a selection, cut",
+    ),
+    spec(
+        A::Redraw,
+        "redraw",
+        Global,
+        &["ctrl+l"],
+        "Redraw the input area",
     ),
     spec(
         A::Suspend,
@@ -151,7 +175,7 @@ pub const SPECS: &[Spec] = &[
         "interrupt",
         Editor,
         &["esc"],
-        "Interrupt the turn; twice clears the input",
+        "Twice: interrupt the turn, or clear the input",
     ),
     spec(
         A::Clear,
@@ -185,7 +209,7 @@ pub const SPECS: &[Spec] = &[
         A::HistoryPrev,
         "history_prev",
         Editor,
-        &["up", "ctrl+p"],
+        &["up"],
         "Up a row; on the first row, the older prompt",
     ),
     spec(
@@ -328,10 +352,22 @@ pub const VARIANTS: &[(KeyAction, &[&str])] = &[
     ),
     (
         A::ModelMenu,
-        &["ctrl+shift+l", "ctrl+super+l", "ctrl+super+shift+l"],
+        &["ctrl+shift+p", "ctrl+super+p", "ctrl+super+shift+p"],
     ),
     (
         A::CycleEffort,
+        &["ctrl+shift+t", "ctrl+super+t", "ctrl+super+shift+t"],
+    ),
+    (
+        A::Instances,
+        &["ctrl+shift+x", "ctrl+super+x", "ctrl+super+shift+x"],
+    ),
+    (
+        A::Redraw,
+        &["ctrl+shift+l", "ctrl+super+l", "ctrl+super+shift+l"],
+    ),
+    (
+        A::CyclePermissions,
         &[
             "alt+shift+tab",
             "ctrl+shift+tab",
@@ -407,16 +443,7 @@ pub const VARIANTS: &[(KeyAction, &[&str])] = &[
         A::HistorySearch,
         &["ctrl+shift+r", "ctrl+super+r", "ctrl+super+shift+r"],
     ),
-    (
-        A::HistoryPrev,
-        &[
-            "ctrl+up",
-            "ctrl+alt+up",
-            "ctrl+shift+p",
-            "ctrl+super+p",
-            "ctrl+super+shift+p",
-        ],
-    ),
+    (A::HistoryPrev, &["ctrl+up", "ctrl+alt+up"]),
     (
         A::HistoryNext,
         &[
@@ -1061,11 +1088,11 @@ mod tests {
         );
         assert_eq!(
             k.action(Global, &ev(BackTab, M::SHIFT)),
-            Some(A::CycleEffort)
+            Some(A::CyclePermissions)
         );
         assert_eq!(
             k.action(Global, &ev(BackTab, M::NONE)),
-            Some(A::CycleEffort)
+            Some(A::CyclePermissions)
         );
         assert_eq!(
             k.action(Global, &ev(Char('z'), M::CONTROL | M::SHIFT)),
@@ -1232,8 +1259,10 @@ mod tests {
             Char('g') if ctrl => return act(A::Reload),
             Char('o') if ctrl => return act(A::ExpandTools),
             Char('v') if ctrl => return act(A::PasteImage),
-            Char('l') if ctrl => return act(A::ModelMenu),
-            BackTab => return act(A::CycleEffort),
+            Char('p') if ctrl => return act(A::ModelMenu),
+            Char('t') if ctrl => return act(A::CycleEffort),
+            Char('l') if ctrl => return act(A::Redraw),
+            BackTab => return act(A::CyclePermissions),
             Char('z') if ctrl && !shift => return act(A::Suspend),
             _ => {}
         }
@@ -1285,7 +1314,6 @@ mod tests {
             Left => act(A::CharLeft),
             Right => act(A::CharRight),
             Up => act(A::HistoryPrev),
-            Char('p') if ctrl => act(A::HistoryPrev),
             Down => act(A::HistoryNext),
             Char('n') if ctrl => act(A::HistoryNext),
             Tab => act(A::Complete),

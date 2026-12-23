@@ -47,6 +47,7 @@ fn describe_with(keys: &ui::keys::Keymap, cmd: &str, description: &str) -> Strin
         "/paste" => KeyAction::PasteImage,
         "/transcript" => KeyAction::ExpandTools,
         "/model" => KeyAction::ModelMenu,
+        "/instances" => KeyAction::Instances,
         "/effort" | "/thinking" => KeyAction::CycleEffort,
         _ => return description.to_string(),
     };
@@ -162,12 +163,24 @@ pub fn apply_setting(
     }
 }
 
+/// Shift+Tab. Not saved, unlike `/permissions MODE`: a stray key press must
+/// not give later sessions full access.
+pub fn cycle_permission_mode(agent: &mut Agent) {
+    let mode = agent.permission_mode.next();
+    agent.permission_mode = mode;
+    ui::info(&format!(
+        "  Permission mode for this session: {} ({}).",
+        mode.label(),
+        mode.summary()
+    ));
+}
+
 fn apply_mode(home: &Path, agent: &mut Agent, mode: crate::permissions::Mode) {
     agent.permission_mode = mode;
     save(home, |s| s.permission_mode = mode.as_str().into());
     ui::info(&format!(
         "  Permission mode: {} ({}).",
-        mode.as_str(),
+        mode.label(),
         mode.summary()
     ));
 }
@@ -177,7 +190,7 @@ pub fn set_permission_mode(home: &Path, agent: &mut Agent, raw: &str) {
     match crate::permissions::Mode::parse(raw) {
         Some(mode) => apply_mode(home, agent, mode),
         None => ui::error(&format!(
-            "unknown permission mode `{raw}` (ask, auto or yolo)"
+            "unknown permission mode `{raw}` (ask, auto or full-access)"
         )),
     }
 }
@@ -217,10 +230,10 @@ pub async fn permissions(agent: &mut Agent, tui: &Tui, home: &Path, args: &[&str
         [name] => match crate::permissions::Mode::parse(name) {
             Some(mode) => apply_mode(home, agent, mode),
             None => ui::error(&format!(
-                "unknown /permissions argument `{name}` (ask, auto, yolo, rules, reload, reset, remember or revoke)"
+                "unknown /permissions argument `{name}` (ask, auto, full-access, rules, reload, reset, remember or revoke)"
             )),
         },
-        _ => ui::error("usage: /permissions [ask|auto|yolo|rules|reload|reset] | remember allow|deny TOOL ARGS-JSON | revoke ID"),
+        _ => ui::error("usage: /permissions [ask|auto|full-access|rules|reload|reset] | remember allow|deny TOOL ARGS-JSON | revoke ID"),
     }
 }
 
@@ -530,6 +543,57 @@ pub fn apply_dirs(agent: &mut Agent, skills: &[Skill], dirs: Vec<std::path::Path
     sync_prompt(agent, skills);
 }
 
+/// `/fork`: go on in a new session that starts with this conversation.
+pub fn fork(agent: &mut Agent, sessions_dir: &Path) -> Result<()> {
+    anyhow::ensure!(!agent.items.is_empty(), "nothing to fork yet");
+    let mut copy = Session::create(sessions_dir, &agent.cwd, agent.provider.model())?;
+    for item in &agent.items {
+        copy.append(item)?;
+    }
+    copy.flush()?;
+    if let Some(old) = &agent.session {
+        copy.copy_state(old)?;
+        crate::tools::artifacts::copy_session(&crate::config::home(), &old.id, &copy.id)
+            .context("copying stored tool results")?;
+        crate::subagents::copy_all(&old.path, &copy.path)?;
+    }
+    let old = agent.session.replace(copy);
+    agent.sync_prefs();
+    if let (Some(ext), Some(s)) = (agent.hooks.extensions(), &agent.session) {
+        ext.set_session(&s.id);
+    }
+    ui::set_session_title("");
+    ui::info(&match old {
+        Some(s) => format!(
+            "  Forked. The original is session {} (/resume {}).",
+            s.id, s.id
+        ),
+        None => "  Forked.".into(),
+    });
+    Ok(())
+}
+
+/// `/theme [NAME]`.
+pub fn theme(args: &[&str], tui: &Tui) -> Result<()> {
+    let home = crate::config::home();
+    match args {
+        [] if ui::menus_available() => tui.screen().open_themes(),
+        [] => ui::info(&format!(
+            "  Theme: {}. Use /theme with one of: {}.",
+            settings::current().theme,
+            crate::themes::names(&home).join(", ")
+        )),
+        [name] => {
+            crate::themes::check(&home, name)?;
+            persist(&home, |s| s.theme = (*name).into())?;
+            ui::theme::apply_setting(name);
+            ui::info(&format!("  Theme: {name}."));
+        }
+        _ => anyhow::bail!("usage: /theme [NAME]"),
+    }
+    Ok(())
+}
+
 /// `/new` and `/clear`: a new session. Background processes are global and
 /// keep running either way.
 pub fn fresh(agent: &mut Agent, sessions_dir: &Path) -> Result<()> {
@@ -769,7 +833,7 @@ mod tests {
         let keys = ui::keys::Keymap::default();
         assert_eq!(
             describe_with(&keys, "/effort", description),
-            "choose reasoning effort (shift+tab); /effort LEVEL"
+            "choose reasoning effort (ctrl+t); /effort LEVEL"
         );
         let (keys, _) = ui::keys::Keymap::parse("cycle_effort = \"f9\"");
         assert_eq!(
@@ -815,7 +879,7 @@ mod tests {
                 "/model",
                 "switch model or provider ({key}); /model ID"
             ),
-            "switch model or provider (ctrl+l); /model ID"
+            "switch model or provider (ctrl+p); /model ID"
         );
     }
 }

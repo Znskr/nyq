@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+- **libnyq: nyq as a library.** A small C interface with packages for Python,
+  TypeScript, Swift and Kotlin: streaming turns, saved sessions, permission
+  callbacks and tools written in the host language. See `libnyq/README.md`.
+- **Several conversations in one window.** `nyq --instances N` or `/launch` opens
+  more, each with its own session, permission grants, queue and background
+  processes. `Ctrl+X`, `↓` on an empty input or `/instances` lists them with their
+  state and switches; `/close` closes one. One in the background keeps working,
+  and its approvals wait until you switch to it.
+- **Default keys changed.** `Ctrl+P` opens the model switcher (was `Ctrl+L`),
+  `Ctrl+T` cycles the effort (was `Shift+Tab`), `Shift+Tab` cycles the permission
+  mode for the session, `Ctrl+L` redraws, and `Esc` interrupts a turn when pressed
+  twice. `keybindings.toml` still overrides all of them.
+- **`full-access`** is the new name of the `yolo` permission mode. `--yolo`,
+  `/yolo` and saved settings keep working. New flags: `--ask`, `--auto`,
+  `--full-access`, `--effort LEVEL`, `--fast` and `--no-fast`.
+- **New commands:** `nyq config`, `nyq completion bash|zsh|fish`, `/fork`,
+  `/theme` and `/provider`; `nyq update` and `/balance` are aliases. A one-word
+  typo such as `nyq stauts` suggests the command instead of going to the model.
+- **Named themes.** `/theme` previews and saves one of `dusk`, `harbor`,
+  `ink` and `moss`, or your own from `~/.nyq/themes`, including VS Code theme
+  files. `nyq theme` lists, checks and sets them.
+- **`nyq doctor AREA`** checks one part, such as `nyq doctor mcp`. The report is
+  grouped by area and now covers other copies of nyq on PATH, skills and themes.
+- **Calmer transcript.** Tool rows read "Reading a.rs" while running and "Read
+  a.rs" after; groups read "Read 2 files, ran a command". The status line starts
+  with the permission mode and the model. `/mdl` finds `/model`.
+
 ## v0.0.3
 
 nyq 0.0.3 fixes startup after `nyq login` for profiles that remembered another

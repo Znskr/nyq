@@ -703,7 +703,7 @@ mod tests {
     #[tokio::test]
     async fn headless_looping_model_stops_at_the_default_cap() {
         const CAP: usize = DEFAULT_HEADLESS_STEP_LIMIT;
-        let (tool, _) = probe("mcp__x__go", unknown_fx, false);
+        let (tool, _) = probe("mcp__x__go", unknown_effects, false);
         let script = (0..CAP + GRACE_STEPS)
             .map(|i| {
                 reply(vec![call(
@@ -776,7 +776,7 @@ mod tests {
         let script = std::sync::Arc::new(std::sync::Mutex::new(vec![first]));
         let mut agent = scripted(Vec::new());
         agent.provider = Box::new(PricedScripted { left: script });
-        let (tool, runs) = probe("mcp__x__go", unknown_fx, false);
+        let (tool, runs) = probe("mcp__x__go", unknown_effects, false);
         agent.tools.add(Box::new(tool));
         // gpt-4o-mini input is $0.15/M, so one response crosses this cap.
         agent.task.cost_cap = Some(Some(0.10));
@@ -797,7 +797,7 @@ mod tests {
     #[tokio::test]
     async fn an_explicit_step_cap_warns_then_grants_a_grace_then_ends_the_turn() {
         const CAP: usize = 10;
-        let (tool, _) = probe("mcp__x__go", unknown_fx, false);
+        let (tool, _) = probe("mcp__x__go", unknown_effects, false);
         let script = (0..CAP + GRACE_STEPS)
             .map(|_| reply(vec![call("a", "mcp__x__go", serde_json::json!({}))]))
             .collect();
@@ -838,7 +838,7 @@ mod tests {
     #[tokio::test]
     async fn without_a_cap_the_turn_runs_past_the_old_limit() {
         // 120 steps: more than the former default of 100.
-        let (tool, _) = probe("mcp__x__go", unknown_fx, false);
+        let (tool, _) = probe("mcp__x__go", unknown_effects, false);
         let mut script: Vec<Response> = (0..120)
             .map(|_| reply(vec![call("a", "mcp__x__go", serde_json::json!({}))]))
             .collect();
@@ -906,7 +906,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_time_cap_grants_steps_then_ends_the_turn() {
-        let (tool, _) = probe("mcp__x__go", unknown_fx, false);
+        let (tool, _) = probe("mcp__x__go", unknown_effects, false);
         let script: Vec<Response> = (0..4)
             .map(|i| {
                 reply(vec![call(
@@ -958,7 +958,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_time_cap_warns_when_most_of_the_budget_is_used() {
-        let (tool, _) = probe("mcp__x__go", unknown_fx, false);
+        let (tool, _) = probe("mcp__x__go", unknown_effects, false);
         let script = vec![
             reply(vec![call("0", "mcp__x__go", serde_json::json!({}))]),
             Response {

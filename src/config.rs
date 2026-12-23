@@ -65,7 +65,17 @@ pub fn debug_from_env() -> bool {
     })
 }
 
+/// Set by an embedding host in place of `NYQ_HOME`.
+static HOME: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+pub(crate) fn set_home(dir: Option<PathBuf>) {
+    *HOME.write().unwrap_or_else(|e| e.into_inner()) = dir;
+}
+
 pub fn home() -> PathBuf {
+    if let Some(h) = HOME.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        return h;
+    }
     if let Some(h) = std::env::var_os("NYQ_HOME") {
         return PathBuf::from(h);
     }

@@ -273,6 +273,8 @@ pub struct ApplyFacts {
     pub approval: bool,
     pub secret: bool,
     pub session_picker: bool,
+    /// Other conversations are open in this window: only one is resumed.
+    pub instances: bool,
     /// The model switcher, settings or permission-mode menu.
     pub menu: bool,
     pub transcript: bool,
@@ -302,6 +304,10 @@ pub fn apply_refusal(f: &ApplyFacts) -> Option<&'static str> {
             "close the session picker before upgrading",
         ),
         (f.menu, "close the menu before upgrading"),
+        (
+            f.instances,
+            "close the other conversations before upgrading (/instances)",
+        ),
         (f.transcript, "close the transcript view before upgrading"),
         (
             f.draft,
@@ -337,6 +343,7 @@ pub(crate) const VALUE_LONG: &[&str] = &[
     "--model",
     "--provider",
     "--permission-mode",
+    "--effort",
     "--sandbox",
     "--add-dir",
     "--context-limit",
@@ -349,6 +356,7 @@ pub(crate) const VALUE_LONG: &[&str] = &[
     "--memo-file",
     "--profile",
     "--set",
+    "--instances",
 ];
 pub(crate) const VALUE_SHORT: &[char] = &['m'];
 /// Flags that must not carry over: they pick or start a conversation, or (a
@@ -378,6 +386,11 @@ pub fn relaunch_args(args: &[OsString], resume: Option<&str>) -> Vec<OsString> {
             };
             if name == "--resume" {
                 if !inline && looks_like_value(it.peek()) {
+                    it.next();
+                }
+            } else if name == "--instances" {
+                // Only this conversation is left, and only it comes back.
+                if !inline {
                     it.next();
                 }
             } else if DROP_LONG.contains(&name.as_str()) {
@@ -729,6 +742,11 @@ mod tests {
             ),
             ["--no-additional-dirs", "--resume", "S"]
         );
+        // The other conversations were closed first; they don't come back.
+        assert_eq!(
+            run(&["--instances", "3", "--yolo", "--instances=2"], Some("S")),
+            ["--yolo", "--resume", "S"]
+        );
         // An unsaved conversation starts fresh.
         assert_eq!(run(&["hello", "--yolo"], None), ["--yolo"]);
         assert!(run(&[], None).is_empty());
@@ -743,7 +761,7 @@ mod tests {
         };
         assert_eq!(apply_refusal(&ready), None);
         type Set = fn(&mut ApplyFacts);
-        let cases: [(Set, &str); 10] = [
+        let cases: [(Set, &str); 11] = [
             (|f| f.busy = true, "until the response finishes"),
             (|f| f.queued = true, "while prompts are queued"),
             (|f| f.question = true, "while a question is open"),
@@ -751,6 +769,7 @@ mod tests {
             (|f| f.secret = true, "during API key entry"),
             (|f| f.session_picker = true, "close the session picker"),
             (|f| f.menu = true, "close the menu"),
+            (|f| f.instances = true, "close the other conversations"),
             (|f| f.transcript = true, "close the transcript view"),
             (|f| f.draft = true, "current prompt"),
             (|f| f.attachments = true, "pending images"),

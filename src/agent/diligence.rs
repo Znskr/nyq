@@ -786,7 +786,7 @@ mod tests {
             }
         }
         fn effects(&self, _: &Value) -> crate::tools::Effects {
-            unknown_fx(&json!({}))
+            unknown_effects(&json!({}))
         }
         fn summary(&self, _: &Value) -> String {
             String::new()

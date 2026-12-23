@@ -580,8 +580,10 @@ impl Capture {
 
 type SharedTail = std::sync::Arc<std::sync::Mutex<Capture>>;
 
-/// Output of the commands running now, newest last, for the UI to show.
-static RUNNING: std::sync::Mutex<Vec<SharedTail>> = std::sync::Mutex::new(Vec::new());
+/// Output of the commands running now and the conversation each belongs to,
+/// newest last, for the UI to show.
+static RUNNING: std::sync::Mutex<Vec<(crate::instance::Id, SharedTail)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Lists a command's output in `RUNNING` while it runs.
 struct Running(SharedTail);
@@ -591,7 +593,7 @@ impl Running {
         RUNNING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(tail.clone());
+            .push((crate::instance::current(), tail.clone()));
         Running(tail.clone())
     }
 }
@@ -601,18 +603,19 @@ impl Drop for Running {
         RUNNING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|t| !std::sync::Arc::ptr_eq(t, &self.0));
+            .retain(|(_, t)| !std::sync::Arc::ptr_eq(t, &self.0));
     }
 }
 
-/// The last `n` non-blank output lines of the newest running command (raw
+/// The last `n` non-blank output lines of `of`'s newest running command (raw
 /// text: the caller sanitizes). A carriage return keeps what was written last.
-pub(crate) fn live_tail(n: usize) -> Vec<String> {
+pub(crate) fn live_tail(of: crate::instance::Id, n: usize) -> Vec<String> {
     let Some(tail) = RUNNING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .last()
-        .cloned()
+        .iter()
+        .rfind(|(id, _)| *id == of)
+        .map(|(_, tail)| tail.clone())
     else {
         return Vec::new();
     };

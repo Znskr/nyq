@@ -22,7 +22,7 @@ const ROWS: &[Row] = &[
     },
     Row {
         id: "yolo",
-        label: "Yolo",
+        label: "Full access",
         detail: "Never ask; deny rules still block",
     },
     Row {
@@ -104,7 +104,7 @@ impl ModeMenu {
     }
 }
 
-fn text_key(key: KeyEvent, ch: char) -> bool {
+pub(super) fn text_key(key: KeyEvent, ch: char) -> bool {
     !ch.is_control()
         && !key.modifiers.contains(KeyModifiers::CONTROL)
         && !key.modifiers.contains(KeyModifiers::ALT)

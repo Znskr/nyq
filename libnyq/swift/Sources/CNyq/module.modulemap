@@ -1,0 +1,5 @@
+module CNyq [system] {
+    header "nyq.h"
+    link "nyq_ffi"
+    export *
+}

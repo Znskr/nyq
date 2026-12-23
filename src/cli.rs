@@ -15,6 +15,7 @@ use crate::account;
 use crate::acp;
 use crate::bench;
 use crate::config;
+use crate::config_cli;
 use crate::doctor;
 use crate::export;
 use crate::extensions;
@@ -26,6 +27,7 @@ use crate::record_tape;
 use crate::sandbox;
 use crate::session;
 use crate::settings;
+use crate::themes;
 use crate::tools;
 use crate::upgrade;
 use crate::usage;
@@ -58,14 +60,29 @@ pub struct Cli {
     /// Provider: zalthar (nyq Pro), anthropic, deepseek, openai, ollama, opencode-go, opencode, xai or a custom id.
     #[arg(long, global = true)]
     pub provider: Option<String>,
-    /// Run tools without asking for approval.
-    #[arg(long, global = true)]
+    /// Run tools without asking for approval (also --yolo).
+    #[arg(long = "full-access", alias = "yolo", global = true)]
     pub yolo: bool,
-    /// Permission mode: ask (default), auto, or yolo. Overrides --yolo and settings.
+    /// Permission mode: ask (default), auto, or full-access. Overrides --yolo and settings.
     /// In a repository you do not trust, auto is risky: the classifier approves
     /// most changes without asking.
     #[arg(long, global = true, value_name = "MODE")]
     pub permission_mode: Option<String>,
+    /// Same as --permission-mode ask.
+    #[arg(long = "ask", id = "mode_ask", global = true, conflicts_with_all = ["mode_auto", "yolo", "permission_mode"])]
+    pub mode_ask: bool,
+    /// Same as --permission-mode auto.
+    #[arg(long = "auto", id = "mode_auto", global = true, conflicts_with_all = ["yolo", "permission_mode"])]
+    pub mode_auto: bool,
+    /// Reasoning effort for this run: auto or a level the model supports.
+    #[arg(long, global = true, value_name = "LEVEL")]
+    pub effort: Option<String>,
+    /// Turn fast mode on for this run.
+    #[arg(long, global = true, conflicts_with = "no_fast")]
+    pub fast: bool,
+    /// Turn fast mode off for this run.
+    #[arg(long, global = true)]
+    pub no_fast: bool,
     /// Confine shell commands the model runs [default: workspace-write where supported].
     #[arg(long, value_enum, global = true)]
     pub sandbox: Option<sandbox::Mode>,
@@ -96,6 +113,10 @@ pub struct Cli {
     /// Override a prompt budget for this run: NAME=BYTES or NAME=off. Repeatable.
     #[arg(long = "context-limit", value_name = "NAME=BYTES", global = true)]
     pub context_limit: Vec<String>,
+    /// Open N conversations (1-9) in this window. Down on an empty input,
+    /// Ctrl+X or /instances lists them to switch; /launch opens one more.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=crate::ui::instances::MAX as i64))]
+    pub instances: Option<u8>,
     /// Show developer-only commands (`/tools`) for this run. Also NYQ_DEBUG=1.
     #[arg(long, global = true)]
     pub debug: bool,
@@ -112,6 +133,46 @@ pub struct Cli {
     pub set: Vec<String>,
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+impl Cli {
+    /// The permission mode asked for by `--permission-mode`, `--ask` or `--auto`.
+    pub fn mode_flag(&self) -> Option<&str> {
+        self.permission_mode
+            .as_deref()
+            .or(self.mode_ask.then_some("ask"))
+            .or(self.mode_auto.then_some("auto"))
+    }
+
+    /// The command a one-word prompt is a typo of: `nyq stauts`. Short words
+    /// (`next`), a different first letter, and flags that already say the word
+    /// is a prompt (`-p`, `--json`, `-r`, …) are never treated as typos.
+    pub fn misspelled_command(&self) -> Option<(&str, String)> {
+        use clap::CommandFactory;
+        let [word] = self.prompt.as_slice() else {
+            return None;
+        };
+        let is_prompt = self.print
+            || self.ask.json
+            || self.ask.quiet
+            || self.ask.no_save
+            || self.continue_last
+            || self.resume.is_some();
+        if self.command.is_some() || is_prompt || word.len() < 5 {
+            return None;
+        }
+        Cli::command()
+            .get_subcommands()
+            .flat_map(|c| std::iter::once(c.get_name()).chain(c.get_all_aliases()))
+            .filter(|name| name.len() >= 5 && name.chars().next() == word.chars().next())
+            .find(|name| strsim::osa_distance(name, word) == 1)
+            .map(|name| (word.as_str(), name.to_string()))
+    }
+
+    /// `--fast` or `--no-fast`, when given.
+    pub fn fast_flag(&self) -> Option<bool> {
+        self.fast.then_some(true).or(self.no_fast.then_some(false))
+    }
 }
 
 /// Options for one non-interactive answer (`nyq ask`, `nyq -p`).
@@ -204,6 +265,7 @@ pub enum Command {
         json: bool,
     },
     /// Show the nyq Pro plan and its live usage windows.
+    #[command(visible_alias = "balance")]
     Credits {
         /// Print JSON.
         #[arg(long)]
@@ -220,8 +282,14 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Check authentication, endpoint, sandbox and local environment health.
+    /// Check that nyq is set up and healthy; name areas to check only those.
     Doctor {
+        /// What to check [default: everything].
+        #[arg(value_enum)]
+        areas: Vec<doctor::Area>,
+        /// Check everything.
+        #[arg(long, conflicts_with = "areas")]
+        all: bool,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -278,7 +346,20 @@ pub enum Command {
         /// What the issue is about.
         context: Vec<String>,
     },
+    /// List, read or change settings.
+    Config {
+        #[command(subcommand)]
+        action: Option<config_cli::ConfigCommand>,
+    },
+    /// List, check or choose color themes; yours go in ~/.nyq/themes.
+    Theme {
+        #[command(subcommand)]
+        action: Option<themes::ThemeCommand>,
+    },
+    /// Print a shell completion script, e.g. `eval "$(nyq completion bash)"`.
+    Completion { shell: config_cli::Shell },
     /// Upgrade nyq to the newest release (verifies SHA256SUMS and binary format).
+    #[command(visible_alias = "update")]
     Upgrade {
         /// Release channel; remembered for later upgrades [default: stable].
         #[arg(long, value_enum)]
@@ -481,7 +562,11 @@ impl Ctx<'_> {
             Command::Permissions { json } => {
                 account::cli_permissions(self.home, self.cwd, self.permission_mode, json)?
             }
-            Command::Doctor { json } => {
+            Command::Doctor {
+                areas,
+                all: _,
+                json,
+            } => {
                 let (notice, provider) = config::provider_with_notice(
                     self.home,
                     self.cli.provider.as_deref(),
@@ -499,6 +584,7 @@ impl Ctx<'_> {
                     provider.as_deref(),
                     &self.policy(),
                     &facts,
+                    &areas,
                     json,
                 )
                 .await?
@@ -524,6 +610,9 @@ impl Ctx<'_> {
                 self.github(github::Workflow::Issue, publish, false, None, context)
                     .await?
             }
+            Command::Config { action } => config_cli::run(self.home, action)?,
+            Command::Theme { action } => themes::run(self.home, action)?,
+            Command::Completion { shell } => config_cli::print(&config_cli::completion(shell))?,
             Command::Upgrade {
                 channel,
                 check,
@@ -682,6 +771,7 @@ impl Ctx<'_> {
             add_dirs: self.cli.add_dir.clone(),
             no_additional_dirs: self.cli.no_additional_dirs,
             log_file,
+            host_tools: Vec::new(),
         };
         let result = acp::run(opts).await;
         tools::background::kill_all();
@@ -731,7 +821,7 @@ impl Ctx<'_> {
 pub fn noninteractive_mode(mode: permissions::Mode, explicit: bool) -> permissions::Mode {
     if mode.is_yolo() && !explicit {
         eprintln!(
-            "note: the saved yolo permission mode does not apply here; pass --yolo to allow changes"
+            "note: the saved yolo permission mode does not apply here; pass --full-access to allow changes"
         );
         permissions::Mode::Ask
     } else {
@@ -851,6 +941,39 @@ mod tests {
                 .is_err()
         );
         assert!(Cli::try_parse_from(["nyq", "login", "zalthar", "not-a-real-key"]).is_err());
+    }
+
+    #[test]
+    fn typos_of_commands_are_not_prompts() {
+        let typo = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            cli.misspelled_command().map(|(_, name)| name)
+        };
+        assert_eq!(typo(&["nyq", "stauts"]).as_deref(), Some("status"));
+        assert_eq!(typo(&["nyq", "hello"]), None);
+        assert_eq!(typo(&["nyq", "stauts of the build"]), None);
+        assert_eq!(typo(&["nyq", "stauts", "please"]), None);
+        assert_eq!(typo(&["nyq", "ask", "stauts"]), None);
+        assert_eq!(typo(&["nyq", "next"]), None);
+        assert_eq!(typo(&["nyq", "tissue"]), None);
+        assert_eq!(typo(&["nyq", "-p", "stauts"]), None);
+        assert_eq!(typo(&["nyq", "-c", "stauts"]), None);
+    }
+
+    #[test]
+    fn mode_and_fast_flags() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args);
+        assert!(parse(&["nyq", "--full-access"]).unwrap().yolo);
+        assert!(parse(&["nyq", "--yolo"]).unwrap().yolo);
+        let auto = parse(&["nyq", "ask", "--auto", "hi"]).unwrap();
+        assert_eq!(auto.mode_flag(), Some("auto"));
+        assert_eq!(parse(&["nyq", "--ask"]).unwrap().mode_flag(), Some("ask"));
+        assert!(parse(&["nyq", "--ask", "--yolo"]).is_err());
+        assert_eq!(
+            parse(&["nyq", "--no-fast"]).unwrap().fast_flag(),
+            Some(false)
+        );
+        assert_eq!(parse(&["nyq"]).unwrap().fast_flag(), None);
     }
 
     #[tokio::test]

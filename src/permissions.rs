@@ -206,6 +206,19 @@ impl Mode {
         }
     }
 
+    /// The name shown to people; `yolo` stays the saved value.
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Yolo => "full-access",
+            mode => mode.as_str(),
+        }
+    }
+
+    /// Shift+Tab: ask → auto → full access → ask.
+    pub fn next(self) -> Self {
+        Mode::from_code((self.code() + 1) % 3)
+    }
+
     pub fn summary(self) -> &'static str {
         match self {
             Mode::Ask => "ask before risky tool calls",
@@ -218,7 +231,7 @@ impl Mode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "ask" => Some(Mode::Ask),
             "auto" => Some(Mode::Auto),
-            "yolo" => Some(Mode::Yolo),
+            "yolo" | "full-access" => Some(Mode::Yolo),
             _ => None,
         }
     }
@@ -254,7 +267,7 @@ pub fn resolve_mode(
 ) -> Result<(Mode, Option<String>)> {
     if let Some(raw) = flag {
         let mode = Mode::parse(raw).with_context(|| {
-            format!("unknown permission mode `{raw}` (expected ask, auto or yolo)")
+            format!("unknown permission mode `{raw}` (expected ask, auto or full-access)")
         })?;
         return Ok((mode, None));
     }
@@ -266,7 +279,7 @@ pub fn resolve_mode(
         None => Ok((
             Mode::Ask,
             Some(format!(
-                "ignoring permission_mode `{settings_mode}` in settings (expected ask, auto or yolo); using ask"
+                "ignoring permission_mode `{settings_mode}` in settings (expected ask, auto or full-access); using ask"
             )),
         )),
     }

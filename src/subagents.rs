@@ -174,6 +174,29 @@ pub fn load(dir: &Path, name: &str) -> Result<Option<Record>> {
     }
 }
 
+/// Copy the named subagents of one session to another (`/fork`). Queued tasks
+/// stay with the original, so nothing runs twice.
+pub fn copy_all(from: &Path, to: &Path) -> Result<()> {
+    let (from, to) = (store_dir(from), store_dir(to));
+    let Ok(entries) = std::fs::read_dir(&from) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|_| path.extension().is_some_and(|e| e == "json"))
+        else {
+            continue;
+        };
+        if let Some(record) = load(&from, name)? {
+            save(&to, &record)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn save(dir: &Path, record: &Record) -> Result<()> {
     let p = path(dir, &record.name);
     let data = serde_json::to_vec(record)?;
@@ -253,6 +276,7 @@ pub fn stop(dir: &Path, name: &str) -> Result<String> {
 
 struct Live {
     id: u64,
+    instance: crate::instance::Id,
     /// `<store dir>#<name>` for named subagents.
     key: Option<String>,
     label: String,
@@ -302,6 +326,7 @@ impl LiveGuard {
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         all.push(Live {
             id,
+            instance: crate::instance::current(),
             key,
             label: label.into(),
             started: Instant::now(),
@@ -332,10 +357,11 @@ impl Drop for LiveGuard {
     }
 }
 
-/// One compact line per running subagent, for the TUI's status area.
-pub fn live_lines() -> Vec<String> {
+/// One compact line per running subagent of `of`, for the TUI's status area.
+pub fn live_lines(of: crate::instance::Id) -> Vec<String> {
     live()
         .iter()
+        .filter(|l| l.instance == of)
         .map(|l| {
             let calls = match l.calls {
                 0 => "starting".to_string(),
@@ -624,7 +650,7 @@ mod tests {
         let guard = LiveGuard::start(Some(k.clone()), "w: task", cancel.clone()).unwrap();
         assert!(LiveGuard::start(Some(k.clone()), "again", CancellationToken::new()).is_none());
         guard.tool("read_file", "src/a.rs");
-        assert!(live_lines()
+        assert!(live_lines(crate::instance::FIRST)
             .iter()
             .any(|l| l.starts_with("w: task · 1 tool call · read_file src/a.rs")));
         assert!(cancel_live(&k));

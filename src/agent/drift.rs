@@ -644,7 +644,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     async fn run_rounds(command: &str, rounds: usize) -> (crate::agent::Agent, Vec<String>) {
-        let (tool, _) = probe("mcp__x__sh", unknown_fx, false);
+        let (tool, _) = probe("mcp__x__sh", unknown_effects, false);
         let mut script: Vec<Response> = (0..rounds)
             .map(|_| reply(vec![call("a", "mcp__x__sh", json!({"command": command}))]))
             .collect();
@@ -751,7 +751,7 @@ mod tests {
             }],
             usage: None,
         });
-        let (tool, _) = probe("mcp__x__sh", unknown_fx, false);
+        let (tool, _) = probe("mcp__x__sh", unknown_effects, false);
         let mut agent = scripted(script);
         agent.tools.add(Box::new(tool));
         agent.tools.select_mcp_for_test("mcp__x__sh");
@@ -817,7 +817,7 @@ error: failed-wheel-build-for-install"
             Some(("x".into(), "envsh".into()))
         }
         fn effects(&self, _: &Value) -> crate::tools::Effects {
-            unknown_fx(&json!({}))
+            unknown_effects(&json!({}))
         }
         fn summary(&self, _: &Value) -> String {
             String::new()
