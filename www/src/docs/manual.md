@@ -408,7 +408,7 @@ The input always accepts text, even while nyq is working:
 | `/model`, `/effort`, `Ctrl+P`, `Ctrl+T` while working | open at once; the choice applies from the next turn |
 | `Shift+Tab` | cycle the permission mode for this session only (ask → auto → full access → ask); `/permissions MODE` also saves it |
 | `Ctrl+L` | redraw the input area |
-| `Ctrl+O` or `/transcript` | **full transcript**: the whole conversation with expanded tool output, full screen; `↑↓`/`PgUp`/`PgDn`/`Home`/`End` or the mouse wheel scroll, `←`/`→` (or `Tab`) switch between the compact and full view, `/` or `Ctrl+F` searches, `n`/`N` jump between matches, `q`/`Esc` closes |
+| `Ctrl+O` or `/transcript` | **full transcript**: the whole conversation with expanded tool output, full screen; `↑↓`/`PgUp`/`PgDn`/`Home`/`End` or the mouse wheel scroll, `←`/`→` (or `Tab`) switch between the compact and full view, `/` or `Ctrl+F` searches, `n`/`N` jump between matches, `q`/`Esc` closes. The full view also lists each model request (model, time, tokens) and how long tools took, and scrolling up past the start of a resumed conversation loads what came before |
 | `Ctrl+V` or `/paste` | attach an image from the clipboard (wl-paste, xclip, pngpaste or PowerShell) |
 | `Shift+Enter` / `Ctrl+J` / trailing `\` | newline |
 | `↑` / `↓`, `Ctrl+N` | move by screen row (keeping the column) in a long input; on the first/last row go to the start/end, then through the history, this workspace's prompts first |
@@ -2196,11 +2196,25 @@ keeps the newest 1000 prompts.
 The resume picker (`/resume`, `nyq -r`) shows each session's title,
 workspace, turn count and last activity; `Tab` switches between **This
 workspace** and **All workspaces**, and typing filters by title, first prompt,
-directory or id.
+directory or id. A session that is open in another nyq, or in another conversation of
+this one, cannot be resumed twice: nyq says which process has it and offers a **fork**, a
+new session with everything up to its last finished turn. A session resumed in another
+folder belongs to that folder from then on.
+
+`/fork` asks where to split. The first row copies the whole conversation; the others are
+your prompts, newest first (type to filter). Choosing one continues in a new session with
+everything before that prompt, and puts the prompt and its images back in the input to
+change and send. Files changed since stay as they are on disk. When subagents had started
+by then and did nothing since, nyq asks whether to bring them; others stay with the
+original. `/fork all` copies everything without asking.
+
+Messages that wait for their turn are saved next to the session (`<id>.queue`). If nyq
+stops before they are sent, they are back in the input when you resume.
 
 `/rename Title` stores a title on the session (a metadata line in the JSONL) so
 `nyq sessions` and the resume picker show it. `/rename` with no title asks the
-model for a 3–6 word name. `/continue` asks the model to resume an interrupted
+model for a 3–6 word name, from the last 12 messages (4 KiB at most) and with the
+connection's `title_model` if it has one. `/continue` asks the model to resume an interrupted
 or cut-off response, without adding a new user message. When nyq was stopped in the
 middle of a turn (a crash, a closed terminal), the next start in that directory says
 `Interrupted turn · /resume to continue`, and opening the session asks whether to

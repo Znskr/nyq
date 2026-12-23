@@ -962,12 +962,16 @@ async fn converse(
     ui::banner(env!("CARGO_PKG_VERSION"));
     tui.screen().upgrader = l.upgrader.get().cloned();
     if let Some(meta) = &*resumed {
-        ui::replay(&agent.items);
+        ui::replay(
+            agent.session.as_ref().map(|s| s.path.as_path()),
+            &agent.items,
+        );
         ui::info(&format!("Resumed {} · {}", meta.id, meta.title));
         if let Some(s) = &agent.session {
             ui::recovery(&s.recovery);
         }
         ui::set_session_title(&meta.title);
+        settle_in(agent, tui, meta);
     }
     // Prompt commands follow servers that connect or change later.
     let screen = tui.screen.clone();
@@ -1086,8 +1090,10 @@ async fn converse(
                 continue;
             }
             Some(UiCommand::Resume(id)) => {
-                if let Err(e) = resume_session(agent, sessions_dir, &id).await {
-                    ui::error(&format!("{e:#}"));
+                match resume_or_fork(agent, tui, sessions_dir, &id).await {
+                    Ok(true) => {}
+                    Ok(false) => open_sessions(tui, sessions_dir, agent, false)?,
+                    Err(e) => ui::error(&format!("{e:#}")),
                 }
                 continue;
             }
@@ -1294,7 +1300,7 @@ async fn converse(
                 s.redraw();
                 Vec::new()
             } else {
-                s.queue.drain(..).map(|(_, t)| t).collect::<Vec<_>>()
+                s.take_queue()
             }
         };
         match result {
@@ -1607,6 +1613,7 @@ fn cycle_effort(home: &std::path::Path, agent: &mut Agent, current: Option<&mode
 fn sync_footer(tui: &Tui, agent: &Agent, current: Option<&models::ModelChoice>) {
     let mut s = tui.screen();
     commands::sync_footer(&mut s.footer, agent, current);
+    s.session = agent.session.as_ref().map(|s| s.path.clone());
     s.footer.provider = agent.provider.name().to_string();
     s.footer.model = agent.provider.model().to_string();
     s.footer.effort = agent.provider.effort().map(str::to_string);
@@ -1949,6 +1956,7 @@ pub(crate) fn format_sessions(all: &[session::Meta]) -> Vec<String> {
 /// Switch to a saved session (`id`, id prefix or `last`), replaying it.
 async fn resume_session(
     agent: &mut Agent,
+    tui: &Tui,
     sessions_dir: &std::path::Path,
     which: &str,
 ) -> Result<()> {
@@ -1970,7 +1978,7 @@ async fn resume_session(
     };
     agent.reset(Some(s));
     commands::restore_prefs(&config::home(), agent, meta.prefs.as_ref());
-    ui::replay(&items);
+    ui::replay(agent.session.as_ref().map(|s| s.path.as_path()), &items);
     agent.items = items;
     agent.adopt_transcript();
     grants::restore(agent);
@@ -1979,8 +1987,64 @@ async fn resume_session(
         ui::recovery(&s.recovery);
     }
     ui::set_session_title(&meta.title);
+    settle_in(agent, tui, &meta);
     hooks::session_start(agent, "resume").await;
     Ok(())
+}
+
+/// A resumed session belongs to the folder it is opened in, and what was
+/// waiting in it when nyq stopped goes back to the input.
+fn settle_in(agent: &mut Agent, tui: &Tui, meta: &session::Meta) {
+    let cwd = agent.cwd.clone();
+    let Some(s) = &mut agent.session else { return };
+    if !session::same_cwd(&meta.cwd, &cwd) {
+        if let Err(e) = s.set_workspace(&cwd) {
+            ui::error(&format!("could not move the session here: {e:#}"));
+        }
+    }
+    let waiting = session::history::saved_queue(&s.path);
+    if waiting.is_empty() {
+        return;
+    }
+    let n = waiting.len();
+    tui.screen().restore(waiting);
+    let _ = session::history::save_queue(&s.path, &[]);
+    ui::info(&if n == 1 {
+        "1 message you sent before nyq stopped was not delivered. It is back in the input.".into()
+    } else {
+        format!("{n} messages you sent before nyq stopped were not delivered. They are back in the input.")
+    });
+}
+
+/// Resume `which`, or offer a copy of it when it is open somewhere else.
+/// False: the user would rather choose another one.
+async fn resume_or_fork(
+    agent: &mut Agent,
+    tui: &Tui,
+    sessions_dir: &Path,
+    which: &str,
+) -> Result<bool> {
+    let meta = session::find(sessions_dir, which, &agent.cwd)?;
+    let own = agent.session.as_ref().is_some_and(|s| s.id == meta.id);
+    if own || !session::is_open(&meta.path) || !ui::menus_available() {
+        resume_session(agent, tui, sessions_dir, &meta.id).await?;
+        return Ok(true);
+    }
+    let title = match session::open_by(&meta.path) {
+        Some(pid) if pid == std::process::id() => {
+            "This session is open in another conversation of this nyq".to_string()
+        }
+        Some(pid) => format!("This session is open in another nyq (pid {pid})"),
+        None => "This session is open in another nyq".to_string(),
+    };
+    let options = ["Fork it and continue here", "Go back"].map(String::from);
+    let question = "A fork has everything up to the last finished turn.";
+    if tui.pick(&title, question, &options).await != Some(0) {
+        return Ok(false);
+    }
+    let copy = session::history::fork(sessions_dir, &meta, &agent.cwd)?;
+    resume_session(agent, tui, sessions_dir, &copy).await?;
+    Ok(true)
 }
 
 /// Open the session picker, on this folder's sessions or `everywhere`;
@@ -2052,7 +2116,7 @@ async fn slash(
             hooks::session_start(agent, "new").await;
         }
         "/reset" => commands::reset(agent)?,
-        "/fork" => commands::fork(agent, sessions_dir)?,
+        "/fork" => commands::fork(agent, tui, sessions_dir, &arg).await?,
         "/provider" if arg.is_empty() => account::slash("/setup", &arg, agent, tui).await?,
         "/provider" => account::slash(cmd, &arg, agent, tui).await?,
         "/theme" => commands::theme(&arg, tui)?,
@@ -2125,7 +2189,9 @@ async fn slash(
         }
         "/resume" => match arg.first() {
             Some(&"all") => open_sessions(tui, sessions_dir, agent, true)?,
-            Some(which) => resume_session(agent, sessions_dir, which).await?,
+            Some(which) => {
+                resume_or_fork(agent, tui, sessions_dir, which).await?;
+            }
             None => open_sessions(tui, sessions_dir, agent, false)?,
         },
         "/tools" => tool_list::command(agent, tui, &arg),

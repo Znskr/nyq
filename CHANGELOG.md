@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Fork where you like.** `/fork` lists your prompts: pick one to go on from before it, with
+  the prompt back in the input. `/fork all` copies everything, as before. A session that is
+  open in another nyq can be forked from the `/resume` list instead of failing.
+- **Nothing you typed is lost.** Messages still waiting when nyq stops are back in the input
+  when you resume. A session resumed in another folder now belongs to that folder.
+- **Full transcript.** The full view of `Ctrl+O` shows each model request and how long tools
+  took, and loads earlier parts of a resumed conversation as you scroll up. `/rename`
+  without a title sends only the last messages, and uses the connection's `title_model`.
 - **Keys and pickers.** `@` finds folders too: `Tab` opens one, `Enter` takes it. `Ctrl+J`
   and `Ctrl+K` move in menus. `↑` on an empty input takes a queued message back, and goes to
   the start of a draft before the history. New: `Alt+↑`/`Alt+↓` by paragraph, `PgUp`/`PgDn`

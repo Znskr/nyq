@@ -15,6 +15,7 @@ pub mod keys;
 pub mod mcp_menu;
 pub mod menu;
 pub mod mode_menu;
+pub mod picker;
 mod render;
 pub mod settings;
 pub mod skills_menu;
@@ -24,6 +25,8 @@ pub mod theme_menu;
 pub mod tools_menu;
 pub mod transcript;
 pub mod tui;
+
+use std::path::Path;
 
 use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
@@ -407,11 +410,25 @@ fn args_digest(args: &str) -> String {
 }
 
 /// Show a resumed transcript: user messages, answers and tool calls.
-pub fn replay(items: &[Item]) {
+/// The transcript viewer has the same turns with full output and how each
+/// model call went, and loads earlier ones from the session at `path`.
+pub fn replay(path: Option<&Path>, items: &[Item]) {
     let Some(screen) = tui::active() else { return };
+    let saved = path.and_then(|p| Some((p, crate::session::history::read(p).ok()?)));
     let mut s = screen.lock().unwrap_or_else(|e| e.into_inner());
-    // The transcript viewer shows the resumed conversation from here on.
     s.log.clear();
+    let Some((path, history)) = saved else {
+        return print_items(&mut s, items.iter());
+    };
+    let from = history.shown_from();
+    let shown = &history.parts[from..];
+    print_items(&mut s, shown.iter().flatten().map(|i| &i.item));
+    let events = crate::events::tail(path, usize::MAX);
+    s.log
+        .resume(path, from, transcript::saved(shown, &events, None));
+}
+
+fn print_items<'a>(s: &mut tui::Screen, items: impl Iterator<Item = &'a Item>) {
     for item in items {
         match item {
             Item::User { text, .. } => s.print_user(text),
@@ -421,9 +438,19 @@ pub fn replay(items: &[Item]) {
             } => s.print_tool(name, &args_digest(arguments), None),
             Item::ToolResult {
                 output, is_error, ..
-            } => s.log.tool_end(output, None, *is_error),
+            } => s.log.tool_end(output, None, *is_error, None),
             Item::Compaction { .. } => s.print_info("  (earlier conversation compacted)", dim()),
             _ => {}
+        }
+    }
+}
+
+/// How a model call of the main agent went, for the transcript viewer.
+pub fn model_call(kind: &str, record: &Value) {
+    if let Some(entry) = transcript::call_entry(kind, record, chrono::Local::now()) {
+        if let Some(screen) = tui::active() {
+            let mut s = screen.lock().unwrap_or_else(|e| e.into_inner());
+            s.log.push(entry);
         }
     }
 }

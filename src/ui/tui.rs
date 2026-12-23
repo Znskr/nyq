@@ -32,7 +32,7 @@ use super::theme::{fg, BLUE, BRIGHT, FAINT, GRAY, GREEN, MID, RED, YELLOW};
 use crate::agent::{Approval, ApprovalRequest, Approver, Steering, Ui};
 use crate::instance::Id;
 use crate::models::ModelChoice;
-use crate::session::Meta;
+use crate::session::{history::Unsent, Meta};
 use crate::textsafe::CONTROL_WARNING;
 use crate::tools::ToolOutput;
 use crate::types::{Item, StreamEvent, Usage};
@@ -407,6 +407,10 @@ pub struct Screen {
     frame: usize,
     pub editor: Editor,
     pub queue: Vec<(Queued, String)>,
+    /// The transcript next to which waiting messages are saved.
+    pub session: Option<PathBuf>,
+    /// How many are saved there now.
+    queue_saved: usize,
     /// Woken when a message is queued (see [`TuiSteering`]).
     queued: Arc<tokio::sync::Notify>,
     approval: Option<PendingApproval>,
@@ -420,6 +424,7 @@ pub struct Screen {
     tools: Vec<ToolRow>,
     menu: Option<ModelMenu>,
     sessions: Option<SessionMenu>,
+    picker: Option<super::picker::Picker>,
     settings: Option<super::settings::SettingsMenu>,
     modes: Option<super::mode_menu::ModeMenu>,
     themes: Option<super::theme_menu::ThemeMenu>,
@@ -890,6 +895,8 @@ impl Screen {
             frame: 0,
             editor,
             queue: Vec::new(),
+            session: None,
+            queue_saved: 0,
             queued: Arc::default(),
             approval: None,
             question: None,
@@ -899,6 +906,7 @@ impl Screen {
             tools: Vec::new(),
             menu: None,
             sessions: None,
+            picker: None,
             settings: None,
             modes: None,
             themes: None,
@@ -992,6 +1000,8 @@ impl Screen {
         }
         self.question = None;
         self.secret = None;
+        self.picker = None;
+        // What waits stays saved, for when the session is opened again.
         self.queue.clear();
         self.redraw();
     }
@@ -1173,6 +1183,7 @@ impl Screen {
     fn menu_open(&self) -> bool {
         self.menu.is_some()
             || self.sessions.is_some()
+            || self.picker.is_some()
             || self.settings.is_some()
             || self.modes.is_some()
             || self.themes.is_some()
@@ -2228,6 +2239,33 @@ impl Screen {
                         ("Esc", "Close"),
                     ],
                 )
+            } else if let Some(p) = &self.picker {
+                let visible = p.visible();
+                let prefix = format!(
+                    "{} {}  ",
+                    paint(fg(BRIGHT).bold(), &p.title),
+                    paint(fg(GRAY), &visible.len().to_string())
+                );
+                let filter = &p.list.filter;
+                let filter_text = if filter.is_empty() {
+                    "Type to filter"
+                } else {
+                    filter
+                };
+                let items = visible
+                    .iter()
+                    .map(|(_, c)| MenuItem {
+                        label: one_line(&c.label, 200),
+                        detail: String::new(),
+                        tag: one_line(&c.tag, 40),
+                    })
+                    .collect();
+                (
+                    fit_header(prefix, filter_text, filter.is_empty(), w),
+                    items,
+                    p.list.selected,
+                    vec![("↑↓", "Navigate"), ("Enter", p.action), ("Esc", "Cancel")],
+                )
             } else if let Some(found) = self.file_matches().filter(|_| self.approval.is_none()) {
                 let header = format!(
                     "{} {}",
@@ -2833,14 +2871,18 @@ impl Screen {
     }
 
     fn tool_end(&mut self, output: &ToolOutput) {
-        self.log
-            .tool_end(&output.content, output.display.as_deref(), output.is_error);
-        let Some(t) = self
+        let running = self
             .tools
             .iter_mut()
             .rev()
-            .find(|t| t.status == Status::Running)
-        else {
+            .find(|t| t.status == Status::Running);
+        self.log.tool_end(
+            &output.content,
+            output.display.as_deref(),
+            output.is_error,
+            running.as_ref().map(|t| t.started.elapsed()),
+        );
+        let Some(t) = running else {
             return;
         };
         t.status = if output.is_error {
@@ -2971,6 +3013,68 @@ impl Screen {
             parts.push(self.editor.text());
         }
         self.editor.set_text(&parts.join("\n\n"));
+        self.save_queue();
+    }
+
+    /// Everything that waits, for the turn after this one.
+    pub fn take_queue(&mut self) -> Vec<String> {
+        let waiting = self.queue.drain(..).map(|(_, text)| text).collect();
+        self.save_queue();
+        waiting
+    }
+
+    /// Keep the messages that wait next to the session, so that they are not
+    /// lost if nyq stops before the model gets them.
+    fn save_queue(&mut self) {
+        let Some(path) = self.session.as_ref().filter(|_| !self.closing) else {
+            return;
+        };
+        let waiting: Vec<Unsent> = self
+            .queue
+            .iter()
+            .filter(|(_, text)| !is_slash_command(text))
+            .map(|(_, text)| Unsent {
+                text: text.clone(),
+                images: self
+                    .attachments
+                    .iter()
+                    .filter(|a| text.contains(&a.token()))
+                    .map(|a| (a.id, a.label.clone(), a.image.clone()))
+                    .collect(),
+            })
+            .collect();
+        if waiting.is_empty() && self.queue_saved == 0 {
+            return;
+        }
+        self.queue_saved = waiting.len();
+        if let Err(e) = crate::session::history::save_queue(path, &waiting) {
+            self.hint = Some(format!("could not save the waiting messages: {e}"));
+        }
+    }
+
+    /// Put messages (and their images) in front of the draft.
+    pub fn restore(&mut self, messages: Vec<Unsent>) {
+        let mut parts = Vec::new();
+        for Unsent { mut text, images } in messages {
+            for (id, label, image) in images {
+                let next = self.attachments.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+                // Numbers from two sessions can meet; the later one moves.
+                let taken = self.attachments.iter().any(|a| a.id == id);
+                let a = Attachment {
+                    id: if taken { next } else { id },
+                    label: sanitize_text(&label),
+                    image,
+                };
+                text = text.replace(&format!("[Image #{id}]"), &a.token());
+                self.attachments.push(a);
+            }
+            parts.push(text);
+        }
+        if !self.editor.is_empty() {
+            parts.push(self.editor.text());
+        }
+        self.editor.set_text(&parts.join("\n\n"));
+        self.redraw();
     }
 
     /// Copy text to the clipboard: a native tool when one is available, and
@@ -3637,6 +3741,7 @@ impl Screen {
             } else {
                 format!("{text}\n\n{draft}")
             });
+            self.save_queue();
         }
     }
 
@@ -3702,7 +3807,7 @@ impl Screen {
         let mut log = super::transcript::Log::default();
         let (verb, target) = title.split_once(' ').unwrap_or((title, ""));
         log.tool_start(verb, target);
-        log.tool_end(text, Some(text), false);
+        log.tool_end(text, Some(text), false, None);
         self.review = Some(log);
         self.open_transcript();
         if let Some(v) = &mut self.viewer {
@@ -3773,8 +3878,19 @@ impl Screen {
         }
         match v.on_key(key) {
             super::transcript::Action::Close => self.close_transcript(),
-            super::transcript::Action::Stay => self.draw_viewer(true),
+            super::transcript::Action::Stay => self.scrolled_viewer(),
         }
+    }
+
+    /// Draw the viewer after it moved; past the top it gets earlier turns.
+    fn scrolled_viewer(&mut self) {
+        if let Some(v) = self.viewer.as_mut().filter(|_| self.review.is_none()) {
+            if v.wants_earlier() {
+                let problem = self.log.load_earlier().err();
+                v.loaded_earlier(&self.log, problem);
+            }
+        }
+        self.draw_viewer(true);
     }
 
     fn remember(&mut self, text: &str) {
@@ -4032,6 +4148,12 @@ impl Screen {
         }
         if self.sessions.is_some() {
             return self.on_sessions_key(list, commands);
+        }
+        if let Some(p) = &mut self.picker {
+            if p.on_key(list) {
+                self.picker = None;
+            }
+            return self.redraw();
         }
         if self.question.is_some() {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
@@ -4309,6 +4431,7 @@ impl Screen {
                         Queued::Steer
                     };
                     self.queue.push((kind, text));
+                    self.save_queue();
                     self.queued.notify_waiters();
                 } else {
                     let _ = commands.send(Command::Submit(text));
@@ -4325,6 +4448,7 @@ impl Screen {
                 self.remember(&text);
                 if !self.instance_command(&text) {
                     self.queue.push((Queued::FollowUp, text));
+                    self.save_queue();
                 }
             }
             // One stray Esc must not throw away a turn's work.
@@ -4619,7 +4743,7 @@ fn apply_terminal_input(
                 };
                 if let Some(v) = &mut s.viewer {
                     v.wheel(up);
-                    s.draw_viewer(true);
+                    s.scrolled_viewer();
                 }
             }
             Event::Resize(w, h) => {
@@ -4929,6 +5053,26 @@ impl Tui {
         let answer = rx.await.ok().flatten();
         drop(guard);
         answer.and_then(|a| shown.iter().position(|o| *o == a))
+    }
+
+    /// Show `rows` to choose from; the row's number, or None when closed.
+    pub async fn choose(
+        &self,
+        title: &str,
+        action: &'static str,
+        rows: Vec<super::picker::Choice>,
+    ) -> Option<usize> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut s = self.screen();
+            if s.closing {
+                return None;
+            }
+            s.flush_all();
+            s.picker = Some(super::picker::Picker::new(title, action, rows, tx));
+            s.redraw();
+        }
+        rx.await.ok().flatten()
     }
 
     /// Ask for a secret (an API key) without echoing it; None if cancelled
@@ -5437,7 +5581,9 @@ impl Ui for TuiUi {
     fn take_steering(&mut self) -> Vec<Item> {
         let steer = {
             let mut s = self.s();
-            take_steer_texts(&mut s.queue)
+            let texts = take_steer_texts(&mut s.queue);
+            s.save_queue();
+            texts
         };
         steer.into_iter().map(|t| self.deliver(t)).collect()
     }
@@ -5445,7 +5591,9 @@ impl Ui for TuiUi {
     fn take_follow_up(&mut self) -> Option<Item> {
         let text = {
             let mut s = self.s();
-            take_follow_up_text(&mut s.queue)?
+            let text = take_follow_up_text(&mut s.queue)?;
+            s.save_queue();
+            text
         };
         Some(self.deliver(text))
     }
@@ -7693,6 +7841,50 @@ mod tests {
                 .any(|r| super::super::render::strip_ansi(r).contains("evilmodel")),
             "{rows:?}"
         );
+    }
+
+    #[test]
+    fn waiting_messages_are_saved_and_come_back() {
+        use crate::session::history::saved_queue;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let image = || crate::types::Image {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+        };
+        let mut s = screen();
+        s.session = Some(path.clone());
+        s.attach(image(), "a.png");
+        s.queue
+            .push((Queued::FollowUp, "look at [Image #1]".into()));
+        s.queue.push((Queued::FollowUp, "/compact".into()));
+        s.queue.push((Queued::FollowUp, "then this".into()));
+        s.save_queue();
+        let saved = saved_queue(&path);
+        assert_eq!(saved.len(), 2, "commands are not kept");
+        assert_eq!(saved[0].images.len(), 1);
+        // Closing empties the queue but not the file.
+        s.closing = true;
+        s.queue.clear();
+        s.save_queue();
+        assert_eq!(saved_queue(&path).len(), 2);
+
+        // The image number is taken in the new window: the saved one moves.
+        let mut s = screen();
+        s.attach(image(), "other.png");
+        s.restore(saved);
+        assert_eq!(
+            s.editor.text(),
+            "look at [Image #2]\n\nthen this\n\n[Image #1] "
+        );
+        assert_eq!(s.attachments.len(), 2);
+
+        // Taking the queue for the next turn removes the file.
+        s.session = Some(path.clone());
+        s.queue_saved = 2;
+        s.queue.push((Queued::FollowUp, "go".into()));
+        assert_eq!(s.take_queue(), ["go"]);
+        assert!(saved_queue(&path).is_empty());
     }
 
     #[test]

@@ -133,6 +133,14 @@ fn is_image_token(s: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The numbers of the `[Image #N]` tokens in `text`, in order.
+pub fn image_ids(text: &str) -> Vec<usize> {
+    text.split("[Image #")
+        .skip(1)
+        .filter_map(|rest| rest.split_once(']')?.0.parse().ok())
+        .collect()
+}
+
 impl Editor {
     pub fn new(history: Vec<String>, commands: Vec<(String, String)>) -> Self {
         Self {
