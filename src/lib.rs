@@ -318,10 +318,10 @@ async fn run() -> Result<()> {
     };
     JSON_ERRORS.store(ask.json, std::sync::atomic::Ordering::Relaxed);
     config::set_debug(cli.debug || config::debug_from_env());
-    trace::init_from_env();
     let home = config::home();
     let sessions_dir = home.join("sessions");
     let cwd = std::env::current_dir().context("reading current directory")?;
+    trace::init_from_env(&home, &cwd);
     let profile = profiles::resolve(&home, cli.profile.as_deref())?;
     let (mut user_settings, settings_warnings) =
         settings::load_layered_with(&home, &cwd, profile.as_ref());
@@ -532,9 +532,16 @@ async fn run() -> Result<()> {
     );
     // NYQ_RECORD names the tape file, with or without --record.
     let tape = record_tape::env_path();
-    let capture = if interactive && (l.cli.record || tape.is_some()) {
+    let capture = if interactive && (l.cli.record || tape.is_some() || record_tape::debug_env()) {
         let id = &c.agent.session.as_ref().expect("session").id;
-        Some(record_tape::Capture::start(&l.home, id, tape)?)
+        let capture = record_tape::Capture::start(&l.home, id, tape)?;
+        if !record_tape::silent_env() {
+            ui::info(&format!(
+                "Recording this terminal to {}.",
+                capture.path.display()
+            ));
+        }
+        Some(capture)
     } else {
         None
     };

@@ -1,8 +1,9 @@
 //! Live debug tracing for diagnosing provider, tool, MCP and ACP issues.
 //!
 //! `NYQ_TRACE=1` (or `all`) traces every scope; `NYQ_TRACE=provider,mcp`
-//! only those. Lines go to stderr, or are appended to `NYQ_TRACE_LOG` when
-//! it names a file. `nyq acp --log-file PATH` turns tracing on into a file.
+//! only those. Lines are appended to `<home>/logs/trace.log`, or to the file
+//! `NYQ_TRACE_LOG` names, which turns tracing on by itself. `nyq acp
+//! --log-file PATH` does too.
 //! Credentials never enter the trace: callers log names, sizes and errors.
 
 use std::io::Write;
@@ -12,7 +13,8 @@ use std::sync::Mutex;
 struct Tracer {
     /// None traces every scope.
     scopes: Option<Vec<String>>,
-    file: Option<(PathBuf, std::fs::File)>,
+    path: PathBuf,
+    file: std::fs::File,
 }
 
 static TRACER: Mutex<Option<Tracer>> = Mutex::new(None);
@@ -32,23 +34,33 @@ fn parse_scopes(value: &str) -> Option<Option<Vec<String>>> {
     }
 }
 
+/// What to trace and where, from the values of `NYQ_TRACE` and
+/// `NYQ_TRACE_LOG`; None when off.
+fn from_values(
+    home: &Path,
+    cwd: &Path,
+    trace: Option<&str>,
+    log: Option<PathBuf>,
+) -> Option<(Option<Vec<String>>, PathBuf)> {
+    let log = log.filter(|p| !p.as_os_str().is_empty());
+    let scopes = match trace.filter(|v| !v.trim().is_empty()) {
+        Some(v) => parse_scopes(v)?,
+        // Naming the file is enough.
+        None => log.as_ref().map(|_| None)?,
+    };
+    let path = log.map_or_else(|| home.join("logs/trace.log"), |p| cwd.join(p));
+    Some((scopes, path))
+}
+
 /// Start tracing from `NYQ_TRACE` / `NYQ_TRACE_LOG`. Problems opening the
 /// log file are reported once on stderr.
-pub fn init_from_env() {
-    let Some(scopes) = std::env::var("NYQ_TRACE")
-        .ok()
-        .and_then(|v| parse_scopes(&v))
-    else {
-        return;
-    };
-    let log = std::env::var_os("NYQ_TRACE_LOG").filter(|v| !v.is_empty());
-    match log.map(PathBuf::from) {
-        Some(path) => {
-            if let Err(e) = to_file(&path, scopes) {
-                eprintln!("nyq: NYQ_TRACE_LOG {}: {e}", path.display());
-            }
+pub fn init_from_env(home: &Path, cwd: &Path) {
+    let trace = std::env::var("NYQ_TRACE").ok();
+    let log = std::env::var_os("NYQ_TRACE_LOG").map(PathBuf::from);
+    if let Some((scopes, path)) = from_values(home, cwd, trace.as_deref(), log) {
+        if let Err(e) = to_file(&path, scopes) {
+            eprintln!("nyq: the trace log {}: {e}", path.display());
         }
-        None => install(Tracer { scopes, file: None }),
     }
 }
 
@@ -57,7 +69,8 @@ pub fn to_file(path: &Path, scopes: Option<Vec<String>>) -> std::io::Result<()> 
     let file = crate::tools::safeio::open_append_private(path, false)?;
     install(Tracer {
         scopes,
-        file: Some((path.to_path_buf(), file)),
+        path: path.to_path_buf(),
+        file,
     });
     Ok(())
 }
@@ -70,12 +83,8 @@ fn install(t: Tracer) {
 pub fn describe() -> Option<String> {
     let guard = TRACER.lock().unwrap_or_else(|e| e.into_inner());
     let t = guard.as_ref()?;
-    let to = t
-        .file
-        .as_ref()
-        .map_or("stderr".to_string(), |(p, _)| p.display().to_string());
     let scopes = t.scopes.as_ref().map_or("all".to_string(), |s| s.join(","));
-    Some(format!("{scopes} → {to}"))
+    Some(format!("{scopes} → {}", t.path.display()))
 }
 
 /// Write one line for `scope` when that scope is traced. `msg` is only
@@ -94,10 +103,7 @@ pub fn log(scope: &str, msg: impl FnOnce() -> String) {
         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         escape_message(&msg())
     );
-    let _ = match &mut t.file {
-        Some((_, f)) => f.write_all(line.as_bytes()),
-        None => std::io::stderr().write_all(line.as_bytes()),
-    };
+    let _ = t.file.write_all(line.as_bytes());
 }
 
 /// Terminal- and log-safe trace text: every control character is visible and
@@ -123,6 +129,26 @@ mod tests {
             parse_scopes("provider, mcp"),
             Some(Some(vec!["provider".to_string(), "mcp".into()]))
         );
+    }
+
+    #[test]
+    fn a_log_path_alone_turns_tracing_on_and_is_relative_to_the_workspace() {
+        let on = |trace: Option<&str>, log: Option<&str>| {
+            let log = log.map(PathBuf::from);
+            from_values(Path::new("/h"), Path::new("/w"), trace, log)
+        };
+        assert_eq!(on(None, None), None);
+        assert_eq!(on(None, Some("")), None);
+        assert_eq!(
+            on(Some("1"), None),
+            Some((None, "/h/logs/trace.log".into()))
+        );
+        assert_eq!(on(None, Some("t.log")), Some((None, "/w/t.log".into())));
+        assert_eq!(
+            on(Some("mcp"), Some("/x/t.log")),
+            Some((Some(vec!["mcp".into()]), "/x/t.log".into()))
+        );
+        assert_eq!(on(Some("0"), Some("t.log")), None);
     }
 
     #[test]

@@ -2321,8 +2321,11 @@ deleting the token drops the image. `/images` lists pending images
 
 ## Terminal tapes and session repair
 
-Run `nyq --record` in an interactive terminal to save timestamped terminal output
-and size changes to `$NYQ_HOME/tapes/<session>.cast` (default `~/.nyq/tapes/`).
+Run `nyq --record` (or set `NYQ_DEBUG_RECORD=1`) in an interactive terminal to save
+timestamped terminal output and size changes to `$NYQ_HOME/tapes/<session>.cast`
+(default `~/.nyq/tapes/`; a session's later tapes end in `-2`, `-3` and so on).
+`NYQ_RECORD=PATH` chooses the file and replaces one that is there. nyq shows the path
+when it starts; `NYQ_DEBUG_RECORD_SILENT_BANNER=1` hides that line.
 The tape covers the whole interactive run, including session switches. Tapes use
 asciicast v2: play them with `asciinema play` or `nyq replay <tape> --speed 2`
 (default speed: 1). Recordings contain the visible conversation and tool output;
@@ -2518,9 +2521,9 @@ compares two result files.
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `NYQ_ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL` | the `anthropic` provider: key (`x-api-key`), bearer token, Anthropic-compatible endpoint, default model |
 | `NYQ_NO_OPEN_BROWSER=1` | sign-in flows print the URL instead of opening a browser (also when stdin is not a terminal) |
 | `NYQ_SOUND=off\|on\|max` | overrides the sound setting |
-| `NYQ_RECORD=PATH` | record interactive sessions to this tape, even without `--record`; `NYQ_RECORD_INPUT=1` also records keystrokes (never typed API keys) |
+| `NYQ_RECORD=PATH` | record interactive sessions to this tape, even without `--record`, replacing the file; `NYQ_DEBUG_RECORD=1` records like `--record`, `NYQ_DEBUG_RECORD_SILENT_BANNER=1` does not show the path, and `NYQ_RECORD_INPUT=1` also records keystrokes (never typed API keys) |
 | `NYQ_RECORD_REQUESTS=1` | save every model request under `~/.nyq/requests/<session>/` (see [diagnostics](#usage-and-diagnostics)) |
-| `NYQ_TRACE=1` or `NYQ_TRACE=provider,tool,mcp,acp` | live debug trace (all or some scopes) to stderr, or appended to `NYQ_TRACE_LOG=PATH` (and `nyq acp --log-file`). The file is created mode 0600, or tightened to 0600 if it already exists; a new parent directory is mode 0700; a symlink is refused. `nyq status` shows it |
+| `NYQ_TRACE=1` or `NYQ_TRACE=provider,tool,mcp,acp` | live debug trace (all or some scopes), appended to `~/.nyq/logs/trace.log`. `NYQ_TRACE_LOG=PATH` (relative to the workspace) chooses the file and turns the trace on by itself, as does `nyq acp --log-file`. The file is created mode 0600, or tightened to 0600 if it already exists; a new parent directory is mode 0700; a symlink is refused. `nyq status` shows it |
 
 `--context-limit NAME=BYTES|off` (repeatable) overrides a prompt budget for one run;
 `NAME = BYTES` or `NAME = "off"` under `[context_limits]` in settings.toml sets it permanently, and
