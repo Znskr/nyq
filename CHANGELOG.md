@@ -64,6 +64,8 @@
   summaries reuse the prompt cache; others run without reasoning, and fall back once to a
   model of another family on the same connection. A failed compaction no longer ends the
   turn, and a message that is too long even afterwards returns to the input.
+  With Claude 5.1 and later, kept turns are sent without their saved thinking, which
+  those models reject once a summary has replaced what came before it.
   `NYQ_AUTO_COMPACT_PERCENT` (10 to 80) sets the threshold for one run.
 - **Images that don't break requests.** nyq sends an image only when it is at most
   3.75 MiB and 8,000 pixels per side, keeps a request within 30 MiB and 100 images, and

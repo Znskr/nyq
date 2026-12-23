@@ -63,6 +63,19 @@ fn claude_version(id: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// Whether a model rejects signed thinking once anything before it has
+/// changed (<https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks>):
+/// Claude 5.1 and later.
+pub(crate) fn binds_thinking(model: &str) -> bool {
+    let id = model.to_ascii_lowercase();
+    id.contains("claude") && claude_version(&id).is_some_and(|v| v >= (5, 1))
+}
+
+/// Whether an item is thinking signed by a Claude model.
+pub(crate) fn is_signed_thinking(item: &Item) -> bool {
+    matches!(item, Item::Reasoning { id: Some(id), encrypted: Some(_), .. } if id == THINKING || id == REDACTED)
+}
+
 /// Efforts a model takes when the Models API has not said: the adaptive
 /// ladder for current Claude models, three budgets otherwise.
 pub fn default_efforts(model: &str) -> Vec<String> {
@@ -816,6 +829,26 @@ mod tests {
             Some("key".into()),
             "claude-test".into(),
         )
+    }
+
+    #[test]
+    fn newer_claude_models_bind_thinking_to_the_conversation() {
+        for yes in [
+            "claude-opus-5-6",
+            "anthropic/claude-haiku-5.5",
+            "claude-fable-5-1",
+        ] {
+            assert!(binds_thinking(yes), "{yes}");
+        }
+        for no in [
+            "claude-opus-5",
+            "claude-sonnet-4-20250514",
+            "claude-3-7-sonnet",
+            "gpt-6",
+            "glm-5.2",
+        ] {
+            assert!(!binds_thinking(no), "{no}");
+        }
     }
 
     #[test]

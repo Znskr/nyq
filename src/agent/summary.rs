@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::compact::{is_context_overflow, COMPACT_PROMPT};
 use super::{Agent, Ui};
+use crate::provider::anthropic::{binds_thinking, is_signed_thinking};
 use crate::provider::Provider;
 use crate::types::{Item, Request, StreamEvent, ToolSpec};
 use crate::usage::tokens::Family;
@@ -172,12 +173,17 @@ impl Agent {
                     (Some(other), Vec::new())
                 }
             };
-            // Another family can't use this one's opaque reasoning.
+            // Another family can't use this one's opaque reasoning, and signed
+            // thinking can be bound to the tools this request leaves out.
+            let bound = way == Way::Separate && binds_thinking(self.provider.model());
             let plain: Vec<Item>;
-            let items = if way == Way::Other {
+            let items = if way == Way::Other || bound {
                 plain = items
                     .iter()
-                    .filter(|i| !matches!(i, Item::Reasoning { .. }))
+                    .filter(|i| match way {
+                        Way::Other => !matches!(i, Item::Reasoning { .. }),
+                        _ => !is_signed_thinking(i),
+                    })
                     .cloned()
                     .collect();
                 &plain

@@ -998,7 +998,15 @@ impl Agent {
         self.items.clear();
         self.compaction.rebase(split);
         self.push(Item::Compaction { summary });
-        for item in tail {
+        let bound = crate::provider::anthropic::binds_thinking(self.provider.model());
+        for mut item in tail {
+            // Its signature covers what the summary replaced: it is no longer
+            // valid, and the request would be rejected.
+            if bound && crate::provider::anthropic::is_signed_thinking(&item) {
+                if let Item::Reasoning { encrypted, .. } = &mut item {
+                    *encrypted = None;
+                }
+            }
             self.push(item);
         }
         self.compaction_phase(CompactionPhase::End);
@@ -2363,6 +2371,52 @@ mod tests {
         assert!(read("T2").contains("parser source") && read("M2").contains("Dropped it."));
         assert!(read("L1").contains(&first[..40]) && read("T1").contains("lexer source"));
         assert_eq!(log.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn kept_turns_lose_thinking_that_is_bound_to_what_was_replaced() {
+        use crate::provider::anthropic::{is_signed_thinking, wire_messages, Reasoning};
+        struct Named(Box<dyn Provider>, &'static str);
+        #[async_trait::async_trait]
+        impl Provider for Named {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                self.1
+            }
+            fn set_model(&mut self, _: String) {}
+            fn fork(&self) -> Box<dyn Provider> {
+                Box::new(Named(self.0.fork(), self.1))
+            }
+            async fn stream(&self, req: Request<'_>, sink: EventSink<'_>) -> Result<Response> {
+                // Without the turn's tools the thinking is invalid here too.
+                let signed = req.items.iter().any(is_signed_thinking);
+                assert_eq!(signed, self.1 == "claude-opus-4-8");
+                self.0.stream(req, sink).await
+            }
+        }
+        for (model, kept) in [("claude-opus-5-6", false), ("claude-opus-4-8", true)] {
+            let (provider, _) = fake(|_, _| Ok(says("SUMMARY", 100)));
+            let mut agent = agent_with(Box::new(Named(provider, model)));
+            agent.context_window = 100_000;
+            for n in 0..8 {
+                agent.push(Item::user(format!("prompt {n}")));
+                agent.push(Item::Reasoning {
+                    id: Some("thinking".into()),
+                    summary: "hm".into(),
+                    encrypted: Some("signature".into()),
+                });
+                agent.push(says_done("answer"));
+            }
+            agent.submitted = agent.items.len();
+            let live = CancellationToken::new();
+            assert!(agent.compact(&mut QuietUi, &live).await.unwrap());
+            assert!(agent.items.len() > 1, "no turn was kept");
+            let sent =
+                serde_json::to_string(&wire_messages(&agent.items, Reasoning::Signed)).unwrap();
+            assert_eq!(sent.contains("signature"), kept, "{model}: {sent}");
+        }
     }
 
     #[tokio::test]
