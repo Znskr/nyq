@@ -979,6 +979,18 @@ async fn converse(
         .collect();
     // The model's catalog entry, once picked in the switcher (for its efforts).
     let mut current: Option<models::ModelChoice> = None;
+    // The session whose last turn was checked for an interruption.
+    let mut checked: Option<String> = None;
+    if resumed.is_none() && !pick && pending.is_empty() {
+        let (dir, cwd) = (sessions_dir.to_path_buf(), cwd.to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            if let Ok(meta) = session::find(&dir, "last", &cwd) {
+                if events::interrupted_turn(&meta.path).is_some() && !session::in_use(&meta.path) {
+                    ui::info("Interrupted turn · /resume to continue");
+                }
+            }
+        });
+    }
 
     loop {
         if tui.screen().closing() {
@@ -987,6 +999,13 @@ async fn converse(
         grants::persist(agent);
         agent.sync_prefs();
         sync_footer(tui, agent, current.as_ref());
+        let id = agent.session.as_ref().map(|s| s.id.clone());
+        if id != checked {
+            checked = id;
+            if pending.is_empty() && offer_to_continue(agent, tui).await {
+                pending.push_back("/continue".into());
+            }
+        }
         let next = match pending.pop_front() {
             Some(t) => Some(UiCommand::Submit(t)),
             None => tokio::select! {
@@ -1229,6 +1248,29 @@ async fn converse(
         // does not run before it, and an earlier message is not held behind it.
         pending.extend(queue_leftovers(leftover));
     }
+}
+
+/// After opening a session that nyq stopped in the middle of a turn, ask
+/// whether to go on. The last request may already have been answered and
+/// billed, so it is never sent again unasked.
+async fn offer_to_continue(agent: &Agent, tui: &Tui) -> bool {
+    let began = agent
+        .session
+        .as_ref()
+        .filter(|_| !agent.items.is_empty())
+        .and_then(|s| events::interrupted_turn(&s.path));
+    let Some(began) = began else { return false };
+    let hours = (chrono::Utc::now() - began).num_hours();
+    let when = match hours {
+        ..24 => String::new(),
+        24..48 => " more than a day ago".into(),
+        _ => format!(" {} days ago", hours / 24),
+    };
+    let options = ["Continue it".to_string(), "Not now".to_string()];
+    let title = format!("nyq stopped{when} while it was working");
+    let prompt =
+        "Continue the interrupted turn? The model's last request is sent again. /continue does it later.";
+    tui.pick(&title, prompt, &options).await == Some(0)
 }
 
 /// Ctrl+G: check that the conversation can be handed to the upgraded binary

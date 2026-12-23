@@ -1157,6 +1157,12 @@ fn lock_session(path: &Path) -> Result<File> {
     }
 }
 
+/// Whether a nyq process has this session open.
+pub(crate) fn in_use(path: &Path) -> bool {
+    File::open(lock_path(path))
+        .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
 /// `<id>.jsonl` → `<id>.jsonl.lock`.
 fn lock_path(path: &Path) -> PathBuf {
     let mut p = path.as_os_str().to_owned();

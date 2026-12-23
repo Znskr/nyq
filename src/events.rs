@@ -164,6 +164,25 @@ pub fn tail(session: &Path, n: usize) -> Vec<Value> {
     all[all.len().saturating_sub(n)..].to_vec()
 }
 
+/// When the session's last turn began, if it never ended: nyq stopped while
+/// it ran. None as well when the log cannot tell.
+pub fn interrupted_turn(session: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
+    let text = std::fs::read_to_string(path_for(session)).ok()?;
+    let last = text
+        .lines()
+        .rev()
+        .filter(|l| l.contains("\"turn_") || l.contains("\"log_full\""))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|r| match r["kind"].as_str() {
+            Some("turn_start" | "turn_end") => r["agent"] == "root",
+            kind => kind == Some("log_full"),
+        })?;
+    if last["kind"] != "turn_start" {
+        return None;
+    }
+    last["ts"].as_str()?.parse().ok()
+}
+
 /// One line per record, for `nyq session events`.
 pub fn render(records: &[Value]) -> Vec<String> {
     records
@@ -487,5 +506,29 @@ mod tests {
             let shown = clip(&format!("{} {key}", "x".repeat(pad)));
             assert!(!shown.contains("a1B2"), "{pad}: {shown}");
         }
+    }
+
+    #[test]
+    fn a_turn_without_an_end_was_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        assert!(interrupted_turn(&session).is_none());
+        let root = Trace {
+            path: path_for(&session),
+            agent: "root".into(),
+            parent_call: None,
+        };
+        let child = Trace {
+            agent: "subagent:x".into(),
+            ..root.clone()
+        };
+        record(&root, "turn_start", json!({"turn": "1"}));
+        record(&child, "turn_start", json!({"turn": "2"}));
+        record(&child, "turn_end", json!({"turn": "2"}));
+        record(&root, "tool_end", json!({"summary": "\"turn_end\""}));
+        let began = interrupted_turn(&session).unwrap();
+        assert!((chrono::Utc::now() - began).num_seconds() < 60);
+        record(&root, "turn_end", json!({"turn": "1"}));
+        assert!(interrupted_turn(&session).is_none());
     }
 }
