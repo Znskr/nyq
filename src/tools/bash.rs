@@ -180,6 +180,10 @@ impl Tool for Bash {
                 .unwrap_or(DEFAULT_TIMEOUT)
                 .clamp(1, MAX_TIMEOUT),
         );
+        // `ask --timeout` limits what the model may ask for.
+        if let Some(cap) = COMMAND_CAP.get() {
+            timeout = timeout.min(*cap);
+        }
         let mut capped_by_turn = false;
         if let Some(deadline) = ctx.deadline {
             let remaining = match turn_time_left(deadline) {
@@ -206,6 +210,7 @@ impl Tool for Bash {
             Some(&ctx.file_ledger),
             ctx.steering.as_deref(),
             ctx.line.as_deref(),
+            Some(&ctx.exit),
         )
         .await;
         if capped_by_turn && out.content.contains("command timed out after") {
@@ -216,6 +221,13 @@ impl Tool for Bash {
         }
         out
     }
+}
+
+/// The longest any command of this process may run (`ask --timeout`).
+static COMMAND_CAP: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+
+pub fn cap_commands(secs: u64) {
+    let _ = COMMAND_CAP.set(Duration::from_secs(secs));
 }
 
 /// A command's first line, as its row shows it.
@@ -339,7 +351,7 @@ pub(crate) async fn run_shell(
     timeout: Option<Duration>,
 ) -> ToolOutput {
     run_command(
-        command, cwd, sandbox, cancel, timeout, None, None, None, None,
+        command, cwd, sandbox, cancel, timeout, None, None, None, None, None,
     )
     .await
 }
@@ -357,6 +369,7 @@ async fn run_command(
     file_ledger: Option<&std::sync::Arc<super::fs::FileLedger>>,
     steering: Option<&dyn crate::agent::Steering>,
     line: Option<&crate::mcp_call::Line>,
+    exit_slot: Option<&std::sync::Mutex<Option<super::CommandExit>>>,
 ) -> ToolOutput {
     if let Some(error) = ci_network_git_block(command) {
         return ToolOutput::err(error);
@@ -535,6 +548,12 @@ async fn run_command(
     // and shell diagnostics are data the model is supposed to reason about.
     // The tool itself fails when it cannot run, times out, is cancelled, or
     // detects sandbox tampering.
+    if let Some(exit) = exit_slot {
+        *exit.lock().unwrap_or_else(|e| e.into_inner()) = Some(super::CommandExit {
+            code: status.as_ref().and_then(|s| s.code()),
+            timed_out,
+        });
+    }
     let mut is_error = timed_out;
     let mut content = crate::sandbox::first_notes_only(bytes);
     if timed_out {
@@ -1332,6 +1351,7 @@ mod tests {
             Some(&ctx.file_ledger),
             None,
             ctx.line.as_deref(),
+            None,
         )
         .await;
         assert!(!out.is_error, "{}", out.content);
@@ -1351,6 +1371,7 @@ mod tests {
             Some(&ctx.file_ledger),
             None,
             ctx.line.as_deref(),
+            None,
         )
         .await;
         assert!(!out.is_error, "{}", out.content);
@@ -1533,6 +1554,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
         assert!(!out.is_error);
@@ -1576,6 +1598,7 @@ mod tests {
             &ctx.cancel,
             None,
             store,
+            None,
             None,
             None,
             None,

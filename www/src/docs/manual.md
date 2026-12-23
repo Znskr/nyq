@@ -514,17 +514,59 @@ notices to stderr. Options (after `ask`, or with `-p`):
 
 | Option | |
 |---|---|
-| `--json` | print one JSON object instead of streaming: `output` (all assistant text), `final_output` (the text after the last tool call), `exit_code`, `model`, `session_id`, `steps` (model requests), `stop_reason` (`done`, `cancelled`, `step_limit`, `time_limit`, `cost_limit`, `output_limit`, `refused` or `error`; only `done` is a finished answer), `tool_calls` (`name`, `summary`, `status` ok/error/denied, `output`), `notices` (e.g. reaching the step limit), and `error` when it failed — also for failures before the model runs, such as missing credentials |
+| `--json` | print one JSON object instead of streaming: `output` (all assistant text), `final_output` (the text after the last tool call), `exit_code`, `model`, `session_id`, `steps` (model requests), `stop_reason` (`done`, `cancelled`, `step_limit`, `time_limit`, `cost_limit`, `output_limit`, `refused` or `error`; only `done` is a finished answer), `tool_calls` (`name`, `summary`, `status` ok/error/denied, `output`), `notices` (e.g. reaching the step limit), and `error` when it failed — also for failures before the model runs, such as missing credentials. [More fields](#fields-of-the-result) |
+| `--stream-events` | print a JSON line for each event as it happens, the result last; see [Events](#events-as-they-happen). Of this and `--json` the last one given wins |
 | `--quiet` | don't print the answer (with `--json`, only the JSON) |
 | `--system TEXT` | replace the built-in base system prompt for this run, ignoring `system.md`/`append-system.md` ([system prompt](#system-prompt)); tools, skills, project instructions and environment details still follow |
 | `--no-save` | don't create or save a session (not with `-r`/`-c`) |
-| `--prompt-permissions` | when stdin is a terminal, ask `y/N/a` on stderr for each permission request instead of denying it |
+| `--prompt-permissions` | ask `y/N/a` on the terminal for each permission request instead of denying it, also when the output is redirected or with `--json`, `--stream-events` or `--quiet`. Needs a terminal on stdin |
+| `--timeout SECONDS` | stop each shell command after this long, even when the model asked for more |
+| `--no-color` | no colors, like `NO_COLOR=1` or `TERM=dumb` (for every command, not only `ask`) |
 | `--image PATH` | attach an image (repeatable), like `@path` in the prompt |
 | `--continue-recovery` | with `-r ID` or `-c`: continue that session's interrupted or cut-off answer |
+
+When stdin, stdout and stderr are all a terminal, nyq asks there for permissions. With the
+output on a terminal it also starts with a line naming the model, shows `• Working` or
+`• Thinking` while it waits, and styles the answer. Redirected output is the answer's
+plain Markdown.
 
 The exit status is 0 on success, 1 on errors, 130 after Ctrl-C and 143 after
 SIGTERM, including while waiting for piped stdin to finish; background processes
 and MCP servers are stopped either way.
+
+#### Fields of the result
+
+Besides the fields above, the `--json` object can have:
+
+| Field | |
+|---|---|
+| `partial` | `true` when the run failed or was stopped after the model had written some text |
+| `usage` | `input_tokens`, `output_tokens`, `cached_tokens`, `reasoning_tokens`, and, when there were any, `cache_read_tokens` (the same count as `cached_tokens`) and `cache_write_tokens` |
+| `subagents` | one entry per [subagent](#subagents) that worked during this command: `name`, `id` (as `nyq session` takes it) and the `usage` it added. Not part of the run's own `usage` |
+| `recovery` | when the last model request was retried or failed: `state` (`recovered`, `failed`, or `need_user` when only you can fix it), `attempt` (how often it was sent), `cause` (`offline`, `dropped`, `server`, `rate_limited`, `too_long`, `rejected`, `sign_in`, `quota` or `content_filter`), and for `need_user` also `need` and `message` |
+| `auth_failure` | when the provider refused the credential: `source` (such as `ANTHROPIC_API_KEY` or `stored by nyq`, never the key), `reason` and `http_status` |
+
+Each of `tool_calls` also has `call_id`, `arguments` (credentials masked, long texts cut),
+`started_at`, `ended_at`, `duration_ms` when it ran, and for a shell command
+`command_result` with `command`, `exit_code` (`null` when a signal ended it) and
+`timed_out`.
+
+#### Events as they happen
+
+`--stream-events` writes one JSON object per line, so a script can follow a run and keep
+its session id even when it is stopped:
+
+```jsonl
+{"type":"turn_start","session_id":"3f2a…","model":"…","provider":"openai"}
+{"type":"tool_start","call_id":"call_1","name":"read_file","target":"notes.txt"}
+{"type":"tool_end","call_id":"call_1","name":"read_file","status":"completed"}
+{"type":"result","output":"…","final_output":"…","exit_code":0}
+```
+
+`status` is `completed`, `failed` or `denied`, the last two with an `error`. `target` is
+at most 120 bytes. `result` has every field of `--json`, and comes last also when the run
+failed. A run stopped with Ctrl-C or SIGTERM has no `result` line. The answer's text is
+not streamed; progress stays on stderr.
 
 ### Typed tasks
 
@@ -2194,6 +2236,10 @@ always for this session, reject). The session mode is **Ask**, **Auto** or
 A saved Yolo mode starts as Ask here. Start it with `"args": ["acp", "--yolo"]` or `"args": ["acp", "--permission-mode", "auto"]` to set the mode.
 An editor cannot switch the session to Yolo afterwards unless your own `settings.toml` (not a project's `.nyq/settings.toml`) sets `acp.allow_bypass_modes = true`.
 HTTP and SSE servers the editor passes are trusted the same way as stdio servers: nyq shows the name, URL and headers and asks before connecting, including in Yolo.
+Opening a session fails with `-32602` when an entry in `mcpServers` cannot be used: a
+relative `command` path (a bare name is looked up in `PATH`), a `url` that is not
+https (plain http works on this machine and on private networks), or two servers with one name. `_meta.nyq.profileMcpServers` set
+to `false` leaves out your own servers.
 Flags such as `--sandbox` and `--model` work before or after `acp`.
 
 The editor's session settings hold the **Model** (the same list as `/model`),
@@ -2205,9 +2251,16 @@ output. When the sandbox seems to have blocked a command, nyq asks whether to ru
 again with network access or without the sandbox; the network can also stay on for the
 session.
 
+Without a sign-in or key, `session/new` fails with `-32000`. Editors that set
+`clientCapabilities.auth.terminal` are offered a sign-in to nyq Pro (`nyq acp --login`) in
+`authMethods`, and can then open the session on the same connection.
+
 The `/` menu offers `/compact`, `/reset` (which leaves background processes running),
-`/undo`, your prompt templates, skills, MCP prompts (`/mcp:server:prompt`) and extension
-commands. Other terminal commands are not available in the editor.
+`/undo`, `/rename` (with a title, or without one to let the model choose), your prompt templates, skills, MCP prompts (`/mcp:server:prompt`) and extension
+commands. Other terminal commands are not available in the editor. `/compact` fails with
+`-32600` when there is nothing to compact and `-32603` when the summary fails; the
+conversation then stays as it was. `nyq status --json` lists nyq's own commands under
+`commands`.
 
 Saved sessions can be listed and reopened from the editor with the model, effort and
 fast mode they last used (unless `--model` or `--provider` is given), and
@@ -2216,8 +2269,28 @@ fast mode they last used (unless `--model` or `--provider` is given), and
 A turn's stop reason is `end_turn` only for a finished answer. It is `max_tokens` when the
 reply kept reaching the output limit, `max_turn_requests` for a step, time or cost limit
 (`_meta.nyq.limit` says which), `refusal` when the provider withheld the answer, and
-`cancelled`. nyq's own messages arrive as thought chunks with `_meta.nyq.notice` set to
-`true`.
+`cancelled`. `usage` holds the tokens the prompt used.
+
+For editor developers:
+
+- **Steering.** A `session/prompt` with `_meta.nyq.steer: true` joins the running turn
+  before its next model request instead of waiting for the turn to end. It takes text only,
+  up to 64 KiB. The answer comes when the turn ends: `_meta.nyq.steering` is `absorbed`, or
+  `dropped` when the turn was cancelled first. If no turn takes it, the request fails with
+  `-32600`; send it as a new prompt. `agentCapabilities._meta.nyq.steering` announces this.
+- **Instructions.** `systemPrompt` in `session/new` (text blocks, up to 64 KiB), or
+  `_meta.nyq.systemPrompt`, is added after nyq's own system prompt and kept with the session.
+- **Titles and retries.** `session_info_update` brings the title after a prompt, on load and
+  on `/rename`. While nyq tries a model request again, its
+  `_meta.nyq.modelResponseRecovery` has `state`, `attempt`, `message` and usually `cause`;
+  `null` means it is over.
+- **Notices.** nyq's own messages are `notice` updates for editors that set
+  `clientCapabilities.session.notices`, which also get startup warnings. For others they are
+  thought chunks with `_meta.nyq.notice` set to `true`.
+- **Messages and calls.** The chunks of one message share a `messageId`; loading a session
+  gives its messages the same ids each time. Tool calls carry their arguments in `rawInput`,
+  with credentials masked. An image type nyq cannot send fails the prompt with `-32602`.
+
 `--add-dir`, `--no-additional-dirs` and the directories saved with `nyq workspace`
 apply to each session's folder. `nyq acp --log-file PATH` appends request and error
 logs to a file, since stdout carries the protocol. `ask_user_question` is not

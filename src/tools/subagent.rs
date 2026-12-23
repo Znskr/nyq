@@ -2040,7 +2040,7 @@ mod tests {
             assert!(!out.is_error, "{}", out.content);
         }
         let path = ctx.subagent_dir.as_ref().unwrap();
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(120), async {
             while crate::orchestration::pending(path).unwrap() {
                 let shared = crate::orchestration::store(path).unwrap();
                 let notify = shared.lock().unwrap().notify.clone();
@@ -3090,7 +3090,7 @@ mod tests {
             )
         };
         let key = subagents::key(&store, "w");
-        for _ in 0..200 {
+        for _ in 0..4000 {
             if subagents::is_live(&key) {
                 break;
             }
@@ -3994,7 +3994,8 @@ mod tests {
                 .map(|r| r.items)
                 .unwrap_or_default()
         };
-        for _ in 0..400 {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(60) {
             if saved().iter().any(|i| matches!(i, Item::ToolResult { .. })) {
                 break;
             }

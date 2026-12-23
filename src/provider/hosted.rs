@@ -304,6 +304,18 @@ pub fn remove_key(home: &Path, service: Service) -> Result<bool> {
     Ok(true)
 }
 
+/// A provider has no key or sign-in yet. Says how to get one.
+#[derive(Debug)]
+pub struct MissingKey(String);
+
+impl std::fmt::Display for MissingKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MissingKey {}
+
 pub struct HostedProvider {
     pub service: Service,
     pub base_url: String,
@@ -350,7 +362,7 @@ impl HostedProvider {
         model: String,
         effort: Option<String>,
     ) -> Result<Self> {
-        let key = api_key(home, service).with_context(|| match service {
+        let key = api_key(home, service).ok_or_else(|| MissingKey(match service {
             Service::Zalthar => format!(
                 "nyq Pro needs a sign-in: run `nyq login` (or set {})",
                 service.key_env()
@@ -359,7 +371,7 @@ impl HostedProvider {
                 "the Anthropic API needs an API key: set ANTHROPIC_API_KEY (or {ANTHROPIC_AUTH_TOKEN} for a bearer token)"
             ),
             _ => format!("{} needs an API key: set {}", service.title(), service.key_env()),
-        })?;
+        }))?;
         let catalog = service.catalog_id();
         let models = crate::catalog::load(home, catalog);
         // Zalthar's sign-in stores the gateway's `base_url`/`default_model`;

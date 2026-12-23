@@ -167,6 +167,10 @@ impl Agent {
     /// cache it); per-request state goes in a trailing note instead.
     pub(super) fn request_system(&self, continue_note: bool) -> String {
         let mut system = self.system.clone();
+        if let Some(text) = self.session.as_ref().and_then(|s| s.instructions()) {
+            system.push_str("\n\n");
+            system.push_str(text);
+        }
         if let Some(section) = crate::tools::mcp_search::notes_section(&self.tools.mcp_notes()) {
             system.push_str("\n\n");
             system.push_str(&section);

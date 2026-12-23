@@ -21,6 +21,17 @@
   together are left out whole, yours and the closest kept first.
   `--context-limit project_instruction_file_bytes=off` and
   `project_instructions_total_bytes=off` go back to no limit.
+- **More for scripts.** `nyq ask --stream-events` prints a JSON line as each tool call
+  starts and ends, and the result last. `--json` adds `partial`, `recovery`,
+  `auth_failure`, `subagents` and cache counts, and tool calls have ids, arguments and
+  times. `--timeout SECONDS` limits every shell command, and `--no-color` turns colors
+  off. On a terminal `nyq ask` names the model, shows that it is working, styles the
+  answer and asks for permissions instead of denying them; redirected runs are as before.
+- **Editors.** A message can steer the running turn, session titles and retries show in the
+  editor, and `/rename` is new. An editor that supports it offers the sign-in when none is
+  there. Tool calls show their arguments, reopened sessions their images, and editors can
+  add instructions to a session. MCP entries nyq cannot use now fail when the session opens
+  instead of being skipped.
 - **MCP servers, easier to set up.** `nyq mcp add NAME URL` signs in when the server asks
   (`--no-login` skips it), `login --no-browser` works over SSH, and `show`, `approve` and
   `reject` are new; `add` and `remove` take `--project`. `/mcp` opens a menu, signing in

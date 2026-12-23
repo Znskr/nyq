@@ -5270,6 +5270,7 @@ impl Ui for TuiUi {
                 ));
                 s.redraw();
             }
+            StreamEvent::RetryCause(_) => {}
             // Shown until output arrives (which starts a new block and label).
             StreamEvent::Retrying(status) | StreamEvent::RetryStatus(status) => {
                 s.flush_live();

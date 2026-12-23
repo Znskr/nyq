@@ -88,6 +88,8 @@ pub fn status(
             "off (NYQ_RECORD_REQUESTS=1 saves each model request for diagnosis)".to_string()
         },
         "system_prompt_files": crate::prompt::prompt_files(cwd, home),
+        "commands": crate::acp::BUILTIN_COMMANDS.iter()
+            .map(|(name, description)| json!({"name": name, "description": description})).collect::<Vec<_>>(),
         "disabled_tools": crate::settings::current().disabled_tools,
         "disabled_skills": crate::settings::current().disabled_skills,
         "context_limits": crate::limits::report()})

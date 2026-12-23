@@ -336,6 +336,33 @@ pub(crate) fn scrub(text: &str) -> Cow<'_, str> {
     out
 }
 
+/// A call's arguments with the credentials masked: in every text, and the
+/// whole value of a field whose name says it holds one. Texts longer than
+/// `max` bytes are cut.
+pub(crate) fn arguments(args: &serde_json::Value, max: usize) -> serde_json::Value {
+    use serde_json::Value;
+    let secret = |key: &str, v: &Value| {
+        !matches!(v, Value::Null | Value::Bool(_) | Value::Number(_))
+            && env_name_is_secret(&key.replace('-', "_"))
+    };
+    match args {
+        Value::String(s) => crate::ask_output::clip(&scrub(s), max).into(),
+        Value::Array(all) => all.iter().map(|v| arguments(v, max)).collect(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| {
+                let shown = if secret(k, v) {
+                    MASK.into()
+                } else {
+                    arguments(v, max)
+                };
+                (k.clone(), shown)
+            })
+            .collect(),
+        other => other.clone(),
+    }
+}
+
 /// Diagnostic excerpts are hostile by default: in addition to the ordinary
 /// credential shapes, hide space-separated secret flags, shell environment
 /// assignments with secret-bearing names, authorization headers and opaque

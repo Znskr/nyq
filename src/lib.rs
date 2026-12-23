@@ -5,6 +5,7 @@ mod account;
 mod acp;
 mod agent;
 mod agent_profiles;
+mod ask_output;
 mod auto_upgrade;
 mod bench;
 mod catalog;
@@ -86,6 +87,7 @@ use clap::Parser;
 use tokio_util::sync::CancellationToken;
 
 use agent::{Agent, TurnEnd};
+use ask_output::{Format, RunRecord, SubagentUsage};
 use cli::{AskOpts, Cli, Command, Ctx, SessionCommand};
 use mcp::{McpManager, ServerConfig};
 use session::Session;
@@ -200,12 +202,15 @@ pub fn cli_main() {
         if let Some(Exit(code)) = e.downcast_ref::<Exit>() {
             std::process::exit(*code);
         }
-        if JSON_ERRORS.load(std::sync::atomic::Ordering::Relaxed) {
+        let format = ask_output::format();
+        if format != Format::Text {
             // `ask --json` failed before it ran: still one JSON object.
-            println!(
-                "{}",
-                ask_json(None, 1, None, None, 0, Some(format!("{e:#}")))
-            );
+            let failed = ask_output::Run {
+                exit_code: 1,
+                error: Some(&e),
+                ..Default::default()
+            };
+            ask_output::print_result(format, ask_output::result(failed));
         } else {
             ui::error(&format!("{e:#}"));
         }
@@ -224,59 +229,6 @@ impl std::fmt::Display for Exit {
 }
 
 impl std::error::Error for Exit {}
-
-/// Set for `ask --json`, so an early failure is reported as JSON too.
-static JSON_ERRORS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The single object `ask --json` prints.
-fn ask_json(
-    record: Option<&ui::RunRecord>,
-    exit_code: i32,
-    model: Option<&str>,
-    session_id: Option<&str>,
-    steps: u64,
-    error: Option<String>,
-) -> serde_json::Value {
-    ask_json_usage(
-        record, exit_code, model, session_id, steps, None, None, error,
-    )
-}
-
-/// `ask_json` plus the run's token usage and cost (the bench runner reads
-/// these; absent for early failures).
-#[allow(clippy::too_many_arguments)]
-fn ask_json_usage(
-    record: Option<&ui::RunRecord>,
-    exit_code: i32,
-    model: Option<&str>,
-    session_id: Option<&str>,
-    steps: u64,
-    usage: Option<Usage>,
-    cost_usd: Option<f64>,
-    error: Option<String>,
-) -> serde_json::Value {
-    let mut v = serde_json::json!({
-        "output": record.map_or("", |r| r.output.as_str()),
-        "final_output": record.map_or("", |r| r.final_output.trim()),
-        "exit_code": exit_code,
-        "model": model,
-        "session_id": session_id,
-        "steps": steps,
-        "tool_calls": record.map_or(&[][..], |r| r.tool_calls.as_slice()),
-        "notices": record.map_or(&[][..], |r| r.notices.as_slice()),
-        "usage": usage.map(|u| serde_json::json!({
-            "input_tokens": u.input_tokens,
-            "output_tokens": u.output_tokens,
-            "cached_tokens": u.cached_tokens,
-            "reasoning_tokens": u.reasoning_tokens,
-        })),
-        "cost_usd": cost_usd,
-    });
-    if let Some(e) = error {
-        v["error"] = e.into();
-    }
-    v
-}
 
 /// `NYQ_PERMISSION_MODE`, when set: the default below the command-line flags.
 fn env_permission_mode() -> Option<String> {
@@ -317,7 +269,10 @@ async fn run() -> Result<()> {
         Some(Command::Ask { opts, .. }) => opts.clone(),
         _ => cli.ask.clone(),
     };
-    JSON_ERRORS.store(ask.json, std::sync::atomic::Ordering::Relaxed);
+    ask_output::set_format(ask.format());
+    if cli.no_color {
+        ui::theme::disable_colors();
+    }
     config::set_debug(cli.debug || config::debug_from_env());
     trace::init_from_env();
     let home = config::home();
@@ -431,6 +386,9 @@ async fn run() -> Result<()> {
         !(ask.no_save && resume.is_some()),
         "--no-save cannot be combined with --resume or --continue"
     );
+    if let Some(secs) = ask.timeout {
+        tools::cap_commands(secs);
+    }
     anyhow::ensure!(
         !ask.continue_recovery || resume.as_deref().is_some_and(|r| !r.is_empty()),
         "--continue-recovery needs a session: pass -r ID or -c"
@@ -1735,6 +1693,19 @@ fn sandbox_policy(cli: &Cli) -> Result<sandbox::Policy> {
     Ok(policy)
 }
 
+/// The line a run on a terminal starts with: version, model and its options.
+fn ask_header(agent: &Agent) -> String {
+    let provider = &agent.provider;
+    let mut parts = vec![
+        format!("nyq {}", env!("CARGO_PKG_VERSION")),
+        provider.model().to_string(),
+    ];
+    parts.extend(provider.effort().map(str::to_string));
+    parts.extend(provider.fast().then(|| "fast".to_string()));
+    parts.push("nyq ask --help".into());
+    parts.join(" · ")
+}
+
 /// Answer one prompt without the TUI (`nyq -p`, `nyq ask`). Exits 130 after
 /// Ctrl-C and 143 after SIGTERM, cleaning up either way.
 #[allow(clippy::too_many_arguments)]
@@ -1752,10 +1723,22 @@ async fn print_mode(
     // Agent effort: print mode defaults to medium (see agent/diligence.rs).
     agent.task.headless = true;
     // W9: a typed task's stdout is its JSON result alone.
-    plain.quiet = ask.quiet || ask.json || ask.task.is_task();
-    plain.prompt = ask.prompt_permissions;
-    plain.record = ask.json.then(ui::RunRecord::default);
+    let format = ask.format();
+    let reported = format != Format::Text;
+    plain.quiet = ask.quiet || reported || ask.task.is_task();
+    // Someone reads along: style the answer, and ask instead of denying.
+    let watched = !plain.quiet
+        && std::io::IsTerminal::is_terminal(&std::io::stdout())
+        && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    plain.prompt = ask.prompt_permissions || watched;
+    plain.styled = watched.then(ui::Styled::default);
+    plain.record = reported.then(|| RunRecord::new(format));
+    if watched {
+        ui::info(&ask_header(agent));
+    }
     let requests_before = agent.stats.requests;
+    let session_path = agent.session.as_ref().map(|s| s.path.clone());
+    let subagents = SubagentUsage::before(session_path.as_deref());
     // W9: a `--memo` hit, and the key to store a fresh result under.
     let mut memo_hit: Option<serde_json::Value> = None;
     let mut memo_key: Option<task::MemoKey> = None;
@@ -1815,7 +1798,16 @@ async fn print_mode(
             },
         )
         .await;
+        let start = |agent: &Agent, plain: &ui::PlainUi| {
+            if format == Format::Events {
+                let id = agent.session.as_ref().map(|s| s.id.as_str());
+                let provider = &agent.provider;
+                ask_output::print_turn_start(id, provider.name(), provider.model());
+            }
+            plain.activity("Working");
+        };
         if ask.continue_recovery {
+            start(agent, &plain);
             agent.continue_turn(&mut plain, cancel.clone()).await
         } else if let Some(msg) = hooks::prompt_submit(agent, text, &cancel).await {
             Err(anyhow::anyhow!("{msg}"))
@@ -1830,10 +1822,12 @@ async fn print_mode(
             {
                 attached.extend(images);
             }
+            start(agent, &plain);
             agent.turn(item, &mut plain, cancel.clone()).await
         }
     }
     .await;
+    ui::clear_activity();
     // W9: how a typed task ended: 0 validated, 2 exhausted or escalated.
     let typed = memo_hit.is_some() || agent.task_spec().is_some_and(|s| s.is_typed());
     let fresh = memo_hit.is_none();
@@ -1866,23 +1860,34 @@ async fn print_mode(
     if let Some(s) = agent.session.as_mut() {
         let _ = s.flush();
     }
-    if ask.json {
+    if reported {
+        let cancelled = matches!(result, Ok(TurnEnd::Cancelled));
+        // A stopped run ends its events as they are; `--json` still tells
+        // how far it got.
+        if cancelled && format == Format::Events {
+            return Err(Exit(code).into());
+        }
+        let home = crate::config::home();
         let price = pricing::for_run(
-            &crate::config::home(),
+            &home,
             agent.provider.name(),
             agent.provider.model(),
             agent.provider.endpoint().as_deref(),
         );
-        let mut value = ask_json_usage(
-            plain.record.as_ref(),
-            code,
-            Some(agent.provider.model()),
-            agent.session.as_ref().map(|s| s.id.as_str()),
-            agent.stats.requests - requests_before,
-            Some(agent.usage),
-            price.map(|p| p.cost(agent.usage)),
-            result.as_ref().err().map(|e| format!("{e:#}")),
-        );
+        let session_id = agent.session.as_ref().map(|s| s.id.as_str());
+        let mut value = ask_output::result(ask_output::Run {
+            record: plain.record.as_ref(),
+            exit_code: code,
+            model: Some(agent.provider.model()),
+            credential: provider::credential_source(&home, agent.provider.name()),
+            session_id,
+            steps: agent.stats.requests - requests_before,
+            usage: Some(agent.usage),
+            cost_usd: price.map(|p| p.cost(agent.usage)),
+            error: result.as_ref().err(),
+            cancelled,
+            subagents: subagents.since(session_path.as_deref(), session_id),
+        });
         value["stop_reason"] = agent.stop_reason(&result).into();
         // W9: the typed result, or why there is none.
         match &outcome {
@@ -1890,7 +1895,7 @@ async fn print_mode(
             Some(o) => value["report"] = serde_json::to_value(o.report()).unwrap_or_default(),
             None => {}
         }
-        println!("{value}");
+        ask_output::print_result(format, value);
         return if code == 0 {
             Ok(())
         } else {
@@ -2494,7 +2499,15 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["nyq", "acp", "--log-file", "/tmp/x.log"]).command,
-            Some(Command::Acp { log_file: Some(_) })
+            Some(Command::Acp {
+                log_file: Some(_),
+                ..
+            })
+        ));
+        // What `authMethods` tells editors to add to their command.
+        assert!(matches!(
+            parse(&["nyq", "acp", "--login"]).command,
+            Some(Command::Acp { login: true, .. })
         ));
         assert!(matches!(
             parse(&["nyq", "workspace"]).command,

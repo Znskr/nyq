@@ -6,9 +6,9 @@
 //!
 //! stdout carries JSON-RPC only: everything else goes to stderr.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol as sdk;
@@ -18,8 +18,8 @@ use sdk::schema::ProtocolVersion;
 use sdk::{Client, ConnectTo, ConnectionTo, Responder};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, Approval, ApprovalRequest, Approver, TurnEnd, Ui};
-use crate::mcp::{McpManager, Scope, ServerConfig, Transport};
+use crate::agent::{Agent, Approval, ApprovalRequest, Approver, Call, TurnEnd, Ui};
+use crate::mcp::{McpManager, ServerConfig, Transport};
 use crate::models::ModelChoice;
 use crate::provider::Provider;
 use crate::session::Session;
@@ -32,6 +32,11 @@ use crate::{
     commands, config, mcp, mcp_features, models, prompt, sandbox, session, skill_invoke, skills,
     templates,
 };
+
+mod opening;
+mod steer;
+
+use opening::{Opening, Servers};
 
 /// The global flags `nyq acp` honors.
 #[derive(Clone, Debug, Default)]
@@ -106,13 +111,17 @@ const SANDBOXES: &[(&str, &str, sandbox::Mode, bool)] = &[
     ("off", "Off (no sandbox)", sandbox::Mode::Off, false),
 ];
 /// Commands nyq runs itself in the editor (names without the slash).
-const BUILTIN_COMMANDS: &[(&str, &str)] = &[
+pub(crate) const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("compact", "Summarize the conversation to free up context"),
     (
         "reset",
         "Clear this conversation, keeping the session and its settings",
     ),
     ("undo", "Revert the last file change nyq made"),
+    (
+        "rename",
+        "Name this session; without a name, let the model choose",
+    ),
 ];
 /// How often a running command's output is sent to the editor.
 const LIVE_OUTPUT_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
@@ -249,6 +258,10 @@ struct State {
     sessions: Mutex<HashMap<String, Arc<Live>>>,
     /// What the editor can show for MCP elicitation (from `initialize`).
     elicitation: Mutex<Option<acp::ElicitationCapabilities>>,
+    /// The editor shows notices apart from the conversation (from `initialize`).
+    notices: AtomicBool,
+    /// Startup notes the editor already got.
+    noted: Mutex<HashSet<String>>,
     /// Whether this machine can confine commands.
     sandbox_available: bool,
 }
@@ -268,6 +281,10 @@ struct Live {
     picker: Mutex<Picker>,
     /// The `/` menu as last sent.
     announced: Mutex<Vec<acp::AvailableCommand>>,
+    /// Messages for the running turn.
+    steers: Arc<steer::Steers>,
+    /// What opening the session had to warn about.
+    notes: Mutex<Vec<String>>,
 }
 
 struct Inner {
@@ -276,6 +293,8 @@ struct Inner {
     skills: Vec<Skill>,
     templates: Vec<Template>,
     ext: crate::extensions::Extensions,
+    /// The session's title as last sent; None while it has none.
+    title: Option<String>,
 }
 
 /// The session settings the editor can change, as last set.
@@ -400,6 +419,8 @@ impl State {
             catalog: tokio::sync::OnceCell::new(),
             sessions: Mutex::new(HashMap::new()),
             elicitation: Mutex::new(None),
+            notices: AtomicBool::new(false),
+            noted: Default::default(),
             sandbox_available: sandbox::check(&sandbox::Policy {
                 mode: sandbox::Mode::WorkspaceWrite,
                 ..Default::default()
@@ -439,6 +460,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The error for a provider that cannot be set up: -32000 when a sign-in or
+/// a key is missing, so the editor can offer one and try again.
+fn provider_error(e: anyhow::Error) -> sdk::Error {
+    let missing = e.is::<config::NoModel>() || e.is::<crate::provider::hosted::MissingKey>();
+    let error = anyhow_error(e);
+    if missing {
+        sdk::Error::new(sdk::Error::auth_required().code.into(), error.message)
+    } else {
+        error
+    }
+}
+
 fn internal(e: impl std::fmt::Display) -> sdk::Error {
     sdk::Error::new(-32603, e.to_string())
 }
@@ -472,6 +505,9 @@ async fn serve(state: Arc<State>, transport: impl ConnectTo<sdk::Agent>) -> anyh
                         responder: Responder<acp::InitializeResponse>,
                         _cx: ConnectionTo<Client>| {
                 *lock(&s1.elicitation) = req.client_capabilities.elicitation.clone();
+                let session = req.client_capabilities.session.as_ref();
+                let notices = session.is_some_and(|s| s.notices.is_some());
+                s1.notices.store(notices, Ordering::Relaxed);
                 if s1.list_models {
                     // Warm the model catalog so the first session can offer it soon.
                     let st = s1.clone();
@@ -479,12 +515,12 @@ async fn serve(state: Arc<State>, transport: impl ConnectTo<sdk::Agent>) -> anyh
                         st.catalog().await;
                     });
                 }
-                responder.respond(initialize(req))
+                responder.respond(initialize(&s1, req))
             },
             sdk::on_receive_request!(),
         )
         .on_receive_request(
-            async move |req: acp::NewSessionRequest,
+            async move |req: Opening<acp::NewSessionRequest>,
                         responder: Responder<acp::NewSessionResponse>,
                         cx: ConnectionTo<Client>| {
                 let st = s2.clone();
@@ -499,11 +535,11 @@ async fn serve(state: Arc<State>, transport: impl ConnectTo<sdk::Agent>) -> anyh
             sdk::on_receive_request!(),
         )
         .on_receive_request(
-            async move |req: acp::LoadSessionRequest,
+            async move |req: Opening<acp::LoadSessionRequest>,
                         responder: Responder<acp::LoadSessionResponse>,
                         cx: ConnectionTo<Client>| {
                 let st = s3.clone();
-                let id = req.session_id.clone();
+                let id = req.request.session_id.clone();
                 tokio::spawn(async move {
                     let r = load_session(&st, &cx, req).await;
                     let id = r.is_ok().then_some(id);
@@ -515,11 +551,11 @@ async fn serve(state: Arc<State>, transport: impl ConnectTo<sdk::Agent>) -> anyh
             sdk::on_receive_request!(),
         )
         .on_receive_request(
-            async move |req: acp::ResumeSessionRequest,
+            async move |req: Opening<acp::ResumeSessionRequest>,
                         responder: Responder<acp::ResumeSessionResponse>,
                         cx: ConnectionTo<Client>| {
                 let st = s10.clone();
-                let id = req.session_id.clone();
+                let id = req.request.session_id.clone();
                 tokio::spawn(async move {
                     let r = resume_session(&st, &cx, req).await;
                     let id = r.is_ok().then_some(id);
@@ -615,13 +651,24 @@ async fn serve(state: Arc<State>, transport: impl ConnectTo<sdk::Agent>) -> anyh
     result.map_err(|e| anyhow::anyhow!("ACP connection: {e}"))
 }
 
-fn initialize(req: acp::InitializeRequest) -> acp::InitializeResponse {
+fn initialize(state: &State, req: acp::InitializeRequest) -> acp::InitializeResponse {
     let version = if req.protocol_version < ProtocolVersion::LATEST {
         req.protocol_version
     } else {
         ProtocolVersion::LATEST
     };
+    // An editor that can open a terminal runs `nyq acp --login` there.
+    let methods = if req.client_capabilities.auth.terminal && !state.opts.embedded {
+        vec![acp::AuthMethod::Terminal(
+            acp::AuthMethodTerminal::new("nyq-pro", "Sign in to nyq Pro")
+                .description("Opens the sign-in page in your browser".to_string())
+                .args(vec!["--login".into()]),
+        )]
+    } else {
+        Vec::new()
+    };
     acp::InitializeResponse::new(version)
+        .auth_methods(methods)
         .agent_info(
             acp::Implementation::new("nyq", env!("CARGO_PKG_VERSION")).title("nyq".to_string()),
         )
@@ -639,7 +686,8 @@ fn initialize(req: acp::InitializeRequest) -> acp::InitializeResponse {
                         .list(acp::SessionListCapabilities::new())
                         .resume(acp::SessionResumeCapabilities::new())
                         .close(acp::SessionCloseCapabilities::new()),
-                ),
+                )
+                .meta(nyq_meta(serde_json::json!({"steering": true}))),
         )
 }
 
@@ -658,11 +706,16 @@ fn check_cwd(cwd: &Path) -> Result<(), sdk::Error> {
 async fn new_session(
     state: &Arc<State>,
     cx: &ConnectionTo<Client>,
-    req: acp::NewSessionRequest,
+    Opening {
+        request: req,
+        params,
+    }: Opening<acp::NewSessionRequest>,
 ) -> Result<acp::NewSessionResponse, sdk::Error> {
     check_cwd(&req.cwd)?;
     log_request("session/new", || format!("cwd={}", req.cwd.display()));
-    let provider = (state.make_provider)().map_err(anyhow_error)?;
+    let servers = opening::servers(&params, &req.mcp_servers, &req.cwd)?;
+    let instructions = opening::instructions(&params)?;
+    let provider = (state.make_provider)().map_err(provider_error)?;
     let session =
         Session::create(&state.sessions_dir(), &req.cwd, provider.model()).map_err(anyhow_error)?;
     let live = open(
@@ -673,9 +726,16 @@ async fn new_session(
         session,
         Vec::new(),
         None,
-        &req.mcp_servers,
+        servers,
     )
     .await;
+    if let Some(text) = instructions {
+        let agent = &mut live.inner.lock().await.agent;
+        agent.sync_prefs();
+        if let Some(session) = &mut agent.session {
+            session.set_instructions(text).map_err(anyhow_error)?;
+        }
+    }
     let (modes, options) = describe(state, &live, cx);
     Ok(acp::NewSessionResponse::new(live.id.clone())
         .modes(modes)
@@ -685,17 +745,24 @@ async fn new_session(
 async fn load_session(
     state: &Arc<State>,
     cx: &ConnectionTo<Client>,
-    req: acp::LoadSessionRequest,
+    Opening {
+        request: req,
+        params,
+    }: Opening<acp::LoadSessionRequest>,
 ) -> Result<acp::LoadSessionResponse, sdk::Error> {
     check_cwd(&req.cwd)?;
+    let servers = opening::servers(&params, &req.mcp_servers, &req.cwd)?;
     log_request("session/load", || {
         format!("{} cwd={}", req.session_id, req.cwd.display())
     });
-    let live = reopen(state, cx, &req.session_id, req.cwd, &req.mcp_servers).await?;
+    let live = reopen(state, cx, &req.session_id, req.cwd, servers).await?;
     {
-        let inner = live.inner.lock().await;
+        let mut inner = live.inner.lock().await;
         replay(cx, &live.id, &inner.agent);
-        recovery_notice(cx, &live.id, &inner.agent);
+        recovery_notice(state, cx, &live.id, &inner.agent);
+        if let Some(title) = inner.new_title() {
+            send(cx, &live.id, title_update(&title));
+        }
     }
     let (modes, options) = describe(state, &live, cx);
     Ok(acp::LoadSessionResponse::new()
@@ -708,9 +775,13 @@ async fn load_session(
 async fn resume_session(
     state: &Arc<State>,
     cx: &ConnectionTo<Client>,
-    req: acp::ResumeSessionRequest,
+    Opening {
+        request: req,
+        params,
+    }: Opening<acp::ResumeSessionRequest>,
 ) -> Result<acp::ResumeSessionResponse, sdk::Error> {
     check_cwd(&req.cwd)?;
+    let servers = opening::servers(&params, &req.mcp_servers, &req.cwd)?;
     log_request("session/resume", || {
         format!("{} cwd={}", req.session_id, req.cwd.display())
     });
@@ -718,8 +789,8 @@ async fn resume_session(
     let live = match held {
         Some(live) if live.cwd == req.cwd => live,
         _ => {
-            let live = reopen(state, cx, &req.session_id, req.cwd, &req.mcp_servers).await?;
-            recovery_notice(cx, &live.id, &live.inner.lock().await.agent);
+            let live = reopen(state, cx, &req.session_id, req.cwd, servers).await?;
+            recovery_notice(state, cx, &live.id, &live.inner.lock().await.agent);
             live
         }
     };
@@ -735,7 +806,7 @@ async fn reopen(
     cx: &ConnectionTo<Client>,
     session_id: &acp::SessionId,
     cwd: PathBuf,
-    mcp_servers: &[acp::McpServer],
+    servers: Servers,
 ) -> Result<Arc<Live>, sdk::Error> {
     let id = session_id.0.to_string();
     // The live copy holds the session file lock. Release it before reopening,
@@ -782,11 +853,11 @@ async fn reopen(
         }
         // It keeps its model unless one was given on the command line.
         None => (
-            (state.make_provider)().map_err(anyhow_error)?,
+            (state.make_provider)().map_err(provider_error)?,
             prefs.filter(|_| state.opts.model.is_none() && state.opts.provider.is_none()),
         ),
     };
-    Ok(open(state, cx, cwd, provider, session, items, prefs, mcp_servers).await)
+    Ok(open(state, cx, cwd, provider, session, items, prefs, servers).await)
 }
 
 /// Build the agent for a session, connect MCP servers and register it.
@@ -799,8 +870,13 @@ async fn open(
     session: Session,
     items: Vec<Item>,
     prefs: Option<&session::Prefs>,
-    client_servers: &[acp::McpServer],
+    from_client: Servers,
 ) -> Arc<Live> {
+    let mut notes = Vec::new();
+    let mut note = |msg: String| {
+        warn(msg.clone());
+        notes.push(msg);
+    };
     let mut policy = state.policy.clone();
     // `--add-dir` and the directories saved for this workspace, as in the shell.
     match crate::workspace::Runtime::prepare(
@@ -810,31 +886,31 @@ async fn open(
         state.opts.no_additional_dirs,
     ) {
         Ok(prepared) => {
-            prepared.warnings.into_iter().for_each(warn);
+            prepared.warnings.into_iter().for_each(&mut note);
             policy.writable = prepared.active;
         }
-        Err(e) => warn(format!("additional directories: {e:#}")),
+        Err(e) => note(format!("additional directories: {e:#}")),
     }
     let sandbox = Arc::new(policy);
     let (permissions, warnings) = crate::permissions::Permissions::load(&state.home, &cwd);
     for w in warnings {
-        warn(w);
+        note(w);
     }
     let (hooks, warnings) = crate::hooks::Hooks::load(&state.home, &cwd);
     for w in warnings {
-        warn(w);
+        note(w);
     }
     let (prompt_warnings, prompt_notices) = crate::prompt::startup_messages(&cwd, &state.home);
     for w in prompt_warnings {
-        warn(w);
+        note(w);
     }
     for n in prompt_notices {
-        warn(n);
+        note(n);
     }
     let (ext, warnings) =
         crate::extensions::Extensions::load(&state.home, &cwd, crate::extensions::Mode::Acp);
     for w in warnings {
-        warn(w);
+        note(w);
     }
     let hooks = hooks.with_extensions(ext.clone());
     let source = if items.is_empty() {
@@ -905,7 +981,7 @@ async fn open(
                 .unwrap_or_default(),
         };
         if let Err(e) = agent.tools.try_insert(Box::new(proxy)) {
-            warn(e);
+            note(e);
         }
     }
 
@@ -937,40 +1013,36 @@ async fn open(
         (Vec::new(), Vec::new())
     };
     for w in warnings {
-        warn(w);
+        note(w);
     }
     let trusted = crate::mcp_cli::trusted_project(&state.home, &cwd);
     let mut wanted: Vec<ServerConfig> = servers
         .iter()
         .filter(|s| crate::mcp_slash::starts(&servers, &trusted, s) && s.options.enabled)
+        .filter(|s| from_client.profile || s.scope != mcp::Scope::Profile)
         .cloned()
         .collect();
     if crate::profiles::feature("mcp") {
-        for server in client_servers {
-            match server_config(server, &cwd) {
-                Ok(cfg) => {
-                    if !editor_server_allowed(cx, &session_id, &state.home, &cwd, &cfg).await {
-                        notice(
-                            cx,
-                            &session_id,
-                            &format!(
-                                "MCP server `{}` was not trusted, so it was not started.",
-                                cfg.name
-                            ),
-                        );
-                        continue;
-                    }
-                    // The editor's server replaces a profile server of the same name.
-                    wanted.retain(|s| s.name != cfg.name);
-                    wanted.push(cfg);
-                }
-                Err(e) => warn(e.to_string()),
+        for cfg in from_client.client {
+            if !editor_server_allowed(cx, &session_id, &state.home, &cwd, &cfg).await {
+                let msg = format!(
+                    "MCP server `{}` was not trusted, so it was not started.",
+                    cfg.name
+                );
+                let notices = state.notices.load(Ordering::Relaxed);
+                send(cx, &session_id, notice_update(notices, true, &msg));
+                continue;
             }
+            // The editor's server replaces a profile server of the same name.
+            wanted.retain(|s| s.name != cfg.name);
+            wanted.push(cfg);
         }
     }
     // All at once; the session starts with every server that came up.
     for (cfg, result) in wanted.iter().zip(mcp.connect_all(&wanted).await) {
-        install_server(&mcp, &mut agent, cfg, result).await;
+        if let Err(why) = install_server(&mcp, &mut agent, cfg, result).await {
+            note(why);
+        }
     }
     crate::mcp_features::sync(&mut agent, &mcp);
     if !agent.items.is_empty() {
@@ -989,12 +1061,15 @@ async fn open(
             skills,
             templates,
             ext,
+            title: None,
         }),
         cancels: Mutex::new(Vec::new()),
         mode: Arc::new(AtomicU8::new(startup_mode(&state.opts).code())),
         pending: Mutex::new(Vec::new()),
         picker: Mutex::new(picker),
         announced: Mutex::new(Vec::new()),
+        steers: Default::default(),
+        notes: Mutex::new(notes),
     });
     lock(&state.sessions).insert(live.id.0.to_string(), live.clone());
     live
@@ -1051,12 +1126,8 @@ impl crate::tools::Tool for HostToolProxy {
     }
 }
 
-/// Send a session note before the agent itself exists (startup trust decisions).
-fn notice(cx: &ConnectionTo<Client>, session: &acp::SessionId, msg: &str) {
-    let _ = cx.send_notification(acp::SessionNotification::new(
-        session.clone(),
-        notice_update(msg),
-    ));
+fn send(cx: &ConnectionTo<Client>, session: &acp::SessionId, update: acp::SessionUpdate) {
+    let _ = cx.send_notification(acp::SessionNotification::new(session.clone(), update));
 }
 
 /// The exact server covered by an ACP trust decision. It is shaped like a
@@ -1212,72 +1283,21 @@ async fn editor_server_allowed(
     }
 }
 
-/// An MCP server the editor passed in `session/new`.
-fn server_config(server: &acp::McpServer, cwd: &Path) -> Result<ServerConfig, String> {
-    let (name, transport) = match server {
-        acp::McpServer::Stdio(s) => (
-            s.name.clone(),
-            Transport::Stdio {
-                command: s.command.to_string_lossy().into_owned(),
-                args: s.args.clone(),
-                env: s
-                    .env
-                    .iter()
-                    .map(|e| (e.name.clone(), e.value.clone()))
-                    .collect::<BTreeMap<_, _>>(),
-                cwd: Some(cwd.to_path_buf()),
-            },
-        ),
-        acp::McpServer::Http(s) => (
-            s.name.clone(),
-            Transport::Http {
-                url: s.url.clone(),
-                headers: s
-                    .headers
-                    .iter()
-                    .map(|h| (h.name.clone(), h.value.clone()))
-                    .collect(),
-            },
-        ),
-        acp::McpServer::Sse(s) => (
-            s.name.clone(),
-            Transport::Sse {
-                url: s.url.clone(),
-                headers: s
-                    .headers
-                    .iter()
-                    .map(|h| (h.name.clone(), h.value.clone()))
-                    .collect(),
-            },
-        ),
-        #[allow(unreachable_patterns)]
-        _ => return Err("MCP: unsupported server transport".into()),
-    };
-    if name.trim().is_empty() {
-        return Err("MCP: a server without a name was skipped".into());
-    }
-    Ok(ServerConfig::new(name, transport, Scope::Profile))
-}
-
 async fn install_server(
     mcp: &McpManager,
     agent: &mut Agent,
     cfg: &ServerConfig,
     result: anyhow::Result<Vec<Box<dyn crate::tools::Tool>>>,
-) {
-    match result {
-        Ok(tools) => {
-            for tool in tools {
-                if let Err(e) = agent.tools.try_insert(tool) {
-                    warn(format!("MCP {}: {e}", cfg.name));
-                    agent.tools.remove_mcp_server(&cfg.name);
-                    let _ = mcp.disconnect(&cfg.name).await;
-                    return;
-                }
-            }
+) -> Result<(), String> {
+    let tools = result.map_err(|e| format!("MCP {}: {e:#}", cfg.name))?;
+    for tool in tools {
+        if let Err(e) = agent.tools.try_insert(tool) {
+            agent.tools.remove_mcp_server(&cfg.name);
+            let _ = mcp.disconnect(&cfg.name).await;
+            return Err(format!("MCP {}: {e}", cfg.name));
         }
-        Err(e) => warn(format!("MCP {}: {e:#}", cfg.name)),
     }
+    Ok(())
 }
 
 /// Forwards MCP servers' elicitation requests to the editor
@@ -1661,7 +1681,12 @@ async fn prompt(
 ) -> Result<acp::PromptResponse, sdk::Error> {
     log_request("session/prompt", || req.session_id.to_string());
     let live = state.get(&req.session_id)?;
-    let mut item = user_item(&req.prompt, &live.cwd);
+    if steer::requested(&req) {
+        let command = |text: &str| !state.opts.embedded && is_builtin(text);
+        let cancelled = request_cancel.cancelled();
+        return steer::steer(&live.steers, &req.prompt, command, cancelled).await;
+    }
+    let mut item = user_item(&req.prompt, &live.cwd)?;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let token = CancellationToken::new();
     let key = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -1683,7 +1708,9 @@ async fn prompt(
         }
         inner.agent.permission_mode =
             crate::permissions::Mode::from_code(live.mode.load(Ordering::Relaxed));
+        let used = inner.agent.usage;
         let perms = Arc::new(Asker {
+            notices: state.notices.load(Ordering::Relaxed),
             cx: cx.clone(),
             session: live.id.clone(),
             cwd: live.cwd.clone(),
@@ -1693,9 +1720,11 @@ async fn prompt(
         inner.agent.events.limit = None;
         let mut ui = AcpUi::new(perms, inner.agent.context_window);
         ui.embedded = state.opts.embedded;
+        ui.steers = Some(live.steers.clone());
         // What the hooks see: the typed text, or what a command made of it.
         let mut text = prompt_text(&req.prompt);
         let mut reply = None;
+        let mut failed = None;
         if !state.opts.embedded && !token.is_cancelled() {
             if crate::skill_install::refresh(&mut inner.agent, &mut inner.skills, &state.home) {
                 send_commands(cx, &live, inner);
@@ -1703,8 +1732,9 @@ async fn prompt(
             let typed = text.clone();
             match slash(inner, &typed, &mut ui, &token).await {
                 Some(Slash::Reply(msg)) => reply = Some(msg),
+                Some(Slash::Fail(e)) => failed = Some(e),
                 Some(Slash::Prompt(expanded)) => {
-                    item = user_item(&with_text(&req.prompt, &expanded), &live.cwd);
+                    item = user_item(&with_text(&req.prompt, &expanded), &live.cwd)?;
                     text = expanded;
                 }
                 None => {}
@@ -1720,13 +1750,18 @@ async fn prompt(
                 text = skill_invoke::turn_text(&chosen, &text).0;
             }
         }
-        let blocked = if token.is_cancelled() || reply.is_some() {
+        let answered = token.is_cancelled() || reply.is_some() || failed.is_some();
+        // Taken from here on, as the message needs a model request to join.
+        let steered = (!answered).then(|| live.steers.open());
+        let blocked = if answered {
             None
         } else {
             crate::hooks::prompt_submit(&mut inner.agent, &text, &token).await
         };
         let result = if token.is_cancelled() {
             Ok(TurnEnd::Cancelled)
+        } else if let Some(e) = failed {
+            Err(e.into())
         } else if let Some(msg) = reply.or(blocked) {
             ui.say(&msg);
             Ok(TurnEnd::Done)
@@ -1734,6 +1769,7 @@ async fn prompt(
             inner.agent.turn(item, &mut ui, token.clone()).await
         };
         ui.stop_live();
+        ui.end_retry();
         // The user loosened the sandbox for the rest of the session.
         if ui.sandbox_changed {
             commands::sync_prompt(&mut inner.agent, &inner.skills);
@@ -1752,40 +1788,69 @@ async fn prompt(
         }
         ui.send_usage(inner.agent.context_tokens, inner.agent.context_window);
         let reason = inner.agent.stop_reason(&result);
+        if let Some(turn) = steered {
+            turn.end(match result {
+                Err(_) if token.is_cancelled() => acp::StopReason::Cancelled,
+                _ => stop_reason(reason),
+            });
+        }
+        if let Some(title) = inner.new_title() {
+            ui.notify(title_update(&title));
+        }
+        let usage = usage_since(used, inner.agent.usage);
         // These end the turn with their own stop reason; say why as well.
         if let (Err(e), "output_limit" | "refused") = (&result, reason) {
             ui.notice(&format!("{e:#}"));
         }
-        result.map(|_| reason).or_else(|e| match reason {
+        let reason = result.map(|_| reason).or_else(|e| match reason {
             "error" => Err(e),
             _ => Ok(reason),
-        })
+        });
+        reason.map(|reason| prompt_response(reason).usage(usage))
     };
     watcher.abort();
     lock(&live.cancels).retain(|(k, _)| *k != key);
     match result {
-        Ok(reason) => Ok(prompt_response(reason)),
+        Ok(response) => Ok(response),
         Err(_) if token.is_cancelled() => Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
-        Err(e) => Err(anyhow_error(e)),
+        Err(e) => Err(e.downcast::<sdk::Error>().unwrap_or_else(anyhow_error)),
     }
+}
+
+/// The tokens a prompt used, if it reached the model.
+fn usage_since(before: Usage, now: Usage) -> Option<acp::Usage> {
+    // A command such as `/reset` starts the count again.
+    let count = |f: fn(&Usage) -> u64| f(&now).saturating_sub(f(&before));
+    let (input, output) = (count(|u| u.input_tokens), count(|u| u.output_tokens));
+    let some = |n: u64| (n > 0).then_some(n);
+    (input + output > 0).then(|| {
+        acp::Usage::new(input + output, input, output)
+            .thought_tokens(some(count(|u| u.reasoning_tokens)))
+            .cached_read_tokens(some(count(|u| u.cached_tokens)))
+            .cached_write_tokens(some(count(|u| u.cache_write_tokens)))
+    })
 }
 
 /// The answer to `session/prompt` for a turn that ended with `reason` (see
 /// `Agent::stop_reason`). A limit is named in `_meta`, since the protocol has
 /// one stop reason for all of them.
 fn prompt_response(reason: &str) -> acp::PromptResponse {
-    let limit = matches!(reason, "step_limit" | "time_limit" | "cost_limit");
-    let response = acp::PromptResponse::new(match reason {
-        "cancelled" => acp::StopReason::Cancelled,
-        "output_limit" => acp::StopReason::MaxTokens,
-        "refused" => acp::StopReason::Refusal,
-        _ if limit => acp::StopReason::MaxTurnRequests,
-        _ => acp::StopReason::EndTurn,
-    });
-    if limit {
+    let stop = stop_reason(reason);
+    let response = acp::PromptResponse::new(stop);
+    if stop == acp::StopReason::MaxTurnRequests {
         response.meta(nyq_meta(serde_json::json!({"limit": reason})))
     } else {
         response
+    }
+}
+
+fn stop_reason(reason: &str) -> acp::StopReason {
+    match reason {
+        "cancelled" => acp::StopReason::Cancelled,
+        "output_limit" => acp::StopReason::MaxTokens,
+        "refused" => acp::StopReason::Refusal,
+        "step_limit" | "time_limit" | "cost_limit" => acp::StopReason::MaxTurnRequests,
+        _ => acp::StopReason::EndTurn,
     }
 }
 
@@ -1794,13 +1859,49 @@ fn nyq_meta(fields: serde_json::Value) -> acp::Meta {
     acp::Meta::from_iter([("nyq".to_string(), fields)])
 }
 
-/// A status message from nyq. The protocol has no update for these, so they
-/// come as a thought that `_meta` marks as not the model's.
-fn notice_update(msg: &str) -> acp::SessionUpdate {
-    acp::SessionUpdate::AgentThoughtChunk(
-        acp::ContentChunk::new(format!("{msg}\n").into())
-            .meta(nyq_meta(serde_json::json!({"notice": true}))),
-    )
+/// A status message from nyq: a notice for editors that show those, and
+/// otherwise a thought that `_meta` marks as not the model's.
+fn notice_update(notices: bool, warning: bool, msg: &str) -> acp::SessionUpdate {
+    if !notices {
+        return acp::SessionUpdate::AgentThoughtChunk(
+            acp::ContentChunk::new(format!("{msg}\n").into())
+                .message_id(new_message())
+                .meta(nyq_meta(serde_json::json!({"notice": true}))),
+        );
+    }
+    let severity = if warning {
+        acp::NoticeSeverity::Warning
+    } else {
+        acp::NoticeSeverity::Info
+    };
+    let (title, rest) = msg.trim().split_once('\n').unwrap_or((msg.trim(), ""));
+    let mut notice = acp::Notice::new(severity, title);
+    if !rest.trim().is_empty() {
+        notice = notice.description(rest.trim().to_string());
+    }
+    acp::SessionUpdate::Notice(notice)
+}
+
+fn title_update(title: &str) -> acp::SessionUpdate {
+    acp::SessionUpdate::SessionInfoUpdate(acp::SessionInfoUpdate::new().title(title.to_string()))
+}
+
+/// The id of a new message; every chunk of it carries the same one.
+fn new_message() -> acp::MessageId {
+    uuid::Uuid::new_v4().to_string().into()
+}
+
+impl Inner {
+    /// The session's title when the editor has not got it yet. It comes from
+    /// the first prompt and changes only with `/rename` after that.
+    fn new_title(&mut self) -> Option<String> {
+        if self.title.is_none() {
+            let session = self.agent.session.as_ref()?;
+            self.title = session::saved_title(&session.path);
+            return self.title.clone();
+        }
+        None
+    }
 }
 
 /// What a leading slash command turned into.
@@ -1809,6 +1910,48 @@ enum Slash {
     Reply(String),
     /// Send this text to the model instead of what was typed.
     Prompt(String),
+    /// Answer the request with this error.
+    Fail(sdk::Error),
+}
+
+/// Whether `text` starts with a command nyq runs itself.
+fn is_builtin(text: &str) -> bool {
+    let word = text.split_whitespace().next().unwrap_or_default();
+    BUILTIN_COMMANDS
+        .iter()
+        .any(|(name, _)| word.strip_prefix('/') == Some(name))
+}
+
+/// `/rename TITLE`, or `/rename` to let the model name the session.
+async fn rename(
+    inner: &mut Inner,
+    args: &str,
+    ui: &mut AcpUi,
+    cancel: &CancellationToken,
+) -> Slash {
+    let title = if args.is_empty() {
+        match inner.agent.suggest_title(cancel).await {
+            Ok(title) => title,
+            Err(e) => {
+                ui.warning(&format!("The title stays as it is: {e:#}"));
+                return Slash::Reply(String::new());
+            }
+        }
+    } else {
+        match session::validate_title(args) {
+            Ok(title) => title,
+            Err(e) => return Slash::Fail(sdk::Error::invalid_params().data(e.to_string())),
+        }
+    };
+    if let Some(session) = &mut inner.agent.session {
+        if let Err(e) = session.set_title(&title) {
+            return Slash::Fail(anyhow_error(e));
+        }
+    }
+    ui.notify(title_update(&title));
+    ui.notice(&format!("Renamed to \"{title}\"."));
+    inner.title = Some(title);
+    Slash::Reply(String::new())
 }
 
 /// Run `text` as a slash command when it is one. None: a normal prompt
@@ -1824,18 +1967,28 @@ async fn slash(
     let word = line.strip_prefix('/')?.split_whitespace().next()?;
     let cmd = format!("/{word}");
     let args = line.strip_prefix(&cmd)?.trim();
+    if word == "rename" {
+        return Some(rename(inner, args, ui, cancel).await);
+    }
     let agent = &mut inner.agent;
     let reply = match word {
+        "compact" if matches!(agent.items.as_slice(), [] | [Item::Compaction { .. }]) => {
+            let error = sdk::Error::invalid_request().data("Nothing to compact.");
+            return Some(Slash::Fail(error));
+        }
         "compact" => Some(match agent.compact(ui, cancel).await {
             Ok(true) => "Compacted the conversation.".into(),
             Ok(false) => "Interrupted; the conversation is unchanged.".into(),
-            Err(e) => format!("Compacting failed: {e:#}"),
+            Err(e) => {
+                return Some(Slash::Fail(anyhow_error(e.context("Compacting failed"))));
+            }
         }),
         // Background processes keep running: they are shared with the
         // editor's other sessions.
         "reset" => Some(match agent.clear_context() {
             Ok(()) => {
                 Arc::make_mut(&mut agent.permissions).session_rules.clear();
+                inner.title = None;
                 "Cleared the conversation. Session settings are unchanged.".into()
             }
             Err(e) => format!("Could not clear the conversation: {e:#}"),
@@ -1954,16 +2107,24 @@ fn send_commands(cx: &ConnectionTo<Client>, live: &Live, inner: &Inner) {
     let _ = cx.send_notification(acp::SessionNotification::new(live.id.clone(), update));
 }
 
-/// Send the `/` menu once the editor knows the session.
+/// Send the `/` menu, and what opening the session warned about, once the
+/// editor knows the session.
 async fn announce_commands(
     state: &State,
     cx: &ConnectionTo<Client>,
     session: Option<acp::SessionId>,
 ) {
-    if state.opts.embedded {
+    let Some(live) = session.and_then(|id| state.get(&id).ok()) else {
         return;
+    };
+    if state.notices.load(Ordering::Relaxed) {
+        for note in std::mem::take(&mut *lock(&live.notes)) {
+            if lock(&state.noted).insert(note.clone()) {
+                send(cx, &live.id, notice_update(true, true, &note));
+            }
+        }
     }
-    if let Some(live) = session.and_then(|id| state.get(&id).ok()) {
+    if !state.opts.embedded {
         lock(&live.announced).clear();
         let inner = live.inner.lock().await;
         send_commands(cx, &live, &inner);
@@ -1983,7 +2144,7 @@ fn prompt_text(blocks: &[acp::ContentBlock]) -> String {
 
 /// One user message from ACP content blocks. Text and links stay inline;
 /// embedded resources follow as `<context>` blocks; images are attached.
-fn user_item(blocks: &[acp::ContentBlock], cwd: &Path) -> Item {
+fn user_item(blocks: &[acp::ContentBlock], cwd: &Path) -> Result<Item, sdk::Error> {
     let mut text = String::new();
     let mut context = Vec::new();
     let mut images = Vec::new();
@@ -2028,10 +2189,10 @@ fn user_item(blocks: &[acp::ContentBlock], cwd: &Path) -> Item {
                         Err(e) => notes.push(format!("[image not attached: {e:#}]")),
                     }
                 } else {
-                    notes.push(format!(
-                        "[an image of type {} was not attached: unsupported]",
+                    return Err(sdk::Error::invalid_params().data(format!(
+                        "an image of type {} is not supported; send PNG, JPEG, GIF or WebP",
                         img.mime_type
-                    ));
+                    )));
                 }
             }
             acp::ContentBlock::Audio(_) => notes.push("[audio input is not supported]".into()),
@@ -2045,11 +2206,11 @@ fn user_item(blocks: &[acp::ContentBlock], cwd: &Path) -> Item {
         }
         text.push_str(&extra);
     }
-    Item::User {
+    Ok(Item::User {
         text,
         images,
         labels: Vec::new(),
-    }
+    })
 }
 
 fn supported_image(mime: &str) -> bool {
@@ -2082,7 +2243,12 @@ fn file_path(uri: &str, cwd: &Path) -> Option<PathBuf> {
 
 /// Tell the editor what reopening the session had to repair (calls whose
 /// outcome is unknown, skipped lines), as the terminal does.
-fn recovery_notice(cx: &ConnectionTo<Client>, session: &acp::SessionId, agent: &Agent) {
+fn recovery_notice(
+    state: &State,
+    cx: &ConnectionTo<Client>,
+    session: &acp::SessionId,
+    agent: &Agent,
+) {
     let Some(recovery) = agent
         .session
         .as_ref()
@@ -2097,27 +2263,51 @@ fn recovery_notice(cx: &ConnectionTo<Client>, session: &acp::SessionId, agent: &
         .map(|n| format!("- Recovered: {n}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let chunk = acp::ContentChunk::new(format!("[nyq] Recovered this session:\n{text}\n").into());
-    let _ = cx.send_notification(acp::SessionNotification::new(
-        session.clone(),
-        acp::SessionUpdate::AgentMessageChunk(chunk),
-    ));
+    let update = if state.notices.load(Ordering::Relaxed) {
+        notice_update(true, true, &format!("Recovered this session\n{text}"))
+    } else {
+        acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new(format!("[nyq] Recovered this session:\n{text}\n").into())
+                .message_id(new_message()),
+        )
+    };
+    send(cx, session, update);
 }
 
 /// Stream a loaded transcript to the editor (`session/load`).
 fn replay(cx: &ConnectionTo<Client>, session: &acp::SessionId, agent: &Agent) {
-    let send = |update| {
-        let _ = cx.send_notification(acp::SessionNotification::new(session.clone(), update));
+    let send = |update| send(cx, session, update);
+    let mut ids = ReplayIds {
+        session: &session.0,
+        seen: HashSet::new(),
     };
-    let chunk = |text: &str| acp::ContentChunk::new(text.to_string().into());
+    let mut chunk = |kind: &str, text: &str| {
+        acp::ContentChunk::new(text.to_string().into()).message_id(ids.next(kind, text))
+    };
     for item in &agent.items {
         match item {
-            Item::User { text, .. } => send(acp::SessionUpdate::UserMessageChunk(chunk(text))),
-            Item::Assistant { text } => send(acp::SessionUpdate::AgentMessageChunk(chunk(text))),
-            Item::Reasoning { summary, .. } if !summary.trim().is_empty() => {
-                send(acp::SessionUpdate::AgentThoughtChunk(chunk(summary)))
+            Item::User { text, images, .. } => {
+                let first = chunk("user", text);
+                let id = first.message_id.clone();
+                if !text.is_empty() || images.is_empty() {
+                    send(acp::SessionUpdate::UserMessageChunk(first));
+                }
+                for image in images {
+                    let image = acp::ImageContent::new(&*image.data, &*image.media_type);
+                    send(acp::SessionUpdate::UserMessageChunk(
+                        acp::ContentChunk::new(acp::ContentBlock::Image(image))
+                            .message_id(id.clone()),
+                    ));
+                }
             }
+            Item::Assistant { text } => {
+                send(acp::SessionUpdate::AgentMessageChunk(chunk("agent", text)))
+            }
+            Item::Reasoning { summary, .. } if !summary.trim().is_empty() => send(
+                acp::SessionUpdate::AgentThoughtChunk(chunk("thought", summary)),
+            ),
             Item::Compaction { summary } => send(acp::SessionUpdate::AgentThoughtChunk(chunk(
+                "summary",
                 &format!("Earlier conversation, summarized:\n\n{summary}"),
             ))),
             Item::ToolCall {
@@ -2135,7 +2325,7 @@ fn replay(cx: &ConnectionTo<Client>, session: &acp::SessionId, agent: &Agent) {
                     .kind(tool_kind(name))
                     .status(acp::ToolCallStatus::Completed)
                     .locations(locations(name, &summary, &agent.cwd))
-                    .raw_input(args);
+                    .raw_input(shown_arguments(&args));
                 send(acp::SessionUpdate::ToolCall(call))
             }
             Item::ToolResult {
@@ -2160,11 +2350,44 @@ fn replay(cx: &ConnectionTo<Client>, session: &acp::SessionId, agent: &Agent) {
     }
 }
 
+/// Message ids for a replay, the same each time the session is loaded.
+struct ReplayIds<'a> {
+    session: &'a str,
+    seen: HashSet<uuid::Uuid>,
+}
+
+impl ReplayIds<'_> {
+    fn next(&mut self, kind: &str, text: &str) -> acp::MessageId {
+        use sha2::Digest;
+        for n in 0u64.. {
+            let hash = sha2::Sha256::new()
+                .chain_update(format!("{}\n{kind}\n{n}\n", self.session))
+                .chain_update(text)
+                .finalize();
+            let mut bytes = [0; 16];
+            bytes.copy_from_slice(&hash[..16]);
+            let id = uuid::Builder::from_random_bytes(bytes).into_uuid();
+            if self.seen.insert(id) {
+                return id.to_string().into();
+            }
+        }
+        unreachable!("a free number is always found")
+    }
+}
+
+/// A call's arguments as the editor gets them: credentials masked, long texts
+/// cut. A permission request shows the whole action instead.
+fn shown_arguments(args: &serde_json::Value) -> serde_json::Value {
+    crate::tools::redact::arguments(args, MAX_SHOWN)
+}
+
 // ----------------------------------------------------------------------- ui
 
 /// Asks the editor for permission (`session/request_permission`). Shared by
 /// the session's [`AcpUi`] and, as an [`Approver`], by subagents.
 struct Asker {
+    /// See [`State::notices`].
+    notices: bool,
     cx: ConnectionTo<Client>,
     session: acp::SessionId,
     cwd: PathBuf,
@@ -2193,7 +2416,12 @@ impl Asker {
     }
 
     /// Show the call as pending and ask. Returns the decision and the tool call id.
-    async fn ask(&self, origin: Option<&str>, req: &ApprovalRequest<'_>) -> (Approval, String) {
+    async fn ask(
+        &self,
+        origin: Option<&str>,
+        req: &ApprovalRequest<'_>,
+        args: Option<serde_json::Value>,
+    ) -> (Approval, String) {
         let id = uuid::Uuid::new_v4().to_string();
         let faithful_summary = crate::textsafe::escape_controls(req.summary);
         let mut name = title(req.tool, &faithful_summary);
@@ -2210,7 +2438,8 @@ impl Asker {
             .kind(tool_kind(req.tool))
             .status(acp::ToolCallStatus::Pending)
             .content(content)
-            .locations(locations(req.tool, req.summary, &self.cwd));
+            .locations(locations(req.tool, req.summary, &self.cwd))
+            .raw_input(args);
         self.notify(acp::SessionUpdate::ToolCall(call));
         if yolo_skips_permission_request(
             crate::permissions::Mode::from_code(self.mode.load(Ordering::Relaxed)).is_yolo(),
@@ -2302,7 +2531,7 @@ impl Asker {
 #[async_trait::async_trait]
 impl Approver for Asker {
     async fn approve(&self, origin: &str, req: &ApprovalRequest<'_>) -> Approval {
-        let (answer, id) = self.ask(Some(origin), req).await;
+        let (answer, id) = self.ask(Some(origin), req, None).await;
         // The subagent runs the call itself; just settle the card.
         let status = if matches!(answer, Approval::No) {
             acp::ToolCallStatus::Failed
@@ -2323,6 +2552,11 @@ struct Running {
     file: Option<(PathBuf, Option<String>)>,
 }
 
+fn retry_update(state: serde_json::Value) -> acp::SessionUpdate {
+    let meta = nyq_meta(serde_json::json!({ "modelResponseRecovery": state }));
+    acp::SessionUpdate::SessionInfoUpdate(acp::SessionInfoUpdate::new().meta(meta))
+}
+
 struct AcpUi {
     asker: Arc<Asker>,
     /// Approved (or denied) call whose card is already shown.
@@ -2337,6 +2571,17 @@ struct AcpUi {
     sandbox_changed: bool,
     /// See [`Options::embedded`].
     embedded: bool,
+    /// Messages for this turn; None in a prompt that runs none.
+    steers: Option<Arc<steer::Steers>>,
+    /// The ids of the answer and the thought being streamed.
+    message: Option<acp::MessageId>,
+    thought: Option<acp::MessageId>,
+    /// How often the current model request was tried again, and the last status.
+    retry: Option<(u32, String)>,
+    /// The call being checked: its name and arguments.
+    asked: Option<(String, serde_json::Value)>,
+    /// Calls that were let through and have not ended: id, name, summary, arguments.
+    calls: VecDeque<(String, String, String, serde_json::Value)>,
 }
 
 impl AcpUi {
@@ -2350,7 +2595,50 @@ impl AcpUi {
             last_usage: None,
             sandbox_changed: false,
             embedded: false,
+            steers: None,
+            message: None,
+            thought: None,
+            retry: None,
+            asked: None,
+            calls: VecDeque::new(),
         }
+    }
+
+    fn warning(&self, msg: &str) {
+        self.notify(notice_update(self.asker.notices, true, msg));
+    }
+
+    /// Tell the editor that a model request is being tried again.
+    fn send_retry(&self, cause: Option<&str>) {
+        if let Some((attempt, message)) = &self.retry {
+            let mut state = serde_json::json!({
+                "state": "retrying", "attempt": attempt, "message": message,
+            });
+            if let Some(cause) = cause {
+                state["cause"] = cause.into();
+            }
+            self.notify(retry_update(state));
+        }
+    }
+
+    fn end_retry(&mut self) {
+        if self.retry.take().is_some() {
+            self.notify(retry_update(serde_json::Value::Null));
+        }
+    }
+
+    /// The arguments of the call a card is about.
+    fn arguments(&mut self, tool: &str, summary: &str) -> Option<serde_json::Value> {
+        let same = |(_, name, of, _): &(String, String, String, _)| name == tool && of == summary;
+        match self.calls.iter().position(same) {
+            Some(i) => self.calls.remove(i).map(|(.., args)| args),
+            None => self.asked_arguments(tool),
+        }
+    }
+
+    fn asked_arguments(&self, tool: &str) -> Option<serde_json::Value> {
+        let asked = self.asked.as_ref().filter(|(name, _)| name == tool);
+        asked.map(|(_, args)| args.clone())
     }
 
     fn notify(&self, update: acp::SessionUpdate) {
@@ -2361,7 +2649,7 @@ impl AcpUi {
     fn say(&self, msg: &str) {
         if !msg.is_empty() {
             self.notify(acp::SessionUpdate::AgentMessageChunk(
-                acp::ContentChunk::new(msg.to_string().into()),
+                acp::ContentChunk::new(msg.to_string().into()).message_id(new_message()),
             ));
         }
     }
@@ -2415,20 +2703,75 @@ impl Drop for AcpUi {
 #[async_trait::async_trait]
 impl Ui for AcpUi {
     fn stream(&mut self, event: &StreamEvent) {
-        let chunk = |t: &str| acp::ContentChunk::new(t.to_string().into());
+        let chunk = |t: &str, id: &mut Option<acp::MessageId>| {
+            let id = id.get_or_insert_with(new_message).clone();
+            acp::ContentChunk::new(t.to_string().into()).message_id(id)
+        };
         match event {
             StreamEvent::Text(t) if !t.is_empty() => {
-                self.notify(acp::SessionUpdate::AgentMessageChunk(chunk(t)))
+                self.end_retry();
+                let chunk = chunk(t, &mut self.message);
+                self.notify(acp::SessionUpdate::AgentMessageChunk(chunk))
             }
             StreamEvent::Reasoning(t) if !t.is_empty() => {
-                self.notify(acp::SessionUpdate::AgentThoughtChunk(chunk(t)))
+                self.end_retry();
+                let chunk = chunk(t, &mut self.thought);
+                self.notify(acp::SessionUpdate::AgentThoughtChunk(chunk))
             }
-            StreamEvent::Retrying(status) => self.notice(status),
+            StreamEvent::ToolCallStart { .. } => self.end_retry(),
+            StreamEvent::Retrying(status) => {
+                let attempt = self.retry.as_ref().map_or(0, |(n, _)| *n) + 1;
+                self.retry = Some((attempt, status.clone()));
+                self.send_retry(None);
+                self.notice(status);
+            }
+            StreamEvent::RetryCause(cause) => self.send_retry(Some(cause)),
             _ => {}
         }
     }
 
-    fn end_message(&mut self) {}
+    fn end_message(&mut self) {
+        self.end_retry();
+        self.message = None;
+        self.thought = None;
+    }
+
+    /// The next response goes on with this message.
+    fn end_cut_message(&mut self) {
+        self.end_retry();
+        self.thought = None;
+    }
+
+    fn call_requested(&mut self, name: &str, arguments: &str) {
+        let args = serde_json::from_str(arguments).unwrap_or_default();
+        self.asked = Some((name.to_string(), shown_arguments(&args)));
+    }
+
+    fn call_started(&mut self, call: &Call<'_>) {
+        self.calls.push_back((
+            call.id.to_string(),
+            call.name.to_string(),
+            call.summary.to_string(),
+            shown_arguments(call.args),
+        ));
+    }
+
+    fn call_ended(&mut self, call: &Call<'_>, _output: &ToolOutput) {
+        self.calls.retain(|(id, ..)| id != call.id);
+    }
+
+    fn take_steering(&mut self) -> Vec<Item> {
+        let Some(steers) = &self.steers else {
+            return Vec::new();
+        };
+        let texts = steers.take();
+        for text in &texts {
+            self.notify(acp::SessionUpdate::UserMessageChunk(
+                acp::ContentChunk::new(text.clone().into()).message_id(new_message()),
+            ));
+        }
+        texts.into_iter().map(Item::user).collect()
+    }
 
     fn tool_start(&mut self, tool: &str, summary: &str) {
         let file = matches!(
@@ -2440,10 +2783,12 @@ impl Ui for AcpUi {
             let before = read_small(&path);
             (path, before)
         });
+        let args = self.arguments(tool, summary);
         let id = match self.pending.take() {
             Some(id) => {
-                let fields =
-                    acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::InProgress);
+                let fields = acp::ToolCallUpdateFields::new()
+                    .status(acp::ToolCallStatus::InProgress)
+                    .raw_input(args);
                 self.notify(acp::SessionUpdate::ToolCallUpdate(
                     acp::ToolCallUpdate::new(id.clone(), fields),
                 ));
@@ -2454,7 +2799,8 @@ impl Ui for AcpUi {
                 let call = acp::ToolCall::new(id.clone(), title(tool, summary))
                     .kind(tool_kind(tool))
                     .status(acp::ToolCallStatus::InProgress)
-                    .locations(locations(tool, summary, &self.asker.cwd));
+                    .locations(locations(tool, summary, &self.asker.cwd))
+                    .raw_input(args);
                 self.notify(acp::SessionUpdate::ToolCall(call));
                 id
             }
@@ -2481,7 +2827,8 @@ impl Ui for AcpUi {
                 } else {
                     acp::ToolCallStatus::Completed
                 })
-                .content(vec![text_content(&shorten(&output.content))]);
+                .content(vec![text_content(&shorten(&output.content))])
+                .raw_input(self.asked_arguments(tool));
             self.notify(acp::SessionUpdate::ToolCall(call));
             return;
         };
@@ -2517,7 +2864,10 @@ impl Ui for AcpUi {
     }
 
     async fn approve(&mut self, req: &ApprovalRequest<'_>) -> Approval {
-        let (answer, id) = self.asker.ask(None, req).await;
+        let (answer, id) = {
+            let args = self.asked_arguments(req.tool);
+            self.asker.ask(None, req, args).await
+        };
         self.pending = Some(id);
         answer
     }
@@ -2622,7 +2972,7 @@ impl Ui for AcpUi {
     }
 
     fn notice(&mut self, msg: &str) {
-        self.notify(notice_update(msg));
+        self.notify(notice_update(self.asker.notices, false, msg));
     }
 
     /// No ACP request asks the user a free-form question: the model is told
@@ -2763,9 +3113,12 @@ fn fenced(text: &str, lang: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::Scope;
     use crate::types::{Request, Response};
     use serde_json::json;
     use std::sync::atomic::AtomicUsize;
+
+    mod editors;
 
     /// Replies from a script, one response per request. `Hang` waits until
     /// the request is dropped (cancelled).
@@ -2790,13 +3143,18 @@ mod tests {
                     .or((reason == "cost_limit").then_some(reason))
             );
         }
-        let notice = serde_json::to_value(notice_update("Compacting…")).unwrap();
+        let notice = serde_json::to_value(notice_update(false, false, "Compacting…")).unwrap();
         assert_eq!(notice["_meta"]["nyq"]["notice"], true);
     }
 
     #[derive(Clone)]
     enum Step {
         Reply(Vec<Item>),
+        /// Try twice more, then reply.
+        Retried(Vec<Item>),
+        /// Reply once the test says `go`.
+        Held(Vec<Item>),
+        Fail,
         Hang,
     }
 
@@ -2808,6 +3166,9 @@ mod tests {
         effort: Option<String>,
         /// The newest user message of each request.
         asked: Arc<Mutex<Vec<String>>>,
+        /// The system prompt of the last request.
+        system: Arc<Mutex<String>>,
+        go: Arc<tokio::sync::Notify>,
     }
 
     #[async_trait::async_trait]
@@ -2841,10 +3202,22 @@ mod tests {
                 _ => None,
             });
             lock(&self.asked).extend(user);
+            *lock(&self.system) = req.system.to_string();
             let i = self.next.fetch_add(1, Ordering::SeqCst);
             self.started.notify_one();
-            match self.steps.get(i).cloned() {
-                Some(Step::Reply(items)) => {
+            let step = self.steps.get(i).cloned();
+            match &step {
+                Some(Step::Retried(_)) => {
+                    for _ in 0..2 {
+                        on_event(StreamEvent::Retrying("Retrying in 0s".into()));
+                        on_event(StreamEvent::RetryCause("overloaded"));
+                    }
+                }
+                Some(Step::Held(_)) => self.go.notified().await,
+                _ => {}
+            }
+            match step {
+                Some(Step::Reply(items) | Step::Retried(items) | Step::Held(items)) => {
                     for item in &items {
                         if let Item::Assistant { text } = item {
                             on_event(StreamEvent::Text(text.clone()));
@@ -2862,6 +3235,7 @@ mod tests {
                     })
                 }
                 Some(Step::Hang) => std::future::pending().await,
+                Some(Step::Fail) => anyhow::bail!("the model is broken"),
                 None => anyhow::bail!("script exhausted"),
             }
         }
@@ -2872,6 +3246,10 @@ mod tests {
         client: tokio::io::DuplexStream,
         started: Arc<tokio::sync::Notify>,
         asked: Arc<Mutex<Vec<String>>>,
+        system: Arc<Mutex<String>>,
+        go: Arc<tokio::sync::Notify>,
+        /// Set while the provider has no key.
+        signed_out: Arc<AtomicBool>,
         _home: tempfile::TempDir,
     }
 
@@ -2888,10 +3266,19 @@ mod tests {
             started: started.clone(),
             effort: None,
             asked: Default::default(),
+            system: Default::default(),
+            go: Default::default(),
         };
         let asked = provider.asked.clone();
-        let factory: ProviderFactory =
-            Arc::new(move || Ok(Box::new(provider.clone()) as Box<dyn Provider>));
+        let (system, go) = (provider.system.clone(), provider.go.clone());
+        let signed_out = Arc::new(AtomicBool::new(false));
+        let out = signed_out.clone();
+        let factory: ProviderFactory = Arc::new(move || {
+            if out.load(Ordering::SeqCst) {
+                return Err(config::NoModel.into());
+            }
+            Ok(Box::new(provider.clone()) as Box<dyn Provider>)
+        });
         let opts = Options {
             sandbox: Some(mode),
             embedded,
@@ -2918,6 +3305,9 @@ mod tests {
             client,
             started,
             asked,
+            system,
+            go,
+            signed_out,
             _home: home,
         }
     }
@@ -3778,7 +4168,7 @@ mod tests {
             )),
             acp::ContentBlock::Image(acp::ImageContent::new("aGk=", "image/png")),
         ];
-        let Item::User { text, images, .. } = user_item(&blocks, cwd) else {
+        let Item::User { text, images, .. } = user_item(&blocks, cwd).unwrap() else {
             panic!()
         };
         // `file:///work/...` is a local path only on Unix; Windows keeps the link.
