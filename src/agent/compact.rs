@@ -105,7 +105,8 @@ The latest build, test and lint commands with their results, and the exact error
 The exact next action.
 
 Preserve exact paths, commands, identifiers and error messages. If the conversation starts with \
-an earlier summary, merge it: keep what is still true and drop what is stale. Do not mention \
+an earlier summary, merge it: keep what is still true and drop what is stale. The user's own \
+messages are attached to your summary verbatim, so do not copy them in full. Do not mention \
 this request. Do not call tools.";
 
 /// Intents (the session's intent log, newest last) given to the summary.
@@ -833,6 +834,12 @@ impl Agent {
             !summary.trim().is_empty(),
             "compaction produced an empty summary"
         );
+        let mut summary = super::carry::neutralize(summary.trim_end());
+        let subagents = self.subagent_section();
+        if !subagents.is_empty() {
+            summary.push_str("\n\n");
+            summary.push_str(&super::carry::neutralize(&subagents));
+        }
 
         // A summary is derived untrusted data whenever any visible context it
         // condenses is untrusted. Persist the exact summary text as an input
@@ -851,6 +858,13 @@ impl Agent {
                 labels,
                 &summary,
             );
+        }
+        // The user's words come after what was labelled above: they stay the
+        // user's, whatever else the summary condenses.
+        let carried = self.carried_messages(&self.items[..split]);
+        if !carried.is_empty() {
+            summary.push_str("\n\n");
+            summary.push_str(&carried);
         }
 
         let tail = self.items.split_off(split);
@@ -1477,24 +1491,23 @@ mod tests {
             .await
             .unwrap());
         assert_eq!(agent.usage, usage);
-        // What remains is estimated: the system prompt and the summary.
+        // What remains is estimated: the system prompt and the summary, which
+        // is the model's text plus the user's messages.
+        let [Item::Compaction { summary }] = agent.items.as_slice() else {
+            panic!("{:?}", agent.items)
+        };
+        let carried = summary
+            .strip_prefix("summary\n\n")
+            .expect("model text first");
+        assert!(
+            carried.starts_with(crate::agent::carry::HEADING) && carried.contains("\noriginal\n"),
+            "{summary}"
+        );
         let e = agent.estimator();
         assert!(agent.context_estimated);
         assert_eq!(
             agent.context_tokens,
-            e.text("system")
-                + item_tokens(
-                    &e,
-                    &Item::Compaction {
-                        summary: "summary".into()
-                    }
-                )
-        );
-        assert_eq!(
-            agent.items,
-            vec![Item::Compaction {
-                summary: "summary".into()
-            }]
+            e.text("system") + item_tokens(&e, &agent.items[0])
         );
     }
 
@@ -1950,11 +1963,8 @@ mod tests {
             assert!(COMPACT_PROMPT.contains(section), "{section}");
         }
         // Summary, then the newest items verbatim, starting at a turn.
-        assert_eq!(
-            agent.items[0],
-            Item::Compaction {
-                summary: "SUMMARY".into()
-            }
+        assert!(
+            matches!(&agent.items[0], Item::Compaction { summary } if summary.starts_with("SUMMARY"))
         );
         assert_eq!(agent.items[1..], before[split..]);
         assert!(matches!(
@@ -2114,7 +2124,9 @@ mod tests {
             "{prompt}"
         );
         // Nothing harness-side leaks into the stored transcript.
-        assert!(matches!(&agent.items[0], Item::Compaction { summary } if summary == "SUMMARY"));
+        assert!(
+            matches!(&agent.items[0], Item::Compaction { summary } if summary.starts_with("SUMMARY") && !summary.contains("Task goal"))
+        );
 
         // Resume: a fresh agent loads the compacted session and gets the
         // working set and the intents back.

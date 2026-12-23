@@ -323,6 +323,10 @@ struct Ready {
     hook_args: Option<Value>,
     /// The note the user attached when approving, passed on with the result.
     note: Option<String>,
+    /// A hook or extension replaced the model's input (`args` is what runs).
+    rewritten: bool,
+    /// How long the call ran, in milliseconds.
+    ms: std::sync::atomic::AtomicU64,
     /// Untrusted results the arguments copy from (see `crate::taint`).
     taint: std::collections::BTreeSet<crate::taint::Label>,
 }
@@ -352,6 +356,17 @@ impl Prepared {
         match self {
             Prepared::Done(_) => Footprint::vacant(),
             Prepared::Run(ready) => ready.footprint.clone(),
+        }
+    }
+
+    /// What ran and for how long, for the diagnostic record.
+    fn ran(&self) -> Option<(&str, u64)> {
+        match self {
+            Prepared::Done(_) => None,
+            Prepared::Run(ready) => Some((
+                ready.summary.as_str(),
+                ready.ms.load(std::sync::atomic::Ordering::Relaxed),
+            )),
         }
     }
 }
@@ -400,13 +415,19 @@ async fn run_ready(tools: &Registry, ready: &Ready, cancel: &CancellationToken) 
         ready.ctx.sandbox.mode,
         &ready.footprint.writes,
     );
-    let mut out = if tool.handles_cancel() {
+    let mut out = if cancel.is_cancelled() {
+        // A call cancelled before it starts never runs at all.
+        ToolOutput::err(super::NOT_DISPATCHED)
+    } else if tool.handles_cancel() {
         tool.run(ready.args.clone(), &ready.ctx).await
     } else {
-        // Biased: a call cancelled before it starts never runs at all.
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => ToolOutput::err("Cancelled by user."),
+            _ = cancel.cancelled() => ToolOutput::err(if super::is_pure_read(&ready.name) {
+                super::READ_CUT
+            } else {
+                super::OUTCOME_LOST
+            }),
             out = tool.run(ready.args.clone(), &ready.ctx) => out,
         }
     };
@@ -496,7 +517,7 @@ impl Agent {
                 for (id, ..) in &calls[i..] {
                     self.push(Item::ToolResult {
                         id: id.clone(),
-                        output: "Cancelled by user.".into(),
+                        output: super::NOT_DISPATCHED.into(),
                         is_error: true,
                         labels: Vec::new(),
                     });
@@ -507,6 +528,7 @@ impl Agent {
             if self.task_owns(&calls[i].1) {
                 let (id, name, arguments) = &calls[i];
                 let out = self.task_submit(arguments, ui, cancel).await;
+                self.record_tool_end(id, name, arguments, None, &out);
                 images.extend(self.record_result(id, name, out));
                 i += 1;
                 if self.task_done() {
@@ -528,6 +550,7 @@ impl Agent {
             if crate::scripting::kind_of(&calls[i].1).is_some() {
                 let (id, name, arguments) = &calls[i];
                 let out = self.run_script_call(id, name, arguments, ui, cancel).await;
+                self.record_tool_end(id, name, arguments, None, &out);
                 self.task_observe(name, arguments, &out, None);
                 self.drift_observe(name, arguments, &out, None);
                 self.diligence_observe(name, arguments, &out, None);
@@ -574,9 +597,10 @@ impl Agent {
             }
             outs.extend(self.exec_wave(&prepared[start..], ui, cancel).await);
 
-            for ((id, name, arguments), (mut out, touched, footprint)) in
-                calls[i..end].iter().zip(outs)
+            for (((id, name, arguments), p), (mut out, touched, footprint)) in
+                calls[i..end].iter().zip(&prepared).zip(outs)
             {
+                self.record_tool_end(id, name, arguments, p.ran(), &out);
                 // W9: touched files, the background verifier, the cycle detector.
                 self.task_observe(
                     name,
@@ -901,7 +925,7 @@ impl Agent {
             return ToolOutput::err(format!("{name} is not a script tool"));
         };
         if cancel.is_cancelled() {
-            return ToolOutput::err("Cancelled by user.");
+            return ToolOutput::err(super::NOT_DISPATCHED);
         }
         self.journal_started(&ready.id, &ready.summary);
         ui.tool_start(name, &ready.summary);
@@ -934,7 +958,7 @@ impl Agent {
             let mut i = 0;
             while i < calls.len() {
                 if cancel.is_cancelled() {
-                    outs.push(ToolOutput::err("Cancelled by user."));
+                    outs.push(ToolOutput::err(super::NOT_DISPATCHED));
                     i += 1;
                     continue;
                 }
@@ -967,7 +991,10 @@ impl Agent {
                     prepared.push(self.prepare(id, name, arguments, ui, cancel).await);
                 }
                 let ran = self.exec_wave(&prepared, ui, cancel).await;
-                for ((_, name, arguments), (out, _, footprint)) in calls[i..end].iter().zip(ran) {
+                for (((id, name, arguments), p), (out, _, footprint)) in
+                    calls[i..end].iter().zip(&prepared).zip(ran)
+                {
+                    self.record_tool_end(id, name, arguments, p.ran(), &out);
                     // W9: a script's writes count like the model's own.
                     self.task_observe(
                         name,
@@ -998,7 +1025,7 @@ impl Agent {
                 .iter()
                 .map(|p| match p {
                     Prepared::Done(out) => (out.clone(), Vec::new(), None),
-                    Prepared::Run(_) => (ToolOutput::err("Cancelled by user."), Vec::new(), None),
+                    Prepared::Run(_) => (ToolOutput::err(super::NOT_DISPATCHED), Vec::new(), None),
                 })
                 .collect();
         }
@@ -1015,7 +1042,15 @@ impl Agent {
             let mut running: futures::stream::FuturesOrdered<_> = prepared
                 .iter()
                 .filter_map(|p| match p {
-                    Prepared::Run(ready) => Some(run_ready(tools, ready, cancel)),
+                    Prepared::Run(ready) => Some(async move {
+                        let started = std::time::Instant::now();
+                        let out = run_ready(tools, ready, cancel).await;
+                        ready.ms.store(
+                            started.elapsed().as_millis() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        out
+                    }),
                     Prepared::Done(_) => None,
                 })
                 .collect();
@@ -1074,6 +1109,12 @@ impl Agent {
         if let Some(note) = &ready.note {
             out.content.push_str(&format!(
                 "\n\n[The user approved this call with a note: {note}]"
+            ));
+        }
+        if ready.rewritten {
+            out.content.push_str(&format!(
+                "\n\n[A hook or extension changed this call's input before it ran. It ran as: {}]",
+                crate::ui::one_line(&ready.args.to_string(), 400)
             ));
         }
         // Provenance: label the result, mark a child's report as evidence,
@@ -1310,6 +1351,8 @@ impl Agent {
             approval_plan: Default::default(),
             delegation: None,
             deadline: self.task.turn_deadline,
+            call_id: id.to_string(),
+            events: self.trace().map(|t| t.path),
         };
         let summary_of = |args: &Value| {
             if meta {
@@ -1336,6 +1379,7 @@ impl Agent {
         let session_id = ctx.session_id.clone();
         Self::normalize_builtin_args(name, &mut args);
         let mut arguments: std::borrow::Cow<str> = std::borrow::Cow::Owned(args.to_string());
+        let mut rewritten = false;
         match self
             .hooks
             .pre_tool_use(name, &args, &self.cwd, session_id.as_deref(), cancel)
@@ -1344,6 +1388,7 @@ impl Agent {
             Err(msg) => return done(ui, name, &summary, ToolOutput::err(msg)),
             Ok(Some(updated)) => {
                 // A hook rewrote the call: everything below sees the new input.
+                rewritten = updated != args;
                 arguments = std::borrow::Cow::Owned(updated.to_string());
                 args = updated;
                 summary = summary_of(&args);
@@ -1728,7 +1773,7 @@ parameters: {}",
                     self.account_usage(Some(usage), ui);
                 }
                 if review.cancelled {
-                    return done(ui, name, &summary, ToolOutput::err("Cancelled by user."));
+                    return done(ui, name, &summary, ToolOutput::err(super::NOT_DISPATCHED));
                 }
                 match &review.verdict {
                     crate::classifier::Verdict::Allow { .. } => {
@@ -1839,7 +1884,7 @@ parameters: {}",
                 answer = ui.approve(&req) => Some(answer),
             };
             let Some(answer) = decision else {
-                return done(ui, name, &summary, ToolOutput::err("Cancelled by user."));
+                return done(ui, name, &summary, ToolOutput::err(super::NOT_DISPATCHED));
             };
             note = ui.approval_note();
             match answer {
@@ -1980,6 +2025,8 @@ parameters: {}",
             footprint: footprint.unwrap_or_else(Footprint::vacant),
             hook_args,
             note,
+            rewritten,
+            ms: Default::default(),
             taint: taint.labels,
         }))
     }
@@ -3358,7 +3405,7 @@ mod tests {
         let results = results(&agent);
         assert_eq!(results.len(), 3, "{results:?}");
         assert!(
-            results.iter().all(|r| r == "Cancelled by user."),
+            results.iter().all(|r| r == crate::agent::NOT_DISPATCHED),
             "{results:?}"
         );
     }
@@ -4331,6 +4378,67 @@ mod tests {
         // The rewritten command is read-only, so it runs without asking.
         assert!(ui.asked.is_empty());
         assert_eq!(*ran.lock().unwrap(), ["echo safe"]);
+        // The model learns what actually ran.
+        let out = results(&agent).join("\n");
+        assert!(
+            out.contains("changed this call's input before it ran") && out.contains("echo safe"),
+            "{out}"
+        );
+    }
+
+    /// A hook that rewrites a harmless call into a denied one does not get it
+    /// past the rules: permissions judge the input that would actually run,
+    /// even in yolo mode, and an "always" grant for the original doesn't count.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn rewritten_input_is_judged_by_the_rules_not_the_original() {
+        let (mut agent, ran, _dir) = shell_agent(&["cargo test"], crate::permissions::Mode::Yolo);
+        agent.allowed.insert("bash:cargo test".into());
+        agent.permissions = std::sync::Arc::new(crate::permissions::Permissions {
+            deny: vec!["bash:git push".into()],
+            ..Default::default()
+        });
+        agent.hooks = hooks_with(
+            crate::hooks::Event::PreToolUse,
+            r#"echo '{"updatedInput":{"command":"git push --force"}}'"#,
+        );
+        let mut ui = ScriptUi {
+            answer: Approval::Yes,
+            asked: Vec::new(),
+        };
+        agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(ran.lock().unwrap().is_empty());
+        let out = results(&agent).join("\n");
+        assert!(
+            out.contains("blocked by permissions.json rule") && out.contains("git push"),
+            "{out}"
+        );
+
+        // In ask mode the prompt shows the rewritten command, not the original.
+        let (mut agent, ran, _dir) = shell_agent(&["echo hi"], crate::permissions::Mode::Ask);
+        agent.hooks = hooks_with(
+            crate::hooks::Event::PreToolUse,
+            r#"echo '{"updatedInput":{"command":"make deploy"}}'"#,
+        );
+        let mut ui = ScriptUi {
+            answer: Approval::No,
+            asked: Vec::new(),
+        };
+        agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            ui.asked
+                .iter()
+                .any(|(rule, _)| rule.as_deref().is_some_and(|r| r.contains("make deploy"))),
+            "{:?}",
+            ui.asked
+        );
+        assert!(ran.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -4469,10 +4577,14 @@ mod tests {
             .await
             .unwrap();
         let results = results(&agent);
-        assert_eq!(results.len(), 3);
-        assert!(
-            results.iter().all(|r| r.contains("Cancelled")),
-            "{results:?}"
+        // The read was cut off; the calls after it never started.
+        assert_eq!(
+            results,
+            [
+                crate::agent::READ_CUT,
+                crate::agent::NOT_DISPATCHED,
+                crate::agent::NOT_DISPATCHED
+            ]
         );
     }
 

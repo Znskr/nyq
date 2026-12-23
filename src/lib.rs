@@ -17,6 +17,7 @@ mod diagnostics;
 mod doctor;
 pub mod embed;
 mod envscrub;
+mod events;
 mod export;
 mod extensions;
 mod external_agent;
@@ -780,6 +781,7 @@ impl Conversation {
             workset: Default::default(),
             nested_instructions: Default::default(),
             task: Default::default(),
+            events: Default::default(),
         };
         agent.context_window =
             config::context_window_for(agent.provider.name(), agent.provider.context_window());
@@ -1204,6 +1206,7 @@ async fn converse(
         let cancel = CancellationToken::new();
         tui.screen().set_busy(Some("Working"), Some(cancel.clone()));
         let started = std::time::Instant::now();
+        let started_at = chrono::Utc::now();
         let result = agent
             .turn(item, &mut tui.ui(cwd.to_path_buf()), cancel.clone())
             .await;
@@ -1227,7 +1230,10 @@ async fn converse(
         };
         match result {
             Ok(TurnEnd::Done) => {}
-            Ok(TurnEnd::Cancelled) => ui::info("Interrupted."),
+            Ok(TurnEnd::Cancelled) => ui::info(&subagents::interrupted_notice(
+                agent.session.as_ref().map(|s| s.path.as_path()),
+                started_at,
+            )),
             Err(e) => ui::error(&format!("{e:#}")),
         }
         // Keep queue order: a slash command is a barrier, so a later message

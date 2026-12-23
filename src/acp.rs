@@ -679,6 +679,7 @@ async fn open(
         workset: Default::default(),
         nested_instructions: Default::default(),
         task: Default::default(),
+        events: Default::default(),
     };
     agent.context_window =
         config::context_window_for(agent.provider.name(), agent.provider.context_window());

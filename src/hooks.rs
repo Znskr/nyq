@@ -719,7 +719,7 @@ impl Hooks {
         }
         // A hook that was cut short by a cancel never vetted the call.
         if cancel.is_cancelled() {
-            return Err("Cancelled by user.".to_string());
+            return Err(crate::agent::NOT_DISPATCHED.to_string());
         }
         if let Some(ext) = &self.ext {
             if let Some(input) = ext
@@ -1063,7 +1063,11 @@ impl Hooks {
             out.extend(review.text.lines().map(|line| format!("  {line}")));
             out.push("  ----------------------------".into());
         }
-        out.push("Hooks run unsandboxed via the shell with the event as JSON on stdin; their stderr is shown.".into());
+        out.push(
+            "Privileged: hooks run unsandboxed via the shell, with your permissions, outside nyq's permission rules; \
+             they get the event as JSON on stdin and their stderr is shown."
+                .into(),
+        );
         out
     }
 }
@@ -2102,7 +2106,7 @@ mod tests {
         let msg = h
             .pre_tool_use("bash", &json!({}), dir.path(), None, &cancel)
             .await;
-        assert_eq!(msg.err().as_deref(), Some("Cancelled by user."));
+        assert_eq!(msg.err().as_deref(), Some(crate::agent::NOT_DISPATCHED));
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 

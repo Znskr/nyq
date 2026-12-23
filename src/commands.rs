@@ -500,6 +500,11 @@ pub async fn run(cmd: &str, args: &[&str], ctx: Ctx<'_>) -> Result<()> {
                 context_tokens: agent.context_tokens,
                 context_window: agent.context_window,
                 usage: agent.usage,
+                records: agent
+                    .session
+                    .as_ref()
+                    .map(|s| crate::events::tail(&s.path, crate::diagnostics::RECENT_RECORDS))
+                    .unwrap_or_default(),
             };
             let trace = crate::diagnostics::trace(&info, &agent.items);
             let path = crate::diagnostics::write_trace(home, &trace)?;

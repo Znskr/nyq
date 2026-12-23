@@ -12,6 +12,8 @@ use crate::types::Item;
 pub const FEEDBACK_URL: &str = "https://github.com/Znskr/nyq/issues/new";
 /// Session items included in a trace.
 const RECENT_ITEMS: usize = 50;
+/// Diagnostic records a trace keeps.
+pub const RECENT_RECORDS: usize = 200;
 /// Characters of text kept per item.
 const EXCERPT: usize = 240;
 
@@ -91,6 +93,8 @@ pub struct TraceInfo<'a> {
     pub context_tokens: u64,
     pub context_window: u64,
     pub usage: crate::types::Usage,
+    /// The session's newest diagnostic records (see `crate::events`).
+    pub records: Vec<Value>,
 }
 
 pub fn trace(info: &TraceInfo, items: &[Item]) -> Value {
@@ -115,6 +119,7 @@ pub fn trace(info: &TraceInfo, items: &[Item]) -> Value {
         "settings": scrub(&settings),
         "items_total": items.len(),
         "recent_events": items[skip..].iter().map(item_event).collect::<Vec<_>>(),
+        "records": info.records,
     })
 }
 
@@ -195,8 +200,10 @@ mod tests {
             context_tokens: 1,
             context_window: 2,
             usage: Default::default(),
+            records: vec![json!({"kind": "tool_end", "outcome": "denied"})],
         };
         let t = trace(&info, &items);
+        assert_eq!(t["records"][0]["outcome"], "denied");
         let text = t.to_string();
         assert!(
             !text.contains("sk-abcdefghijklmnopqrstuv") && !text.contains("abcdefghijklmnop'"),
