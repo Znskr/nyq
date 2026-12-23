@@ -517,6 +517,7 @@ mod tests {
         model: &str,
         replies: Vec<(u16, String)>,
     ) -> (Agent, Provider, tokio::task::JoinHandle<()>) {
+        own_instance();
         let (url, requests, task) = server(replies).await;
         let mut agent = agent(Response::default(), None);
         agent.items.clear();

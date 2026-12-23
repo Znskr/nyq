@@ -106,6 +106,14 @@ impl Provider for SummaryProvider {
     }
 }
 
+/// Give this test a conversation of its own, so the background commands of
+/// other tests are not in its session state.
+pub(crate) fn own_instance() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(100_000);
+    crate::instance::enter(crate::instance::Id(NEXT.fetch_add(1, Ordering::Relaxed)));
+}
+
 pub(crate) fn agent(response: Response, cancel: Option<CancellationToken>) -> Agent {
     Agent {
         provider: Box::new(SummaryProvider { response, cancel }),

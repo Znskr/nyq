@@ -1159,6 +1159,16 @@ mod tests {
         // A refused write asks for the rest.
         assert!(s.plan.denied(&own.join("3/new"), &s.cwd));
         s.settle();
+        // A process another test starts can hold the lock closed above for a
+        // moment; the next refused write asks again.
+        for _ in 0..1000 {
+            if matches!(s.state("pnpm-store"), State::Full { .. }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            s.plan.denied(&own.join("3/new"), &s.cwd);
+            s.settle();
+        }
         assert!(matches!(s.state("pnpm-store"), State::Full { .. }));
         assert!((0..4).all(|i| !own.join(i.to_string()).is_symlink()));
         assert!(!s.plan.denied(&own.join("3/new"), &s.cwd));

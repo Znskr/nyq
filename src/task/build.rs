@@ -2596,7 +2596,12 @@ error: aborting due to 3 previous errors\n";
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn real_cargo_on_a_tiny_crate() {
+        // Another test may change HOME, where cargo finds its toolchain, meanwhile.
+        let _lock = crate::provider::sse::tests::ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !cargo_available() {
             eprintln!("cargo not available; skipping");
             return;

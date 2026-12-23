@@ -1501,6 +1501,7 @@ mod tests {
 
     impl Fixture {
         fn new(script: Vec<Response>, spec: Option<TaskSpec>) -> Self {
+            own_instance();
             let dir = tempfile::tempdir().unwrap();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));

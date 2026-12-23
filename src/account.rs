@@ -1092,6 +1092,10 @@ mod tests {
 
     #[test]
     fn signing_out_moves_to_a_connected_provider() {
+        // Another test may change HOME or a key meanwhile.
+        let _lock = crate::provider::sse::tests::ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
         let work = |id: &str| Definition {
