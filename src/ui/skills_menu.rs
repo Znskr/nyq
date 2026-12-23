@@ -142,7 +142,7 @@ impl SkillsMenu {
                     s.id, s.description, e.group, s.scope, s.location
                 ),
                 &words,
-            )
+            ) || matches!(words.as_slice(), [w] if crate::slash::rank(&s.id, &format!("${w}")).is_some())
         })
     }
 

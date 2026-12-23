@@ -1698,6 +1698,9 @@ async fn prompt(
         let mut text = prompt_text(&req.prompt);
         let mut reply = None;
         if !state.opts.embedded && !token.is_cancelled() {
+            if crate::skill_install::refresh(&mut inner.agent, &mut inner.skills, &state.home) {
+                send_commands(cx, &live, inner);
+            }
             let typed = text.clone();
             match slash(inner, &typed, &mut ui, &token).await {
                 Some(Slash::Reply(msg)) => reply = Some(msg),

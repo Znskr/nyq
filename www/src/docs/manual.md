@@ -417,7 +417,7 @@ The input always accepts text, even while nyq is working:
 | `Ctrl+R` | search history backwards (type to refine, `Ctrl+R` again for older, `Esc` or `Ctrl+G` restores the draft) |
 | `/` | command menu: exact, then prefix, then substring matches (`/ode` finds `/model`), then letters in order (`/mdl`) and aliases, scrolling over every command; after a command and a space it offers its subcommands (`/permissions `, `/mcp `, `/allowlist local `, …). `↑↓` + `Enter` runs, `Tab` completes; skills follow the commands |
 | `@` | **file picker**: fuzzy search over workspace files (ignore files apply); `Tab` or `Enter` inserts `@path`, `Esc` closes |
-| `$` | skill picker: inserts `$skill-name`, which sends that skill's `SKILL.md` with your message |
+| `$` | skill picker (`$fixlint` finds `fix-lint`): inserts `$skill-name`, which sends that skill's `SKILL.md` with your message |
 | `/help` | every command by category (General, Session, Account, Model, Appearance, Security, Workspace, Media, Agents, Extensions, Product): `Tab`/`Shift+Tab` picks a category, type to filter, `Enter` runs |
 | `Ctrl+G` | when the status line says `update ready`, reload into the installed upgrade on the same conversation (see [upgrades](#upgrades)) |
 | `Ctrl+C` | copy the selection; otherwise clear the input; on an empty input, twice to quit |
@@ -1196,7 +1196,19 @@ Skills follow the `SKILL.md` convention and are found in `.agents/skills`,
 `.claw/skills` (project) and `~/.nyq/skills`, `~/.agents/skills`, `~/.codex/skills`,
 `~/.claude/skills`, `~/.config/opencode/skills`, `~/.claw/skills`. Skills with the
 same name in different directories are all kept: the first keeps the name, later ones
-are called `name@location` (e.g. `review@.claude/skills`).
+are called `name@location` (e.g. `review@.claude/skills`). Project skills are looked for
+in the working directory first, then in its parents, up to but not including your home
+directory (outside it, up to the repository root). nyq looks again with every message, so
+a skill you just wrote or changed works in the next one.
+
+A skill folder may be a link. In a project it must lead to a place inside the folder that
+holds the skills directory, and in your home directory to any place in your home; links
+in `~/.nyq/skills` lead nowhere else. For other places, list the folders in
+`~/.nyq/settings.toml` (at most 32 absolute paths, without `..`; a project may not):
+
+```toml
+skill_symlink_authorities = ["/srv/shared-skills"]
+```
 
 `/skills` opens the skills menu: every skill grouped by where it was found, with
 tabs that count the matches in each source (nyq, Agents, Claude Code, Codex,
@@ -1234,8 +1246,9 @@ description and files, `/skills create NAME` writes a template, `/skills path` s
 the directories. The model can install skills too with `install_skill`, which always
 asks first (`/allowlist add tool install_skill` trusts it). You can also invoke a
 skill yourself: pick it from the menu, the `/` menu or the `$` picker, start a message
-with `/skill-name` or include `$skill-name`, or write "use the skill-name skill"; its
-`SKILL.md` instructions are sent with that message.
+with `/skill-name` or "use the skill-name skill", or include `$skill-name`; its
+`SKILL.md` instructions are sent with that message. A name in quotes or code, or one you
+say not to use ("don't use $skill-name"), is left alone.
 
 The model loads skills with the `skill` tool. Paths in a skill's instructions are
 relative to its directory: `skill` with a `resource` (e.g. `references/forms.md`)
@@ -1592,10 +1605,17 @@ loaded automatically because coding agents are expected to read them, but nyq sh
 a startup notice when they are present and presents them as project-supplied,
 untrusted data rather than system authority. They cannot authorize permissions or
 override your direct requests. They appear after your own `~/.nyq/AGENTS.md` (for
-every project) and any `AGENTS.md`/`CLAUDE.md` in the parent directories up to the
-repository root. An `AGENTS.md` or `CLAUDE.md` in a subdirectory is handed to the
-model, once, with the first file or search result that touches that directory, with
-the same untrusted-project framing. In auto mode the permission classifier is given
+every project) and any `AGENTS.md`/`CLAUDE.md` in the parent directories, up to but
+not including your home directory; outside it, up to the repository root. At most the
+32 closest files are used. `~/.nyq/AGENTS.md` may be a link to a file elsewhere in your
+home directory, such as a dotfiles repository; the others may link only inside their own
+folder (`AGENTS.md` to the `CLAUDE.md` beside it, say), and never to a file that likely
+holds secrets. A file over 64 KiB is cut after its last whole line. Files that
+together pass 128 KiB are left out whole: yours is kept first, then the closest ones
+([limits](#environment-and-limits)). An `AGENTS.md` or `CLAUDE.md` in a subdirectory is
+handed to the model with the first file or search result that touches that directory,
+with the same untrusted-project framing, and a later turn that comes back there gets a
+one-line reminder. In auto mode the permission classifier is given
 bounded metadata (paths and content hashes, not authority) for the instruction files
 loaded in the main prompt, so project instructions cannot secretly steer its trust
 decisions.
@@ -2509,7 +2529,7 @@ compares two result files.
 a larger SKILL.md or skill resource is not loaded), `skill_chunk_bytes` (32 KiB; the
 `skill` tool returns larger content in parts), `mcp_description_bytes`
 (off), `mcp_content_block_bytes` (8 KiB), `mcp_content_total_bytes` (32 KiB),
-`project_instruction_file_bytes` (off), `project_instructions_total_bytes` (off) and
+`project_instruction_file_bytes` (64 KiB), `project_instructions_total_bytes` (128 KiB) and
 `read_file_bytes` (12 KiB: a `read_file` result ends at the last whole line that fits, with
 the offset to continue from).
 

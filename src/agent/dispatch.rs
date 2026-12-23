@@ -18,9 +18,6 @@ use crate::types::Item;
 /// A failing call repeated this many times gets told to change approach.
 const REPEAT_LIMIT: usize = 3;
 
-/// Nested instruction files are cut to this many characters.
-const NESTED_INSTRUCTIONS_MAX: usize = 64 * 1024;
-
 /// `p` resolved against `cwd` and normalized lexically, so different
 /// spellings of one file compare equal in the wave's conflict sets.
 fn norm_path(cwd: &Path, p: &Path) -> PathBuf {
@@ -749,8 +746,8 @@ impl Agent {
 
     /// After a successful call, append any `AGENTS.md` (or `CLAUDE.md`)
     /// from workspace subdirectories its touched paths (`reads`/`writes`
-    /// from the call's footprint) fall under, once per conversation (an
-    /// earlier copy in the transcript counts).
+    /// from the call's footprint) fall under: in full once per conversation,
+    /// and as a one-line reminder when a later turn comes back.
     fn add_nested_instructions(&mut self, touched: &[PathBuf], out: &mut ToolOutput) {
         let mut seen = std::collections::HashSet::new();
         let mut dirs = Vec::new();
@@ -790,29 +787,47 @@ impl Agent {
                 let shown = crate::tools::slash_path(
                     candidate.strip_prefix(&self.cwd).unwrap_or(&candidate),
                 );
-                let Ok(raw) = crate::tools::read_rooted_text(&self.cwd, &candidate) else {
+                let Ok((identity, raw)) = crate::tools::read_instructions(&at, &candidate, &at)
+                else {
                     continue;
                 };
+                let text = crate::limits::clip("project_instruction_file_bytes", raw.trim());
+                if text.is_empty() {
+                    continue;
+                }
+                let scope = crate::tools::slash_path(at.strip_prefix(&self.cwd).unwrap_or(&at));
                 // Suppression is structural state, never a substring search in
                 // tool output: a repository can echo the static marker itself.
                 // Re-show the file if either its canonical path or content changes.
-                let identity =
-                    crate::winpath::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
                 let hash = crate::hooks::content_hash(raw.as_bytes());
-                if !self
-                    .nested_instructions
-                    .insert(format!("{}\0{hash}", identity.to_string_lossy()))
-                {
+                let key = format!("{}\0{hash}", identity.to_string_lossy());
+                let turn = self.events.turn.clone();
+                if let Some(given) = self.nested_instructions.get_mut(&key) {
+                    if given.turn == turn {
+                        continue;
+                    }
+                    given.turn = turn;
+                    // A compaction may have taken it out of the conversation.
+                    let sent = super::compact::project(&self.items, &self.compaction);
+                    let there = sent.iter().any(
+                        |i| matches!(i, Item::ToolResult { output, .. } if output.contains(&given.text)),
+                    );
+                    out.content.push_str(&if there {
+                        format!(
+                            "\n\n[{shown}, given earlier, also covers this work under {scope}/.]"
+                        )
+                    } else {
+                        given.text.clone()
+                    });
                     continue;
                 }
-                let text: String = raw.trim().chars().take(NESTED_INSTRUCTIONS_MAX).collect();
-                if !text.is_empty() {
-                    let scope = crate::tools::slash_path(at.strip_prefix(&self.cwd).unwrap_or(&at));
-                    out.content.push_str(&crate::prompt::fence(&format!(
-                        "\n\n{}\n{text}",
-                        crate::prompt::nested_instruction_preamble(&shown, &scope)
-                    )));
-                }
+                let text = crate::prompt::fence(&format!(
+                    "\n\n{}\n{text}",
+                    crate::prompt::nested_instruction_preamble(&shown, &scope)
+                ));
+                out.content.push_str(&text);
+                self.nested_instructions
+                    .insert(key, super::NestedInstructions { turn, text });
             }
         }
     }
@@ -5050,7 +5065,28 @@ mod tests {
         );
         assert!(results[0].contains("Use tabs in sub."), "{}", results[0]);
         assert!(results[0].contains("[nyq-end-untrusted "), "{}", results[0]);
-        assert!(!results[1].contains("Instructions"), "{}", results[1]);
+        assert!(!results[1].contains("nstructions"), "{}", results[1]);
+
+        // Coming back in a later turn is a reminder, or the whole text again
+        // when the conversation no longer has it.
+        let turn = |id: &str| {
+            let done = reply(vec![Item::Assistant { text: "ok".into() }]);
+            scripted(vec![touch(id), done]).provider
+        };
+        for (id, forget) in [("c", false), ("d", true)] {
+            if forget {
+                agent.items.clear();
+            }
+            agent.provider = turn(id);
+            agent
+                .turn(Item::user("more"), &mut QuietUi, CancellationToken::new())
+                .await
+                .unwrap();
+            let all = self::results(&agent);
+            let last = all.last().unwrap();
+            assert_eq!(last.contains("Use tabs in sub."), forget, "{last}");
+            assert_eq!(last.contains("given earlier"), !forget, "{last}");
+        }
     }
 
     #[tokio::test]

@@ -212,6 +212,11 @@ pub const KEYS: &[(&str, Kind, &str)] = &[
         "limits of one streamed answer",
     ),
     ("disabled_skills", List, "skills never offered to the model"),
+    (
+        "skill_symlink_authorities",
+        List,
+        "folders outside your home that linked skills may live in",
+    ),
     ("workset", Default, "the working set of open files"),
     ("intents", Default, "the intent log"),
     ("acp", Default, "options for editors"),

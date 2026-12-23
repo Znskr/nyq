@@ -1133,6 +1133,11 @@ async fn converse(
             shell(cmd, cwd, tui).await;
             continue;
         }
+        if skill_install::refresh(agent, skills, home) {
+            tui.screen()
+                .editor
+                .set_skills(skill_invoke::entries(skills));
+        }
         // A prompt template (`/name args`) sends its expanded text.
         let line = match templates::invoke(templates, &line) {
             Some(text) if !text.trim().is_empty() => text,

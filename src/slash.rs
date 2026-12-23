@@ -104,8 +104,11 @@ pub fn canonical(cmd: &str) -> &str {
 /// How well `query` (typed after `/`) matches `name`: 0 exact, 1 prefix,
 /// 2 substring, 3 the letters in order (`mdl` finds `model`); `None` for no match. Case-insensitive.
 pub fn rank(name: &str, query: &str) -> Option<u8> {
-    // Skill names are long enough to contain almost any few letters in order.
-    let fuzzy = name.starts_with('/');
+    // Skill names are long enough to contain almost any few letters in order,
+    // so after `/` they need four.
+    let fuzzy = name.starts_with('/')
+        || query.starts_with('$')
+        || query.trim_start_matches('/').chars().count() > 3;
     let name = name.trim_start_matches(['/', '$']).to_lowercase();
     let query = query.trim_start_matches(['/', '$']).to_lowercase();
     if name == query {
@@ -461,6 +464,9 @@ mod tests {
         assert_eq!(rank("/model", "/mdl"), Some(3));
         assert_eq!(rank("/model", "/ldm"), None);
         assert_eq!(rank("$my-code-helper", "/mdl"), None);
+        assert_eq!(rank("my-commit", "$mycommit"), Some(3));
+        assert_eq!(rank("my-commit", "/mycommit"), Some(3));
+        assert_eq!(rank("my-commit", "$timmoc"), None);
         assert_eq!(rank("/model", "/x"), None);
         assert_eq!(rank("/model", "/"), Some(1));
     }

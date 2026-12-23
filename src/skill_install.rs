@@ -684,6 +684,16 @@ pub fn parse(args: &[&str]) -> Command {
     }
 }
 
+/// Pick up skills added, changed or removed since the last prompt. True when
+/// there were any; the system prompt is only rebuilt then.
+pub fn refresh(agent: &mut crate::agent::Agent, skills: &mut Vec<Skill>, home: &Path) -> bool {
+    if !crate::profiles::feature("skills") || skills::discover(home, &agent.cwd) == *skills {
+        return false;
+    }
+    reload(agent, skills, home);
+    true
+}
+
 /// Rediscover skills and refresh the system prompt and the `skill` tool.
 fn reload(agent: &mut crate::agent::Agent, skills: &mut Vec<Skill>, home: &Path) {
     *skills = skills::discover(home, &agent.cwd);
@@ -1416,6 +1426,25 @@ mod tests {
                 .is_error
         );
         assert!(tool.run(json!({}), &ctx).await.is_error);
+    }
+
+    #[test]
+    fn a_prompt_picks_up_new_and_changed_skills() {
+        let t = tempfile::tempdir().unwrap();
+        let mut agent = crate::agent::test_support::agent(Default::default(), None);
+        agent.cwd = t.path().join("p");
+        let mut skills = Vec::new();
+        let home = t.path().join("home");
+        refresh(&mut agent, &mut skills, &home);
+        let file = agent.cwd.join(".nyq/skills/tidy/SKILL.md");
+        write(&file, &md("tidy"));
+        assert!(refresh(&mut agent, &mut skills, &home));
+        assert!(skills.iter().any(|s| s.id == "tidy"));
+        assert!(agent.system.contains("- tidy"), "{}", agent.system);
+        assert!(!refresh(&mut agent, &mut skills, &home), "nothing changed");
+        write(&file, "---\nname: tidy\ndescription: sweeps up\n---\nDo.\n");
+        assert!(refresh(&mut agent, &mut skills, &home));
+        assert!(agent.system.contains("tidy: sweeps up"));
     }
 
     #[test]

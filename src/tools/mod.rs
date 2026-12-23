@@ -215,6 +215,36 @@ pub(crate) const MAX_ROOTED_TEXT: u64 = 1024 * 1024;
 /// under `root`. Credential locations are refused unless `root` itself is one
 /// (user skills live under `~/.nyq`). At most [`MAX_ROOTED_TEXT`] bytes are read.
 pub(crate) fn read_rooted_text(root: &Path, path: &Path) -> Result<String, String> {
+    read_rooted(root, path, MAX_ROOTED_TEXT)
+}
+
+/// Larger instruction files are not read at all; what the model gets of one
+/// is cut much earlier.
+const MAX_INSTRUCTIONS: u64 = 64 * 1024 * 1024;
+
+/// The instruction file `path` of the folder `dir`, and where it really is. A
+/// link is followed when it leads to a file in `links`, but never to one that
+/// likely holds secrets.
+pub(crate) fn read_instructions(
+    dir: &Path,
+    path: &Path,
+    links: &Path,
+) -> Result<(PathBuf, String), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let real = crate::winpath::canonicalize(path).map_err(|e| e.to_string())?;
+    let text = if meta.file_type().is_symlink() {
+        let internal = real.components().any(|c| c.as_os_str() == ".git");
+        if internal || likely_secret_file(&real) {
+            return Err("refusing to follow a link to private data".into());
+        }
+        read_rooted(links, &real, MAX_INSTRUCTIONS)?
+    } else {
+        read_rooted(dir, path, MAX_INSTRUCTIONS)?
+    };
+    Ok((real, text))
+}
+
+fn read_rooted(root: &Path, path: &Path, max: u64) -> Result<String, String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if meta.file_type().is_symlink() {
         return Err("refusing to follow a symlink".into());
@@ -236,15 +266,15 @@ pub(crate) fn read_rooted_text(root: &Path, path: &Path) -> Result<String, Strin
     if !meta.is_file() {
         return Err("not a regular file".into());
     }
-    if meta.len() > MAX_ROOTED_TEXT {
-        return Err(format!("file exceeds {MAX_ROOTED_TEXT} bytes"));
+    if meta.len() > max {
+        return Err(format!("file exceeds {max} bytes"));
     }
     let mut buf = Vec::new();
-    file.take(MAX_ROOTED_TEXT.saturating_add(1))
+    file.take(max.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| e.to_string())?;
-    if buf.len() as u64 > MAX_ROOTED_TEXT {
-        return Err(format!("file exceeds {MAX_ROOTED_TEXT} bytes"));
+    if buf.len() as u64 > max {
+        return Err(format!("file exceeds {max} bytes"));
     }
     String::from_utf8(buf).map_err(|_| "not UTF-8 text".into())
 }

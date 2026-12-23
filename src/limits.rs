@@ -42,13 +42,13 @@ pub const LIMITS: &[(&str, Option<usize>, &str)] = &[
     ),
     (
         "project_instruction_file_bytes",
-        None,
+        Some(64 * 1024),
         "each project instruction or prompt file (AGENTS.md, system.md, ...)",
     ),
     (
         "project_instructions_total_bytes",
-        None,
-        "all project instructions together",
+        Some(128 * 1024),
+        "all project instructions together; files that do not fit are left out",
     ),
     (
         "read_file_bytes",

@@ -133,7 +133,7 @@ pub struct Agent {
     /// Nested instruction files already inserted in this conversation, keyed
     /// structurally by canonical path and content hash rather than by text in
     /// attacker-controlled tool output.
-    pub(crate) nested_instructions: HashSet<String>,
+    pub(crate) nested_instructions: HashMap<String, NestedInstructions>,
     /// The session working set (`open`/`focus`/`close`, plus the intent log).
     /// Contents are rendered from disk into the trailing note; membership is
     /// saved with the session (`Session::save_workset`).
@@ -143,6 +143,14 @@ pub struct Agent {
     pub task: TaskRuntime,
     /// Diagnostic records: who this agent is in them (see `crate::events`).
     pub events: crate::events::Scope,
+}
+
+/// A folder's instruction file the model was given.
+pub(crate) struct NestedInstructions {
+    /// The turn it was last given or mentioned in.
+    turn: String,
+    /// Exactly what was added to a tool result.
+    text: String,
 }
 
 impl Agent {

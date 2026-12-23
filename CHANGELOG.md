@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Skills and instruction files are found in more places.** Project skills and
+  `AGENTS.md`/`CLAUDE.md` now come from every parent folder below your home directory,
+  with or without a repository. `~/.nyq/AGENTS.md` and linked skills may live anywhere in
+  your home, such as a dotfiles folder; `skill_symlink_authorities` allows more folders. A
+  new or changed skill works in your next message, `$fixlint` finds `fix-lint`, and "don't
+  use $name" no longer loads the skill.
+- **Instruction files have a size limit.** One is cut at 64 KiB, and files over 128 KiB
+  together are left out whole, yours and the closest kept first.
+  `--context-limit project_instruction_file_bytes=off` and
+  `project_instructions_total_bytes=off` go back to no limit.
 - **MCP servers, easier to set up.** `nyq mcp add NAME URL` signs in when the server asks
   (`--no-login` skips it), `login --no-browser` works over SSH, and `show`, `approve` and
   `reject` are new; `add` and `remove` take `--project`. `/mcp` opens a menu, signing in
