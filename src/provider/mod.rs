@@ -806,7 +806,7 @@ mod tests {
 
     #[tokio::test]
     async fn retries_connection_failures() {
-        let (_port, url) = sse::tests::refusing();
+        let url = sse::tests::REFUSING.to_string();
         let provider = OpenAiProvider::new(url, None, "m".into());
         let mut events = Vec::new();
         // Unattended too: no one will start the missing local server.

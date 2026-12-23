@@ -749,14 +749,10 @@ pub mod tests {
         .await
     }
 
-    /// An address that refuses connections while the socket is kept. Freeing
-    /// the port instead would let another test's server take it.
-    pub fn refusing() -> (tokio::net::TcpSocket, String) {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let url = format!("http://{}", socket.local_addr().unwrap());
-        (socket, url)
-    }
+    /// An address that refuses connections. A port that was just freed could
+    /// be taken by another test's server, and macOS lets connections to a
+    /// bound port that nobody listens on time out. Only root can listen here.
+    pub const REFUSING: &str = "http://127.0.0.1:1";
 
     /// Like [`server`], with extra raw header lines (`"Name: value\r\n"`) per reply.
     pub async fn server_with_headers(
