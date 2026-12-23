@@ -22,7 +22,9 @@ pub enum Channel {
     /// Published, non-prerelease versions.
     #[default]
     Stable,
-    /// The newest release, prereleases included.
+    /// The newest release, prereleases included (also `dev`).
+    #[value(alias = "dev")]
+    #[serde(alias = "dev")]
     Latest,
 }
 

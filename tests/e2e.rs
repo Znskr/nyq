@@ -131,6 +131,8 @@ fn print_mode_runs_tools_and_answers() {
     };
     assert!(sessions(work.path(), &[]).contains("copy the notes"));
     let elsewhere = tempfile::tempdir().unwrap();
+    assert!(sessions(work.path(), &["convert"]).contains("0 "));
+    assert!(sessions(work.path(), &["--live"]).contains("No open conversations"));
     assert!(sessions(elsewhere.path(), &[]).contains("No saved conversations in this directory"));
     assert!(sessions(elsewhere.path(), &["--all"]).contains("copy the notes"));
     let listed: Value =

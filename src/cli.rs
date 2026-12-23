@@ -38,6 +38,8 @@ use crate::workspace;
     name = "nyq",
     version,
     disable_version_flag = true,
+    // A repeated flag takes its last value.
+    args_override_self = true,
     about = "A small, friendly coding agent for your terminal"
 )]
 pub struct Cli {
@@ -61,27 +63,27 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub provider: Option<String>,
     /// Run tools without asking for approval (also --yolo).
-    #[arg(long = "full-access", alias = "yolo", global = true)]
+    #[arg(long = "full-access", alias = "yolo", global = true, overrides_with_all = ["mode_ask", "mode_auto"])]
     pub yolo: bool,
     /// Permission mode: ask (default), auto, or full-access. Overrides --yolo and settings.
     /// In a repository you do not trust, auto is risky: the classifier approves
     /// most changes without asking.
-    #[arg(long, global = true, value_name = "MODE")]
+    #[arg(long, global = true, value_name = "MODE", overrides_with_all = ["mode_ask", "mode_auto"])]
     pub permission_mode: Option<String>,
     /// Same as --permission-mode ask.
-    #[arg(long = "ask", id = "mode_ask", global = true, conflicts_with_all = ["mode_auto", "yolo", "permission_mode"])]
+    #[arg(long = "ask", id = "mode_ask", global = true, overrides_with_all = ["mode_auto", "yolo", "permission_mode"])]
     pub mode_ask: bool,
     /// Same as --permission-mode auto.
-    #[arg(long = "auto", id = "mode_auto", global = true, conflicts_with_all = ["yolo", "permission_mode"])]
+    #[arg(long = "auto", id = "mode_auto", global = true, overrides_with_all = ["mode_ask", "yolo", "permission_mode"])]
     pub mode_auto: bool,
     /// Reasoning effort for this run: auto or a level the model supports.
     #[arg(long, global = true, value_name = "LEVEL")]
     pub effort: Option<String>,
     /// Turn fast mode on for this run.
-    #[arg(long, global = true, conflicts_with = "no_fast")]
+    #[arg(long, global = true, overrides_with = "no_fast")]
     pub fast: bool,
     /// Turn fast mode off for this run.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, overrides_with = "fast")]
     pub no_fast: bool,
     /// Confine shell commands the model runs [default: workspace-write where supported].
     #[arg(long, value_enum, global = true)]
@@ -128,8 +130,13 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub dump_config: bool,
     /// Override a resolved setting for this run: KEY=VALUE (dotted keys for
-    /// nested fields, values parse as JSON). Repeatable.
-    #[arg(long = "set", value_name = "KEY=VALUE", global = true)]
+    /// nested fields, values parse as JSON). Repeatable. Also --config.
+    #[arg(
+        long = "set",
+        alias = "config",
+        value_name = "KEY=VALUE",
+        global = true
+    )]
     pub set: Vec<String>,
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -221,9 +228,16 @@ pub enum Command {
     },
     /// List saved conversations from this directory (newest first).
     Sessions {
-        /// `nyq sessions list` is the same as `nyq sessions`.
-        #[arg(hide = true, value_parser = ["list"])]
-        list: Option<String>,
+        /// `list` is the same as `nyq sessions`; `convert` brings every
+        /// session of an older format up to date (`nyq session migrate --all`).
+        #[arg(value_name = "ACTION", value_parser = ["list", "convert"])]
+        action: Option<String>,
+        /// Only conversations open in a running nyq, with their subagents.
+        #[arg(long, conflicts_with_all = ["limit", "cursor"])]
+        live: bool,
+        /// Continue after this session id, the last one of the previous page.
+        #[arg(long, value_name = "ID")]
+        cursor: Option<String>,
         /// Include every directory.
         #[arg(long)]
         all: bool,
@@ -247,6 +261,12 @@ pub enum Command {
     Session {
         #[command(subcommand)]
         action: Option<SessionCommand>,
+        /// Show the session with exactly this id.
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// Show only the last N finished turns, in full (1-1000).
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=1000))]
+        tail: Option<u16>,
     },
     /// List, add, or remove additional workspace directories.
     Workspace {
@@ -258,6 +278,7 @@ pub enum Command {
     },
     /// Summarize recorded usage (default: 30 days).
     Usage {
+        /// `today` and `month` start at local midnight and on the first.
         #[arg(long, value_enum, default_value = "30d")]
         period: usage::Period,
         /// Print JSON.
@@ -530,12 +551,33 @@ impl Ctx<'_> {
         match command {
             // These three continue into a conversation.
             Command::Ask { .. } | Command::Resume { .. } => return Ok(false),
-            Command::Session { action } => return self.session(action).await,
+            Command::Session { action, id, tail } => return self.session(action, id, tail).await,
 
             Command::Replay { tape, speed } => record_tape::replay(&tape, speed).await?,
             Command::Sessions {
-                all, limit, json, ..
-            } => list_sessions(self.sessions_dir, (!all).then_some(self.cwd), limit, json)?,
+                action: Some(action),
+                json,
+                ..
+            } if action == "convert" => self.migrate_all(json)?,
+            Command::Sessions {
+                all,
+                live: true,
+                json,
+                ..
+            } => list_live(self.sessions_dir, (!all).then_some(self.cwd), json)?,
+            Command::Sessions {
+                all,
+                limit,
+                cursor,
+                json,
+                ..
+            } => list_sessions(
+                self.sessions_dir,
+                (!all).then_some(self.cwd),
+                limit,
+                cursor.as_deref(),
+                json,
+            )?,
             Command::Workspace { action, json } => {
                 let request = match &action {
                     None | Some(WorkspaceCommand::List) => workspace::CliRequest::List,
@@ -676,7 +718,17 @@ impl Ctx<'_> {
     }
 
     /// `nyq session …`: inspect, migrate, recover or delete a saved conversation.
-    async fn session(&self, action: Option<SessionCommand>) -> Result<bool> {
+    async fn session(
+        &self,
+        action: Option<SessionCommand>,
+        id: Option<String>,
+        tail: Option<u16>,
+    ) -> Result<bool> {
+        if id.is_some() || (action.is_none() && tail.is_some()) {
+            anyhow::ensure!(action.is_none(), "--id names the session to show");
+            self.show_session(id.as_deref().unwrap_or("last"), id.is_some(), tail, false)?;
+            return Ok(true);
+        }
         match action {
             // A resume continues into the interactive or print path.
             Some(SessionCommand::Resume { .. }) => return Ok(false),
@@ -696,23 +748,7 @@ impl Ctx<'_> {
                 which: None,
                 all: true,
                 json,
-            }) => {
-                let report = session::migrate_all(self.sessions_dir, self.cwd)?;
-                if json {
-                    println!("{}", serde_json::to_string(&report)?);
-                } else {
-                    for line in migrate_all_lines(&report) {
-                        println!("{line}");
-                    }
-                }
-                if !report.failed.is_empty() {
-                    bail!(
-                        "{} session{} could not be migrated (left unchanged)",
-                        report.failed.len(),
-                        if report.failed.len() == 1 { "" } else { "s" }
-                    );
-                }
-            }
+            }) => self.migrate_all(json)?,
             Some(SessionCommand::Migrate { which, json, .. }) => {
                 let which = which.ok_or_else(|| {
                     anyhow::anyhow!("usage: nyq session migrate <ID|last> or --all")
@@ -757,14 +793,85 @@ impl Ctx<'_> {
                 println!("Deleted {} ({})", meta.id, meta.title);
             }
             Some(SessionCommand::Other(args)) => match args.as_slice() {
-                [which] => session::print_summary(self.sessions_dir, which, self.cwd, false)?,
-                [which, flag] if flag == "--json" => {
-                    session::print_summary(self.sessions_dir, which, self.cwd, true)?
+                [which, flags @ ..] if !which.starts_with('-') => {
+                    let (tail, json) = show_flags(flags, tail)?;
+                    self.show_session(which, false, tail, json)?
                 }
-                _ => bail!("usage: nyq session <ID|last> [--json] (see nyq session --help)"),
+                _ => bail!("{SESSION_USAGE}"),
             },
         }
         Ok(true)
+    }
+
+    /// `nyq session ID` and `ID/SUBAGENT`: a summary, or with `tail` the
+    /// last finished turns. `exact` takes no id prefix.
+    fn show_session(&self, which: &str, exact: bool, tail: Option<u16>, json: bool) -> Result<()> {
+        let (which, agent) = match which.split_once('/') {
+            Some((which, agent)) => (which, Some(agent)),
+            None => (which, None),
+        };
+        if agent.is_none() && tail.is_none() && !exact {
+            return session::print_summary(self.sessions_dir, which, self.cwd, json);
+        }
+        let meta = session::find(self.sessions_dir, which, self.cwd)?;
+        anyhow::ensure!(
+            !exact || meta.id == which,
+            "No session has the id '{which}'"
+        );
+        let (title, items) = match agent {
+            None => (meta.title.clone(), session::transcript_items(&meta.path)?),
+            Some(name) => {
+                let dir = crate::subagents::store_dir(&meta.path);
+                let record = crate::subagents::load(&dir, name)?.ok_or_else(|| {
+                    let names: Vec<_> = crate::subagents::list(&dir)
+                        .into_iter()
+                        .map(|r| r.name)
+                        .collect();
+                    anyhow::anyhow!(
+                        "session {} has no subagent `{name}` (it has: {})",
+                        meta.id,
+                        if names.is_empty() {
+                            "none".to_string()
+                        } else {
+                            names.join(", ")
+                        }
+                    )
+                })?;
+                (record.description, record.items)
+            }
+        };
+        let running = agent.is_none()
+            && crate::events::turn_running(&meta.path) == Some(true)
+            && session::is_open(&meta.path);
+        let turns = session::last_turns(&items, tail.map_or(usize::MAX, usize::from), running);
+        if json {
+            let id = agent.map_or(meta.id.clone(), |a| format!("{}/{a}", meta.id));
+            let value = serde_json::json!({"id": id, "title": title, "turns": turns});
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        } else {
+            config_cli::print(&session::format_turns(&title, &turns))?;
+        }
+        Ok(())
+    }
+
+    /// `nyq session migrate --all` and `nyq sessions convert`.
+    fn migrate_all(&self, json: bool) -> Result<()> {
+        let report = session::migrate_all(self.sessions_dir, self.cwd)?;
+        if json {
+            println!("{}", serde_json::to_string(&report)?);
+        } else {
+            for line in migrate_all_lines(&report) {
+                println!("{line}");
+            }
+        }
+        if !report.failed.is_empty() {
+            bail!(
+                "{} session{} could not be migrated (left unchanged)",
+                report.failed.len(),
+                if report.failed.len() == 1 { "" } else { "s" }
+            );
+        }
+        Ok(())
     }
 
     /// `nyq login [zalthar]`: the nyq Pro browser sign-in, or a pasted key.
@@ -832,6 +939,8 @@ impl Ctx<'_> {
             draft,
             base,
         };
+        let mut provider = provider;
+        crate::model_flags(provider.as_mut(), self.cli)?;
         github::run(self.cwd, self.home, provider.as_ref(), workflow, opts).await
     }
 
@@ -869,8 +978,31 @@ fn extra_dirs(home: &Path, cwd: &Path, cli: &Cli) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// `nyq sessions`: this directory's conversations (or every one when `cwd`
-/// is None), newest first.
+const SESSION_USAGE: &str =
+    "usage: nyq session <ID|last>[/SUBAGENT] [--tail N] [--json] (see nyq session --help)";
+
+/// The flags after `nyq session ID`, which clap passes on unparsed.
+fn show_flags(flags: &[String], mut tail: Option<u16>) -> Result<(Option<u16>, bool)> {
+    let mut json = false;
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        let count = match flag.as_str() {
+            "--json" => {
+                json = true;
+                continue;
+            }
+            "--tail" => flags.next().map(String::as_str),
+            other => other.strip_prefix("--tail="),
+        };
+        let Some(count) = count else {
+            bail!("{SESSION_USAGE}");
+        };
+        let n = count.parse().ok().filter(|n| (1..=1000).contains(n));
+        tail = Some(n.ok_or_else(|| anyhow::anyhow!("--tail takes 1 to 1000, not `{count}`"))?);
+    }
+    Ok((tail, json))
+}
+
 /// The human-readable report of `nyq session migrate --all`.
 fn migrate_all_lines(report: &session::MigrateAll) -> Vec<String> {
     let plural = |n: usize| if n == 1 { "" } else { "s" };
@@ -902,7 +1034,79 @@ fn migrate_all_lines(report: &session::MigrateAll) -> Vec<String> {
     lines
 }
 
-fn list_sessions(dir: &Path, cwd: Option<&Path>, limit: Option<u16>, json: bool) -> Result<()> {
+/// `nyq sessions --live`: the conversations a nyq process has open, working
+/// ones first, each with its subagents.
+fn list_live(dir: &Path, cwd: Option<&Path>, json: bool) -> Result<()> {
+    let (mut all, _) = session::list_report(dir)?;
+    all.retain(|m| cwd.is_none_or(|cwd| session::same_cwd(&m.cwd, cwd)));
+    let mut open: Vec<_> = all
+        .into_iter()
+        .filter(|m| session::is_open(&m.path))
+        .map(|m| {
+            let state = match crate::events::turn_running(&m.path) {
+                Some(true) => "working",
+                Some(false) => "idle",
+                None => "unknown",
+            };
+            let agents: Vec<_> = crate::subagents::list(&crate::subagents::store_dir(&m.path))
+                .into_iter()
+                .filter(|a| a.status != crate::subagents::Status::Stopped)
+                .collect();
+            (m, state, agents)
+        })
+        .collect();
+    open.sort_by_key(|(_, state, _)| *state != "working");
+    if json {
+        let list: Vec<_> = open
+            .iter()
+            .map(|(m, state, agents)| {
+                let mut v = m.to_json();
+                v["state"] = (*state).into();
+                v["subagents"] = agents
+                    .iter()
+                    .map(|a| {
+                        serde_json::json!({"name": a.name, "state": a.status.label(),
+                            "description": a.description, "updated": a.updated.to_rfc3339()})
+                    })
+                    .collect();
+                v
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&list)?);
+        return Ok(());
+    }
+    let mut out = String::new();
+    for (m, state, agents) in &open {
+        let model = m.prefs.as_ref().map_or(&m.model, |p| &p.model);
+        out.push_str(&format!(
+            "{state:<7}  {}  {:<8}  {model}  {}\n",
+            m.id,
+            crate::subagents::ago(m.updated),
+            m.title
+        ));
+        for (i, a) in agents.iter().enumerate() {
+            let branch = if i + 1 == agents.len() { "└" } else { "├" };
+            out.push_str(&format!("  {branch} {}: {}\n", a.name, a.status.label()));
+        }
+    }
+    if open.is_empty() {
+        out = match cwd {
+            Some(_) => "No open conversations in this directory (nyq sessions --live --all lists every one).\n".into(),
+            None => "No open conversations.\n".into(),
+        };
+    }
+    config_cli::print(&crate::textsafe::escape_controls(&out))
+}
+
+/// `nyq sessions`: this directory's conversations (or every one when `cwd`
+/// is None), newest first.
+fn list_sessions(
+    dir: &Path,
+    cwd: Option<&Path>,
+    limit: Option<u16>,
+    cursor: Option<&str>,
+    json: bool,
+) -> Result<()> {
     let (mut all, skipped) = session::list_report(dir)?;
     if let Some(warning) = session::skipped_warning(skipped.len()) {
         eprintln!("{warning}");
@@ -910,8 +1114,16 @@ fn list_sessions(dir: &Path, cwd: Option<&Path>, limit: Option<u16>, json: bool)
     if let Some(cwd) = cwd {
         all.retain(|m| session::same_cwd(&m.cwd, cwd));
     }
-    if let Some(n) = limit {
-        all.truncate(n.into());
+    if let Some(cursor) = cursor {
+        let at = all.iter().position(|m| m.id == cursor);
+        let at =
+            at.ok_or_else(|| anyhow::anyhow!("--cursor: no session `{cursor}` in this list"))?;
+        all.drain(..=at);
+    }
+    let rest = limit.map_or(0, |n| all.len().saturating_sub(n.into()));
+    all.truncate(all.len() - rest);
+    if let (true, Some(last)) = (rest > 0 && !json, all.last()) {
+        eprintln!("{rest} more: add --cursor {}", last.id);
     }
     if json {
         let list: Vec<_> = all.iter().map(session::Meta::to_json).collect();
@@ -993,6 +1205,17 @@ mod tests {
     }
 
     #[test]
+    fn session_flags_after_an_id() {
+        let flags =
+            |f: &[&str]| show_flags(&f.iter().map(|s| s.to_string()).collect::<Vec<_>>(), None);
+        assert_eq!(flags(&["--tail", "3", "--json"]).unwrap(), (Some(3), true));
+        assert_eq!(flags(&["--tail=2"]).unwrap(), (Some(2), false));
+        for bad in [&["--tail"][..], &["--tail", "0"], &["--tail=x"], &["extra"]] {
+            assert!(flags(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn mode_and_fast_flags() {
         let parse = |args: &[&str]| Cli::try_parse_from(args);
         assert!(parse(&["nyq", "--full-access"]).unwrap().yolo);
@@ -1000,7 +1223,20 @@ mod tests {
         let auto = parse(&["nyq", "ask", "--auto", "hi"]).unwrap();
         assert_eq!(auto.mode_flag(), Some("auto"));
         assert_eq!(parse(&["nyq", "--ask"]).unwrap().mode_flag(), Some("ask"));
-        assert!(parse(&["nyq", "--ask", "--yolo"]).is_err());
+        // The last one wins.
+        let last = parse(&["nyq", "--ask", "--auto", "--yolo"]).unwrap();
+        assert_eq!((last.mode_flag(), last.yolo), (None, true));
+        let last = parse(&["nyq", "--yolo", "--permission-mode", "auto", "--ask"]).unwrap();
+        assert_eq!((last.mode_flag(), last.yolo), (Some("ask"), false));
+        let last = parse(&["nyq", "--fast", "--no-fast", "--model", "a", "--model=b"]).unwrap();
+        assert_eq!(
+            (last.fast_flag(), last.model.as_deref()),
+            (Some(false), Some("b"))
+        );
+        let both = parse(&[
+            "nyq", "--set", "a=1", "ask", "--config", "b=2", "--config", "c=3", "x",
+        ]);
+        assert_eq!(both.unwrap().set.len(), 2);
         assert_eq!(
             parse(&["nyq", "--no-fast"]).unwrap().fast_flag(),
             Some(false)

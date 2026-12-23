@@ -14,6 +14,12 @@
   the package caches first: they are linked, and prepared for writing in the
   background. Unpacked packages stay links, so a private cache takes far less space,
   and those of workspaces unused for 30 days are removed.
+- **More ways to look at sessions.** `nyq sessions --live` lists the open ones with
+  their subagents, `--cursor` pages through long lists, `nyq session ID --tail N`
+  prints the last turns in full and `nyq session ID/NAME` a subagent's conversation.
+  `nyq usage` and `/usage` take `today` and `month`. A flag given twice takes its last
+  value, so `--fast --no-fast` and `--ask --auto` no longer fail; `--config` is
+  another name for `--set`, and `nyq pr` and `nyq issue` follow `--effort` and `--fast`.
 - **Compatible providers can say more about themselves.** In `providers.json` a
   connection can use the OpenAI Responses API, read its key and extra headers from
   environment variables, set its own timeouts, declare its models (context window,

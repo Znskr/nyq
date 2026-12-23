@@ -1157,6 +1157,12 @@ fn lock_session(path: &Path) -> Result<File> {
     }
 }
 
+/// Whether some nyq process has this session open.
+pub fn is_open(path: &Path) -> bool {
+    crate::tools::safeio::open_read_private(&lock_path(path), false)
+        .is_ok_and(|f| matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
 /// `<id>.jsonl` → `<id>.jsonl.lock`.
 fn lock_path(path: &Path) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
@@ -1728,6 +1734,49 @@ pub fn format_summary(meta: &Meta, items: &[Item]) -> String {
     crate::textsafe::escape_controls(&out)
 }
 
+/// The last `n` finished turns, oldest first, each as its messages and the
+/// names of the tools it called. `running`: the newest turn has not ended.
+pub fn last_turns(items: &[Item], n: usize, running: bool) -> Vec<Vec<serde_json::Value>> {
+    let mut turns: Vec<Vec<serde_json::Value>> = Vec::new();
+    for item in items {
+        let entry = match item {
+            Item::User { text, .. } => {
+                turns.push(Vec::new());
+                serde_json::json!({"user": text})
+            }
+            Item::Assistant { text } if !text.trim().is_empty() => {
+                serde_json::json!({"assistant": text.trim()})
+            }
+            Item::ToolCall { name, .. } => serde_json::json!({"tool": name}),
+            _ => continue,
+        };
+        match turns.last_mut() {
+            Some(turn) => turn.push(entry),
+            None => turns.push(vec![entry]),
+        }
+    }
+    if running {
+        turns.pop();
+    }
+    turns.split_off(turns.len().saturating_sub(n))
+}
+
+pub fn format_turns(title: &str, turns: &[Vec<serde_json::Value>]) -> String {
+    let mut out = format!("{title}\n");
+    if turns.is_empty() {
+        out.push_str("\n(no finished turns)\n");
+    }
+    for entry in turns.iter().flatten().filter_map(|e| e.as_object()) {
+        for (kind, text) in entry {
+            let text = text.as_str().unwrap_or_default();
+            let gap = if kind == "tool" { "" } else { "\n" };
+            out.push_str(&format!("{gap}{kind}: {text}\n"));
+        }
+    }
+    // Saved text must not be able to drive the terminal it is shown on.
+    crate::textsafe::escape_controls(&out)
+}
+
 fn preview_line(text: &str) -> String {
     first_line(text, 120)
 }
@@ -2163,6 +2212,39 @@ mod tests {
     use std::fs::OpenOptions;
 
     use super::*;
+
+    #[test]
+    fn last_turns_leave_out_the_running_one() {
+        let user = |t: &str| Item::User {
+            text: t.into(),
+            images: Vec::new(),
+            labels: Default::default(),
+        };
+        let said = |t: &str| Item::Assistant { text: t.into() };
+        let items = [
+            user("one"),
+            said("1"),
+            user("two"),
+            said("2"),
+            user("three"),
+        ];
+        let text = |n, running| format_turns("T", &last_turns(&items, n, running));
+        assert_eq!(text(1, true), "T\n\nuser: two\n\nassistant: 2\n");
+        assert_eq!(text(1, false), "T\n\nuser: three\n");
+        assert_eq!(last_turns(&items, 9, true).len(), 2);
+        assert!(text(1, true).contains("two") && last_turns(&[], 3, true).is_empty());
+    }
+
+    #[test]
+    fn an_open_session_is_seen_without_taking_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        assert!(!is_open(&path));
+        let held = lock_session(&path).unwrap();
+        assert!(is_open(&path));
+        drop(held);
+        assert!(!is_open(&path));
+    }
 
     fn user(t: &str) -> Item {
         Item::user(t)

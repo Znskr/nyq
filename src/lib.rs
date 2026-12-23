@@ -392,6 +392,7 @@ async fn run() -> Result<()> {
     let resume = match &cli.command {
         Some(Command::Session {
             action: Some(SessionCommand::Resume { which }),
+            ..
         })
         | Some(Command::Resume { which }) => Some(which.clone().unwrap_or_default()),
         _ => cli
@@ -418,7 +419,8 @@ async fn run() -> Result<()> {
         cli.command,
         None | Some(Command::Resume { .. })
             | Some(Command::Session {
-                action: Some(SessionCommand::Resume { .. })
+                action: Some(SessionCommand::Resume { .. }),
+                ..
             })
     );
     anyhow::ensure!(
@@ -719,6 +721,24 @@ impl Catalog {
     }
 }
 
+/// `--effort`, `--fast` and `--no-fast`, for this run only: neither changes
+/// the saved choice.
+fn model_flags(provider: &mut dyn provider::Provider, cli: &Cli) -> Result<()> {
+    if let Some(raw) = &cli.effort {
+        let effort = commands::parse_effort(raw, &provider.efforts())?;
+        provider.set_effort(Some(effort).filter(|e| e != "auto"));
+    }
+    if let Some(on) = cli.fast_flag() {
+        anyhow::ensure!(
+            !on || provider.supports_fast(),
+            "{} has no fast mode",
+            provider.model()
+        );
+        provider.set_fast(on);
+    }
+    Ok(())
+}
+
 impl Conversation {
     /// Load what a conversation needs, resuming session `resume` if given.
     /// Without `save` it has no session.
@@ -834,8 +854,6 @@ impl Conversation {
         let home = l.home.as_path();
         let Self { agent, resumed, .. } = self;
         commands::apply_startup(agent);
-        let effort = l.cli.effort.clone();
-        let fast = l.cli.fast_flag();
         // A resumed session keeps its model unless one is given on the command line.
         if let Some(meta) = resumed
             .as_ref()
@@ -843,22 +861,7 @@ impl Conversation {
         {
             commands::restore_prefs(home, agent, meta.prefs.as_ref());
         }
-        // For this run only: neither flag changes the saved choice.
-        if let Some(raw) = &effort {
-            let effort = commands::parse_effort(raw, &agent.provider.efforts())?;
-            agent
-                .provider
-                .set_effort(Some(effort).filter(|e| e != "auto"));
-        }
-        if let Some(on) = fast {
-            anyhow::ensure!(
-                !on || agent.provider.supports_fast(),
-                "{} has no fast mode",
-                agent.provider.model()
-            );
-            agent.provider.set_fast(on);
-        }
-        Ok(())
+        model_flags(agent.provider.as_mut(), &l.cli)
     }
 
     fn footer(&self, l: &Launch) -> Footer {
@@ -2236,20 +2239,21 @@ mod tests {
         assert!(matches!(dirs.command, Some(Command::Ask { .. })));
         assert!(matches!(
             parse(&["nyq", "session", "show"]).command,
-            Some(Command::Session { action: Some(SessionCommand::Show { which, json: false }) }) if which == "last"
+            Some(Command::Session { action: Some(SessionCommand::Show { which, json: false }), .. }) if which == "last"
         ));
         assert!(matches!(
             parse(&["nyq", "session"]).command,
-            Some(Command::Session { action: None })
+            Some(Command::Session { action: None, .. })
         ));
         assert!(matches!(
             parse(&["nyq", "session", "abc123"]).command,
-            Some(Command::Session { action: Some(SessionCommand::Other(args)) }) if args == ["abc123"]
+            Some(Command::Session { action: Some(SessionCommand::Other(args)), .. }) if args == ["abc123"]
         ));
         assert!(matches!(
             parse(&["nyq", "session", "resume"]).command,
             Some(Command::Session {
-                action: Some(SessionCommand::Resume { which: None })
+                action: Some(SessionCommand::Resume { which: None }),
+                ..
             })
         ));
         assert!(matches!(
@@ -2258,22 +2262,23 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["nyq", "session", "delete", "abc"]).command,
-            Some(Command::Session { action: Some(SessionCommand::Delete { which }) }) if which == "abc"
+            Some(Command::Session { action: Some(SessionCommand::Delete { which }), .. }) if which == "abc"
         ));
         assert!(matches!(
             parse(&["nyq", "sessions", "--all", "--limit", "5", "--json"]).command,
             Some(Command::Sessions {
-                list: None,
+                action: None,
                 all: true,
                 limit: Some(5),
-                json: true
+                json: true,
+                ..
             })
         ));
         assert!(Cli::try_parse_from(["nyq", "sessions", "--limit", "0"]).is_err());
         assert!(matches!(
             parse(&["nyq", "sessions", "list", "--json"]).command,
             Some(Command::Sessions {
-                list: Some(_),
+                action: Some(_),
                 all: false,
                 json: true,
                 ..
@@ -2287,13 +2292,15 @@ mod tests {
                     which: None,
                     all: true,
                     json: true
-                })
+                }),
+                ..
             })
         ));
         assert!(matches!(
             parse(&["nyq", "session", "migrate", "abc"]).command,
             Some(Command::Session {
-                action: Some(SessionCommand::Migrate { which: Some(w), all: false, .. })
+                action: Some(SessionCommand::Migrate { which: Some(w), all: false, .. }),
+                ..
             }) if w == "abc"
         ));
         assert!(Cli::try_parse_from(["nyq", "session", "migrate"]).is_err());

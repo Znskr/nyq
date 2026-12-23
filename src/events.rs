@@ -164,6 +164,17 @@ pub fn tail(session: &Path, n: usize) -> Vec<Value> {
     all[all.len().saturating_sub(n)..].to_vec()
 }
 
+/// Whether a session's log says a turn is running; None without a record.
+pub fn turn_running(session: &Path) -> Option<bool> {
+    tail(session, usize::MAX).iter().rev().find_map(|r| {
+        match (r["agent"].as_str()?, r["kind"].as_str()?) {
+            ("root", "turn_start") => Some(true),
+            ("root", "turn_end") => Some(false),
+            _ => None,
+        }
+    })
+}
+
 /// One line per record, for `nyq session events`.
 pub fn render(records: &[Value]) -> Vec<String> {
     records
@@ -318,6 +329,21 @@ pub fn record_request(home: &Path, session: &str, r: &Recorded) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_says_whether_a_turn_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("a.jsonl");
+        assert_eq!(turn_running(&session), None);
+        let line =
+            |agent: &str, kind: &str| format!("{{\"agent\":\"{agent}\",\"kind\":\"{kind}\"}}\n");
+        let mut log = line("root", "turn_start") + &line("scout", "turn_end");
+        std::fs::write(path_for(&session), &log).unwrap();
+        assert_eq!(turn_running(&session), Some(true));
+        log += &line("root", "turn_end");
+        std::fs::write(path_for(&session), &log).unwrap();
+        assert_eq!(turn_running(&session), Some(false));
+    }
 
     #[test]
     fn outcomes_name_the_kind_of_failure() {

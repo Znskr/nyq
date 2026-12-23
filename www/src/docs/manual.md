@@ -326,7 +326,10 @@ nyq -c                      # continue the last conversation in this directory
 nyq -r 3f2a                 # resume a conversation by id prefix
 nyq resume 3f2a             # same as -r
 nyq sessions                # list this directory's conversations (--all, --limit N, --json; `nyq sessions list` too)
+nyq sessions --live         # only those open in a running nyq, with their subagents
 nyq session 3f2a            # print a transcript summary (same as `session show`; --json)
+nyq session 3f2a --tail 2   # the last two finished turns, in full
+nyq session 3f2a/scout      # what the subagent `scout` did
 nyq session resume 3f2a     # same as -r
 nyq session delete 3f2a     # delete a saved conversation
 nyq --instances 3           # three conversations in one window (see Several conversations)
@@ -2076,6 +2079,11 @@ workspace with `<ws>`, and drops images.
 model settings, last update and history length, `nyq session resume
 [last|id]` is the same as `-r`, and `nyq session delete <last|id>` removes the
 session with its artifacts, subagents, usage copy and terminal tape.
+`nyq sessions --limit 20` names the id to continue from: add `--cursor ID` for the
+next ones. `--live` lists the conversations some nyq has open, working ones first.
+`nyq session ID --tail N` prints the last N finished turns in full (also with
+`--json`), `nyq session ID/NAME` a subagent's conversation, and `nyq session --id ID`
+takes only a complete id, for scripts.
 `nyq sessions` notes how many saved sessions could not be read; `nyq doctor`
 names them (and sessions over 64 MB) with a recovery hint.
 
@@ -2127,7 +2135,7 @@ source is left unchanged, even if its header or final line is damaged.
 header, or supplies a missing header, preserving the conversation. Repeating it
 leaves a current file unchanged. Migration refuses corrupt items; recover those
 first. Both commands accept a unique filename id prefix.
-`nyq session migrate --all` migrates every saved session whose header is from
+`nyq session migrate --all` (also `nyq sessions convert`) migrates every saved session whose header is from
 an older format (what `nyq doctor` counts), with the same checks for each. A
 session that fails (a corrupt item, or open in another nyq) is left unchanged
 and listed without stopping the rest, and the command then exits non-zero;
@@ -2154,7 +2162,7 @@ to publish.
 ## Upgrades
 
 `nyq upgrade` installs the newest release of `Znskr/nyq` from GitHub:
-`--channel stable` (default) skips prereleases, `--channel latest` includes them; the
+`--channel stable` (default) skips prereleases, `--channel latest` (or `dev`) includes them; the
 choice is remembered. It downloads the archive for your platform, verifies it against
 the release's `SHA256SUMS`, validates the new binary's executable format and CPU
 architecture without running it, and atomically replaces the running executable
@@ -2224,9 +2232,10 @@ shapes are scrubbed, but the files contain your conversation and code. They are 
 with the session, and `nyq status` shows whether this is on.
 
 Every response that reports tokens (including compaction and subagents) is recorded
-privately in `<NYQ_HOME>/usage.jsonl` (default `~/.nyq/usage.jsonl`). `/usage [24h|7d|30d]`
+privately in `<NYQ_HOME>/usage.jsonl` (default `~/.nyq/usage.jsonl`). `/usage [today|24h|7d|month|30d]`
 (also `/cost`) and `nyq usage --period 7d` show provider and model totals with each
-model's share of tokens; the default is 30 days, and `/usage session` totals this
+model's share of tokens; `today` starts at midnight and `month` on the first, in your
+time zone; the default is 30 days, and `/usage session` totals this
 conversation. These are local request totals, not the subscription's live window
 counters; use `/credits` or `nyq credits` for those.
 Costs are estimates using local models.dev data in `~/.nyq/models.json` or

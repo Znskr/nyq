@@ -324,8 +324,10 @@ const MEMORY: &[ArgOption] = &[
 ];
 const USAGE: &[ArgOption] = &[
     ("session", "this session", false),
+    ("today", "since midnight", false),
     ("24h", "the last 24 hours", false),
     ("7d", "the last 7 days", false),
+    ("month", "since the first of this month", false),
     ("30d", "the last 30 days", false),
 ];
 const RESUME: &[ArgOption] = &[("last", "the newest conversation here", false)];
@@ -450,7 +452,10 @@ mod tests {
             names("/mcp", &["resource"]),
             ["list", "templates", "read", "complete"]
         );
-        assert_eq!(names("/cost", &[]), ["session", "24h", "7d", "30d"]);
+        assert_eq!(
+            names("/cost", &[]),
+            ["session", "today", "24h", "7d", "month", "30d"]
+        );
         assert!(names("/permissions", &["ask"]).is_empty());
         assert!(names("/nope", &[]).is_empty());
     }
