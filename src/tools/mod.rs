@@ -4,7 +4,7 @@
 pub(crate) mod artifacts;
 pub(crate) mod background;
 mod bash;
-pub(crate) use bash::{interrupted_run, live_tail, live_tail_of, run_shell};
+pub(crate) use bash::{cap_commands, interrupted_run, live_tail, live_tail_of, run_shell};
 mod fs;
 pub(crate) use fs::FileLedger;
 pub(crate) mod deferred;
@@ -329,6 +329,8 @@ pub struct ToolCtx {
     /// Files this session read or wrote, for the read-before-edit content-hash
     /// guard the mutating file tools enforce.
     pub file_ledger: std::sync::Arc<FileLedger>,
+    /// How this call's shell command ended, filled in when it has.
+    pub exit: std::sync::Arc<std::sync::Mutex<Option<CommandExit>>>,
     /// The exact file-write plan computed for this call's approval preview.
     /// File tools store it through interior mutability because preview takes
     /// `&ToolCtx`; dispatch moves this same context into execution. Type
@@ -378,6 +380,14 @@ pub struct ToolOutput {
     /// The command still runs: it moved to the background for a message from
     /// the user, so this is not its outcome.
     pub moved: bool,
+}
+
+/// How a shell command that ran ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommandExit {
+    /// None when a signal ended it.
+    pub code: Option<i32>,
+    pub timed_out: bool,
 }
 
 /// What an MCP server answered.

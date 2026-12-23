@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::ask::{ask_user, questions};
 use super::permission_rules::{grant_rule_in, inside, inside_any, rule_label};
-use super::{Agent, Approval, ApprovalRequest, Ui, ASK_USER};
+use super::{Agent, Approval, ApprovalRequest, Call, Ui, ASK_USER};
 use crate::permissions::Decision;
 use crate::tools::{ToolCtx, ToolOutput};
 use crate::types::Item;
@@ -331,7 +331,24 @@ struct Ready {
     taint: std::collections::BTreeSet<crate::taint::Label>,
 }
 
+/// A call's arguments; null when they are not JSON.
+pub(super) fn parsed(arguments: &str) -> Value {
+    serde_json::from_str(arguments).unwrap_or_default()
+}
+
 impl Ready {
+    /// The call as the frontend is told about it once it has run.
+    pub(super) fn call(&self) -> Call<'_> {
+        Call {
+            id: &self.id,
+            name: &self.name,
+            args: &self.args,
+            summary: &self.summary,
+            ms: Some(self.ms.load(std::sync::atomic::Ordering::Relaxed)),
+            exit: *self.ctx.exit.lock().unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+
     /// Every filesystem path the call touches (its reads and its writes),
     /// for nested-instruction lookup.
     fn touched(&self) -> Vec<PathBuf> {
@@ -566,7 +583,18 @@ impl Agent {
             // W9: `submit` belongs to the task engine, not the tool registry.
             if self.task_owns(&calls[i].1) {
                 let (id, name, arguments) = &calls[i];
+                let args = parsed(arguments);
+                let call = Call {
+                    id,
+                    name,
+                    args: &args,
+                    summary: "result",
+                    ms: None,
+                    exit: None,
+                };
+                ui.call_started(&call);
                 let out = self.task_submit(arguments, ui, cancel).await;
+                ui.call_ended(&call, &out);
                 self.record_tool_end(id, name, arguments, None, &out);
                 images.extend(self.record_result(id, name, out));
                 i += 1;
@@ -589,6 +617,7 @@ impl Agent {
             if crate::scripting::kind_of(&calls[i].1).is_some() {
                 let (id, name, arguments) = &calls[i];
                 let out = self.run_script_call(id, name, arguments, ui, cancel).await;
+                self.tell_ended(ui, &calls[i], None, &out);
                 self.record_tool_end(id, name, arguments, None, &out);
                 self.task_observe(name, arguments, &out, None);
                 self.drift_observe(name, arguments, &out, None);
@@ -628,19 +657,23 @@ impl Agent {
             for (j, p) in prepared.iter().enumerate() {
                 let f = p.footprint();
                 if j > start && !busy.accepts(&f) {
+                    self.tell_started(ui, &calls[i + start..], &prepared[start..j], cancel);
                     outs.extend(self.exec_wave(&prepared[start..j], ui, cancel).await);
                     busy = Busy::default();
                     start = j;
                 }
                 busy.add(&f);
             }
+            self.tell_started(ui, &calls[i + start..], &prepared[start..], cancel);
             outs.extend(self.exec_wave(&prepared[start..], ui, cancel).await);
             let moved = outs.iter().any(|(out, ..)| out.moved);
 
-            for (((id, name, arguments), p), (mut out, touched, footprint)) in
+            for ((call, p), (mut out, touched, footprint)) in
                 calls[i..end].iter().zip(&prepared).zip(outs)
             {
+                let (id, name, arguments) = call;
                 self.record_tool_end(id, name, arguments, p.ran(), &out);
+                self.tell_ended(ui, call, Some(p), &out);
                 if out.moved {
                     images.extend(self.record_result(id, name, out));
                     continue;
@@ -976,7 +1009,10 @@ impl Agent {
         ui: &mut dyn Ui,
         cancel: &CancellationToken,
     ) -> ToolOutput {
-        let ready = match self.prepare(id, name, arguments, ui, cancel).await {
+        let prepared = self.prepare(id, name, arguments, ui, cancel).await;
+        let call = (id.to_string(), name.to_string(), arguments.to_string());
+        self.tell_started(ui, &[call], std::slice::from_ref(&prepared), cancel);
+        let ready = match prepared {
             Prepared::Done(out) => return out,
             Prepared::Run(ready) => ready,
         };
@@ -1054,11 +1090,13 @@ impl Agent {
                     }
                     prepared.push(call);
                 }
+                self.tell_started(ui, &calls[i..end], &prepared, cancel);
                 let ran = self.exec_wave(&prepared, ui, cancel).await;
-                for (((id, name, arguments), p), (out, _, footprint)) in
-                    calls[i..end].iter().zip(&prepared).zip(ran)
+                for ((call, p), (out, _, footprint)) in calls[i..end].iter().zip(&prepared).zip(ran)
                 {
+                    let (id, name, arguments) = call;
                     self.record_tool_end(id, name, arguments, p.ran(), &out);
+                    self.tell_ended(ui, call, Some(p), &out);
                     // W9: a script's writes count like the model's own.
                     self.task_observe(
                         name,
@@ -1072,6 +1110,56 @@ impl Agent {
             }
             outs
         })
+    }
+
+    /// [`Ui::call_started`] for calls that are about to run, or were refused.
+    fn tell_started(
+        &self,
+        ui: &mut dyn Ui,
+        calls: &[(String, String, String)],
+        prepared: &[Prepared],
+        cancel: &CancellationToken,
+    ) {
+        if cancel.is_cancelled() {
+            return;
+        }
+        for (call, p) in calls.iter().zip(prepared) {
+            self.with_call(call, Some(p), |call| {
+                ui.call_started(&Call { ms: None, ..*call })
+            });
+        }
+    }
+
+    fn tell_ended(
+        &self,
+        ui: &mut dyn Ui,
+        call: &(String, String, String),
+        prepared: Option<&Prepared>,
+        out: &ToolOutput,
+    ) {
+        self.with_call(call, prepared, |call| ui.call_ended(call, out));
+    }
+
+    /// Describe a call: with what really runs, or as the model sent it.
+    fn with_call(
+        &self,
+        (id, name, arguments): &(String, String, String),
+        prepared: Option<&Prepared>,
+        tell: impl FnOnce(&Call<'_>),
+    ) {
+        if let Some(Prepared::Run(ready)) = prepared {
+            return tell(&ready.call());
+        }
+        let args = parsed(arguments);
+        let summary = self.tools.get(name).map(|t| t.summary(&args));
+        tell(&Call {
+            id,
+            name,
+            args: &args,
+            summary: summary.as_deref().unwrap_or_default(),
+            ms: None,
+            exit: None,
+        });
     }
 
     async fn exec_wave(
@@ -1424,6 +1512,7 @@ impl Agent {
         ui: &mut dyn Ui,
         cancel: &CancellationToken,
     ) -> Prepared {
+        ui.call_requested(name, arguments);
         let meta = self.tools.is_meta(name);
         if !meta && self.tools.get(name).is_none() {
             return Prepared::Done(ToolOutput::err(format!("Unknown tool `{name}`.")));
@@ -1482,6 +1571,7 @@ impl Agent {
             workset: std::sync::Arc::clone(&self.workset),
             file_ledger: self.tools.file_ledger(),
             approval_plan: Default::default(),
+            exit: Default::default(),
             delegation: None,
             deadline: self.task.turn_deadline,
             call_id: id.to_string(),

@@ -125,11 +125,26 @@ impl Agent {
                 }
                 Prepared::Done(out) => {
                     self.record_tool_end(&id, &tool, &arguments, None, &out);
+                    let summary = self.tools.get(&tool).map(|t| t.summary(&args));
+                    let call = Call {
+                        id: &id,
+                        name: &tool,
+                        args: &args,
+                        summary: summary.as_deref().unwrap_or_default(),
+                        ms: None,
+                        exit: None,
+                    };
+                    ui.call_started(&call);
+                    ui.call_ended(&call, &out);
                     request.reply(Reply::error(mcp_call::DENIED, out.content));
                 }
                 Prepared::Run(call) => {
                     heard.insert(Label::Mcp(server));
                     self.journal_started(&call.id, &call.summary);
+                    ui.call_started(&Call {
+                        ms: None,
+                        ..call.call()
+                    });
                     let tool = self.tools.get_shared(&call.name);
                     running.push(Box::pin(run_call(tool, call, request)));
                 }
@@ -189,6 +204,7 @@ impl Agent {
         self.task_observe(&call.name, &arguments, &out, Some(call.footprint.ran()));
         ui.tool_start(&call.name, &call.summary);
         ui.tool_end(&call.name, &out);
+        ui.call_ended(&call.call(), &out);
         let data = match &answer {
             // A hook that changed the text (to redact it, say) has the last word.
             Some(Answer::Json(v)) if out.content == before => match v.as_ref() {

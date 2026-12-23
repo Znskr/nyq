@@ -31,7 +31,8 @@ use std::time::Duration;
 use nu_ansi_term::Style;
 use serde_json::Value;
 
-use crate::agent::{Approval, ApprovalRequest, Approver, Ui};
+use crate::agent::{Approval, ApprovalRequest, Approver, Call, Ui};
+use crate::ask_output::RunRecord;
 use crate::tools::ToolOutput;
 use crate::types::{Item, StreamEvent};
 pub(crate) use render::one_line;
@@ -56,8 +57,18 @@ pub fn menu_or_hint(hint: &str) -> bool {
     ok
 }
 
+/// Whether plain output may be colored at all: not with `--no-color` (which
+/// is `theme::disable_colors`), `NO_COLOR` or on a dumb terminal.
+fn colors() -> bool {
+    std::env::var_os("NO_COLOR").is_none() && !theme::colors_disabled() && !dumb_terminal()
+}
+
+fn dumb_terminal() -> bool {
+    std::env::var("TERM").as_deref() == Ok("dumb")
+}
+
 fn color_err() -> bool {
-    std::env::var_os("NO_COLOR").is_none() && io::stderr().is_terminal()
+    colors() && io::stderr().is_terminal()
 }
 
 /// Non-interactive renderer: assistant text to stdout, tool activity to
@@ -70,62 +81,65 @@ pub struct PlainUi {
     pub quiet: bool,
     /// Ask y/N on stderr when stdin is a terminal instead of denying.
     pub prompt: bool,
-    /// Collects the run for `--json`.
+    /// Collects the run for `--json` and `--stream-events`.
     pub record: Option<RunRecord>,
+    /// A person reads the answer on a terminal: style it.
+    pub styled: Option<Styled>,
 }
 
-/// What `ask --json` reports about a run.
-#[derive(Default, Debug)]
-pub struct RunRecord {
-    /// All assistant text.
-    pub output: String,
-    /// Assistant text after the last tool call: the final answer.
-    pub final_output: String,
-    pub tool_calls: Vec<Value>,
-    /// Notices from the loop (e.g. reaching the step limit).
-    pub notices: Vec<String>,
+/// The answer as it is styled for a terminal, a line at a time.
+#[derive(Default)]
+pub struct Styled {
+    markdown: render::Markdown,
+    /// The line still arriving.
+    line: String,
 }
 
-impl RunRecord {
-    fn tool_start(&mut self, tool: &str, summary: &str) {
-        self.final_output.clear();
-        self.tool_calls
-            .push(serde_json::json!({"name": tool, "summary": summary, "status": "running"}));
-    }
-
-    fn tool_end(&mut self, tool: &str, output: &ToolOutput) {
-        let status = match (
-            output.is_error,
-            output.content.starts_with("The user denied"),
-        ) {
-            (false, _) => "ok",
-            (true, true) => "denied",
-            (true, false) => "error",
+impl Styled {
+    /// The finished lines once `text` was added.
+    fn push(&mut self, text: &str) -> String {
+        self.line.push_str(text);
+        let Some(end) = self.line.rfind('\n') else {
+            return String::new();
         };
-        let running = self
-            .tool_calls
-            .iter()
-            .rposition(|c| c["name"] == tool && c["status"] == "running");
-        let index = running.unwrap_or_else(|| {
-            self.tool_calls.push(serde_json::json!({"name": tool}));
-            self.tool_calls.len() - 1
-        });
-        let entry = &mut self.tool_calls[index];
-        entry["status"] = status.into();
-        entry["output"] = clip(&output.content, 4000).into();
+        let done: String = self.line.drain(..=end).collect();
+        done.lines()
+            .map(|l| self.markdown.line(l, colors()) + "\n")
+            .collect()
+    }
+
+    /// What is left at the end of a message.
+    fn finish(&mut self) -> String {
+        let left = std::mem::take(&mut self.line);
+        let shown = if left.is_empty() {
+            left
+        } else {
+            self.markdown.line(&left, colors()) + "\n"
+        };
+        self.markdown = render::Markdown::default();
+        shown
     }
 }
 
-/// At most `max` bytes of `s`, cut on a character boundary.
-fn clip(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
+/// Whether `• Working` stands on the last line of the terminal.
+static ACTIVITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn show_activity(label: &str) {
+    if dumb_terminal() {
+        return;
     }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
+    clear_activity();
+    eprint!("{}", paint(color_err(), dim(), &format!("• {label}")));
+    let _ = io::stderr().flush();
+    ACTIVITY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Remove the activity line before anything else is printed.
+pub fn clear_activity() {
+    if ACTIVITY.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        eprint!("\r\x1b[2K");
+        let _ = io::stderr().flush();
     }
-    format!("{}…", &s[..end])
 }
 
 impl PlainUi {
@@ -136,7 +150,26 @@ impl PlainUi {
             quiet: false,
             prompt: false,
             record: None,
+            styled: None,
         }
+    }
+
+    /// Say what the run waits for, where a person is watching.
+    pub fn activity(&self, label: &str) {
+        if self.styled.is_some() {
+            show_activity(label);
+        }
+    }
+
+    fn write(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        clear_activity();
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(text.as_bytes());
+        let _ = out.flush();
+        self.at_line_start = text.ends_with('\n');
     }
 }
 
@@ -187,6 +220,7 @@ fn parse_terminal_answer(input: &str, save: bool, trust_session: bool) -> Result
 /// Put a permission question to the person at the terminal (stderr/stdin).
 async fn ask_terminal(question: String, save: bool, trust_session: bool) -> Approval {
     tokio::task::spawn_blocking(move || {
+        clear_activity();
         drain_terminal_typeahead();
         let options = match (save, trust_session) {
             (true, true) => "[y/N/s(save exact action)/type `trust session`]",
@@ -269,50 +303,67 @@ impl Ui for PlainUi {
         if let Some(r) = &mut self.record {
             r.notices.push(msg.to_string());
         }
+        clear_activity();
         eprintln!("{}", sanitize_text(msg));
     }
     fn stream(&mut self, event: &StreamEvent) {
-        if let StreamEvent::Retrying(status) = event {
-            eprintln!("{}", sanitize_text(status));
+        if let Some(r) = &mut self.record {
+            r.stream(event);
         }
-        if let StreamEvent::Text(t) = event {
-            if let Some(r) = &mut self.record {
-                r.output.push_str(t);
-                r.final_output.push_str(t);
+        match event {
+            StreamEvent::Retrying(status) => {
+                clear_activity();
+                eprintln!("{}", sanitize_text(status));
             }
-            let t = sanitize_text(t);
-            if !t.is_empty() && !self.quiet {
-                let mut out = io::stdout().lock();
-                let _ = out.write_all(t.as_bytes());
-                let _ = out.flush();
-                self.at_line_start = t.ends_with('\n');
+            StreamEvent::Reasoning(_) if self.at_line_start => self.activity("Thinking"),
+            StreamEvent::Text(t) if !self.quiet => {
+                let mut text = sanitize_text(t);
+                if let Some(styled) = &mut self.styled {
+                    text = styled.push(&text);
+                }
+                self.write(&text);
             }
+            _ => {}
         }
     }
     fn end_message(&mut self) {
         if let Some(r) = &mut self.record {
-            if !r.output.is_empty() && !r.output.ends_with('\n') {
-                r.output.push('\n');
-            }
+            r.end_message();
+        }
+        if let Some(rest) = self.styled.as_mut().map(Styled::finish) {
+            self.write(&rest);
         }
         if !std::mem::replace(&mut self.at_line_start, true) {
             println!();
         }
+        clear_activity();
     }
     /// No line break: the next reply goes on from here.
-    fn end_cut_message(&mut self) {}
-    fn tool_start(&mut self, tool: &str, summary: &str) {
+    fn end_cut_message(&mut self) {
         if let Some(r) = &mut self.record {
-            r.tool_start(tool, summary);
+            r.end_cut_message();
         }
+    }
+    fn tool_start(&mut self, tool: &str, summary: &str) {
+        clear_activity();
         eprintln!("● {tool}  {}", one_line(summary, 120));
+        self.activity("Working");
     }
     fn tool_end(&mut self, tool: &str, output: &ToolOutput) {
-        if let Some(r) = &mut self.record {
-            r.tool_end(tool, output);
-        }
         if output.is_error {
+            clear_activity();
             eprintln!("  {tool} failed: {}", one_line(&output.content, 160));
+        }
+        self.activity("Working");
+    }
+    fn call_started(&mut self, call: &Call<'_>) {
+        if let Some(r) = &mut self.record {
+            r.call_started(call);
+        }
+    }
+    fn call_ended(&mut self, call: &Call<'_>, output: &ToolOutput) {
+        if let Some(r) = &mut self.record {
+            r.call_ended(call, output);
         }
     }
     async fn approve(&mut self, req: &ApprovalRequest<'_>) -> Approval {
@@ -323,6 +374,7 @@ impl Ui for PlainUi {
             let question = format!("Allow {}  {}?", req.tool, approval_line(req.summary, 120));
             return ask_terminal(question, req.save_rule.is_some(), req.trust_session).await;
         }
+        clear_activity();
         eprintln!(
             "● {}  {} — denied ({})",
             req.tool,
@@ -361,6 +413,7 @@ impl Approver for PlainApprover {
             );
             return ask_terminal(question, req.save_rule.is_some(), req.trust_session).await;
         }
+        clear_activity();
         eprintln!(
             "● {} · {}  {} — denied ({})",
             approval_line(origin, 60),
@@ -483,7 +536,10 @@ pub fn info(msg: &str) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .print_info(&msg, Style::new()),
-        None => eprintln!("{msg}"),
+        None => {
+            clear_activity();
+            eprintln!("{msg}")
+        }
     }
 }
 
@@ -524,7 +580,10 @@ pub fn error(msg: &str) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .print_error(&msg),
-        None => eprintln!("{}", paint(color_err(), style, &format!("error: {msg}"))),
+        None => {
+            clear_activity();
+            eprintln!("{}", paint(color_err(), style, &format!("error: {msg}")))
+        }
     }
 }
 
@@ -586,28 +645,13 @@ mod tests {
     }
 
     #[test]
-    fn run_record_tracks_the_final_answer_and_tool_results() {
-        let mut ui = PlainUi::new(false);
-        ui.quiet = true;
-        ui.record = Some(RunRecord::default());
-        ui.stream(&StreamEvent::Text("Looking.".into()));
-        ui.end_message();
-        ui.tool_start("bash", "ls");
-        ui.tool_end("bash", &ToolOutput::ok("a\nb"));
-        // A denied call never started.
-        ui.tool_end(
-            "write_file",
-            &ToolOutput::err("The user denied this tool call."),
-        );
-        ui.stream(&StreamEvent::Text("Two files.".into()));
-        ui.end_message();
-        let r = ui.record.unwrap();
-        assert_eq!(r.output, "Looking.\nTwo files.\n");
-        assert_eq!(r.final_output, "Two files.");
-        assert_eq!(r.tool_calls[0]["status"], "ok");
-        assert_eq!(r.tool_calls[0]["summary"], "ls");
-        assert_eq!(r.tool_calls[1]["status"], "denied");
-        assert_eq!(clip("ééé", 3), "é…");
+    fn styled_answers_come_a_line_at_a_time() {
+        let mut styled = Styled::default();
+        assert_eq!(styled.push("one"), "");
+        let shown = styled.push(" two\nthr");
+        assert!(shown.contains("one two") && shown.ends_with('\n'));
+        assert!(styled.finish().contains("thr"));
+        assert_eq!(styled.finish(), "");
     }
 
     #[test]

@@ -27,6 +27,7 @@ mod ui;
 // `crate::agent::X` path. Some are only used by tests or by other
 // workstreams' code, hence the `allow`.
 pub use ask::{AskUserTool, ASK_USER};
+pub(crate) use compact::is_context_overflow;
 pub use compact::{set_auto_compact_percent, start_auto_compact};
 pub(crate) use cutoff::final_answer;
 pub use cutoff::OutputLimit;
@@ -51,7 +52,7 @@ pub use task::TaskRuntime;
 #[cfg(test)]
 pub(crate) use test_support::test_agent;
 pub(crate) use ui::{compacted_line, short_time};
-pub use ui::{Approval, ApprovalRequest, Approver, Steering, Ui};
+pub use ui::{Approval, ApprovalRequest, Approver, Call, Steering, Ui};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

@@ -356,6 +356,7 @@ pub(crate) const VALUE_LONG: &[&str] = &[
     "--memo-file",
     "--profile",
     "--set",
+    "--timeout",
     "--instances",
 ];
 pub(crate) const VALUE_SHORT: &[char] = &['m'];

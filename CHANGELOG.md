@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **More for scripts.** `nyq ask --stream-events` prints a JSON line as each tool call
+  starts and ends, and the result last. `--json` adds `partial`, `recovery`,
+  `auth_failure`, `subagents` and cache counts, and tool calls have ids, arguments and
+  times. `--timeout SECONDS` limits every shell command, and `--no-color` turns colors
+  off. On a terminal `nyq ask` names the model, shows that it is working, styles the
+  answer and asks for permissions instead of denying them; redirected runs are as before.
 - **MCP servers, easier to set up.** `nyq mcp add NAME URL` signs in when the server asks
   (`--no-login` skips it), `login --no-browser` works over SSH, and `show`, `approve` and
   `reject` are new; `add` and `remove` take `--project`. `/mcp` opens a menu, signing in

@@ -514,17 +514,59 @@ notices to stderr. Options (after `ask`, or with `-p`):
 
 | Option | |
 |---|---|
-| `--json` | print one JSON object instead of streaming: `output` (all assistant text), `final_output` (the text after the last tool call), `exit_code`, `model`, `session_id`, `steps` (model requests), `stop_reason` (`done`, `cancelled`, `step_limit`, `time_limit`, `cost_limit`, `output_limit`, `refused` or `error`; only `done` is a finished answer), `tool_calls` (`name`, `summary`, `status` ok/error/denied, `output`), `notices` (e.g. reaching the step limit), and `error` when it failed — also for failures before the model runs, such as missing credentials |
+| `--json` | print one JSON object instead of streaming: `output` (all assistant text), `final_output` (the text after the last tool call), `exit_code`, `model`, `session_id`, `steps` (model requests), `stop_reason` (`done`, `cancelled`, `step_limit`, `time_limit`, `cost_limit`, `output_limit`, `refused` or `error`; only `done` is a finished answer), `tool_calls` (`name`, `summary`, `status` ok/error/denied, `output`), `notices` (e.g. reaching the step limit), and `error` when it failed — also for failures before the model runs, such as missing credentials. [More fields](#fields-of-the-result) |
+| `--stream-events` | print a JSON line for each event as it happens, the result last; see [Events](#events-as-they-happen). Of this and `--json` the last one given wins |
 | `--quiet` | don't print the answer (with `--json`, only the JSON) |
 | `--system TEXT` | replace the built-in base system prompt for this run, ignoring `system.md`/`append-system.md` ([system prompt](#system-prompt)); tools, skills, project instructions and environment details still follow |
 | `--no-save` | don't create or save a session (not with `-r`/`-c`) |
-| `--prompt-permissions` | when stdin is a terminal, ask `y/N/a` on stderr for each permission request instead of denying it |
+| `--prompt-permissions` | ask `y/N/a` on the terminal for each permission request instead of denying it, also when the output is redirected or with `--json`, `--stream-events` or `--quiet`. Needs a terminal on stdin |
+| `--timeout SECONDS` | stop each shell command after this long, even when the model asked for more |
+| `--no-color` | no colors, like `NO_COLOR=1` or `TERM=dumb` (for every command, not only `ask`) |
 | `--image PATH` | attach an image (repeatable), like `@path` in the prompt |
 | `--continue-recovery` | with `-r ID` or `-c`: continue that session's interrupted or cut-off answer |
+
+When stdin, stdout and stderr are all a terminal, nyq asks there for permissions. With the
+output on a terminal it also starts with a line naming the model, shows `• Working` or
+`• Thinking` while it waits, and styles the answer. Redirected output is the answer's
+plain Markdown.
 
 The exit status is 0 on success, 1 on errors, 130 after Ctrl-C and 143 after
 SIGTERM, including while waiting for piped stdin to finish; background processes
 and MCP servers are stopped either way.
+
+#### Fields of the result
+
+Besides the fields above, the `--json` object can have:
+
+| Field | |
+|---|---|
+| `partial` | `true` when the run failed or was stopped after the model had written some text |
+| `usage` | `input_tokens`, `output_tokens`, `cached_tokens`, `reasoning_tokens`, and, when there were any, `cache_read_tokens` (the same count as `cached_tokens`) and `cache_write_tokens` |
+| `subagents` | one entry per [subagent](#subagents) that worked during this command: `name`, `id` (as `nyq session` takes it) and the `usage` it added. Not part of the run's own `usage` |
+| `recovery` | when the last model request was retried or failed: `state` (`recovered`, `failed`, or `need_user` when only you can fix it), `attempt` (how often it was sent), `cause` (`offline`, `dropped`, `server`, `rate_limited`, `too_long`, `rejected`, `sign_in`, `quota` or `content_filter`), and for `need_user` also `need` and `message` |
+| `auth_failure` | when the provider refused the credential: `source` (such as `ANTHROPIC_API_KEY` or `stored by nyq`, never the key), `reason` and `http_status` |
+
+Each of `tool_calls` also has `call_id`, `arguments` (credentials masked, long texts cut),
+`started_at`, `ended_at`, `duration_ms` when it ran, and for a shell command
+`command_result` with `command`, `exit_code` (`null` when a signal ended it) and
+`timed_out`.
+
+#### Events as they happen
+
+`--stream-events` writes one JSON object per line, so a script can follow a run and keep
+its session id even when it is stopped:
+
+```jsonl
+{"type":"turn_start","session_id":"3f2a…","model":"…","provider":"openai"}
+{"type":"tool_start","call_id":"call_1","name":"read_file","target":"notes.txt"}
+{"type":"tool_end","call_id":"call_1","name":"read_file","status":"completed"}
+{"type":"result","output":"…","final_output":"…","exit_code":0}
+```
+
+`status` is `completed`, `failed` or `denied`, the last two with an `error`. `target` is
+at most 120 bytes. `result` has every field of `--json`, and comes last also when the run
+failed. A run stopped with Ctrl-C or SIGTERM has no `result` line. The answer's text is
+not streamed; progress stays on stderr.
 
 ### Typed tasks
 
