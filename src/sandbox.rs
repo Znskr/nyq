@@ -4495,6 +4495,53 @@ mod tests {
         assert!(profile(false, true).contains("(deny network*)"));
     }
 
+    /// The generated profile must be valid and hold on a real Mac: a syntax
+    /// error in it would fail every sandboxed command.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_accepts_the_profile_and_enforces_it() {
+        // Unix socket paths are limited to about 100 bytes.
+        let dir = tempfile::Builder::new()
+            .prefix("nyq")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let (secret, open) = (dir.path().join("secret"), dir.path().join("open"));
+        std::fs::write(&secret, "hidden").unwrap();
+        std::fs::write(&open, "visible").unwrap();
+        let (hidden_sock, open_sock) = (dir.path().join("a.sock"), dir.path().join("b.sock"));
+        let _hidden = std::os::unix::net::UnixListener::bind(&hidden_sock).unwrap();
+        let _open = std::os::unix::net::UnixListener::bind(&open_sock).unwrap();
+        for network in [true, false] {
+            let profile = seatbelt_profile_with_credentials(
+                &[],
+                network,
+                &GitTargets::default(),
+                true,
+                false,
+                &[secret.clone(), hidden_sock.clone()],
+            );
+            let run = |program: &str, args: &[&std::ffi::OsStr]| {
+                std::process::Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", &profile, program])
+                    .args(args)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap()
+            };
+            let read = run("/bin/cat", &[open.as_os_str()]);
+            assert!(read.status.success(), "network {network}: {read:?}");
+            let read = run("/bin/cat", &[secret.as_os_str()]);
+            assert!(!read.status.success(), "network {network}: {read:?}");
+            let connect = |sock: &Path| {
+                run("/usr/bin/nc", &["-zU".as_ref(), sock.as_os_str()])
+                    .status
+                    .success()
+            };
+            assert!(!connect(&hidden_sock), "network {network}");
+            assert_eq!(connect(&open_sock), network);
+        }
+    }
+
     #[test]
     fn custom_cargo_and_npm_credential_locations_are_masked() {
         let home = tempfile::tempdir().unwrap();
