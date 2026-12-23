@@ -29,6 +29,11 @@
   over the screen, and `NYQ_TRACE_LOG=PATH` alone turns the log on. A recording shows its
   path, `NYQ_RECORD=PATH` replaces an existing file, and `NYQ_DEBUG_RECORD=1` records like
   `--record`, which now also works when a recorded session is resumed.
+- **More in `/trace`.** It now writes JSON Lines with the transcript, tool calls with
+  their timing, arguments and results, the last failures of each kind, reviews of auto
+  mode, git, settings with their origin, skills, MCP servers and subagents. On macOS the
+  file itself is copied. A crash of the terminal UI saves a report, prints its path and is
+  in traces for a day.
 - **Fixes.** One wrong value in `settings.toml` no longer discards the whole file.
   `nyq mcp add NAME https://…` adds a remote server instead of a command, and
   `/mcp add NAME -- COMMAND` works. Trusted project MCP servers start in editors

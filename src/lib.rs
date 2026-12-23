@@ -581,6 +581,15 @@ async fn run() -> Result<()> {
     }
 
     let failed = finish(converse(&l, &mut c, &mut tui, &catalog, text, pick).await);
+    let mut report = None;
+    if let Some(e) = &failed {
+        let around = diagnostics::Surroundings {
+            home: &l.home,
+            mcp: mcp_states(&c.mcp, &c.servers),
+            renderer: tui.screen().diagnostics(),
+        };
+        report = Some(diagnostics::save_error(&c.agent, &around, &format!("{e:#}")).await);
+    }
     tui.failed = failed.map(|e| format!("{e:#}"));
     tui.saved = c.saved();
     let mut c = Some(c);
@@ -594,6 +603,9 @@ async fn run() -> Result<()> {
     drop(tui);
     let stuck = instances::wait_for_others(instance::FIRST, QUIT_GRACE).await;
     drop(terminal);
+    if let Some(line) = report {
+        eprintln!("{line}");
+    }
     let relaunch = instances::take_relaunch();
     let saved = instances::take_saved();
     if relaunch.is_none() {
@@ -1216,6 +1228,7 @@ async fn converse(
                     tui,
                     home,
                     templates,
+                    mcp: mcp_states(mcp, servers),
                 };
                 if let Err(e) = commands::run(cmd, &args, ctx).await {
                     ui::error(&format!("{e:#}"));
@@ -1393,6 +1406,14 @@ fn load_permissions(home: &Path, cwd: &Path) -> permissions::Permissions {
         ui::error(w);
     }
     perms
+}
+
+/// Each configured MCP server that was started, and its state.
+fn mcp_states(mcp: &mcp::McpManager, servers: &[mcp::ServerConfig]) -> Vec<(String, mcp::Status)> {
+    servers
+        .iter()
+        .filter_map(|s| Some((s.name.clone(), mcp.status(&s.name)?)))
+        .collect()
 }
 
 fn sandbox_label(policy: &sandbox::Policy) -> String {

@@ -318,6 +318,8 @@ pub struct Ctx<'a> {
     pub tui: &'a Tui,
     pub home: &'a Path,
     pub templates: &'a [Template],
+    /// Each MCP server and its state.
+    pub mcp: Vec<(String, crate::mcp::Status)>,
 }
 
 pub async fn run(cmd: &str, args: &[&str], ctx: Ctx<'_>) -> Result<()> {
@@ -326,6 +328,7 @@ pub async fn run(cmd: &str, args: &[&str], ctx: Ctx<'_>) -> Result<()> {
         tui,
         home,
         templates,
+        mcp,
     } = ctx;
     match cmd {
         "/settings" if ui::menu_or_hint(SETTINGS_HINT) => tui.screen().open_settings(Category::All),
@@ -518,43 +521,36 @@ pub async fn run(cmd: &str, args: &[&str], ctx: Ctx<'_>) -> Result<()> {
             ));
         }
         "/trace" => {
-            let sandbox = tui.screen().footer.sandbox.clone();
-            let info = crate::diagnostics::TraceInfo {
-                provider: agent.provider.name(),
-                model: agent.provider.model(),
-                effort: agent.provider.effort(),
-                fast: agent.provider.fast(),
-                sandbox: &sandbox,
-                yolo: agent.permission_mode.is_yolo(),
-                permission_mode: agent.permission_mode.as_str(),
-                session_id: agent.session.as_ref().map(|s| s.id.as_str()),
-                context_tokens: agent.context_tokens,
-                context_window: agent.context_window,
-                usage: agent.usage,
-                records: agent
-                    .session
-                    .as_ref()
-                    .map(|s| crate::events::tail(&s.path, crate::diagnostics::RECENT_RECORDS))
-                    .unwrap_or_default(),
+            let around = crate::diagnostics::Surroundings {
+                home,
+                mcp,
+                renderer: tui.screen().diagnostics(),
             };
-            let trace = crate::diagnostics::trace(&info, &agent.items);
+            let trace = crate::diagnostics::trace(agent, &around).await;
             let path = crate::diagnostics::write_trace(home, &trace)?;
             let text = path.display().to_string();
-            tui.screen().copy_osc52(&text);
             let copied = {
                 let text = text.clone();
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    tokio::task::spawn_blocking(move || ui::tui::copy_native(&text)),
-                )
-                .await
+                let copy = move || {
+                    if crate::diagnostics::copy_file(&path) {
+                        return Some("file copied");
+                    }
+                    ui::tui::copy_native(&text).map(|_| "path copied")
+                };
+                let copy = tokio::task::spawn_blocking(copy);
+                tokio::time::timeout(std::time::Duration::from_secs(3), copy).await
             };
-            let via = if matches!(copied, Ok(Ok(Some(_)))) {
-                "path copied"
-            } else {
-                "path copied via the terminal"
+            let via = match copied {
+                Ok(Ok(Some(via))) => via,
+                _ => "path copied via the terminal",
             };
-            ui::info(&format!("  Wrote a diagnostic trace to {text} ({via}). Secrets are redacted; read it before sharing."));
+            if via != "file copied" {
+                tui.screen().copy_osc52(&text);
+            }
+            ui::info(&format!("  Wrote a diagnostic trace to {text} ({via}). It holds the conversation, file names and settings, with secrets redacted; read it before sharing."));
+            if crate::diagnostics::has_crash(&trace) {
+                ui::info("  It includes the report of the last crash.");
+            }
         }
         other => anyhow::bail!("unknown command {other}"),
     }

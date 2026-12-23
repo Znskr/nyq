@@ -87,6 +87,12 @@ pub fn describe() -> Option<String> {
     Some(format!("{scopes} → {}", t.path.display()))
 }
 
+/// The log being written; None when tracing is off.
+pub fn path() -> Option<PathBuf> {
+    let guard = TRACER.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map(|t| t.path.clone())
+}
+
 /// Write one line for `scope` when that scope is traced. `msg` is only
 /// built when it will be written.
 pub fn log(scope: &str, msg: impl FnOnce() -> String) {

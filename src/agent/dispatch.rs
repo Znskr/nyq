@@ -1914,9 +1914,12 @@ parameters: {}",
                 None
             }
             Decision::Classify => {
+                let started = std::time::Instant::now();
                 let (review, classifier_preview) = self
                     .auto_review(id, name, arguments, &policy_args, &ctx, &taint, cancel)
                     .await;
+                let ms = started.elapsed().as_millis() as u64;
+                self.record_auto_review(id, name, &summary, &review, ms);
                 reviewed_preview = classifier_preview;
                 if let Some(usage) = review.usage {
                     self.account_usage(Some(usage), ui);
@@ -4142,6 +4145,13 @@ mod tests {
             &runs,
             vec![call(), decision("deny", "touches production"), done()],
         );
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("s.jsonl");
+        agent.events.trace = Some(crate::events::Trace {
+            path: crate::events::path_for(&log),
+            agent: "root".into(),
+            parent_call: None,
+        });
         agent.taint.trust_untrusted_for_session();
         let mut ui = ScriptUi {
             answer: Approval::Yes,
@@ -4162,6 +4172,14 @@ mod tests {
             "{:?}",
             results(&agent)
         );
+        let recorded = crate::events::tail(&log, 100);
+        let review = recorded.iter().find(|r| r["kind"] == "auto_review");
+        let review = review.expect("the review is recorded");
+        assert_eq!(
+            (&review["call_id"], &review["decision"]),
+            (&"1".into(), &"deny".into())
+        );
+        assert_eq!(review["reason"], "touches production");
 
         let runs = std::sync::Arc::new(AtomicUsize::new(0));
         let mut agent = scripted(

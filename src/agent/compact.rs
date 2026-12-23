@@ -833,7 +833,9 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Result<bool> {
         let started = std::time::Instant::now();
+        let before = self.context_tokens;
         let result = self.summarize_span(split, cached, ui, cancel).await;
+        self.record_compaction(&result, before, started.elapsed().as_millis() as u64);
         match result {
             Ok(true) => ui.compacted(started.elapsed()),
             _ => ui.compacting(None),
@@ -2515,12 +2517,24 @@ mod tests {
         agent.push(says_done("ok"));
         agent.submitted = 2;
         agent.context_tokens = 900;
+        let logs = tempfile::tempdir().unwrap();
+        let session = logs.path().join("s.jsonl");
+        agent.events.trace = Some(crate::events::Trace {
+            path: crate::events::path_for(&session),
+            agent: "root".into(),
+            parent_call: None,
+        });
         let mut ui = NoticeCatch(Vec::new());
         let end = agent
             .turn(Item::user("go on"), &mut ui, CancellationToken::new())
             .await
             .unwrap();
         assert!(matches!(end, TurnEnd::Done));
+        let recorded = crate::events::tail(&session, 100);
+        let failed = recorded.iter().find(|r| r["kind"] == "compaction");
+        let failed = failed.expect("the attempt is recorded");
+        assert_eq!(failed["outcome"], "error");
+        assert!(failed["error"].as_str().unwrap().contains("is down"));
         assert_eq!(agent.items[0], Item::user("first"));
         assert_eq!(agent.items.last(), Some(&says_done("done")));
         // One attempt for the turn's three requests, and one notice.

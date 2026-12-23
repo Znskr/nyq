@@ -2941,6 +2941,16 @@ impl Screen {
 
     /// Copy text to the clipboard: a native tool when one is available, and
     /// always the OSC 52 terminal escape (works over SSH in most terminals).
+    /// What a trace says about the screen.
+    pub fn diagnostics(&self) -> serde_json::Value {
+        serde_json::json!({
+            "width": self.width, "height": self.height, "pane_rows": self.pane_rows,
+            "cursor_row": self.cursor_row, "rows_missed_off_screen": self.missed,
+            "queued_messages": self.queue.len(), "style": crate::settings::current().ui_style,
+            "keyboard_enhanced": KEYBOARD_ENHANCED.load(Ordering::SeqCst),
+        })
+    }
+
     pub fn copy_osc52(&mut self, text: &str) {
         use base64::Engine;
         let osc = format!(
@@ -4181,10 +4191,8 @@ impl Screen {
         }
         let busy = self.is_busy();
         let was_empty = self.editor.is_empty();
-        let again = self
-            .interrupt_armed
-            .take()
-            .is_some_and(|at| at.elapsed() < INTERRUPT_WINDOW);
+        let gap = self.interrupt_armed.take().map(|at| at.elapsed());
+        let again = gap.is_some_and(|gap| gap < INTERRUPT_WINDOW);
         self.hint = None;
         let action = self.editor.handle_key(key, busy);
         // An image lives as long as its token: deleting it drops the image.
@@ -4245,6 +4253,11 @@ impl Screen {
                 }
             }
             Action::Interrupt => {
+                if busy {
+                    let key = self.keys.hint(KeyAction::Interrupt);
+                    let key = key.as_deref().unwrap_or("Esc");
+                    crate::diagnostics::key_stop(self.instance, key, gap);
+                }
                 self.interrupt();
                 if !busy && !self.editor.is_empty() {
                     if let Some(key) = self.keys.hint(KeyAction::Interrupt) {
@@ -4259,6 +4272,7 @@ impl Screen {
             }
             Action::CtrlC { exit } => {
                 if busy && was_empty {
+                    crate::diagnostics::key_stop(self.instance, "Ctrl+C", None);
                     self.interrupt();
                 } else if exit && !busy {
                     let _ = commands.send(Command::Exit);
@@ -4727,6 +4741,7 @@ impl Tui {
         commands: Vec<(String, String)>,
     ) -> io::Result<(Self, Terminal)> {
         let history = super::history::load(&home.join("history"), &footer.cwd);
+        let crash_home = home.clone();
         let screen = Arc::new(Mutex::new(Screen::new(
             footer,
             Editor::new(history, commands),
@@ -4764,6 +4779,11 @@ impl Tui {
         std::panic::set_hook(Box::new(move |info| {
             restore_terminal();
             prev(info);
+            let _ = writeln!(
+                io::stderr(),
+                "{}",
+                crate::diagnostics::save_panic(&crash_home, info)
+            );
         }));
         let (tx, rx) = mpsc::unbounded_channel();
         let id = crate::instance::FIRST;
@@ -6802,6 +6822,11 @@ mod tests {
         assert!(!cancel.is_cancelled());
         press(&mut s, KeyCode::Esc);
         assert!(cancel.is_cancelled());
+        // A trace can say which key it was and how far apart the presses were.
+        let stops = crate::diagnostics::noted("key_stop");
+        assert!(stops
+            .iter()
+            .any(|k| k["key"] == "esc" && k["gap_ms"].is_u64()));
     }
 
     #[test]

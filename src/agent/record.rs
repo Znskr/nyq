@@ -113,6 +113,49 @@ impl Agent {
         }
     }
 
+    /// What the safety reviewer of auto mode decided about a call.
+    pub(super) fn record_auto_review(
+        &self,
+        id: &str,
+        name: &str,
+        summary: &str,
+        review: &crate::classifier::ReviewResult,
+        ms: u64,
+    ) {
+        use crate::classifier::Verdict;
+        let decision = match &review.verdict {
+            _ if review.cancelled => "cancelled",
+            Verdict::Allow { .. } => "allow",
+            Verdict::Ask { .. } => "ask",
+            Verdict::Deny { .. } => "deny",
+        };
+        self.step_event(
+            "auto_review",
+            json!({
+                "call_id": id, "tool": name, "summary": summary, "decision": decision,
+                "reason": crate::diagnostics::redact(review.verdict.reason()),
+                "reviewer_failed": review.fallback, "ms": ms,
+            }),
+        );
+    }
+
+    /// How a compaction ended; `before` is the context's size before it.
+    pub(super) fn record_compaction(&self, result: &Result<bool>, before: u64, ms: u64) {
+        let outcome = match result {
+            Ok(true) => "ok",
+            Ok(false) => "cancelled",
+            Err(_) => "error",
+        };
+        let mut fields = json!({
+            "outcome": outcome, "tokens_before": before, "tokens_after": self.context_tokens,
+            "ms": ms,
+        });
+        if let Err(e) = result {
+            fields["error"] = format!("{e:#}").into();
+        }
+        self.event("compaction", fields);
+    }
+
     /// One answered call. `ran` is what ran and for how long; None for a call
     /// answered without running (denied, blocked, invalid, interrupted).
     pub(super) fn record_tool_end(

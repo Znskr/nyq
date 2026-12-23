@@ -2417,13 +2417,42 @@ To turn auto-upgrade off, set `auto_upgrade = false` in `~/.nyq/settings.toml`
 ## Usage and diagnostics
 
 `/feedback` opens the [issue page](https://github.com/Znskr/nyq/issues/new).
-`/trace` writes a diagnostic bundle to `~/.nyq/traces/` (mode 0600: version,
-platform, model, settings, the last 50 conversation events as short excerpts and the
-newest diagnostic records, with keys, tokens and passwords redacted) and copies its path.
+`/trace` writes a private file to `~/.nyq/traces/` (mode 0600) and copies its path; on
+macOS it copies the file itself. **It holds your conversation, file names, commit
+messages and settings.** Keys, tokens and passwords that nyq recognizes are redacted,
+but read it before you share it.
+
+The file is JSON Lines: one record per line, whose `type` says what it holds. The first
+is `nyq_trace` with the `format_version`; the last is `end`, whose `records` counts the
+ones before it, so a trace without it was cut off. Skip types and fields you do not know.
+
+| Records | What they hold |
+|---|---|
+| `summary` | platform, terminal, model, permission mode, sandbox, workspace, session, context and tokens |
+| `problems`, `problem` | the newest three failures of each `kind`: `tool_call`, `network_call`, `compaction`, `model_catalog`, `output_limit`, `mcp_server` |
+| `tool_calls`, `tool_call`, `failed_tool_call` | the last 50 calls and the last 32 failed ones, with `call_id`, outcome, time in `ms`, arguments and result |
+| `network`, `network_call`, `failed_network_call` | model requests with time, attempts and tokens, and the last 32 failed ones |
+| `compaction`, `compaction_event`, `failed_compaction_event` | compactions and how they ended |
+| `model_catalog`, `failed_model_catalog_event` | model lists that could not be fetched |
+| `auto_reviews`, `auto_review`, `held_auto_review` | what the reviewer of auto mode decided and why, and the last 32 calls it held |
+| `turn`, `key_stops`, `key_stop` | turns, and each `Esc` or `Ctrl+C` in the input that stopped one |
+| `subagents`, `subagent`, `permissions` | the session's named subagents, and what "don't ask again" allows |
+| `last_crash`, `last_crash_record` | the last crash report, for 24 hours |
+| `git`, `setting`, `skill`, `skill_problem`, `mcp_server`, `renderer_state` | the branch, changed files and last 5 commits; settings that are not the default and where they come from; skills; servers; the screen |
+| `transcript`, `transcript_entry` | the last 400 conversation entries; long texts lose their middle |
+| `trace_log`, `trace_log_line` | the end of the [debug log](#environment-and-limits), when one is on |
+
+```bash
+jq -c 'select(.type == "failed_tool_call") | {tool, outcome, ms}' ~/.nyq/traces/trace-*.jsonl
+```
+
+When the terminal UI stops on an unexpected error, nyq saves
+`~/.nyq/diagnostics/last-crash.jsonl` (mode 0600) and prints its path. After a panic it
+holds the message and where it happened. The next crash replaces it.
 
 Each session keeps diagnostic records in `<id>.events` next to its transcript (mode
 0600, at most 4 MB, deleted with the session): turns, model requests with timing,
-retries and token counts, and each tool call with a short redacted summary and how it
+retries and token counts, compactions, reviews of auto mode, and each tool call with a short redacted summary and how it
 ended (`ok`, `failed`, `tool_error`, `denied`, `blocked`, `cancelled`, `unknown` or
 `invalid`). They hold no message text or tool output.
 `nyq session events [ID] [--limit N] [--json]` prints them.

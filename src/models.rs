@@ -245,6 +245,9 @@ pub async fn list(home: &Path) -> (Vec<ModelChoice>, Vec<String>) {
     warnings.extend(hosted.1);
     choices.extend(custom.0);
     warnings.extend(custom.1);
+    for why in &warnings {
+        crate::diagnostics::catalog_failed(why);
+    }
     (choices, warnings)
 }
 
