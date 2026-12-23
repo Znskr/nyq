@@ -1466,6 +1466,24 @@ spelling and at their canonical target. Linux masks them with private mounts
 and refuses the command when that protection cannot be established; macOS
 denies the reads in the Seatbelt profile.
 `NYQ_SANDBOX_ALLOW_CREDENTIALS=1` is the explicit override.
+
+Secret environment variables do not reach sandboxed commands either. nyq drops
+names that contain a word such as `TOKEN`, `SECRET`, `PASSWORD`, `KEY`, `PAT` or
+`CREDENTIALS` (`GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `OPENAI_API_KEY`), the
+`SSH_AUTH_SOCK` agent, and Git's `GIT_CONFIG*`, `GIT_SSH*` and askpass variables. A
+secret in a variable with an ordinary name, such as a password inside
+`DATABASE_URL`, still passes. If a command needs one of them, for example `gh` or a
+`git push` with `--allow-network`, name it in your own `~/.nyq/settings.toml` (a
+project settings file cannot set this):
+
+```toml
+sandbox_env_passthrough = ["GITHUB_TOKEN"]
+```
+
+Every sandboxed command can then read that variable, so prefer a token with few
+rights. `--profile ci` uses only `ci_env_passthrough`. In other profiles hooks, `!cmd` and
+`--sandbox off` keep your full environment.
+
 `--allow-network` lifts the network block, `--sandbox read-only` also protects the
 workspace, and `--sandbox off` runs commands with your full permissions. Linux uses
 Landlock (kernel 5.13+, TCP rules need 6.7+) plus a seccomp filter that fails
@@ -1589,7 +1607,7 @@ impossible, especially in unattended CI use; scans of attacker-controlled files
 such as `.gitattributes`, `.gitmodules` and repo-local git config can race their
 later use even when the last validation is immediately before command construction
 (the final construction-to-`exec` window remains); and user-level escape hatches
-collapse otherwise careful boundaries. Treat `ci_env_passthrough`,
+collapse otherwise careful boundaries. Treat `ci_env_passthrough`, `sandbox_env_passthrough`,
 `ci_allow_network_git`, `macos_allow_pasteboard`, `sandbox_shared_caches`,
 `NYQ_SANDBOX_ALLOW_CREDENTIALS=1` and `--sandbox off` as high-impact overrides:
 never paste them from untrusted instructions, and review active settings before

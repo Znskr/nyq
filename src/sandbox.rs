@@ -347,6 +347,15 @@ fn canonical_variants(path: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Variables that locate a credential store but whose names the environment
+/// scrub drops. Like the redirected cache homes, their values are carried to
+/// the Linux helper as `NYQ_SANDBOX_SOURCE_<name>` so the store stays masked.
+const SCRUBBED_STORE_VARS: [&str; 3] = [
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "GIT_CONFIG_GLOBAL",
+    "SSH_AUTH_SOCK",
+];
+
 fn push_credential(out: &mut Vec<PathBuf>, path: PathBuf) {
     for variant in canonical_variants(&path) {
         if !variant.as_os_str().is_empty()
@@ -504,6 +513,11 @@ fn credential_paths_with(
     }
     if let Some(p) = env("SSH_AUTH_SOCK") {
         push(p);
+    }
+    for name in SCRUBBED_STORE_VARS {
+        if let Some(p) = env(&format!("NYQ_SANDBOX_SOURCE_{name}")) {
+            push(p);
+        }
     }
     // Sockets of the desktop's credential services. The Linux socket filter
     // closes them too; this still holds when Unix sockets are allowed.
@@ -1383,8 +1397,15 @@ pub fn shell_command(
     };
     let mut c = shell_process(&argv);
     c.current_dir(cwd);
-    if crate::envscrub::enabled() {
-        // The helper process and the shell it spawns both inherit this set.
+    // The helper process and the shell it spawns both inherit the scrubbed set.
+    if policy.mode != Mode::Off {
+        crate::envscrub::apply_sandbox(&mut c, &crate::envscrub::sandbox_passthrough());
+        for name in SCRUBBED_STORE_VARS {
+            if let Some(path) = std::env::var_os(name) {
+                c.env(format!("NYQ_SANDBOX_SOURCE_{name}"), path);
+            }
+        }
+    } else if crate::envscrub::enabled() {
         crate::envscrub::apply(&mut c, &crate::envscrub::passthrough());
     }
     if let Some(plan) = cache_plan {
@@ -4355,6 +4376,31 @@ mod tests {
         ] {
             let expected = effective.join(rel);
             assert!(paths.contains(&expected), "missing {expected:?}");
+        }
+    }
+
+    /// A store located by a variable the scrub drops must be carried to the
+    /// helper, or the scrub would unmask it.
+    #[test]
+    fn stores_named_by_scrubbed_variables_stay_masked() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        credential_paths_with(&[], &|name| {
+            asked.borrow_mut().push(name.to_string());
+            None
+        });
+        for name in asked.into_inner() {
+            if !name.starts_with("NYQ_SANDBOX_SOURCE_") && crate::envscrub::denied_in_sandbox(&name)
+            {
+                assert!(SCRUBBED_STORE_VARS.contains(&name.as_str()), "{name}");
+            }
+        }
+        let store = std::env::temp_dir().join("nyq-custom-store");
+        for name in SCRUBBED_STORE_VARS {
+            let paths = credential_paths_with(&[], &|asked| {
+                (asked == format!("NYQ_SANDBOX_SOURCE_{name}"))
+                    .then(|| store.clone().into_os_string())
+            });
+            assert!(paths.contains(&store), "{name}");
         }
     }
 

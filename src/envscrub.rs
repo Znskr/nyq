@@ -1,9 +1,13 @@
-//! Environment passed to shells and tool processes under `--profile ci`.
+//! Environment passed to sandboxed commands, and under `--profile ci` to every
+//! shell and tool process.
 //!
 //! A pull request can put instructions in the checkout. Those instructions
 //! must not be able to read CI credentials out of the ambient environment.
 //! Ordinary names (`PATH`, `GITHUB_SHA`) stay. Secret-bearing names are
-//! removed unless the user listed them in `ci_env_passthrough`.
+//! removed unless the user listed them in `ci_env_passthrough`. Outside CI a
+//! sandboxed command loses them too, unless listed in
+//! `sandbox_env_passthrough`: the sandbox hides credential files, and the same
+//! credentials must not reach the command through a variable.
 
 use std::ffi::{OsStr, OsString};
 
@@ -46,6 +50,14 @@ pub(crate) fn passthrough() -> Vec<String> {
     crate::settings::current().ci_env_passthrough
 }
 
+/// The names that survive the scrub of a sandboxed command.
+pub(crate) fn sandbox_passthrough() -> Vec<String> {
+    if enabled() {
+        return passthrough();
+    }
+    crate::settings::current().sandbox_env_passthrough
+}
+
 fn names_equal(a: &str, b: &str) -> bool {
     #[cfg(windows)]
     {
@@ -82,6 +94,23 @@ pub(crate) fn denied(name: &str) -> bool {
     EXPLICIT.iter().any(|exact| *exact == upper) || upper.starts_with("ACTIONS_ID_TOKEN_REQUEST_")
 }
 
+/// True when `name` must not be inherited by a sandboxed command: what CI
+/// drops, SSH agent handles, and names with a word such as in `GITHUB_PAT`
+/// or `GOOGLE_APPLICATION_CREDENTIALS`.
+pub(crate) fn denied_in_sandbox(name: &str) -> bool {
+    denied(name)
+        || name.to_ascii_uppercase().split('_').any(|word| {
+            matches!(
+                word,
+                "PAT" | "CREDENTIAL" | "CREDENTIALS" | "PASSPHRASE" | "TOKENS" | "SECRETS"
+            )
+        })
+        || matches!(
+            name.to_ascii_uppercase().as_str(),
+            "SSH_AUTH_SOCK" | "SSH_AGENT_PID"
+        )
+}
+
 /// Drop secret-bearing variables. `passthrough` is the only way a denied
 /// name is kept. Names that are not valid Unicode are dropped: they cannot
 /// be matched against the allow list.
@@ -89,12 +118,20 @@ pub(crate) fn scrub(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
     passthrough: &[String],
 ) -> Vec<(OsString, OsString)> {
+    scrub_with(vars, passthrough, denied)
+}
+
+fn scrub_with(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    passthrough: &[String],
+    denied: fn(&str) -> bool,
+) -> Vec<(OsString, OsString)> {
     vars.into_iter()
-        .filter(|(name, _)| keep(name, passthrough))
+        .filter(|(name, _)| keep(name, passthrough, denied))
         .collect()
 }
 
-fn keep(name: &OsStr, passthrough: &[String]) -> bool {
+fn keep(name: &OsStr, passthrough: &[String], denied: fn(&str) -> bool) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
@@ -110,6 +147,13 @@ fn keep(name: &OsStr, passthrough: &[String]) -> bool {
 /// sees the original ambient secrets.
 pub(crate) fn apply(cmd: &mut tokio::process::Command, passthrough: &[String]) {
     let kept = scrub(std::env::vars_os(), passthrough);
+    cmd.env_clear();
+    cmd.envs(kept);
+}
+
+/// [`apply`] for a sandboxed command.
+pub(crate) fn apply_sandbox(cmd: &mut tokio::process::Command, passthrough: &[String]) {
+    let kept = scrub_with(std::env::vars_os(), passthrough, denied_in_sandbox);
     cmd.env_clear();
     cmd.envs(kept);
 }
@@ -193,6 +237,39 @@ mod tests {
         ] {
             assert!(!kept.iter().any(|n| n == gone), "{gone} kept: {kept:?}");
         }
+    }
+
+    #[test]
+    fn sandbox_scrub_drops_forge_and_cloud_credentials() {
+        for gone in [
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITLAB_ACCESS_TOKEN",
+            "CI_JOB_TOKEN",
+            "GITHUB_PAT",
+            "BITBUCKET_APP_PASSWORD",
+            "AWS_ACCESS_KEY_ID",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GPG_PASSPHRASE",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_SSH_COMMAND",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(denied_in_sandbox(gone), "{gone} kept");
+        }
+        for stay in [
+            "PATH",
+            "PATTERN",
+            "CARGO_HOME",
+            "GIT_AUTHOR_NAME",
+            "TOKENIZERS_PARALLELISM",
+            "XDG_RUNTIME_DIR",
+        ] {
+            assert!(!denied_in_sandbox(stay), "{stay} dropped");
+        }
+        let vars = ["GITHUB_PAT", "GITHUB_TOKEN"].map(|n| (n.into(), "x".into()));
+        let kept = scrub_with(vars, &["GITHUB_PAT".into()], denied_in_sandbox);
+        assert_eq!(kept, [("GITHUB_PAT".into(), "x".into())]);
     }
 
     #[test]

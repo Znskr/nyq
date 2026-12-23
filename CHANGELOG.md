@@ -36,6 +36,9 @@
   a command cannot use your SSH agent, keyring or Docker. Set
   `NYQ_SANDBOX_UNIX=1` if you need them. The sandbox also hides the credentials
   of `git`, `gh`, `glab`, `tea` and `hub` in more locations.
+- **Secret environment variables no longer reach sandboxed commands.** Names such
+  as `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY` and `SSH_AUTH_SOCK` are dropped. List the
+  ones your commands need in `sandbox_env_passthrough` in `~/.nyq/settings.toml`.
 
 ## v0.0.3
 

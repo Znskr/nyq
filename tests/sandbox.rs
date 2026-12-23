@@ -251,6 +251,75 @@ exit 0
 }
 
 #[test]
+fn secret_environment_variables_need_an_opt_in() {
+    if !landlock_available() {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let nyq_home = home.path().join(".nyq");
+    std::fs::create_dir_all(&nyq_home).unwrap();
+    // The variable is dropped, but the store it names must stay masked.
+    let aws = home.path().join("aws-store");
+    std::fs::write(&aws, "aws-secret\n").unwrap();
+    let run = |settings: &str, sandbox: &str| {
+        std::fs::write(nyq_home.join("settings.toml"), settings).unwrap();
+        let probe = r#"echo "env: ${GITHUB_TOKEN:-none} ${MY_PAT:-none} $PLAIN ${AWS_SHARED_CREDENTIALS_FILE:-none}."
+cat "$HOME/aws-store" 2>/dev/null || echo masked"#;
+        let args = json!({"command": probe}).to_string();
+        let call = delta(
+            json!({"tool_calls": [{"index": 0, "id": "env", "type": "function",
+            "function": {"name": "bash", "arguments": args}}]}),
+        );
+        let (url, seen) =
+            fake_model_server(vec![vec![call], vec![delta(json!({"content": "done"}))]]);
+        let out = Command::new(env!("CARGO_BIN_EXE_nyq"))
+            .args(["--print", "--yolo", "--sandbox", sandbox, "show it"])
+            .current_dir(work.path())
+            .env("HOME", home.path())
+            .env("NYQ_HOME", &nyq_home)
+            .env("NYQ_BASE_URL", &url)
+            .env("NYQ_MODEL", "fake-model")
+            .env("GITHUB_TOKEN", "tok")
+            .env("MY_PAT", "pat")
+            .env("PLAIN", "yes")
+            .env("AWS_SHARED_CREDENTIALS_FILE", &aws)
+            .env_remove("NYQ_API_KEY")
+            .env_remove("NYQ_PROVIDER")
+            .env_remove("NYQ_SANDBOX_ALLOW_CREDENTIALS")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let messages = seen.lock().unwrap()[1]["messages"].clone();
+        let result = messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap();
+        result["content"].as_str().unwrap().to_string()
+    };
+    let default = run("", "workspace-write");
+    assert!(default.contains("env: none none yes none."), "{default}");
+    assert!(default.contains("masked"), "{default}");
+    let opted = run(
+        "sandbox_env_passthrough = [\"GITHUB_TOKEN\"]\n",
+        "workspace-write",
+    );
+    assert!(opted.contains("env: tok none yes none."), "{opted}");
+    // Without a sandbox the command has the user's full environment.
+    let open = run("", "off");
+    assert!(open.contains("env: tok pat yes /"), "{open}");
+    assert!(open.contains("aws-secret"), "{open}");
+}
+
+#[test]
 fn writes_only_inside_allowed_roots() {
     if !landlock_available() {
         return;
