@@ -407,7 +407,7 @@ The input always accepts text, even while nyq is working:
 | `Alt+Enter` | while working, queue a **follow-up** (runs when the current task is done) |
 | `Alt+↑` | pull the newest queued message back into the input to edit; press again for the next |
 | `Esc` twice | interrupt (queued messages return to the input); when idle, clear the input |
-| `Ctrl+P` or `/model` | **model switcher**: every model from nyq Pro (when signed in), local Ollama, the configured OpenAI-compatible endpoint, each hosted provider with a key and each saved compatible provider; `Tab` switches provider tab, type to filter (words, or letters in order: `gpt55`) |
+| `Ctrl+P` or `/model` | **model switcher**: every model from nyq Pro (when signed in), local Ollama, the configured OpenAI-compatible endpoint, each hosted provider with a key and each saved compatible provider; `Tab` switches provider tab, type to filter (words, or letters in order: `gpt55`). `Enter` asks for the reasoning effort and then the speed, each only when the model offers a choice, starting at what is in use; `Esc` goes back a step. **Fast** marks a model that always runs fast, **Fast mode** one that can |
 | `/model ID\|QUERY [effort] [fast\|normal]` | switch directly: an exact id (`gpt-5.5`, `opencode/claude-sonnet-5`) or the only model matching a search; several matches open the switcher filtered by it. The effort and fast mode are checked against what the model offers (`/model gpt-5.5 high fast`). An id no provider lists is set on the current provider |
 | `/effort` or `/thinking` | open the reasoning-effort picker; without a terminal, show the current level, supported values and direct usage |
 | `/effort LEVEL` or `/thinking LEVEL` | set and remember a supported reasoning effort (case-insensitive), or `auto` for the model default; unsupported values leave the current level unchanged |
@@ -797,7 +797,8 @@ for every kind of token; the cost nyq shows follows the speed each reply reports
 models and compatible endpoints run at their normal speed. The choice is remembered,
 except while nyq runs a model that `--model`, `--provider`, `NYQ_PROVIDER`,
 `NYQ_BASE_URL` or `NYQ_MODEL` chose: then it lasts for this run. Choosing another
-model turns fast mode off, in editors too.
+model turns fast mode off, in editors too, unless you pick **fast** in the model
+switcher or add `fast` to `/model`.
 
 ### Themes
 

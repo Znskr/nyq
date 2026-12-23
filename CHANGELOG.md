@@ -25,6 +25,7 @@
 - **Fast mode works.** `/fast` runs Claude Opus 5.5, Fable 5.2 and Mythos 5.2 faster on
   Anthropic's own API, at twice the price, which the cost shown includes. Choosing another
   model turns it off. With `--model`, `--provider` or `NYQ_MODEL` it is not saved.
+  The model switcher asks for the effort and speed of the model you choose.
 - **Debug log and recordings.** `NYQ_TRACE=1` writes `~/.nyq/logs/trace.log` instead of
   over the screen, and `NYQ_TRACE_LOG=PATH` alone turns the log on. A recording shows its
   path, `NYQ_RECORD=PATH` replaces an existing file, and `NYQ_DEBUG_RECORD=1` records like

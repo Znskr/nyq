@@ -1099,9 +1099,11 @@ async fn converse(
         };
         let line = match next {
             Some(UiCommand::Submit(t)) => t,
-            Some(UiCommand::SetModel(choice)) => {
-                switch_model(home, agent, &choice);
-                current = Some(choice);
+            Some(UiCommand::SetModel(choice, options)) => {
+                if switch_model(home, agent, &choice) {
+                    current = Some(choice);
+                    apply_model_options(home, agent, current.as_ref(), &options);
+                }
                 continue;
             }
             Some(UiCommand::Resume(id)) => {
