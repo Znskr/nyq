@@ -20,6 +20,23 @@
   `nyq usage` and `/usage` take `today` and `month`. A flag given twice takes its last
   value, so `--fast --no-fast` and `--ask --auto` no longer fail; `--config` is
   another name for `--set`, and `nyq pr` and `nyq issue` follow `--effort` and `--fast`.
+- **`nyq doctor` looks deeper.** `mcp` connects to every approved server and lists its
+  tools, `auth` checks the key and model against the provider's list, `config` finds
+  unknown settings, misspelled `NYQ_` variables and unusable proxies and suggests the
+  right name, and `git` checks that `gh` is signed in. `sessions` reads the newest 64;
+  `--deep` reads all and `--fix` removes files that deleted sessions left behind. The
+  report has a `fix:` line per problem and totals; `--json` adds `status` and `fix`.
+- **`nyq config` shows and checks more.** Values set by `NYQ_` variables, `--global`,
+  `--workspace` and `--project` to look at one source, `--workspace` to save for this
+  folder only, `on` and `off` for switches, and `nyq config schema` for editors. An
+  optional setting that is not set prints `not set` instead of an error. Shell completion
+  offers setting keys and fixed values.
+- New settings `context` (leave out project instruction files) and
+  `max_tool_result_bytes`, and variables `NYQ_AUTO_COMPACT`, `NYQ_CLASSIFIER_MODEL` and
+  `SYNC_UPDATES=off`. Context limits take `0`, stop at 64 MiB and cut text after a whole
+  line. With `TERM=dumb` nyq says to use `nyq ask` instead of drawing garbage.
+- An error caused by an HTTP proxy names the proxy, and a proxy that asks for a
+  password is not tried again.
 - **Compatible providers can say more about themselves.** In `providers.json` a
   connection can use the OpenAI Responses API, read its key and extra headers from
   environment variables, set its own timeouts, declare its models (context window,

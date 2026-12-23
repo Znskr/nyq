@@ -35,6 +35,7 @@ use crate::tools::ToolOutput;
 use crate::types::{Item, StreamEvent};
 pub(crate) use render::one_line;
 pub(crate) use render::sanitize_text;
+pub(crate) use render::wrap_styled;
 use render::{dim, paint};
 
 /// Whether an interactive menu can open: the TUI runs and stdin and stdout

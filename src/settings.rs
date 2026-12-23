@@ -4,11 +4,12 @@
 //! writing the files is in [`file`].
 
 pub mod file;
+pub mod schema;
 
 use std::path::Path;
 use std::sync::Mutex;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -404,6 +405,13 @@ pub struct Settings {
     /// still applies on top. A project may not set it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub enabled_tools: Vec<String>,
+    /// Load project instruction files (`AGENTS.md`, `CLAUDE.md`,
+    /// `.nyq/instructions.md`). Your own `<home>/AGENTS.md` always applies.
+    pub context: bool,
+    /// Tool results over this many bytes are stored and shown shortened
+    /// (default 16384, at least 1024).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tool_result_bytes: Option<u64>,
     /// Default timeout for `bash` commands when a call sets none (seconds;
     /// a call may still ask for more). Profiles use it; a project may not.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -479,6 +487,8 @@ impl Default for Settings {
             startup_scrollback: false,
             disabled_tools: Vec::new(),
             enabled_tools: Vec::new(),
+            context: true,
+            max_tool_result_bytes: None,
             command_timeout_secs: None,
             request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
             request_retries_after_send: DEFAULT_REQUEST_RETRIES_AFTER_SEND,
@@ -520,6 +530,28 @@ pub fn classifier_model() -> Option<String> {
         .classifier_model
         .map(|model| model.trim().to_string())
         .filter(|model| !model.is_empty())
+}
+
+/// `NYQ_AUTO_COMPACT` and `NYQ_CLASSIFIER_MODEL` over the settings.
+pub fn apply_env(s: &mut Settings, var: impl Fn(&str) -> Option<String>) -> Result<()> {
+    let var = |name| var(name).filter(|v| !v.trim().is_empty());
+    if let Some(raw) = var("NYQ_AUTO_COMPACT") {
+        s.auto_compact = match raw.trim() {
+            "off" => 0,
+            n => n
+                .trim_end_matches('%')
+                .parse()
+                .ok()
+                .filter(|n| *n <= 100)
+                .with_context(|| {
+                    format!("NYQ_AUTO_COMPACT must be off or a percentage up to 100, not `{raw}`")
+                })?,
+        };
+    }
+    if let Some(model) = var("NYQ_CLASSIFIER_MODEL") {
+        s.classifier_model = Some(model.trim().to_string()).filter(|m| m != "auto");
+    }
+    Ok(())
 }
 
 /// Change the settings in effect and save them to `home`. Returns them with
@@ -707,6 +739,7 @@ const PROJECT_KEYS: &[&str] = &[
     "disabled_tools",
     "disabled_skills",
     "theme_colors",
+    "max_tool_result_bytes",
 ];
 
 /// Privacy switches a project may turn off but never on. Their `true` side
@@ -853,7 +886,14 @@ fn merge(into: &mut Map<String, Value>, over: &Map<String, Value>) {
 }
 
 /// The user's overrides for `cwd` from `workspaces` (keys may start with `~/`).
-fn workspace_overrides(user: &Map<String, Value>, cwd: &Path) -> Map<String, Value> {
+pub fn workspace_overrides(user: &Map<String, Value>, cwd: &Path) -> Map<String, Value> {
+    workspace_key(user, cwd)
+        .and_then(|key| user["workspaces"][key].as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// The key of `workspaces` that means `cwd`.
+pub fn workspace_key(user: &Map<String, Value>, cwd: &Path) -> Option<String> {
     let canon = |p: &Path| crate::winpath::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let cwd = canon(cwd);
     user.get("workspaces")
@@ -867,8 +907,7 @@ fn workspace_overrides(user: &Map<String, Value>, cwd: &Path) -> Map<String, Val
             };
             canon(&p) == cwd
         })
-        .and_then(|(_, v)| v.as_object().cloned())
-        .unwrap_or_default()
+        .map(|(k, _)| k.clone())
 }
 
 /// Load the user file with the project and workspace layers for `cwd` on
@@ -890,6 +929,23 @@ pub fn load_layered_with(
     let (settings, warnings, layers) = load_layered_parts(home, cwd, profile);
     *OVERRIDES.lock().unwrap_or_else(|e| e.into_inner()) = Some(layers);
     (settings, warnings)
+}
+
+/// Everything wrong with the settings files that apply in `cwd`: values and
+/// layers nyq skips, and keys it does not know.
+pub fn problems(home: &Path, cwd: &Path) -> Vec<String> {
+    let mut out = load_layered_parts(home, cwd, None).1;
+    let (user, project) = (file::user_path(home), file::project_path(cwd));
+    for path in [&user, &project] {
+        if let Ok(map) = file::read(path) {
+            let found = schema::problems(&map);
+            out.extend(found.iter().map(|p| format!("{}: {p}", path.display())));
+        }
+        if user == project {
+            break;
+        }
+    }
+    out
 }
 
 /// `load_layered_with` plus the resolved layers, for tests and
@@ -924,7 +980,7 @@ fn load_layered_parts(
     let mut workspace = workspace_overrides(&user, cwd);
     let ignored: Vec<String> = project
         .keys()
-        .filter(|k| !PROJECT_KEYS.contains(&k.as_str()))
+        .filter(|k| !PROJECT_KEYS.contains(&k.as_str()) && *k != "$schema")
         .cloned()
         .collect();
     if !ignored.is_empty() {
@@ -1160,6 +1216,13 @@ fn dump_config_with(s: &Settings, layers: &Overrides) -> Value {
         "profile_source": layers.profile_source,
         "settings": Value::Object(settings),
     })
+}
+
+/// Every value of `v` by its dotted key.
+pub fn flat(v: &Value) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    flatten(v, &mut Vec::new(), &mut out);
+    out.into_iter().map(|(p, v)| (p.join("."), v)).collect()
 }
 
 /// The leaf `path -> value` pairs of `v` (objects are walked; everything

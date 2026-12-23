@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::provider::Provider;
 
@@ -248,6 +248,75 @@ pub async fn list(home: &Path) -> (Vec<ModelChoice>, Vec<String>) {
     (choices, warnings)
 }
 
+/// What asking a provider for its models says about a key and a model.
+#[derive(Debug, PartialEq)]
+pub enum Verified {
+    /// The key works and the model is listed.
+    Listed,
+    /// The key works; the list does not have the model.
+    NotListed,
+    /// The provider refused the key.
+    Refused,
+    /// No usable list: nothing is known.
+    Unknown(String),
+}
+
+/// Ask `provider` alone (unlike [`list`]) whether the key and `model` work.
+pub async fn verify(home: &Path, provider: &str, model: &str) -> Verified {
+    let listed = async {
+        let ids = |list: Vec<ModelChoice>| list.into_iter().map(|c| c.model).collect::<Vec<_>>();
+        if let Some(service) = crate::provider::hosted::Service::parse(provider) {
+            let hosted = crate::provider::hosted::HostedProvider::configured(
+                home,
+                service,
+                model.to_string(),
+                None,
+            )?;
+            let (list, warning) = hosted.list_models_report().await;
+            // With a warning the list is only a stand-in.
+            anyhow::ensure!(warning.is_none(), "{}", warning.unwrap_or_default());
+            return list.map(ids);
+        }
+        if matches!(provider, "openai" | "ollama") {
+            use crate::{config, provider::openai::OpenAiProvider};
+            let (url, key) = if provider == "ollama" {
+                (config::ollama_url(), None)
+            } else {
+                let (url, key, _) = config::openai_config(home)?;
+                (url.context("no base URL")?, key)
+            };
+            return OpenAiProvider::with_label(provider.into(), url, key, String::new())
+                .list_models()
+                .await;
+        }
+        let definition = crate::provider::custom::get(home, provider)?
+            .ok_or_else(|| anyhow::anyhow!("no saved provider `{provider}`"))?;
+        crate::provider::custom::discover(&definition)
+            .await
+            .map(ids)
+    };
+    let limit = std::time::Duration::from_secs(8);
+    match tokio::time::timeout(limit, listed).await {
+        // Some lists add a prefix or a tag to the id that requests use.
+        Ok(Ok(ids)) if ids.is_empty() => Verified::Unknown("it lists no models".into()),
+        Ok(Ok(ids)) => {
+            let same = |id: &String| {
+                id == model
+                    || id.rsplit('/').next() == Some(model)
+                    || id.strip_suffix(":latest") == Some(model)
+            };
+            if ids.iter().any(same) {
+                Verified::Listed
+            } else {
+                Verified::NotListed
+            }
+        }
+        Ok(Err(e)) if crate::provider::custom::is_auth_error(&e) => Verified::Refused,
+        Ok(Err(e)) => Verified::Unknown(short(&format!("{e:#}"))),
+        Err(_) => Verified::Unknown("no answer within 8 seconds".into()),
+    }
+}
+
 #[allow(dead_code)] // Used by the catalog once the UI calls list.
 fn same_url(a: &str, b: &str) -> bool {
     match (
@@ -312,6 +381,45 @@ pub fn save_last(home: &Path, choice: &ModelChoice, effort: Option<&str>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn verify_tells_a_refused_key_from_a_missing_model() {
+        use crate::provider::custom::{self, Definition, Protocol};
+        let list = r#"{"data":[{"id":"vendor/small"},{"id":"big"}]}"#;
+        for (status, body, model, expected) in [
+            ("200 OK", list, "big", Verified::Listed),
+            ("200 OK", list, "small", Verified::Listed),
+            ("200 OK", list, "other", Verified::NotListed),
+            ("401 Unauthorized", "{}", "big", Verified::Refused),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 2048]).await.unwrap();
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let home = tempfile::tempdir().unwrap();
+            let definition = Definition {
+                id: "work".into(),
+                protocol: Protocol::Openai,
+                base_url,
+                api_key: Some("k".into()),
+                model: model.into(),
+                ..Default::default()
+            };
+            custom::save(home.path(), &definition).unwrap();
+            assert_eq!(verify(home.path(), "work", model).await, expected);
+        }
+        let home = tempfile::tempdir().unwrap();
+        let missing = verify(home.path(), "gone", "m").await;
+        assert!(matches!(missing, Verified::Unknown(_)), "{missing:?}");
+    }
 
     #[tokio::test]
     async fn custom_catalog_falls_back_except_for_rejected_credentials() {

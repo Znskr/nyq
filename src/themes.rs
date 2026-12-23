@@ -443,6 +443,7 @@ pub fn run(home: &Path, action: Option<ThemeCommand>) -> Result<()> {
             Some(crate::config_cli::ConfigCommand::Set {
                 key: "theme".into(),
                 value: name,
+                workspace: false,
             }),
         ),
     }

@@ -91,17 +91,36 @@ fn ceil(s: &str, mut i: usize) -> usize {
     i
 }
 
+/// The size over which a result is stored: `max_tool_result_bytes`, or
+/// [`SPILL_AT`]. A project may set it too, so it has bounds.
+fn spill_at() -> usize {
+    crate::settings::current()
+        .max_tool_result_bytes
+        .map_or(SPILL_AT, |n| n.clamp(1024, 1024 * 1024) as usize)
+}
+
 /// Store `content` when it is too large and return what the model should see.
 pub(crate) fn spill(home: &Path, key: &str, call_id: &str, tool: &str, content: String) -> String {
+    spill_over(spill_at(), home, key, call_id, tool, content)
+}
+
+fn spill_over(
+    limit: usize,
+    home: &Path,
+    key: &str,
+    call_id: &str,
+    tool: &str,
+    content: String,
+) -> String {
     let content = match redact::scrub(&content) {
         std::borrow::Cow::Borrowed(_) => content,
         std::borrow::Cow::Owned(clean) => clean,
     };
-    if content.len() <= SPILL_AT || tool == TOOL || tool == "skill" {
+    if content.len() <= limit || tool == TOOL || tool == "skill" {
         return content;
     }
-    let head = floor(&content, HEAD);
-    let tail = ceil(&content, content.len() - TAIL).max(head);
+    let head = floor(&content, HEAD.min(limit / 2));
+    let tail = ceil(&content, content.len() - TAIL.min(limit / 4)).max(head);
     let total = content.len();
     let note = match store_result(home, key, call_id, tool, &content) {
         Ok(id) => format!(
@@ -331,6 +350,21 @@ pub fn register(r: &mut Registry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_smaller_limit_shortens_the_excerpt_too() {
+        let home = tempfile::tempdir().unwrap();
+        let spill = |limit| {
+            let content = "x".repeat(5000);
+            spill_over(limit, home.path(), "s", "c", "bash", content)
+        };
+        assert_eq!(spill(5000).len(), 5000);
+        let short = spill(1024);
+        assert!(
+            short.contains("bytes omitted") && short.len() < 1400,
+            "{short}"
+        );
+    }
 
     #[test]
     fn a_fork_can_read_the_original_results() {

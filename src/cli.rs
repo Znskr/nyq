@@ -304,17 +304,7 @@ pub enum Command {
         json: bool,
     },
     /// Check that nyq is set up and healthy; name areas to check only those.
-    Doctor {
-        /// What to check [default: everything].
-        #[arg(value_enum)]
-        areas: Vec<doctor::Area>,
-        /// Check everything.
-        #[arg(long, conflicts_with = "areas")]
-        all: bool,
-        /// Print JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    Doctor(doctor::Args),
     /// List the same provider model catalog as the interactive picker.
     Models {
         /// Print JSON.
@@ -617,11 +607,7 @@ impl Ctx<'_> {
             Command::Permissions { json } => {
                 account::cli_permissions(self.home, self.cwd, self.permission_mode, json)?
             }
-            Command::Doctor {
-                areas,
-                all: _,
-                json,
-            } => {
+            Command::Doctor(args) => {
                 let (notice, provider) = config::provider_with_notice(
                     self.home,
                     self.cli.provider.as_deref(),
@@ -639,8 +625,7 @@ impl Ctx<'_> {
                     provider.as_deref(),
                     &self.policy(),
                     &facts,
-                    &areas,
-                    json,
+                    &args,
                 )
                 .await?
             }

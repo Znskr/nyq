@@ -461,6 +461,28 @@ pub(super) fn lock(s: &Arc<Mutex<Screen>>) -> MutexGuard<'_, Screen> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Starts or ends a synchronized update; nothing with `SYNC_UPDATES=off`,
+/// for terminals and multiplexers that handle them badly.
+struct Sync(bool);
+impl crossterm::Command for Sync {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| sync_wanted(std::env::var("SYNC_UPDATES").ok().as_deref()));
+        match (*ON, self.0) {
+            (false, _) => Ok(()),
+            (true, true) => terminal::BeginSynchronizedUpdate.write_ansi(f),
+            (true, false) => terminal::EndSynchronizedUpdate.write_ansi(f),
+        }
+    }
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn sync_wanted(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("off" | "0" | "false" | "no"))
+}
+
 fn paint(style: Style, s: &str) -> String {
     if s.is_empty() {
         String::new()
@@ -2288,7 +2310,7 @@ impl Screen {
             return;
         }
         let (rows, row, col) = self.pane();
-        let _ = queue!(self.out, terminal::BeginSynchronizedUpdate);
+        let _ = queue!(self.out, Sync(true));
         for (i, r) in rows.iter().enumerate() {
             if i > 0 {
                 let _ = self.out.write_all(b"\r\n");
@@ -2299,11 +2321,7 @@ impl Screen {
         if up > 0 {
             let _ = queue!(self.out, cursor::MoveUp(up as u16));
         }
-        let _ = queue!(
-            self.out,
-            cursor::MoveToColumn(col as u16),
-            terminal::EndSynchronizedUpdate
-        );
+        let _ = queue!(self.out, cursor::MoveToColumn(col as u16), Sync(false));
         let _ = self.out.flush();
         self.pane_rows = rows.len();
         self.cursor_row = row;
@@ -2427,7 +2445,7 @@ impl Screen {
         rows.drain(..excess);
         let _ = queue!(
             self.out,
-            terminal::BeginSynchronizedUpdate,
+            Sync(true),
             cursor::MoveTo(0, 0),
             terminal::Clear(terminal::ClearType::FromCursorDown)
         );
@@ -3488,11 +3506,7 @@ impl Screen {
             return;
         }
         let frame = v.frame();
-        let _ = queue!(
-            self.out,
-            terminal::BeginSynchronizedUpdate,
-            cursor::MoveTo(0, 0)
-        );
+        let _ = queue!(self.out, Sync(true), cursor::MoveTo(0, 0));
         for (i, row) in frame.iter().enumerate() {
             let _ = queue!(
                 self.out,
@@ -3501,7 +3515,7 @@ impl Screen {
             );
             let _ = self.out.write_all(chrome::fold(row).as_bytes());
         }
-        let _ = queue!(self.out, terminal::EndSynchronizedUpdate);
+        let _ = queue!(self.out, Sync(false));
         let _ = self.out.flush();
     }
 
@@ -5167,6 +5181,12 @@ fn take_follow_up_text(queue: &mut Vec<(Queued, String)>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synchronized_updates_can_be_turned_off() {
+        assert!(sync_wanted(None) && sync_wanted(Some("on")));
+        assert!(!sync_wanted(Some("off")) && !sync_wanted(Some("0")));
+    }
     use std::future::Future;
 
     #[test]

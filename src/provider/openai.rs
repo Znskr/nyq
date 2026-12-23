@@ -89,7 +89,7 @@ impl OpenAiProvider {
             request = request.header(k, v);
         }
         let catalog: Catalog = crate::http::json_body(
-            sse::checked(request.send().await?).await?,
+            sse::checked(request.send().await.map_err(crate::http::explain)?).await?,
             crate::http::JSON_BODY_CAP,
         )
         .await?;

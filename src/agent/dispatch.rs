@@ -741,6 +741,9 @@ impl Agent {
         let Ok(rel) = dir.strip_prefix(&self.cwd) else {
             return;
         };
+        if !crate::settings::current().context {
+            return;
+        }
         let mut at = self.cwd.clone();
         for part in rel.components() {
             at.push(part);

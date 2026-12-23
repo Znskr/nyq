@@ -1,6 +1,9 @@
 //! Read-only status snapshots and bounded health checks; credentials never enter output.
+mod env;
+mod mcp;
+
 use crate::{
-    config, mcp,
+    config, mcp as servers,
     provider::{custom::KeySource, Provider},
     sandbox, skills, ui,
 };
@@ -65,7 +68,7 @@ pub fn status(
     provider: Option<&dyn Provider>,
     policy: &sandbox::Policy,
     context: u64,
-    mcp_state: (&[mcp::ServerConfig], &[(String, usize)]),
+    mcp_state: (&[servers::ServerConfig], &[(String, usize)]),
     skills_count: usize,
 ) -> Value {
     let (servers, connected) = mcp_state;
@@ -153,6 +156,12 @@ fn show_status_to(value: &Value, as_json: bool, report: bool) -> Result<()> {
         if !changed.is_empty() {
             lines.push(format!("  context_limits: {}", changed.join(", ")));
         }
+        for warning in value["warnings"].as_array().into_iter().flatten() {
+            lines.push(format!(
+                "  warning: {}",
+                warning.as_str().unwrap_or_default()
+            ));
+        }
         if report {
             ui::report(&lines);
         } else {
@@ -163,8 +172,8 @@ fn show_status_to(value: &Value, as_json: bool, report: bool) -> Result<()> {
 }
 pub fn show_agent_status(
     agent: &crate::agent::Agent,
-    manager: &mcp::McpManager,
-    servers: &[mcp::ServerConfig],
+    manager: &servers::McpManager,
+    servers: &[servers::ServerConfig],
     skills_count: usize,
 ) -> Result<()> {
     let value = status(
@@ -212,7 +221,31 @@ pub enum Area {
     /// The theme in use, and theme files that do not load
     Themes,
 }
+const AREAS: &[Area] = &[
+    Area::Install,
+    Area::Config,
+    Area::Auth,
+    Area::Sandbox,
+    Area::Mcp,
+    Area::Sessions,
+    Area::Git,
+    Area::Skills,
+    Area::Themes,
+];
 impl Area {
+    fn id(self) -> &'static str {
+        match self {
+            Area::Install => "install",
+            Area::Config => "config",
+            Area::Auth => "auth",
+            Area::Sandbox => "sandbox",
+            Area::Mcp => "mcp",
+            Area::Sessions => "sessions",
+            Area::Git => "git",
+            Area::Skills => "skills",
+            Area::Themes => "themes",
+        }
+    }
     fn heading(self) -> &'static str {
         match self {
             Area::Install => "Install",
@@ -228,42 +261,105 @@ impl Area {
     }
 }
 
+/// An area by name; the error suggests the closest one.
+pub fn parse_area(name: &str) -> Result<Area, String> {
+    <Area as clap::ValueEnum>::from_str(name, true).map_err(|_| {
+        let names: Vec<_> = AREAS.iter().map(|a| a.id()).collect();
+        let near = crate::settings::schema::closest(name, names.iter().copied())
+            .map(|near| format!(" (did you mean {near}?)"))
+            .unwrap_or_default();
+        format!(
+            "unknown area {name}{near}; the areas are {}",
+            names.join(", ")
+        )
+    })
+}
+
+/// `nyq doctor [AREA…]`, with the areas still unchecked: with `--json` an
+/// unknown one is reported as JSON too.
+#[derive(clap::Args)]
+pub struct Args {
+    /// What to check: install, config, auth, sandbox, mcp, sessions, git,
+    /// skills or themes [default: everything].
+    #[arg(value_name = "AREA", hide_possible_values = true, value_parser = AnyArea)]
+    pub areas: Vec<String>,
+    /// Check everything.
+    #[arg(long, conflicts_with = "areas")]
+    pub all: bool,
+    /// Read every saved session, not only the newest (alone: check sessions).
+    #[arg(long)]
+    pub deep: bool,
+    /// Remove files left behind by deleted sessions (alone: check sessions).
+    #[arg(long)]
+    pub fix: bool,
+    /// Print JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Takes any word, but offers the areas to completion.
+#[derive(Clone)]
+struct AnyArea;
+impl clap::builder::TypedValueParser for AnyArea {
+    type Value = String;
+    fn parse_ref(
+        &self,
+        _: &clap::Command,
+        _: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<String, clap::Error> {
+        Ok(value.to_string_lossy().into_owned())
+    }
+    fn possible_values(
+        &self,
+    ) -> Option<Box<dyn Iterator<Item = clap::builder::PossibleValue> + '_>> {
+        Some(Box::new(AREAS.iter().map(|a| a.id().into())))
+    }
+}
+
 #[derive(Debug)]
 struct Check {
-    name: &'static str,
+    name: String,
     ok: bool,
     detail: String,
-    hint: &'static str,
+    /// What to do about it.
+    hint: String,
     /// Informational checks warn (`!`) instead of failing doctor.
     required: bool,
 }
 impl Check {
-    fn line(&self) -> String {
-        format!(
-            "{} {}: {}{}",
-            if self.ok {
-                "✓"
-            } else if self.required {
-                "✗"
-            } else {
-                "!"
-            },
-            self.name,
-            self.detail,
-            if self.ok || self.hint.is_empty() {
-                String::new()
-            } else {
-                format!(" — {}", self.hint)
-            }
-        )
+    fn status(&self) -> &'static str {
+        match (self.ok, self.required) {
+            (true, _) => "ok",
+            (false, true) => "fail",
+            (false, false) => "warn",
+        }
+    }
+    /// The check, and how to fix it on a line of its own.
+    fn lines(&self) -> Vec<String> {
+        let mark = match self.status() {
+            "ok" => "✓",
+            "fail" => "✗",
+            _ => "!",
+        };
+        let mut lines = vec![format!("{mark} {}: {}", self.name, self.detail)];
+        if !self.ok && !self.hint.is_empty() {
+            lines.push(format!("  fix: {}", self.hint));
+        }
+        lines
     }
 }
-fn check(name: &'static str, ok: bool, detail: impl Into<String>, hint: &'static str) -> Check {
+fn check(
+    name: impl Into<String>,
+    ok: bool,
+    detail: impl Into<String>,
+    hint: impl Into<String>,
+) -> Check {
     Check {
-        name,
+        name: name.into(),
         ok,
         detail: detail.into(),
-        hint,
+        hint: hint.into(),
         required: true,
     }
 }
@@ -301,23 +397,22 @@ fn writable(home: &Path) -> bool {
     let _ = std::fs::remove_file(path);
     result.is_ok()
 }
-async fn reachable(endpoint: &str) -> bool {
+async fn reachable(endpoint: &str) -> Result<()> {
     // Bound the entire HEAD/GET probe, including fallback, to five seconds.
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let Ok(client) = crate::http::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        else {
-            return false;
-        };
-        let response = client.head(endpoint).send().await;
-        match response {
-            Ok(r) if r.status() != reqwest::StatusCode::METHOD_NOT_ALLOWED => true,
-            _ => client.get(endpoint).send().await.is_ok(),
+    let limit = std::time::Duration::from_secs(5);
+    let probe = async {
+        let client = crate::http::no_redirect_builder().build()?;
+        match client.head(endpoint).send().await {
+            Ok(r) if r.status() != reqwest::StatusCode::METHOD_NOT_ALLOWED => return Ok(()),
+            _ => client.get(endpoint).send().await,
         }
-    })
-    .await
-    .unwrap_or(false)
+        .map(|_| ())
+        // The address may carry a credential.
+        .map_err(|e| crate::http::explain(e.without_url()))
+    };
+    tokio::time::timeout(limit, probe)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in {} s", limit.as_secs())))
 }
 /// Run-time facts doctor reports alongside its checks.
 pub struct Facts<'a> {
@@ -340,57 +435,86 @@ async fn runs(program: &str) -> bool {
     .is_some_and(|o| o.status.success())
 }
 
-fn info(name: &'static str, ok: bool, detail: impl Into<String>, hint: &'static str) -> Check {
+fn info(
+    name: impl Into<String>,
+    ok: bool,
+    detail: impl Into<String>,
+    hint: impl Into<String>,
+) -> Check {
     Check {
         required: false,
         ..check(name, ok, detail, hint)
     }
 }
 
-/// Check `areas` (all of them when empty) and print a report.
+/// Check the areas asked for (all of them when none is) and print a report.
 pub async fn doctor(
     home: &Path,
     cwd: &Path,
     provider: Option<&dyn Provider>,
     policy: &sandbox::Policy,
     facts: &Facts<'_>,
-    areas: &[Area],
-    json: bool,
+    args: &Args,
 ) -> Result<()> {
+    let areas = args.areas.iter().map(|a| parse_area(a));
+    let mut areas = match areas.collect::<Result<Vec<_>, _>>() {
+        Ok(areas) => areas,
+        Err(e) => {
+            if args.json {
+                let ids: Vec<_> = AREAS.iter().map(|a| a.id()).collect();
+                let error = json!({"code": "unknown_area", "message": e});
+                println!("{:#}", json!({"ok": false, "error": error, "areas": ids}));
+            } else {
+                eprintln!("error: {e}");
+            }
+            std::process::exit(2);
+        }
+    };
+    if areas.is_empty() && !args.all && (args.deep || args.fix) {
+        areas.push(Area::Sessions);
+    }
+    let progress = |text: &str| {
+        if !args.json && std::io::stderr().is_terminal() {
+            eprint!("\r\x1b[K{text}");
+        }
+    };
     let mut report: Vec<(Area, Vec<Check>)> = Vec::new();
-    for &area in <Area as clap::ValueEnum>::value_variants() {
+    for &area in AREAS {
         if !areas.is_empty() && !areas.contains(&area) {
             continue;
         }
+        progress(&format!("Checking {}…", area.id()));
         let checks = match area {
             Area::Install => install_checks(),
-            Area::Config => config_checks(home, facts),
+            Area::Config => config_checks(home, cwd, facts),
             Area::Auth => auth_checks(home, provider).await,
             Area::Sandbox => sandbox_checks(policy),
-            Area::Mcp => mcp_checks(home, cwd),
-            Area::Sessions => vec![sessions_check(facts.sessions_dir)],
+            Area::Mcp => mcp::checks(home, cwd).await,
+            Area::Sessions => session_checks(home, facts.sessions_dir, args.deep, args.fix),
             Area::Git => git_checks(cwd).await,
             Area::Skills => vec![skills_check(home, cwd)],
             Area::Themes => theme_checks(home),
         };
         report.push((area, checks));
     }
-    let passed = report
-        .iter()
-        .flat_map(|(_, checks)| checks)
-        .all(|c| c.ok || !c.required);
-    if json {
+    progress("");
+    let all = || report.iter().flat_map(|(_, checks)| checks);
+    let count = |status: &str| all().filter(|c| c.status() == status).count();
+    let passed = count("fail") == 0;
+    if args.json {
         let list: Vec<Value> = report
             .iter()
             .flat_map(|(area, checks)| checks.iter().map(move |c| (area, c)))
             .map(|(area, c)| {
-                json!({"area": format!("{area:?}").to_lowercase(), "name": c.name, "ok": c.ok,
-                    "required": c.required, "detail": c.detail, "hint": c.hint})
+                let fix = (!c.ok && !c.hint.is_empty()).then_some(&c.hint);
+                json!({"area": area.id(), "name": c.name, "ok": c.ok, "status": c.status(),
+                    "required": c.required, "detail": c.detail, "hint": c.hint, "fix": fix})
             })
             .collect();
+        let areas: Vec<_> = report.iter().map(|(area, _)| area.id()).collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({"ok": passed, "checks": list}))?
+            serde_json::to_string_pretty(&json!({"ok": passed, "areas": areas, "checks": list}))?
         );
         if !passed {
             // The JSON already says what failed.
@@ -398,14 +522,72 @@ pub async fn doctor(
         }
         return Ok(());
     }
-    let mut lines = Vec::new();
+    let sources = auth_sources(home);
+    let mut lines = vec![
+        format!("nyq {}", env!("CARGO_PKG_VERSION")),
+        format!("  workspace: {}", cwd.display()),
+        format!(
+            "  model: {}",
+            provider.map_or("none".into(), |p| format!("{}/{}", p.name(), p.model()))
+        ),
+        format!(
+            "  credentials: {}",
+            if sources.is_empty() {
+                "none".into()
+            } else {
+                sources.join(", ")
+            }
+        ),
+        format!("  permission mode: {}", facts.permission_mode.as_str()),
+    ];
     for (area, checks) in &report {
         lines.push(area.heading().to_string());
-        lines.extend(checks.iter().map(|c| format!("  {}", c.line())));
+        lines.extend(
+            checks
+                .iter()
+                .flat_map(Check::lines)
+                .map(|l| format!("  {l}")),
+        );
     }
-    ui::report(&lines);
+    let mut totals = vec![format!("{} ok", count("ok"))];
+    for (n, word) in [(count("warn"), "to look at"), (count("fail"), "failed")] {
+        if n > 0 {
+            totals.push(format!("{n} {word}"));
+        }
+    }
+    lines.push(totals.join(" · "));
+    print_report(&lines);
     anyhow::ensure!(passed, "doctor found failing checks");
     Ok(())
+}
+
+/// The report on stdout; on a terminal with colored marks and wrapped lines.
+fn print_report(lines: &[String]) {
+    if !std::io::stdout().is_terminal() {
+        return ui::report(lines);
+    }
+    let width = crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w));
+    ui::theme::init(&crate::settings::current().theme, false);
+    for line in lines {
+        let line = crate::textsafe::escape_controls(line);
+        let indent = line.len() - line.trim_start().len();
+        for row in ui::wrap_styled(&line, width, &" ".repeat(indent + 2)) {
+            let color = match row.trim_start().chars().next() {
+                Some('✓') => ui::theme::GREEN,
+                Some('✗') => ui::theme::RED,
+                Some('!') => ui::theme::YELLOW,
+                _ => {
+                    println!("{row}");
+                    continue;
+                }
+            };
+            let (blank, text) = row.split_at(row.len() - row.trim_start().len());
+            let mut mark = text.chars();
+            let first = mark.next().unwrap_or(' ').to_string();
+            let style = ui::theme::fg(color);
+            println!("{blank}{}{}", style.paint(first), mark.as_str());
+        }
+    }
 }
 
 /// Other `nyq` programs on PATH than `current`, first one first.
@@ -457,7 +639,7 @@ fn install_checks() -> Vec<Check> {
     checks
 }
 
-fn config_checks(home: &Path, facts: &Facts<'_>) -> Vec<Check> {
+fn config_checks(home: &Path, cwd: &Path, facts: &Facts<'_>) -> Vec<Check> {
     let mut checks = Vec::new();
     checks.push(check(
         "profile",
@@ -465,12 +647,42 @@ fn config_checks(home: &Path, facts: &Facts<'_>) -> Vec<Check> {
         "profile directory write probe",
         "check profile directory permissions and available disk space",
     ));
-    let (_, settings_warning) = crate::settings::load(home);
+    let mut problems = crate::settings::problems(home, cwd);
+    problems.retain(|p| !p.starts_with("disabled_tools:"));
     checks.push(info(
         "settings",
-        settings_warning.is_none(),
-        settings_warning.unwrap_or_else(|| "settings.toml parses (or is absent)".into()),
-        "fix settings.toml; nyq uses the defaults until then",
+        problems.is_empty(),
+        if problems.is_empty() {
+            "settings files parse (or are absent)".into()
+        } else {
+            problems.join("; ")
+        },
+        "fix the files named; nyq ignores these entries until then",
+    ));
+    let mut vars: Vec<String> = Vec::new();
+    vars.extend(env::problems(std::env::vars_os().filter_map(|(k, v)| {
+        Some((k.into_string().ok()?, v.to_string_lossy().into_owned()))
+    })));
+    checks.push(info(
+        "environment",
+        vars.is_empty(),
+        if vars.is_empty() {
+            "NYQ_ and proxy variables are usable (or unset)".into()
+        } else {
+            vars.join("; ")
+        },
+        "correct or unset the variables named",
+    ));
+    let (_, hook_warnings) = crate::hooks::Hooks::load(home, cwd);
+    checks.push(info(
+        "hooks",
+        hook_warnings.is_empty(),
+        if hook_warnings.is_empty() {
+            "hooks.json files parse (or are absent)".into()
+        } else {
+            hook_warnings.join("; ")
+        },
+        "fix the hooks.json files named",
     ));
     let disabled = crate::settings::current().disabled_tools;
     let unknown = crate::tools::unknown_tool_names(&disabled);
@@ -572,21 +784,59 @@ async fn auth_checks(home: &Path, provider: Option<&dyn Provider>) -> Vec<Check>
         "fix providers.json before changing custom providers",
     ));
     let endpoint = provider.and_then(Provider::endpoint);
-    let endpoint_ok = match endpoint {
-        Some(url) => reachable(&url).await,
-        None => false,
+    let reached = match &endpoint {
+        Some(url) => reachable(url).await,
+        None => Err(anyhow::anyhow!("no endpoint")),
     };
+    let reached_ok = reached.is_ok();
     checks.push(check(
         "model endpoint",
-        endpoint_ok,
-        if endpoint_ok {
-            "HTTP endpoint reachable"
-        } else {
-            "endpoint unavailable"
-        },
+        reached_ok,
+        reached.map_or_else(
+            |e| format!("endpoint unavailable: {e:#}"),
+            |()| "HTTP endpoint reachable".into(),
+        ),
         "check endpoint configuration and network access",
     ));
+    if let Some(p) = provider.filter(|_| auth && reached_ok) {
+        checks.push(model_check(home, p.name(), p.model()).await);
+    }
     checks
+}
+
+/// Whether the provider takes the key and offers the model, by its model list.
+async fn model_check(home: &Path, provider: &str, model: &str) -> Check {
+    use crate::models::Verified;
+    match crate::models::verify(home, provider, model).await {
+        Verified::Listed => check(
+            "model access",
+            true,
+            format!("{provider} accepts the credentials and lists {model}"),
+            "",
+        ),
+        Verified::NotListed => info(
+            "model access",
+            false,
+            format!("{provider} accepts the credentials but does not list {model}"),
+            "nyq models shows what it offers; choose one with --model or /model",
+        ),
+        Verified::Refused => check(
+            "model access",
+            false,
+            format!("{provider} refused the credentials"),
+            if provider == "openai" {
+                "correct the key in NYQ_API_KEY or model.json".to_string()
+            } else {
+                format!("nyq login {provider}, or correct the variable that holds its key")
+            },
+        ),
+        Verified::Unknown(why) => info(
+            "model access",
+            true,
+            format!("not checked, {provider} gave no model list: {why}"),
+            "",
+        ),
+    }
 }
 
 fn sandbox_checks(policy: &sandbox::Policy) -> Vec<Check> {
@@ -597,22 +847,6 @@ fn sandbox_checks(policy: &sandbox::Policy) -> Vec<Check> {
         available,
         sandbox::describe(policy),
         "install or enable the platform sandbox, or select --sandbox off",
-    ));
-    checks
-}
-
-fn mcp_checks(home: &Path, cwd: &Path) -> Vec<Check> {
-    let mut checks = Vec::new();
-    let (_, errors) = mcp::load_configs(home, cwd);
-    checks.push(check(
-        "MCP config",
-        errors.is_empty(),
-        if errors.is_empty() {
-            "configs parse"
-        } else {
-            "invalid config or missing environment variable"
-        },
-        "check mcp.json and .mcp.json syntax and referenced environment variables",
     ));
     checks
 }
@@ -661,7 +895,58 @@ async fn git_checks(cwd: &Path) -> Vec<Check> {
         },
         "install gh to publish with nyq pr and nyq issue",
     ));
+    if repo && gh {
+        checks.extend(github_check(cwd).await);
+    }
     checks
+}
+
+/// Whether `gh` can see this repository; None when it is not on GitHub.
+async fn github_check(cwd: &Path) -> Option<Check> {
+    let view = tokio::process::Command::new("gh")
+        .args(["repo", "view", "--json", "nameWithOwner"])
+        .args(["--jq", ".nameWithOwner"])
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = match tokio::time::timeout(std::time::Duration::from_secs(5), view).await {
+        Ok(out) => out.ok()?,
+        Err(_) => {
+            return Some(info(
+                "GitHub",
+                false,
+                "gh gave no answer in 5 s",
+                "check your network access",
+            ))
+        }
+    };
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+    github_result(out.status.success(), &text(&out.stdout), &text(&out.stderr))
+}
+
+fn github_result(ok: bool, name: &str, error: &str) -> Option<Check> {
+    if ok {
+        return Some(info("GitHub", true, format!("gh can read {name}"), ""));
+    }
+    if error.contains("no git remotes") || error.contains("known GitHub host") {
+        return None;
+    }
+    let sign_in = error.contains("gh auth login") || error.contains("HTTP 401");
+    Some(info(
+        "GitHub",
+        false,
+        if sign_in {
+            "gh is not signed in".to_string()
+        } else {
+            error.lines().next().unwrap_or("gh failed").to_string()
+        },
+        if sign_in {
+            "gh auth login"
+        } else {
+            "check the remote and that your account can read it"
+        },
+    ))
 }
 
 fn skills_check(home: &Path, cwd: &Path) -> Check {
@@ -717,12 +1002,50 @@ fn theme_checks(home: &Path) -> Vec<Check> {
     checks
 }
 
+/// How many of the newest sessions a normal check reads, and for how long.
+const RECENT: usize = 64;
+const READING: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn session_checks(home: &Path, dir: &Path, deep: bool, fix: bool) -> Vec<Check> {
+    let mut checks = vec![sessions_check(dir, deep)];
+    let left = crate::session::leftovers(home, dir);
+    let plural = if left.len() == 1 { "" } else { "s" };
+    let files = format!("{} deleted session{plural}", left.len());
+    checks.push(if left.is_empty() {
+        info("leftovers", true, "no files of deleted sessions", "")
+    } else if fix {
+        let failed = crate::session::remove_leftovers(&left);
+        info(
+            "leftovers",
+            failed.is_empty(),
+            if failed.is_empty() {
+                format!("removed the files of {files}")
+            } else {
+                failed.join("; ")
+            },
+            "check the permissions of the files named",
+        )
+    } else {
+        info(
+            "leftovers",
+            false,
+            format!("files of {files}"),
+            "nyq doctor sessions --fix removes them",
+        )
+    });
+    checks
+}
+
 /// Saved sessions: how many, which need repair (with the command for each,
 /// a few at a time), and how many are in an older format (one command
 /// migrates them all).
-fn sessions_check(dir: &Path) -> Check {
+fn sessions_check(dir: &Path, deep: bool) -> Check {
     const SHOWN: usize = 3;
-    let health = crate::session::health(dir);
+    let health = if deep {
+        crate::session::health(dir, usize::MAX, std::time::Duration::MAX)
+    } else {
+        crate::session::health(dir, RECENT, READING)
+    };
     let mut parts = Vec::new();
     if !health.problems.is_empty() {
         let mut listed = health.problems[..health.problems.len().min(SHOWN)].join("; ");
@@ -749,7 +1072,14 @@ fn sessions_check(dir: &Path) -> Check {
         "sessions",
         ok,
         if ok {
-            format!("{} saved, all readable", health.count)
+            match health.unread {
+                0 => format!("{} saved, all readable", health.count),
+                n => format!(
+                    "{} saved, the newest {} are readable (--deep reads all)",
+                    health.count,
+                    health.count - n
+                ),
+            }
         } else {
             format!("{} saved, {}", health.count, parts.join("; "))
         },
@@ -805,7 +1135,7 @@ pub fn cli_status(
     policy: &sandbox::Policy,
     as_json: bool,
 ) -> Result<()> {
-    let (servers, errors) = mcp::load_configs(home, cwd);
+    let (configs, errors) = servers::load_configs(home, cwd);
     let mut value = status(
         home,
         cwd,
@@ -814,11 +1144,12 @@ pub fn cli_status(
         provider.map_or(0, |p| {
             config::context_window_for(p.name(), p.context_window())
         }),
-        (&servers, &[]),
+        (&configs, &[]),
         skills::discover(home, cwd).len(),
     );
     value["mcp_config_valid"] = json!(errors.is_empty());
     value["model_config_valid"] = json!(provider.is_some());
+    value["warnings"] = json!(crate::http::proxy_problems());
     show_cli_status(&value, as_json)
 }
 #[cfg(test)]
@@ -879,34 +1210,58 @@ mod tests {
     }
     #[test]
     fn check_formatting() {
+        let lines = |c: Check| c.lines().join("\n");
         assert_eq!(
-            check("git", true, "available", "install git").line(),
+            lines(check("git", true, "available", "install git")),
             "✓ git: available"
         );
         assert_eq!(
-            check("auth", false, "expired", "run nyq login").line(),
-            "✗ auth: expired — run nyq login"
+            lines(check("auth", false, "expired", "run nyq login")),
+            "✗ auth: expired\n  fix: run nyq login"
         );
-        assert_eq!(check("test", false, "failed", "").line(), "✗ test: failed");
+        assert_eq!(lines(check("test", false, "failed", "")), "✗ test: failed");
+        assert_eq!(lines(info("gh", false, "missing", "")), "! gh: missing");
+    }
+    #[test]
+    fn areas_suggest_the_closest() {
+        assert_eq!(parse_area("MCP"), Ok(Area::Mcp));
+        assert_eq!(
+            AREAS.len(),
+            <Area as clap::ValueEnum>::value_variants().len()
+        );
+        let e = parse_area("mpc").unwrap_err();
+        assert!(e.starts_with("unknown area mpc (did you mean mcp?)"), "{e}");
+        assert!(!parse_area("weather").unwrap_err().contains("mean"));
+    }
+    #[test]
+    fn github_failures_name_the_fix() {
+        let c = github_result(
+            false,
+            "",
+            "To get started with GitHub CLI, please run:  gh auth login",
+        );
+        assert_eq!(c.unwrap().hint, "gh auth login");
+        assert!(github_result(false, "", "no git remotes found").is_none());
+        assert!(github_result(true, "a/b", "").unwrap().ok);
     }
     #[test]
     fn session_check_reports_unreadable_files() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("sessions");
-        let c = sessions_check(&dir);
+        let c = sessions_check(&dir, false);
         assert!(c.ok && c.detail == "0 saved, all readable", "{c:?}");
         let mut s = crate::session::Session::create(&dir, tmp.path(), "m").unwrap();
         s.append(&crate::types::Item::user("hi")).unwrap();
         s.flush().unwrap();
         std::fs::write(dir.join("deadbeef-broken.jsonl"), "not json\n").unwrap();
-        let c = sessions_check(&dir);
+        let c = sessions_check(&dir, false);
         assert!(!c.ok && !c.required, "{c:?}");
         assert!(
             c.detail
                 .starts_with("2 saved, 1 need attention: deadbeef-broken:"),
             "{c:?}"
         );
-        assert!(c.line().contains("nyq session recover"));
+        assert!(c.lines().join("\n").contains("nyq session recover"));
     }
     #[test]
     fn session_check_summarizes_older_sessions() {
@@ -928,9 +1283,9 @@ mod tests {
             header.as_object_mut().unwrap().remove("version");
             std::fs::write(&path, format!("{header}\n{rest}")).unwrap();
         }
-        let c = sessions_check(&dir);
+        let c = sessions_check(&dir, false);
         assert!(!c.ok && !c.required, "{c:?}");
-        let line = c.line();
+        let line = c.lines().join("\n");
         assert!(
             line.starts_with("! sessions: 5 saved, 4 in an older format (e.g. ")
                 && line.ends_with(", …) — run `nyq session migrate --all`"),
@@ -949,7 +1304,7 @@ mod tests {
         );
         let report = crate::session::migrate_all(&dir, tmp.path()).unwrap();
         assert_eq!((report.migrated.len(), report.current), (4, 1));
-        assert_eq!(sessions_check(&dir).detail, "5 saved, all readable");
+        assert_eq!(sessions_check(&dir, false).detail, "5 saved, all readable");
     }
     #[tokio::test]
     async fn endpoint_probe_accepts_http_errors_as_reachable() {
@@ -967,7 +1322,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        assert!(reachable(&format!("http://{addr}/models")).await);
+        assert!(reachable(&format!("http://{addr}/models")).await.is_ok());
         server.await.unwrap();
     }
 }

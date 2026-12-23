@@ -307,6 +307,7 @@ async fn run() -> Result<()> {
     let profile = profiles::resolve(&home, cli.profile.as_deref())?;
     let (mut user_settings, settings_warnings) =
         settings::load_layered_with(&home, &cwd, profile.as_ref());
+    settings::apply_env(&mut user_settings, |name| std::env::var(name).ok())?;
     let set_applied = settings::apply_set(&mut user_settings, &cli.set)?;
     settings::note_cli_overrides(set_applied);
     let mut color_warnings = ui::theme::set_colors(&user_settings.theme_colors);
@@ -426,6 +427,11 @@ async fn run() -> Result<()> {
     anyhow::ensure!(
         cli.instances.is_none() || (terminal && opens),
         "--instances opens several conversations in one window: it needs an interactive terminal, and does not go with -p or a command"
+    );
+
+    anyhow::ensure!(
+        !(terminal && opens) || std::env::var("TERM").as_deref() != Ok("dumb"),
+        "this terminal says it cannot draw a screen (TERM=dumb); use `nyq ask \"…\"` for one answer, or set TERM, for example to xterm-256color"
     );
 
     // Subcommands that run and exit are handled in `cli`; the rest continue

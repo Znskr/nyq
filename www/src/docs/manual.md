@@ -728,6 +728,12 @@ built-in names are reported at startup and by `nyq doctor`, then ignored; MCP an
 extension names aren't checked. Subagents get the same restriction. `nyq status`
 shows both lists.
 
+Two more are set in the file or with `nyq config set`. `context = false` leaves out the
+project's instruction files (`AGENTS.md`, `CLAUDE.md`, `.nyq/instructions.md`, also of
+parent and nested folders); your own `~/.nyq/AGENTS.md` still applies.
+`max_tool_result_bytes` is the size over which a tool result is stored and shown
+shortened (default 16384, from 1024 to 1048576); a project may set it too.
+
 | Setting | Values | |
 |---|---|---|
 | Model, reasoning effort | | the effort is also the default for new sessions |
@@ -803,11 +809,28 @@ nyq config list --show-origin      # every setting and the layer that set it
 nyq config get theme
 nyq config set theme dark          # checked, then saved in ~/.nyq/settings.toml
 nyq config unset theme
+nyq config set --workspace sound off   # for this folder only
+nyq config schema                  # JSON Schema for editors; --project for a project's file
 eval "$(nyq completion bash)"      # or zsh; fish: nyq completion fish | source
 ```
 
-`get` and `list` take `--json`. `set` keeps the file's comments and says so when
-a project's settings override the new value.
+`get` and `list` show the values in effect here, with those that `NYQ_` variables set
+(`--show-origin` says `env:NYQ_THEME`), and take `--json`. To see one source, add
+`--global` (your settings for every folder), `--workspace` (yours for this folder) or
+`--project` (the project's file). `set` keeps the file's comments, takes `on` and `off`
+for switches, and says so when a project's or workspace's setting overrides the new value.
+Completion offers setting keys, their fixed values and those of flags.
+
+Editors with TOML support check `settings.toml` against the schema:
+
+```sh
+nyq config schema > ~/.nyq/settings.schema.json
+```
+
+```toml
+#:schema ./settings.schema.json
+theme = "dark"
+```
 
 ## Key bindings
 
@@ -2257,18 +2280,37 @@ recovered. `/status` or `nyq status [--json]` shows the selected model, its endp
 (`provider_endpoint`), effort,
 profile, authentication sources (never credentials), sandbox, MCP servers, skills,
 permissions paths and context window. CLI status does not connect MCP servers.
+`nyq models` lists the same provider catalog as the picker, and `/version` shows the
+installed version.
+
 `nyq doctor` checks everything; `nyq doctor AREA…` checks only the areas you name:
-`install`, `config`, `auth`, `sandbox`, `mcp`, `sessions`, `git`, `skills` or `themes`.
-It covers authentication and expiry, endpoint reachability (at most five
-seconds), sandbox, profile writes, MCP configuration, saved sessions, git and terminal capabilities;
-failed checks include hints and cause a nonzero exit. HTTP error responses still
-prove endpoint reachability; auth is checked separately. `nyq models` lists the
-same provider catalog as the picker, and `/version` shows the installed version.
-Doctor also reports other `nyq` programs on PATH, settings.toml parse problems, bad
-`theme_colors` entries, skill and theme files that do not load,
-saved sessions that need `nyq session recover` or `migrate`, the permission mode
-and step limit, whether the
-folder is a git repository and whether `gh` is installed (informational).
+
+- `install`: other `nyq` programs on PATH, and the terminal.
+- `config`: your settings and the project's, with unknown keys and the closest name
+  nyq knows; misspelled `NYQ_` variables, values nyq cannot use and proxies it does not
+  support; `hooks.json`, `keybindings.toml`, `disabled_tools`; and whether the profile
+  folder is writable.
+- `auth`: the provider, the credentials and their expiry, whether the endpoint answers
+  within five seconds, and, from the provider's own model list, whether it takes the key
+  and has the model. No prompt is sent. A provider without a list is not a problem.
+- `sandbox`: whether commands can be confined.
+- `mcp`: the configuration, and a connection to each server, with the time it took and
+  its tools. All servers share five seconds; one that did not get a turn is listed as
+  not checked. A project server you have not trusted is never started.
+- `sessions`: the 64 newest saved sessions, for at most five seconds, and files left
+  behind by deleted ones. `--deep` reads every session and `--fix` removes the leftover
+  files, except those changed within a day. Either flag alone checks only sessions.
+- `git`: git, the repository, and whether `gh` is signed in and can read it.
+- `skills` and `themes`: files that do not load, and bad `theme_colors` entries.
+
+Each problem has a `fix:` line. `!` marks something to look at; `✗` marks a failed check,
+which makes doctor exit with 1. An unknown area exits with 2 and suggests the closest.
+With `--json` each check has a `status` (`ok`, `warn` or `fail`) and a `fix`.
+
+nyq reaches providers through `HTTPS_PROXY` or `ALL_PROXY` when set, as
+`http://HOST:PORT` or `http://USER:PASSWORD@HOST:PORT`; SOCKS proxies are not supported.
+An error says so when the proxy, and not the provider, refused a connection.
+
 `nyq doctor`, `models`, `usage`, `credits`, `sessions`, `session show`, `session migrate|recover`,
 `workspace`, `upgrade` and `mcp list` accept `--json`. `nyq -v` prints the version.
 
@@ -2284,6 +2326,9 @@ compares two result files.
 | Variable | |
 |---|---|
 | `NYQ_PERMISSION_MODE=ask\|auto\|yolo` | default permission mode, below `--permission-mode`/`--yolo` and above settings (also applies to `-p`) |
+| `NYQ_AUTO_COMPACT=70\|off` | percentage of the context window that starts compaction, above settings; any other value stops nyq at the start |
+| `NYQ_CLASSIFIER_MODEL=ID` | the model that reviews calls in auto mode, above settings |
+| `SYNC_UPDATES=off` | draw without synchronized updates, for terminals or multiplexers that flicker or hang with them |
 | `NYQ_DEBUG=1` | like `--debug`: developer-only features (the `/tools` menu) for this run |
 | `NYQ_MAX_OUTPUT_TOKENS=N` | per-request output cap (`max_tokens`) for the DeepSeek and Anthropic wires; also `max_output_tokens` in settings.toml. Default: the endpoint's listing or catalog value, else 256k on `api.deepseek.com` and 32k elsewhere |
 | `NYQ_REQUEST_TIMEOUT_SECS=N` | base response-header deadline for model requests in seconds (default 300; large serialized requests extend it proportionally, up to 4×). Also `request_timeout_secs` in settings.toml; `NYQ_REQUEST_TIMEOUT` is accepted as an alias. Control calls keep their short timeouts |
