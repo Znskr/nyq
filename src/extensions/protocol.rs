@@ -27,6 +27,18 @@ pub struct Manifest {
     pub install: Option<Vec<String>>,
     /// How long an event may take before nyq goes on without it.
     pub event_timeout: Duration,
+    /// The extension protocol it needs (`"protocol"`), if it says.
+    pub protocol: Option<u64>,
+}
+
+/// Why an extension that needs protocol `wanted` can't run here, if it can't.
+pub fn incompatible(wanted: u64) -> Option<String> {
+    (wanted > PROTOCOL).then(|| {
+        format!(
+            "needs extension protocol {wanted}, but this nyq ({}) speaks protocol {PROTOCOL}; upgrade nyq (`nyq upgrade`) or use an older version of the extension",
+            env!("CARGO_PKG_VERSION")
+        )
+    })
 }
 
 /// A name usable as a directory, a tool-name part and a slash command:
@@ -107,6 +119,14 @@ impl Manifest {
                 }
             },
         };
+        let protocol = match map.get("protocol") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| format!("\"protocol\" must be a positive integer, got {v}"))?,
+            ),
+        };
         Ok(Manifest {
             name,
             version: text_of("version"),
@@ -115,6 +135,7 @@ impl Manifest {
             env,
             install,
             event_timeout,
+            protocol,
         })
     }
 }

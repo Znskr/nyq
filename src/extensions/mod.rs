@@ -179,19 +179,20 @@ pub fn discover(home: &Path, cwd: &Path) -> (Vec<Found>, Vec<String>) {
                 ));
                 continue;
             }
-            let hash = if is_project { dir_hash(&dir) } else { None };
+            let verified = is_project.then(|| verify(&dir, &manifest));
+            let blocked = verified.as_ref().and_then(|v| v.as_ref().err().cloned());
+            let hash = verified.and_then(Result::ok);
             let trusted = !is_project
                 || trusts
                     .get(&trust_key(&dir))
                     .is_some_and(|h| Some(h) == hash.as_ref());
             if !trusted {
-                let why = if hash.is_none() {
-                    format!(
-                        "is too large to verify (over {MAX_HASH_FILES} files or {MAX_HASH_BYTES} bytes) and will not start"
-                    )
-                } else {
-                    "is not trusted and will not start; review it, then run /extensions trust"
-                        .into()
+                let why = match blocked {
+                    Some(why) => format!("cannot be trusted and will not start: {why}"),
+                    None => {
+                        "is not trusted and will not start; review it, then run /extensions trust"
+                            .into()
+                    }
                 };
                 warnings.push(format!(
                     "project extension `{}` in {} {why}",
@@ -213,76 +214,153 @@ pub fn discover(home: &Path, cwd: &Path) -> (Vec<Found>, Vec<String>) {
     (found, warnings)
 }
 
-/// SHA-256 over the relative paths and contents of every file in `dir`
-/// (symlinks make hashing fail closed). Every file counts — `node_modules`, `.venv`,
-/// `__pycache__` and `.git` included: writes under an ordinary file grant
-/// must not leave the trusted hash unchanged. `None` when the tree is too
-/// large to hash (see [`MAX_HASH_FILES`]/[`MAX_HASH_BYTES`]).
-pub fn dir_hash(dir: &Path) -> Option<String> {
-    fn walk(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> bool {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return false;
-        };
-        for entry in entries {
-            let Ok(e) = entry else { return false };
+/// SHA-256 over the relative paths and contents of every file in `dir`.
+/// Every file counts — `node_modules`, `.venv`, `__pycache__` and `.git`
+/// included: writes under an ordinary file grant must not leave the trusted
+/// hash unchanged. A tree that can't be verified is an error saying why:
+/// links, special files, unreadable entries, or more than
+/// [`MAX_HASH_FILES`]/[`MAX_HASH_BYTES`].
+pub fn dir_hash(dir: &Path) -> Result<String, String> {
+    let too_large = || {
+        format!(
+            "it is too large to verify (over {MAX_HASH_FILES} files or {} MiB)",
+            MAX_HASH_BYTES / (1024 * 1024)
+        )
+    };
+    fn walk(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<bool, String> {
+        let unreadable =
+            |p: &Path, e: std::io::Error| format!("{} is unreadable: {e}", p.display());
+        for entry in std::fs::read_dir(dir).map_err(|e| unreadable(dir, e))? {
+            let e = entry.map_err(|e| unreadable(dir, e))?;
             let path = e.path();
-            let Ok(ty) = e.file_type() else { return false };
+            let ty = e.file_type().map_err(|e| unreadable(&path, e))?;
             // A symlink's target can change after trust is granted without
             // changing the link text, so symlinked trees are not hashable.
             if ty.is_symlink() {
-                return false;
+                return Err(format!(
+                    "{} is a link; copy the file in instead",
+                    path.display()
+                ));
             }
             if ty.is_dir() {
-                if !walk(root, &path, files) {
-                    return false;
+                if !walk(root, &path, files)? {
+                    return Ok(false);
                 }
             } else if ty.is_file() {
                 files.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
                 if files.len() > MAX_HASH_FILES {
-                    return false;
+                    return Ok(false);
                 }
             } else {
                 // FIFOs, sockets and device nodes must never be opened while
                 // verifying a tree: opening them can block forever or interact
                 // with host devices. Refuse the tree without touching it.
-                return false;
+                return Err(format!("{} is not a regular file", path.display()));
             }
         }
-        true
+        Ok(true)
     }
     let mut files = Vec::new();
-    if !walk(dir, dir, &mut files) {
-        return None;
+    if !walk(dir, dir, &mut files)? {
+        return Err(too_large());
     }
     files.sort();
     let mut h = Sha256::new();
     let mut bytes = 0u64;
     for rel in files {
         let path = dir.join(&rel);
+        let unreadable = |e: std::io::Error| format!("{} is unreadable: {e}", path.display());
         h.update(crate::tools::slash_path(&rel).as_bytes());
         h.update([0]);
         // Re-check immediately before reading: only regular files are
         // opened. This keeps FIFO/device entries fail-closed even if the
         // directory listing representation changes underneath us.
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            return None;
-        };
+        let meta = std::fs::symlink_metadata(&path).map_err(unreadable)?;
         if !meta.file_type().is_file() {
-            return None;
+            return Err(format!("{} is not a regular file", path.display()));
         }
-        match std::fs::read(&path) {
-            Ok(data) => {
-                bytes += data.len() as u64;
-                if bytes > MAX_HASH_BYTES {
-                    return None;
-                }
-                h.update(data);
-            }
-            Err(_) => return None,
+        let data = std::fs::read(&path).map_err(unreadable)?;
+        bytes += data.len() as u64;
+        if bytes > MAX_HASH_BYTES {
+            return Err(too_large());
         }
+        h.update(data);
         h.update([0]);
     }
-    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Whether a manifest value names a path outside the extension's directory:
+/// absolute, `~`, or escaping with `..`, on its own or inside a list
+/// (`a:b`) or an option (`--require=x`). The host part of a URL is not one.
+fn escapes(value: &str) -> bool {
+    const SCHEMES: [&str; 4] = ["http://", "https://", "ws://", "wss://"];
+    let outside = |part: &str| {
+        let part = part.trim_matches(['"', '\'']);
+        // `-I/opt/lib`: a path attached to a short option.
+        let attached = part
+            .strip_prefix('-')
+            .and_then(|p| p.strip_prefix(|c: char| c.is_ascii_alphabetic()))
+            .is_some_and(|p| Path::new(p).is_absolute());
+        let path = Path::new(part);
+        if attached || part.starts_with(['~', '\\']) || path.is_absolute() {
+            return true;
+        }
+        let mut depth = 0i32;
+        path.components().any(|c| {
+            match c {
+                std::path::Component::ParentDir => depth -= 1,
+                std::path::Component::Normal(_) => depth += 1,
+                std::path::Component::CurDir => {}
+                _ => return true,
+            }
+            depth < 0
+        })
+    };
+    value
+        .split(|c: char| c.is_whitespace() || matches!(c, '=' | ',' | ';'))
+        .any(|word| {
+            match SCHEMES.iter().find_map(|s| word.strip_prefix(s)) {
+                // `http://host:/opt/lib` as a path list still names /opt/lib.
+                Some(url) => url.split(':').skip(1).any(outside),
+                None => word.split(':').any(outside),
+            }
+        })
+}
+
+/// Why a project extension's manifest can't be trusted, if it can't: its
+/// program, arguments or environment name a path outside its directory.
+/// Code there would run without being part of the trust hash. Bare program
+/// names (`node`, `python3`) are looked up on `PATH` as usual.
+fn external_paths(manifest: &Manifest) -> Option<String> {
+    let bad: Vec<String> = manifest
+        .command
+        .iter()
+        .filter(|w| escapes(w))
+        .map(|w| format!("`{w}`"))
+        .chain(
+            manifest
+                .env
+                .iter()
+                .filter(|(_, v)| escapes(v))
+                .map(|(k, _)| format!("env `{k}`")),
+        )
+        .collect();
+    (!bad.is_empty()).then(|| {
+        format!(
+            "its manifest refers to paths outside its directory ({}), which the trust hash cannot cover",
+            bad.join(", ")
+        )
+    })
+}
+
+/// The content hash a project extension is trusted by, or why there is none.
+fn verify(dir: &Path, manifest: &Manifest) -> Result<String, String> {
+    let hash = dir_hash(dir)?;
+    match external_paths(manifest) {
+        Some(why) => Err(why),
+        None => Ok(hash),
+    }
 }
 
 fn trust_key(dir: &Path) -> String {
@@ -315,12 +393,8 @@ pub fn trust(home: &Path, found: &[Found]) -> Result<Vec<String>> {
     })?;
     let mut names = Vec::new();
     for f in found.iter().filter(|f| f.project && !f.trusted) {
-        let now = dir_hash(&f.dir).with_context(|| {
-            format!(
-                "{} is too large to verify (over {MAX_HASH_FILES} files or {MAX_HASH_BYTES} bytes)",
-                f.dir.display()
-            )
-        })?;
+        let now = verify(&f.dir, &f.manifest)
+            .map_err(|why| anyhow::anyhow!("{} cannot be trusted: {why}", f.dir.display()))?;
         anyhow::ensure!(
             f.hash.as_deref() == Some(now.as_str()),
             "{} changed since it was loaded; review it with /extensions, then trust it again",
@@ -470,13 +544,19 @@ impl Extensions {
         if !crate::profiles::feature("extensions") {
             return Vec::new();
         }
-        let (found, warnings) = discover(&self.0.home, &self.0.cwd);
+        let (found, mut warnings) = discover(&self.0.home, &self.0.cwd);
         *lock(&self.0.exts) = found
             .into_iter()
             .map(|f| {
-                let state = match (f.enabled, f.trusted) {
-                    (false, _) => State::Disabled,
-                    (_, false) => State::Untrusted,
+                // A protocol mismatch is reported now, not at the first call.
+                let mismatch = f.manifest.protocol.and_then(protocol::incompatible);
+                let state = match (f.enabled, f.trusted, mismatch) {
+                    (false, ..) => State::Disabled,
+                    (_, false, _) => State::Untrusted,
+                    (.., Some(why)) => {
+                        warnings.push(format!("extension {}: {why}", f.manifest.name));
+                        State::Failed(why)
+                    }
                     _ => State::Stopped,
                 };
                 Arc::new(Ext {
@@ -691,6 +771,13 @@ impl Extensions {
                 user_dir(&self.0.home).display(),
                 project_dir(&self.0.cwd).display()
             ));
+        } else {
+            out.push(
+                "Privileged: extensions run unsandboxed with your permissions, and their tool_call and \
+                 tool_result handlers see (and may change) every tool call. Their own tools follow your \
+                 permission rules."
+                    .into(),
+            );
         }
         for e in &exts {
             let state = match e.state() {
@@ -934,17 +1021,45 @@ impl Extensions {
                 "extension `{ext_name}` is not running (see /extensions)"
             ));
         };
-        let request = conn.request(
+        let id = conn.next_id();
+        let request = conn.request_as(
+            id,
             "tool/call",
             json!({"name": tool, "input": input}),
             TOOL_TIMEOUT,
         );
+        // A failure after the request was sent leaves the outcome open,
+        // unless the tool only reads.
+        let read_only = lock(&ext.reg)
+            .tools
+            .iter()
+            .any(|t| t.name == tool && t.read_only);
+        let unknown = if read_only {
+            ""
+        } else {
+            " The call may or may not have taken effect: check before repeating it."
+        };
         tokio::select! {
             r = request => match r {
                 Ok(v) => protocol::tool_output(&v),
-                Err(e) => ToolOutput::err(format!("extension `{ext_name}` tool `{tool}` failed: {e}")),
+                Err(conn::Failure::Refused(e)) => {
+                    ToolOutput::err(format!("extension `{ext_name}` tool `{tool}` failed: {e}"))
+                }
+                Err(conn::Failure::Gone(e)) => ToolOutput::err(format!(
+                    "extension `{ext_name}` exited while running tool `{tool}` ({e}); nyq restarts a crashed \
+                     extension once (see /extensions and {}).{unknown}",
+                    log_path(&self.0.home, ext_name).display()
+                )),
+                Err(conn::Failure::Timeout(e)) => ToolOutput::err(format!(
+                    "extension `{ext_name}` tool `{tool}` failed: {e}.{unknown}"
+                )),
             },
-            _ = cancel.cancelled() => ToolOutput::err("Cancelled by user."),
+            _ = cancel.cancelled() => {
+                conn.cancel(id);
+                ToolOutput::err(format!(
+                    "Interrupted by the user while extension `{ext_name}` was running tool `{tool}`.{unknown}"
+                ))
+            }
         }
     }
 }
@@ -1024,6 +1139,18 @@ async fn connect(
             }
         })
     };
+    // Check the files again right before running them: a project extension
+    // runs only as it was when it was trusted.
+    if ext.found.project {
+        let (dir, manifest) = (ext.found.dir.clone(), ext.found.manifest.clone());
+        let now = tokio::task::spawn_blocking(move || verify(&dir, &manifest))
+            .await?
+            .map_err(|why| anyhow::anyhow!("it cannot be verified: {why}"))?;
+        anyhow::ensure!(
+            ext.found.hash.as_deref() == Some(now.as_str()),
+            "its files changed since it was trusted; review them, then run /extensions trust again"
+        );
+    }
     let log_file = log_path(&this.0.home, &name);
     log(
         &this.0.home,
@@ -1055,6 +1182,14 @@ async fn connect(
             anyhow::bail!("initialize: {e}");
         }
     };
+    if let Some(why) = v
+        .get("protocol")
+        .and_then(Value::as_u64)
+        .and_then(protocol::incompatible)
+    {
+        conn.close().await;
+        anyhow::bail!("{why}");
+    }
     let (reg, warnings) = protocol::parse_registration(&v);
     Ok((conn, reg, warnings))
 }
