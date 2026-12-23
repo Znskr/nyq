@@ -64,6 +64,7 @@ pub struct Editor {
     commands: Vec<(String, String)>,
     /// The entries in `commands` that extensions registered.
     ext_commands: Vec<String>,
+    mcp_servers: Vec<String>,
     /// User-invocable skills: (name, description), offered as `$name`.
     skills: Vec<(String, String)>,
     empty_ctrl_c: bool,
@@ -141,6 +142,7 @@ impl Editor {
             draft: String::new(),
             commands,
             ext_commands: Vec::new(),
+            mcp_servers: Vec::new(),
             skills: Vec::new(),
             empty_ctrl_c: false,
             search: None,
@@ -534,7 +536,7 @@ impl Editor {
             return Vec::new();
         }
         if line.chars().any(char::is_whitespace) {
-            return arg_suggestions(line);
+            return arg_suggestions(line, &self.mcp_servers);
         }
         let mut ranked: Vec<(u8, usize, &(String, String))> = self
             .commands
@@ -980,6 +982,11 @@ impl Editor {
         self.commands.retain(|(name, _)| !name.starts_with("/mcp:"));
         self.commands.extend(extra);
     }
+    /// The MCP servers that `/mcp show`, `/mcp login` etc. suggest.
+    pub fn set_mcp_servers(&mut self, mut names: Vec<String>) {
+        names.dedup();
+        self.mcp_servers = names;
+    }
     /// Replace the slash commands extensions registered (`ext` lists the
     /// current ones); nyq's own commands are kept.
     pub fn set_extension_commands(&mut self, ext: Vec<(String, String)>) {
@@ -1014,8 +1021,9 @@ impl Editor {
     }
 }
 
-/// Completions for the word being typed after a command.
-fn arg_suggestions(line: &str) -> Vec<Suggestion> {
+/// Completions for the word being typed after a command; `servers` are the
+/// MCP servers `/mcp show` and the like can name.
+fn arg_suggestions(line: &str, servers: &[String]) -> Vec<Suggestion> {
     let words: Vec<&str> = line.split_whitespace().collect();
     let open = line.ends_with(char::is_whitespace);
     let (prior, partial) = if open {
@@ -1024,6 +1032,18 @@ fn arg_suggestions(line: &str) -> Vec<Suggestion> {
         (&words[1..words.len() - 1], words[words.len() - 1])
     };
     let head = &line[..line.len() - partial.len()];
+    let named: Vec<Suggestion> = servers
+        .iter()
+        .filter(|name| crate::slash::names_mcp_server(words[0], prior) && name.starts_with(partial))
+        .map(|name| Suggestion {
+            label: name.clone(),
+            detail: "MCP server".into(),
+            tag: String::new(),
+            fill: format!("{head}{name}"),
+            run: true,
+            arg: true,
+        })
+        .collect();
     crate::slash::arg_options(words[0], prior)
         .iter()
         .filter(|(name, _, _)| name.starts_with(&partial.to_lowercase()))
@@ -1035,6 +1055,7 @@ fn arg_suggestions(line: &str) -> Vec<Suggestion> {
             run: !more,
             arg: true,
         })
+        .chain(named)
         .collect()
 }
 

@@ -12,6 +12,7 @@ mod highlight;
 pub mod history;
 pub mod instances;
 pub mod keys;
+pub mod mcp_menu;
 pub mod menu;
 pub mod mode_menu;
 mod render;
@@ -456,6 +457,11 @@ pub fn report(lines: &[String]) {
             .print_list(lines),
         None => lines.iter().for_each(|l| println!("{}", sanitize_text(l))),
     }
+}
+
+/// The first line of `text`, cut to `width` columns.
+pub(crate) fn clip_line(text: &str, width: usize) -> String {
+    render::one_line(text.lines().next().unwrap_or(""), width)
 }
 
 /// The session title shown in the status line and the window title.

@@ -287,7 +287,14 @@ fn env_permission_mode() -> Option<String> {
 async fn run() -> Result<()> {
     // Kept for relaunching after an auto-upgrade (Ctrl+G).
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let mut cli = Cli::parse();
+    let mut cli = Cli::try_parse().unwrap_or_else(|e| {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(json) = mcp_cli::usage_json(&args, &e) {
+            println!("{json}");
+            std::process::exit(2);
+        }
+        e.exit()
+    });
     if let Some((word, name)) = cli.misspelled_command() {
         eprintln!(
             "nyq: unknown command `{word}`; did you mean `{name}`? (`nyq ask {word}` sends it as a prompt)"
@@ -929,11 +936,12 @@ async fn converse(
     let screen = tui.screen.clone();
     mcp.on_change(move |mcp| {
         let commands = mcp_features::prompt_commands(mcp);
-        screen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .editor
-            .set_mcp_commands(commands);
+        let attention = mcp.attention();
+        let mut s = screen.lock().unwrap_or_else(|e| e.into_inner());
+        s.editor.set_mcp_commands(commands);
+        s.footer.mcp = attention;
+        s.update_mcp(|entry| mcp_slash::update_entry(mcp, entry));
+        s.redraw();
     });
     // Extensions start in the background; their commands and status
     // segments appear as they come up.
@@ -957,6 +965,9 @@ async fn converse(
     tui.screen()
         .editor
         .set_mcp_commands(mcp_features::prompt_commands(mcp));
+    tui.screen()
+        .editor
+        .set_mcp_servers(servers.iter().map(|s| s.name.clone()).collect());
     hooks::session_start(
         agent,
         if resumed.is_some() {
@@ -1067,6 +1078,9 @@ async fn converse(
             && skill_invoke::leading(skills, &line, is_known).is_none()
             && !slash::is_prompt(&line, is_known);
         let first = line.split_whitespace().next().unwrap_or("");
+        if !is_command {
+            mcp_slash::refresh_config(mcp, agent, servers).await;
+        }
         // An MCP prompt's messages become the turn's text.
         let mut turn_text = line.clone();
         if is_command && !known.contains(first) && ext.has_command(first) {
@@ -1614,6 +1628,9 @@ async fn print_mode(
         }
         if profiles::feature("extensions") {
             ext.start();
+        }
+        if !plain.quiet && mcp_client::ConsoleElicitor::available() {
+            mcp.set_elicitor(std::sync::Arc::new(mcp_client::ConsoleElicitor));
         }
         mcp_slash::connect_profile_servers(mcp, agent, servers, true).await?;
         mcp_features::sync(agent, mcp);

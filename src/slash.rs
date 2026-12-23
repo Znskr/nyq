@@ -257,12 +257,23 @@ const TOOLS: &[ArgOption] = &[
 ];
 const MCP: &[ArgOption] = &[
     ("list", "servers, state and tools", false),
+    ("show", "status, version and tools: show NAME", true),
+    ("add", "add NAME URL or add NAME -- CMD [ARGS]", true),
     (
-        "add",
-        "add NAME CMD [ARGS] or add --transport http NAME URL",
+        "remove",
+        "remove a server and its sign-in: remove NAME",
         true,
     ),
-    ("remove", "remove a profile server: remove NAME", true),
+    (
+        "approve",
+        "let a project server start: approve NAME|--all",
+        true,
+    ),
+    (
+        "reject",
+        "stop trusting a project server: reject NAME",
+        true,
+    ),
     ("reload", "re-read mcp.json and connect new servers", false),
     ("path", "the profile MCP config path", false),
     ("connect", "connect a server: connect NAME", true),
@@ -369,6 +380,25 @@ pub fn arg_options(cmd: &str, prior: &[&str]) -> &'static [ArgOption] {
         ("/login" | "/logout", []) => NYQ_PRO,
         _ => &[],
     }
+}
+
+/// Whether the next argument of `cmd` is the name of an MCP server.
+pub fn names_mcp_server(cmd: &str, prior: &[&str]) -> bool {
+    canonical(cmd) == "/mcp"
+        && matches!(
+            prior,
+            ["show"
+                | "connect"
+                | "disconnect"
+                | "login"
+                | "logout"
+                | "remove"
+                | "approve"
+                | "reject"]
+                | ["login", "--no-browser"]
+                | ["remove", "--global" | "--project"]
+                | ["trust", "approve" | "reject"]
+        )
 }
 
 /// Whether a line starting with `/` should go to the model as a prompt

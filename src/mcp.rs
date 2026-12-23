@@ -16,17 +16,21 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, CancelledNotificationParam,
-    ClientRequest, ContentBlock, ProgressNotificationParam, ProgressToken, ResourceContents,
-    ServerResult,
+    ClientRequest, ContentBlock, InputRequest, ProgressNotificationParam, ProgressToken,
+    ProtocolVersion, ResourceContents, ServerNotification, ServerResult, SubscriptionFilter,
 };
-use rmcp::service::{ClientInitializeError, PeerRequestOptions, RunningService};
+use rmcp::service::{
+    ClientInitializeError, ClientLifecycleMode, ClientServiceExt, PeerRequestOptions,
+    RunningService,
+};
 use rmcp::transport::auth::{
     AuthClient, AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession,
     CredentialStore, StoredCredentials, WWWAuthenticateParams,
@@ -35,7 +39,7 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpError,
 };
 use rmcp::transport::{IntoTransport, StreamableHttpClientTransport, TokioChildProcess};
-use rmcp::{Peer, RoleClient, ServiceExt};
+use rmcp::{Peer, RoleClient};
 use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -72,8 +76,26 @@ fn resolve_launcher(command: &str, paths: &[PathBuf], extensions: &str) -> PathB
 
 /// Defaults for the per-server `startup_timeout_ms` and `operation_timeout_ms`.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
-const OPERATION_TIMEOUT: Duration = Duration::from_secs(600);
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(300);
+/// A tool call ends after this long (or `operation_timeout_ms` when that is
+/// longer) even while the server reports progress.
+const CALL_CAP: Duration = Duration::from_secs(600);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+/// A stopped server is started again after 1, 2, 4, … seconds, at most this
+/// often in a row. The count starts over once it has been up for a while.
+const RESTART_LIMIT: u32 = 8;
+const RETRY_UNIT: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 1000 });
+const RETRY_CAP: u32 = 30;
+const STEADY: Duration = Duration::from_secs(60);
+/// How often a connection is looked at, to notice that its server stopped.
+const WATCH: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 500 });
+/// A local server without calls for this long is stopped until the next one.
+const IDLE_AFTER: Duration = Duration::from_secs(600);
+/// Rounds of input a server may ask for within one call.
+const INPUT_ROUNDS: usize = 10;
+/// Asking for the current protocol first takes up to 10 seconds with a server
+/// that ignores it, so a shorter startup limit goes straight to `initialize`.
+const DISCOVER_NEEDS: Duration = Duration::from_secs(15);
 /// Re-listing after a `list_changed` notification.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -191,6 +213,10 @@ pub struct OAuthOptions {
     pub client_id: Option<String>,
     /// Environment variable holding that client's secret, read at sign-in.
     pub client_secret_env: Option<String>,
+    /// Client ID Metadata Document, for authorization servers that accept one.
+    pub client_metadata_url: Option<String>,
+    /// Fixed port of the sign-in callback; any free one without it.
+    pub callback_port: Option<u16>,
     /// Scopes to request (in addition to any the server asks for).
     pub scopes: Vec<String>,
 }
@@ -203,9 +229,10 @@ pub struct ServerOptions {
     pub required: bool,
     /// Limit for starting, initializing and listing tools.
     pub startup_timeout: Duration,
-    /// Limit for one tool call (resource and prompt requests use at most 60s).
+    /// How long a tool call may go without an answer or progress (resource
+    /// and prompt requests use at most 60s).
     pub operation_timeout: Duration,
-    /// How often a server that exits is started again (on the next call).
+    /// How often in a row a server that stops is started again.
     pub restart_limit: u32,
     pub oauth: OAuthOptions,
 }
@@ -217,7 +244,7 @@ impl Default for ServerOptions {
             required: false,
             startup_timeout: STARTUP_TIMEOUT,
             operation_timeout: OPERATION_TIMEOUT,
-            restart_limit: 1,
+            restart_limit: RESTART_LIMIT,
             oauth: OAuthOptions::default(),
         }
     }
@@ -229,6 +256,9 @@ pub struct ServerConfig {
     pub transport: Transport,
     pub scope: Scope,
     pub options: ServerOptions,
+    /// The `.mcp.json` a project server comes from. Its saved sign-in is kept
+    /// apart from the profile's and other projects'.
+    pub project: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -238,7 +268,33 @@ impl ServerConfig {
             transport,
             scope,
             options: ServerOptions::default(),
+            project: None,
         }
+    }
+
+    /// The file holding this server's sign-in. Stdio servers have none.
+    pub fn credential_file(&self, home: &Path) -> Option<PathBuf> {
+        let endpoint = canonical_endpoint(&self.transport)
+            .ok()
+            .filter(|e| !e.is_empty())?;
+        self.credential_path(home, &endpoint).ok()
+    }
+
+    fn credential_path(&self, home: &Path, endpoint: &str) -> Result<PathBuf> {
+        let Some(project) = &self.project else {
+            return credential_path(home, &self.name, endpoint);
+        };
+        use sha2::{Digest, Sha256};
+        let file = crate::winpath::canonicalize(project).unwrap_or_else(|_| project.clone());
+        let key = format!("{}\n{}\n{endpoint}", file.to_string_lossy(), self.name);
+        let digest: String = Sha256::digest(key.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        // `credential_path` escapes `_` in names, so this cannot collide with it.
+        Ok(home
+            .join("mcp-auth")
+            .join(format!("project__{digest}.json")))
     }
 }
 
@@ -251,17 +307,45 @@ impl ServerConfig {
 /// are not an error; malformed entries are reported in the second tuple
 /// element as warnings.
 pub fn load_configs(home: &Path, cwd: &Path) -> (Vec<ServerConfig>, Vec<String>) {
-    let mut servers = Vec::new();
-    let mut warnings = Vec::new();
+    let loaded = load(home, cwd);
+    (loaded.servers, loaded.warnings)
+}
+
+/// An entry that could not be used.
+pub struct Skipped {
+    pub name: String,
+    pub scope: Scope,
+    /// The state `nyq mcp list` shows for it.
+    pub status: &'static str,
+    pub why: String,
+}
+
+#[derive(Default)]
+pub struct Loaded {
+    pub servers: Vec<ServerConfig>,
+    pub warnings: Vec<String>,
+    pub skipped: Vec<Skipped>,
+    /// A file could not be read or parsed, so servers may be missing here.
+    pub broken: bool,
+}
+
+/// [`load_configs`], with what became of the entries it left out.
+pub fn load(home: &Path, cwd: &Path) -> Loaded {
+    let mut loaded = Loaded::default();
     for (path, scope) in [
         (home.join("mcp.json"), Scope::Profile),
         (cwd.join(".mcp.json"), Scope::Project),
     ] {
-        let text = match std::fs::read_to_string(&path) {
+        let read = match scope {
+            Scope::Profile => std::fs::read_to_string(&path),
+            Scope::Project => read_project_file(&path),
+        };
+        let text = match read {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                warnings.push(format!("{}: {e}", path.display()));
+                loaded.broken = true;
+                loaded.warnings.push(format!("{}: {e}", path.display()));
                 continue;
             }
         };
@@ -269,14 +353,42 @@ pub fn load_configs(home: &Path, cwd: &Path) -> (Vec<ServerConfig>, Vec<String>)
             Scope::Profile => HashSet::new(),
             Scope::Project => crate::mcp_cli::trusted_project(home, cwd),
         };
-        let start = servers.len();
-        if let Err(e) = parse_file(&text, &path, scope, &trusted, &mut servers, &mut warnings) {
-            warnings.push(format!("{}: {e}", path.display()));
+        let start = loaded.servers.len();
+        if let Err(e) = parse_file(&text, &path, scope, &trusted, &mut loaded) {
+            loaded.broken = true;
+            loaded.warnings.push(format!("{}: {e}", path.display()));
         }
         // Stable order regardless of JSON map ordering: by name within each file.
-        servers[start..].sort_by(|a, b| a.name.cmp(&b.name));
+        loaded.servers[start..].sort_by(|a, b| a.name.cmp(&b.name));
     }
-    (servers, warnings)
+    loaded
+}
+
+/// A project's `.mcp.json` comes with the repository, so it must be a plain
+/// file (not a link to somewhere else) of a sensible size.
+pub(crate) fn read_project_file(path: &Path) -> std::io::Result<String> {
+    const MAX: u64 = 1024 * 1024;
+    let refuse = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(refuse("not read: it must be a regular file, not a link"));
+    }
+    if meta.len() > MAX {
+        return Err(refuse("not read: it is larger than 1 MiB"));
+    }
+    std::fs::read_to_string(path)
+}
+
+/// A root key that looks like a misspelled `mcpServers`.
+pub(crate) fn misspelled_key(root: &Map<String, Value>) -> Option<&String> {
+    root.keys().find(|key| {
+        let folded = key.to_ascii_lowercase().replace(['_', '-'], "");
+        *key != "mcpServers"
+            && matches!(
+                folded.as_str(),
+                "servers" | "mcpservers" | "mcpserver" | "mcpserverconfig"
+            )
+    })
 }
 
 /// The server map of a config file: `mcpServers`, or `mcp` as an alias.
@@ -297,26 +409,17 @@ fn parse_file(
     path: &Path,
     scope: Scope,
     trusted: &HashSet<String>,
-    servers: &mut Vec<ServerConfig>,
-    warnings: &mut Vec<String>,
+    loaded: &mut Loaded,
 ) -> Result<()> {
     let root: Value = serde_json::from_str(text).context("invalid JSON")?;
     let root = root
         .as_object()
         .ok_or_else(|| anyhow!("must contain a JSON object"))?;
-    for key in root.keys() {
-        let folded = key.to_ascii_lowercase().replace(['_', '-'], "");
-        if key != "mcpServers"
-            && matches!(
-                folded.as_str(),
-                "servers" | "mcpservers" | "mcpserver" | "mcpserverconfig"
-            )
-        {
-            warnings.push(format!(
-                "{}: \"{key}\" is not read; did you mean \"mcpServers\"?",
-                path.display()
-            ));
-        }
+    if let Some(key) = misspelled_key(root) {
+        loaded.warnings.push(format!(
+            "{}: \"{key}\" is not read; did you mean \"mcpServers\"?",
+            path.display()
+        ));
     }
     let Some(entries) = server_entries(root)? else {
         return Ok(());
@@ -328,16 +431,78 @@ fn parse_file(
             name,
         };
         match parse_server(entry, base, &env) {
-            Ok((transport, options)) => servers.push(ServerConfig {
-                name: name.clone(),
-                transport,
-                scope,
-                options,
-            }),
-            Err(e) => warnings.push(format!("{}: server '{name}': {e:#}", path.display())),
+            Ok((transport, options)) => {
+                if scope == Scope::Profile {
+                    if let Some(risk) = exposed(entry, &transport) {
+                        loaded
+                            .warnings
+                            .push(format!("{}: server '{name}': {risk}", path.display()));
+                    }
+                }
+                loaded.servers.push(ServerConfig {
+                    name: name.clone(),
+                    transport,
+                    scope,
+                    options,
+                    project: (scope == Scope::Project).then(|| path.to_path_buf()),
+                });
+            }
+            Err(e) => {
+                let why = format!("{e:#}");
+                loaded
+                    .warnings
+                    .push(format!("{}: server '{name}': {why}", path.display()));
+                let status = if !env.trusted && why.contains("only once trusted") {
+                    "waiting_for_approval"
+                } else if why.contains("unknown transport type") {
+                    "not_supported"
+                } else if why.contains(" is not set") {
+                    "missing_env"
+                } else if why.contains("invalid value for header") {
+                    "invalid_env"
+                } else {
+                    "failed"
+                };
+                loaded.skipped.push(Skipped {
+                    name: name.clone(),
+                    scope,
+                    status,
+                    why,
+                });
+            }
         }
     }
     Ok(())
+}
+
+/// Whether an `Authorization` header is written out in an entry rather than
+/// read from the environment.
+pub(crate) fn literal_authorization(entry: &Value) -> bool {
+    entry
+        .get("headers")
+        .and_then(Value::as_object)
+        .is_some_and(|headers| {
+            headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("authorization")
+                    && v.as_str().is_some_and(|v| !v.contains("${"))
+            })
+        })
+}
+
+/// What puts a profile server's credentials at risk. Such entries still load.
+fn exposed(entry: &Value, transport: &Transport) -> Option<String> {
+    let (Transport::Http { url, headers } | Transport::Sse { url, headers }) = transport else {
+        return None;
+    };
+    if !headers.is_empty() && !crate::http::secure_url(url) {
+        return Some(
+            "its headers are sent over plain http, readable on the way; use an https:// URL".into(),
+        );
+    }
+    literal_authorization(entry).then(|| {
+        "the Authorization header is written in the file; \"bearer_token_env\" keeps the token out of it"
+            .into()
+    })
 }
 
 /// Reads the environment for a trusted entry. An untrusted project entry may
@@ -429,6 +594,25 @@ fn parse_options(obj: &Map<String, Value>) -> Result<ServerOptions> {
                 o.oauth.client_secret_env.is_none() || o.oauth.client_id.is_some(),
                 "\"oauth.client_secret_env\" needs \"oauth.client_id\""
             );
+            o.oauth.client_metadata_url = text("client_metadata_url")?;
+            if let Some(url) = &o.oauth.client_metadata_url {
+                anyhow::ensure!(
+                    reqwest::Url::parse(url)
+                        .is_ok_and(|u| u.scheme() == "https" && u.path() != "/"),
+                    "\"oauth.client_metadata_url\" must be an https:// URL of a document"
+                );
+            }
+            o.oauth.callback_port = match m.get("callback_port") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| {
+                            anyhow!("\"oauth.callback_port\" must be a port from 1 to 65535")
+                        })?,
+                ),
+            };
             o.oauth.scopes = match m.get("scopes") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(Value::String(s)) => s.split_whitespace().map(String::from).collect(),
@@ -683,7 +867,12 @@ impl Docker {
 pub enum Status {
     Connecting,
     Ready,
-    NeedsAuth,
+    /// Stopped after a while without calls; the next call starts it again.
+    Idle,
+    /// It stopped or did not start; nyq tries again by itself.
+    Retrying(String),
+    /// Needs a sign-in, with the reason when an earlier one stopped working.
+    NeedsAuth(Option<String>),
     Failed(String),
 }
 
@@ -692,8 +881,23 @@ impl Status {
         match self {
             Status::Connecting => "connecting".into(),
             Status::Ready => "ready".into(),
-            Status::NeedsAuth => "needs sign-in".into(),
+            Status::Idle => "idle".into(),
+            Status::Retrying(why) => format!("retrying: {why}"),
+            Status::NeedsAuth(None) => "needs sign-in".into(),
+            Status::NeedsAuth(Some(why)) => format!("needs sign-in: {why}"),
             Status::Failed(why) => format!("failed: {why}"),
+        }
+    }
+
+    /// One word for scripts.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Status::Connecting => "connecting",
+            Status::Ready => "ready",
+            Status::Idle => "idle",
+            Status::Retrying(_) => "retrying",
+            Status::NeedsAuth(_) => "needs_login",
+            Status::Failed(_) => "failed",
         }
     }
 }
@@ -716,8 +920,95 @@ struct Server {
     prompts: Vec<rmcp::model::Prompt>,
     /// It answers `completion/complete`.
     completions: bool,
-    docker: Option<Docker>,
+    process: Process,
     operation_timeout: Duration,
+    /// Tells this connection from later ones of the same server.
+    generation: u64,
+    /// Calls running now, and when the last one started or ended.
+    calls: usize,
+    last_used: Instant,
+    /// Stopped for lack of calls.
+    idle: bool,
+}
+
+/// The process group of a local server, so that what it started stops with it.
+struct Group(#[cfg_attr(not(unix), allow(dead_code))] Option<i32>);
+
+impl Group {
+    #[cfg(unix)]
+    fn signal(&self, signal: i32) -> bool {
+        // SAFETY: killpg takes no pointers; a group that is gone gives ESRCH.
+        self.0
+            .is_some_and(|id| unsafe { libc::killpg(id, signal) } == 0)
+    }
+
+    #[cfg(not(unix))]
+    fn signal(&self, _signal: i32) -> bool {
+        false
+    }
+
+    /// SIGTERM, then SIGKILL for what is left after two seconds.
+    async fn stop(mut self) {
+        #[cfg(unix)]
+        if self.signal(libc::SIGTERM) {
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if !self.signal(0) {
+                    self.0 = None;
+                    return;
+                }
+            }
+            self.signal(libc::SIGKILL);
+        }
+        self.0 = None;
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        self.signal(libc::SIGTERM);
+    }
+}
+
+/// What runs a server besides its connection.
+#[derive(Default)]
+struct Process {
+    docker: Option<Docker>,
+    group: Option<Group>,
+}
+
+impl Process {
+    async fn stop(self) {
+        if let Some(group) = self.group {
+            group.stop().await;
+        }
+        if let Some(docker) = self.docker {
+            docker.remove().await;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Restarts {
+    count: u32,
+    up_since: Option<Instant>,
+}
+
+/// A connection attempt that failed.
+struct OpenError {
+    error: anyhow::Error,
+    /// The server may only know the older handshake: worth one more try.
+    older: bool,
+}
+
+impl From<anyhow::Error> for OpenError {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            older: false,
+        }
+    }
 }
 
 /// Tools built from a listing, and their names.
@@ -732,7 +1023,21 @@ struct Shared {
     status: Mutex<BTreeMap<String, Status>>,
     /// The configuration each server was last connected with (for restarts).
     configs: Mutex<HashMap<String, ServerConfig>>,
-    restarts: Mutex<HashMap<String, u32>>,
+    restarts: Mutex<HashMap<String, Restarts>>,
+    /// Changes when the user connects or disconnects a server, which ends
+    /// the retries for what was there before.
+    epochs: Mutex<HashMap<String, u64>>,
+    generations: AtomicU64,
+    /// Servers that answered only the older handshake.
+    older: Mutex<HashSet<String>>,
+    /// Questions servers are putting to the user right now.
+    asking: Mutex<HashMap<String, usize>>,
+    /// Servers just added: a sign-in they ask for starts right away.
+    just_added: Mutex<HashSet<String>>,
+    /// What the config files held when they were last read.
+    files: Mutex<Option<Vec<u8>>>,
+    /// Browser sign-ins under way.
+    logins: Mutex<HashMap<String, CancellationToken>>,
     restart_lock: tokio::sync::Mutex<()>,
     /// Credential file → `name\nendpoint`, so two identities cannot share one.
     cred_owners: Mutex<HashMap<PathBuf, String>>,
@@ -777,6 +1082,13 @@ impl McpManager {
                 status: Mutex::default(),
                 configs: Mutex::default(),
                 restarts: Mutex::default(),
+                epochs: Mutex::default(),
+                generations: AtomicU64::new(0),
+                older: Mutex::default(),
+                asking: Mutex::default(),
+                just_added: Mutex::default(),
+                files: Mutex::default(),
+                logins: Mutex::default(),
                 restart_lock: tokio::sync::Mutex::new(()),
                 cred_owners: Mutex::default(),
                 step_up: Mutex::default(),
@@ -824,7 +1136,39 @@ impl McpManager {
     }
 
     fn set_status(&self, name: &str, status: Status) {
-        lock(&self.shared.status).insert(name.to_string(), status);
+        let old = lock(&self.shared.status).insert(name.to_string(), status.clone());
+        if old != Some(status) {
+            self.changed();
+        }
+    }
+
+    fn epoch(&self, name: &str) -> u64 {
+        lock(&self.shared.epochs).get(name).copied().unwrap_or(0)
+    }
+
+    fn next_epoch(&self, name: &str) -> u64 {
+        let mut epochs = lock(&self.shared.epochs);
+        let epoch = epochs.entry(name.to_string()).or_default();
+        *epoch += 1;
+        *epoch
+    }
+
+    fn track(&self, task: tokio::task::JoinHandle<()>) {
+        let mut tasks = lock(&self.shared.tasks);
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task);
+    }
+
+    /// Servers that need the user: `linear needs login`, `db failed`.
+    pub fn attention(&self) -> Vec<String> {
+        lock(&self.shared.status)
+            .iter()
+            .filter_map(|(name, status)| match status {
+                Status::NeedsAuth(_) => Some(format!("{name} needs login")),
+                Status::Failed(_) => Some(format!("{name} failed")),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Where `name` stands, if it was ever started.
@@ -844,9 +1188,11 @@ impl McpManager {
         lock(&self.shared.servers).contains_key(name)
     }
 
-    fn claim_store(&self, name: &str, endpoint: &str) -> Result<FileCredentialStore> {
-        let path = credential_path(&self.shared.home, name, endpoint)?;
-        let key = format!("{name}\n{endpoint}");
+    fn claim_store(&self, cfg: &ServerConfig, endpoint: &str) -> Result<FileCredentialStore> {
+        let name = &cfg.name;
+        let path = cfg.credential_path(&self.shared.home, endpoint)?;
+        let project = cfg.project.as_deref().unwrap_or(Path::new(""));
+        let key = format!("{}\n{name}\n{endpoint}", project.display());
         let mut owners = lock(&self.shared.cred_owners);
         if let Some(owner) = owners.get(&path) {
             if owner != &key {
@@ -862,23 +1208,26 @@ impl McpManager {
     /// Start (or reconnect to) the server and return its tools.
     pub async fn connect(&self, cfg: &ServerConfig) -> Result<Vec<Box<dyn Tool>>> {
         lock(&self.shared.restarts).remove(&cfg.name);
-        self.connect_inner(cfg).await
+        self.next_epoch(&cfg.name);
+        self.connect_inner(cfg, None).await
     }
 
-    async fn connect_inner(&self, cfg: &ServerConfig) -> Result<Vec<Box<dyn Tool>>> {
-        if self.is_connected(&cfg.name) {
-            self.disconnect(&cfg.name).await?;
-        }
+    async fn connect_inner(
+        &self,
+        cfg: &ServerConfig,
+        sign_in: Option<&FileCredentialStore>,
+    ) -> Result<Vec<Box<dyn Tool>>> {
+        self.drop_connection(&cfg.name).await;
         lock(&self.shared.configs).insert(cfg.name.clone(), cfg.clone());
         self.set_status(&cfg.name, Status::Connecting);
-        let result = match self.open(cfg).await {
-            Ok((service, docker)) => self.register(cfg, service, docker).await,
+        let result = match self.open(cfg, sign_in).await {
+            Ok((service, process)) => self.register(cfg, service, process).await,
             Err(e) => Err(e),
         };
         if let Err(e) = &result {
             let text = format!("{e:#}");
             let status = if text.contains("needs sign-in") {
-                Status::NeedsAuth
+                Status::NeedsAuth(None)
             } else {
                 Status::Failed(
                     text.lines()
@@ -903,24 +1252,176 @@ impl McpManager {
     /// registry before the next model request; `announce` reports each
     /// outcome (failures are always reported).
     pub fn start_background(&self, cfgs: Vec<ServerConfig>, announce: bool) {
-        let mut tasks = lock(&self.shared.tasks);
-        tasks.retain(|t| !t.is_finished());
         for cfg in cfgs {
             self.set_status(&cfg.name, Status::Connecting);
             let mcp = self.clone();
-            tasks.push(tokio::spawn(async move {
+            self.track(tokio::spawn(async move {
                 match mcp.connect(&cfg).await {
                     Ok(tools) => {
                         let n = tools.len();
+                        lock(&mcp.shared.just_added).remove(&cfg.name);
                         mcp.shared.live.push(mcp.install_patch(&cfg.name, tools));
                         if announce {
                             crate::ui::info(&format!("MCP {}: {n} tools", cfg.name));
                         }
                     }
-                    Err(e) => crate::ui::error(&format!("MCP {}: {e:#}", cfg.name)),
+                    Err(e) => {
+                        let added = lock(&mcp.shared.just_added).remove(&cfg.name);
+                        if added && matches!(mcp.status(&cfg.name), Some(Status::NeedsAuth(_))) {
+                            let open = crate::mcp_slash::show_sign_in(&cfg.name, true);
+                            return mcp.login_background(cfg, open, None);
+                        }
+                        crate::ui::error(&format!("MCP {}: {e:#}", cfg.name));
+                        if mcp.worth_retrying(&cfg.name, &e) {
+                            let epoch = mcp.epoch(&cfg.name);
+                            mcp.revive(cfg, epoch).await;
+                        }
+                    }
                 }
             }));
         }
+    }
+
+    /// Sign in to `name` when it asks for that on its first connection.
+    pub fn sign_in_when_added(&self, name: &str) {
+        lock(&self.shared.just_added).insert(name.to_string());
+    }
+
+    /// Whether the config files differ from those of the last call.
+    pub fn files_changed(&self, now: Vec<u8>) -> bool {
+        let mut files = lock(&self.shared.files);
+        let changed = files.as_ref().is_some_and(|old| *old != now);
+        *files = Some(now);
+        changed
+    }
+
+    /// Whether starting `name` again might help after `error`: not when it
+    /// needs a sign-in or its program does not exist.
+    fn worth_retrying(&self, name: &str, error: &anyhow::Error) -> bool {
+        let missing = error.chain().any(|e| {
+            e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        });
+        !missing && !matches!(self.status(name), Some(Status::NeedsAuth(_)))
+    }
+
+    /// Watch a connection: start its server again when it stops, and stop a
+    /// local one that is not used.
+    fn supervise(&self, cfg: &ServerConfig, generation: u64) {
+        let (weak, cfg, epoch) = (self.downgrade(), cfg.clone(), self.epoch(&cfg.name));
+        let local = matches!(cfg.transport, Transport::Stdio { .. });
+        self.track(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(WATCH).await;
+                let Some(mcp) = weak.upgrade() else { return };
+                let (closed, unused) = {
+                    let servers = lock(&mcp.shared.servers);
+                    match servers.get(&cfg.name) {
+                        Some(s) if s.generation == generation && !s.idle => (
+                            s.service.peer().is_transport_closed(),
+                            s.calls == 0 && s.last_used.elapsed() >= IDLE_AFTER,
+                        ),
+                        _ => return,
+                    }
+                };
+                if closed {
+                    return mcp.revive(cfg, epoch).await;
+                }
+                if local && unused {
+                    return mcp.rest(&cfg.name, generation).await;
+                }
+            }
+        }));
+    }
+
+    /// Stop an unused server. Its tools stay; the next call starts it again.
+    async fn rest(&self, name: &str, generation: u64) {
+        let (peer, process) = {
+            let mut servers = lock(&self.shared.servers);
+            let Some(s) = servers
+                .get_mut(name)
+                .filter(|s| s.generation == generation && s.calls == 0)
+            else {
+                return;
+            };
+            s.idle = true;
+            s.service.cancellation_token().cancel();
+            let process = std::mem::take(&mut s.process);
+            (s.service.peer().clone(), process)
+        };
+        self.set_status(name, Status::Idle);
+        // The connection asks the server to exit before anything is killed.
+        for _ in 0..160 {
+            if peer.is_transport_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        process.stop().await;
+    }
+
+    /// How long to wait before starting `name` again; `None` once it was
+    /// tried too often in a row.
+    fn next_try(&self, name: &str, limit: u32) -> Option<Duration> {
+        let mut restarts = lock(&self.shared.restarts);
+        let r = restarts.entry(name.to_string()).or_default();
+        if r.up_since.take().is_some_and(|t| t.elapsed() >= STEADY) {
+            r.count = 0;
+        }
+        if r.count >= limit {
+            return None;
+        }
+        r.count += 1;
+        Some(RETRY_UNIT * 2u32.saturating_pow(r.count - 1).min(RETRY_CAP))
+    }
+
+    /// Start a server that stopped, waiting longer between tries, until it is
+    /// up, the tries are used up, or the user changed something about it.
+    fn revive(self, cfg: ServerConfig, epoch: u64) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            let name = &cfg.name;
+            loop {
+                if self.epoch(name) != epoch {
+                    return;
+                }
+                let Some(delay) = self.next_try(name, cfg.options.restart_limit) else {
+                    let failure = self.give_up(name).await;
+                    return crate::ui::error(&failure);
+                };
+                let why = match self.status(name) {
+                    Some(Status::Failed(why) | Status::Retrying(why)) => why,
+                    _ => "the server stopped".into(),
+                };
+                self.set_status(name, Status::Retrying(why));
+                tokio::time::sleep(delay).await;
+                let _one = self.shared.restart_lock.lock().await;
+                let up = self.peer(name).is_some_and(|p| !p.is_transport_closed());
+                if up || self.epoch(name) != epoch {
+                    return;
+                }
+                match self.connect_inner(&cfg, None).await {
+                    Ok(tools) => {
+                        return self.shared.live.push(self.install_patch(name, tools));
+                    }
+                    Err(e) if !self.worth_retrying(name, &e) => {
+                        return crate::ui::error(&format!("MCP {name}: {e:#}"));
+                    }
+                    Err(_) => {}
+                }
+            }
+        })
+    }
+
+    /// Stop trying: drop the server and its tools. Returns what to say.
+    async fn give_up(&self, name: &str) -> String {
+        let why = match self.status(name) {
+            Some(Status::Failed(why) | Status::Retrying(why)) => why,
+            _ => "the server stopped".into(),
+        };
+        self.drop_connection(name).await;
+        self.shared.live.push(self.install_patch(name, Vec::new()));
+        self.set_status(name, Status::Failed(why.clone()));
+        format!("MCP {name}: gave up restarting it ({why}); try again with /mcp connect {name}")
     }
 
     /// A patch replacing `server`'s tools with `tools` (and the resource and
@@ -943,7 +1444,34 @@ impl McpManager {
     async fn open(
         &self,
         cfg: &ServerConfig,
-    ) -> Result<(RunningService<RoleClient, Client>, Option<Docker>)> {
+        sign_in: Option<&FileCredentialStore>,
+    ) -> Result<(RunningService<RoleClient, Client>, Process)> {
+        let known = lock(&self.shared.older).contains(&cfg.name);
+        if !known
+            && cfg.options.startup_timeout >= DISCOVER_NEEDS
+            && !matches!(cfg.transport, Transport::Sse { .. })
+        {
+            // Some older servers do more than refuse an unknown first
+            // request: they exit, or answer with an HTTP error.
+            match self.open_as(cfg, sign_in, current_protocol()).await {
+                Err(e) if e.older => {}
+                other => return other.map_err(|e| e.error),
+            }
+        }
+        let opened = self
+            .open_as(cfg, sign_in, ClientLifecycleMode::Initialize)
+            .await
+            .map_err(|e| e.error)?;
+        lock(&self.shared.older).insert(cfg.name.clone());
+        Ok(opened)
+    }
+
+    async fn open_as(
+        &self,
+        cfg: &ServerConfig,
+        sign_in: Option<&FileCredentialStore>,
+        mode: ClientLifecycleMode,
+    ) -> Result<(RunningService<RoleClient, Client>, Process), OpenError> {
         let client = Client {
             server: cfg.name.clone(),
             mcp: self.downgrade(),
@@ -965,7 +1493,10 @@ impl McpManager {
                             .or_else(|| std::env::var(name).ok())
                     };
                     let path = variable("PATH").unwrap_or_default();
-                    let base = cwd.clone().unwrap_or(std::env::current_dir()?);
+                    let base = match cwd {
+                        Some(dir) => dir.clone(),
+                        None => std::env::current_dir().map_err(anyhow::Error::from)?,
+                    };
                     let paths: Vec<PathBuf> =
                         std::env::split_paths(&path).map(|p| base.join(p)).collect();
                     let extensions =
@@ -986,42 +1517,53 @@ impl McpManager {
                 if let Some(dir) = cwd {
                     cmd.current_dir(dir);
                 }
+                #[cfg(unix)]
+                cmd.process_group(0);
                 let (transport, _) = TokioChildProcess::builder(cmd)
                     .stderr(Stdio::null())
                     .spawn()
                     .with_context(|| format!("starting MCP server '{}' ({command})", cfg.name))?;
-                match initialize(client, transport, timeout).await {
-                    Ok(service) => Ok((service, docker)),
+                let group = Group(transport.id().and_then(|id| i32::try_from(id).ok()));
+                let process = Process {
+                    docker,
+                    group: Some(group),
+                };
+                match initialize(client, transport, timeout, mode).await {
+                    Ok(service) => Ok((service, process)),
                     Err(e) => {
-                        if let Some(d) = &docker {
-                            d.remove().await;
-                        }
+                        process.stop().await;
                         Err(init_error(&cfg.name, e, false, timeout))
                     }
                 }
             }
             Transport::Http { url, headers } => {
-                Ok((self.connect_http(cfg, client, url, headers).await?, None))
+                let service = self
+                    .connect_http(cfg, client, url, headers, sign_in, mode)
+                    .await?;
+                Ok((service, Process::default()))
             }
             Transport::Sse { url, headers } => {
                 let transport = crate::mcp_sse::SseTransport::connect(url, headers, timeout)
                     .await
                     .map_err(|e| anyhow!("MCP server '{}': {e}", cfg.name))?;
-                let service = initialize(client, transport, timeout)
+                let service = initialize(client, transport, timeout, mode)
                     .await
                     .map_err(|e| init_error(&cfg.name, e, false, timeout))?;
-                Ok((service, None))
+                Ok((service, Process::default()))
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn connect_http(
         &self,
         cfg: &ServerConfig,
         client: Client,
         url: &str,
         headers: &BTreeMap<String, String>,
-    ) -> Result<RunningService<RoleClient, Client>> {
+        sign_in: Option<&FileCredentialStore>,
+        mode: ClientLifecycleMode,
+    ) -> Result<RunningService<RoleClient, Client>, OpenError> {
         let (name, timeout) = (cfg.name.as_str(), cfg.options.startup_timeout);
         let config = http_config(url, headers)?;
         let explicit = headers
@@ -1030,9 +1572,14 @@ impl McpManager {
         let endpoint = reqwest::Url::parse(url)
             .with_context(|| format!("MCP server '{name}': invalid url"))?
             .to_string();
-        let store = self.claim_store(name, &endpoint)?;
-        let result = if !explicit && store.path.exists() {
-            let mut manager = AuthorizationManager::new(url).await?;
+        let store = match sign_in {
+            Some(store) => store.clone(),
+            None => self.claim_store(cfg, &endpoint)?,
+        };
+        let result = if !explicit && (sign_in.is_some() || store.path.exists()) {
+            let mut manager = AuthorizationManager::new(url)
+                .await
+                .map_err(anyhow::Error::from)?;
             manager.set_credential_store(store);
             let signed_in = tokio::time::timeout(timeout, manager.initialize_from_store())
                 .await
@@ -1044,6 +1591,7 @@ impl McpManager {
                     client,
                     StreamableHttpClientTransport::with_client(auth, config),
                     timeout,
+                    mode,
                 )
                 .await
             } else {
@@ -1051,6 +1599,7 @@ impl McpManager {
                     client,
                     StreamableHttpClientTransport::with_client(bounded_client(), config),
                     timeout,
+                    mode,
                 )
                 .await
             }
@@ -1059,6 +1608,7 @@ impl McpManager {
                 client,
                 StreamableHttpClientTransport::with_client(bounded_client(), config),
                 timeout,
+                mode,
             )
             .await
         };
@@ -1069,11 +1619,11 @@ impl McpManager {
         &self,
         cfg: &ServerConfig,
         service: RunningService<RoleClient, Client>,
-        docker: Option<Docker>,
+        process: Process,
     ) -> Result<Vec<Box<dyn Tool>>> {
         let timeout = cfg.options.startup_timeout;
         let listed = match tokio::time::timeout(timeout, service.list_all_tools()).await {
-            Ok(Ok(t)) => self.build_tools(&cfg.name, &Self::trust_digest(cfg), t),
+            Ok(Ok(t)) => Ok(self.build_tools(&cfg.name, &Self::trust_digest(cfg), t)),
             Ok(Err(e)) => Err(anyhow!("listing tools of MCP server '{}': {e}", cfg.name)),
             Err(_) => Err(anyhow!(
                 "MCP server '{}' did not list its tools within {}",
@@ -1084,17 +1634,7 @@ impl McpManager {
         let (tools, names) = match listed {
             Ok(t) => t,
             Err(e) => {
-                close(Server {
-                    service,
-                    names: Vec::new(),
-                    trust_digest: Self::trust_digest(cfg),
-                    resources: false,
-                    prompts: Vec::new(),
-                    completions: false,
-                    docker,
-                    operation_timeout: OPERATION_TIMEOUT,
-                })
-                .await;
+                close(service, process).await;
                 return Err(e);
             }
         };
@@ -1116,6 +1656,13 @@ impl McpManager {
             &cfg.name,
             info.as_ref().and_then(|i| i.instructions.clone()),
         );
+        let generation = self.shared.generations.fetch_add(1, Ordering::Relaxed);
+        if info
+            .as_ref()
+            .is_some_and(|i| !i.protocol_version.has_initialize())
+        {
+            self.listen(&cfg.name, generation, peer.clone());
+        }
         let server = Server {
             service,
             names,
@@ -1123,13 +1670,62 @@ impl McpManager {
             resources: caps.resources.is_some(),
             prompts,
             completions: caps.completions.is_some(),
-            docker,
+            process,
             operation_timeout: cfg.options.operation_timeout,
+            generation,
+            calls: 0,
+            last_used: Instant::now(),
+            idle: false,
         };
         lock(&self.shared.servers).insert(cfg.name.clone(), server);
+        lock(&self.shared.restarts)
+            .entry(cfg.name.clone())
+            .or_default()
+            .up_since = Some(Instant::now());
+        self.supervise(cfg, generation);
         self.set_status(&cfg.name, Status::Ready);
         self.changed();
         Ok(tools)
+    }
+
+    /// Servers of the current protocol report list changes on a subscription
+    /// the client opens.
+    fn listen(&self, name: &str, generation: u64, peer: Peer<RoleClient>) {
+        let (weak, name) = (self.downgrade(), name.to_string());
+        self.track(tokio::spawn(async move {
+            let current = |mcp: &McpManager| {
+                lock(&mcp.shared.servers)
+                    .get(&name)
+                    .is_none_or(|s| s.generation == generation && !s.idle)
+            };
+            loop {
+                let mut filter = SubscriptionFilter::new();
+                filter.tools_list_changed = Some(true);
+                filter.prompts_list_changed = Some(true);
+                filter.resources_list_changed = Some(true);
+                let Ok(mut changes) = peer.listen(filter).await else {
+                    return;
+                };
+                while let Ok(Some(change)) = changes.next().await {
+                    let what = match change {
+                        ServerNotification::ToolListChangedNotification(_) => Refresh::Tools,
+                        ServerNotification::PromptListChangedNotification(_) => Refresh::Prompts,
+                        ServerNotification::ResourceListChangedNotification(_) => {
+                            Refresh::Resources
+                        }
+                        _ => continue,
+                    };
+                    let Some(mcp) = weak.upgrade() else { return };
+                    mcp.refresh(&name, what).await;
+                }
+                // The stream ended; open another while the server is there.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let still = weak.upgrade().is_some_and(|mcp| current(&mcp));
+                if peer.is_transport_closed() || !still {
+                    return;
+                }
+            }
+        }));
     }
 
     fn server_trust_digest(&self, server: &str) -> Option<String> {
@@ -1208,17 +1804,11 @@ impl McpManager {
         server: &str,
         trust_digest: &str,
         listed: Vec<rmcp::model::Tool>,
-    ) -> Result<Built> {
+    ) -> Built {
         let mut tools: Vec<Box<dyn Tool>> = Vec::new();
-        let mut seen: HashMap<String, String> = HashMap::new();
-        for t in listed {
-            let name = tool_name(server, &t.name);
-            if let Some(other) = seen.insert(name.clone(), t.name.to_string()) {
-                bail!(
-                    "MCP server '{server}': tools `{other}` and `{}` both map to `{name}`",
-                    t.name
-                );
-            }
+        let mut names = Vec::new();
+        for (name, t) in unique_names(server, listed) {
+            names.push(name.clone());
             let mut schema = Value::Object(t.input_schema.as_ref().clone());
             if let Value::Object(m) = &mut schema {
                 m.entry("type").or_insert_with(|| "object".into());
@@ -1236,7 +1826,7 @@ impl McpManager {
                 mcp: self.clone(),
             }));
         }
-        Ok((tools, seen.into_keys().collect()))
+        (tools, names)
     }
 
     /// Re-read what a `list_changed` notification says has changed.
@@ -1255,16 +1845,13 @@ impl McpManager {
                             ))
                         }
                     };
-                let (tools, names) = match self.build_tools(
+                let (tools, names) = self.build_tools(
                     server,
                     &self
                         .server_trust_digest(server)
                         .unwrap_or_else(|| "unknown-server-config".into()),
                     listed,
-                ) {
-                    Ok(t) => t,
-                    Err(e) => return crate::ui::error(&format!("{e:#}")),
-                };
+                );
                 {
                     let mut servers = lock(&self.shared.servers);
                     let Some(s) = servers.get_mut(server) else {
@@ -1297,49 +1884,103 @@ impl McpManager {
         }));
     }
 
-    /// The server's peer, restarting it first when it has exited (up to its
-    /// `restart_limit`).
-    async fn ready_peer(&self, server: &str) -> Result<Peer<RoleClient>> {
-        match self.peer(server) {
-            Some(peer) if !peer.is_transport_closed() => Ok(peer),
-            Some(_) => self.restart(server).await,
-            None if self.status(server) == Some(Status::Connecting) => {
-                bail!("MCP server '{server}' is still connecting; try again in a moment")
+    /// The server's peer, starting it first when it is idle or has stopped.
+    pub async fn ready_peer(&self, server: &str) -> Result<Peer<RoleClient>> {
+        {
+            let mut servers = lock(&self.shared.servers);
+            if let Some(s) = servers.get_mut(server) {
+                s.last_used = Instant::now();
+                let peer = s.service.peer();
+                if !s.idle && !peer.is_transport_closed() {
+                    return Ok(peer.clone());
+                }
+            } else {
+                match self.status(server) {
+                    Some(Status::Retrying(_)) => {}
+                    Some(Status::Connecting) => {
+                        bail!("MCP server '{server}' is still connecting; try again in a moment")
+                    }
+                    Some(Status::NeedsAuth(_)) => {
+                        bail!("MCP server '{server}' needs sign-in: run /mcp login {server}")
+                    }
+                    _ => bail!("MCP server '{server}' is not connected"),
+                }
             }
-            None => bail!("MCP server '{server}' is not connected"),
         }
+        self.restart(server).await
     }
 
     async fn restart(&self, server: &str) -> Result<Peer<RoleClient>> {
         let _one = self.shared.restart_lock.lock().await;
-        if let Some(peer) = self.peer(server).filter(|p| !p.is_transport_closed()) {
-            return Ok(peer); // restarted meanwhile
-        }
+        let idle = match lock(&self.shared.servers).get(server) {
+            Some(s) if !s.idle && !s.service.peer().is_transport_closed() => {
+                return Ok(s.service.peer().clone()); // restarted meanwhile
+            }
+            s => s.is_some_and(|s| s.idle),
+        };
         let cfg = lock(&self.shared.configs)
             .get(server)
             .cloned()
             .ok_or_else(|| anyhow!("MCP server '{server}' is not connected"))?;
-        let tries = *lock(&self.shared.restarts)
-            .entry(server.to_string())
-            .and_modify(|n| *n += 1)
-            .or_insert(1);
-        if tries > cfg.options.restart_limit {
-            let dead = lock(&self.shared.servers).remove(server);
-            if let Some(dead) = dead {
-                close(dead).await;
+        if !idle {
+            if self.next_try(server, cfg.options.restart_limit).is_none() {
+                bail!(self.give_up(server).await);
             }
-            self.shared
-                .live
-                .push(self.install_patch(server, Vec::new()));
-            self.set_status(server, Status::Failed("the server exited".into()));
-            self.changed();
-            bail!("MCP server '{server}' exited (restart limit reached); reconnect it with /mcp connect {server}");
+            crate::ui::info(&format!("MCP {server}: the server exited; restarting it"));
         }
-        crate::ui::info(&format!("MCP {server}: the server exited; restarting it"));
-        let tools = self.connect_inner(&cfg).await?;
+        let epoch = self.epoch(server);
+        let tools = match self.connect_inner(&cfg, None).await {
+            Ok(tools) => tools,
+            Err(e) => {
+                if self.worth_retrying(server, &e) {
+                    self.track(tokio::spawn(self.clone().revive(cfg, epoch)));
+                }
+                return Err(e);
+            }
+        };
         self.shared.live.push(self.install_patch(server, tools));
         self.peer(server)
             .ok_or_else(|| anyhow!("MCP server '{server}' is not connected"))
+    }
+
+    /// Counts a running call, which keeps a local server from being stopped.
+    fn begin_call(&self, server: &str) -> CallGuard {
+        if let Some(s) = lock(&self.shared.servers).get_mut(server) {
+            s.calls += 1;
+        }
+        CallGuard {
+            mcp: self.downgrade(),
+            server: server.to_string(),
+        }
+    }
+
+    /// Marks a server as waiting for the user until the guard is dropped.
+    pub(crate) fn begin_question(&self, server: &str) -> QuestionGuard {
+        *lock(&self.shared.asking)
+            .entry(server.to_string())
+            .or_default() += 1;
+        QuestionGuard {
+            mcp: self.downgrade(),
+            server: server.to_string(),
+        }
+    }
+
+    fn asking(&self, server: &str) -> bool {
+        lock(&self.shared.asking)
+            .get(server)
+            .is_some_and(|n| *n > 0)
+    }
+
+    /// The server no longer accepts its sign-in: say so once.
+    fn sign_in_lost(&self, server: &str) {
+        let why = "the saved sign-in expired or was refused";
+        let status = Status::NeedsAuth(Some(why.into()));
+        if self.status(server).as_ref() != Some(&status) {
+            self.set_status(server, status);
+            crate::ui::error(&format!(
+                "MCP {server}: {why}; sign in again with /mcp login {server}"
+            ));
+        }
     }
 
     fn operation_timeout(&self, server: &str) -> Duration {
@@ -1424,13 +2065,16 @@ impl McpManager {
 
     /// Sign in to an HTTP server with OAuth (discovery, dynamic client
     /// registration as "nyq" or the configured client, PKCE, loopback
-    /// redirect), save the credentials and connect. `open` receives the
-    /// authorization URL to show the user.
+    /// redirect), connect, and save the credentials once the server accepted
+    /// them. `open` receives the authorization URL to show the user; `paste`,
+    /// when given, also accepts the address the browser ended up on, for a
+    /// browser on another machine.
     pub async fn login(
         &self,
         cfg: &ServerConfig,
         cancel: Option<&CancellationToken>,
         open: impl FnOnce(&str),
+        paste: Option<Paste>,
     ) -> Result<Vec<Box<dyn Tool>>> {
         tokio::select! {
             biased;
@@ -1440,14 +2084,52 @@ impl McpManager {
                     None => { let _ = tokio::signal::ctrl_c().await; }
                 }
             } => bail!("sign-in cancelled"),
-            result = self.login_inner(cfg, open) => result,
+            result = self.login_inner(cfg, open, paste) => result,
         }
+    }
+
+    /// Sign in while the session goes on. The tools reach the attached
+    /// registry like those of any server that connects in the background.
+    pub fn login_background(
+        &self,
+        cfg: ServerConfig,
+        open: impl FnOnce(&str) + Send + 'static,
+        paste: Option<Paste>,
+    ) {
+        let cancel = CancellationToken::new();
+        let earlier = lock(&self.shared.logins).insert(cfg.name.clone(), cancel.clone());
+        if let Some(earlier) = earlier {
+            earlier.cancel();
+        }
+        let mcp = self.clone();
+        self.track(tokio::spawn(async move {
+            let name = &cfg.name;
+            let result = mcp.login(&cfg, Some(&cancel), open, paste).await;
+            if cancel.is_cancelled() {
+                return; // replaced, or the server was disconnected
+            }
+            lock(&mcp.shared.logins).remove(name);
+            match result {
+                Ok(tools) => {
+                    let n = tools.len();
+                    mcp.shared.live.push(mcp.install_patch(name, tools));
+                    crate::ui::info(&format!("MCP {name}: signed in · {n} tools"));
+                }
+                Err(e) => {
+                    if !matches!(mcp.status(name), Some(Status::Ready)) {
+                        mcp.set_status(name, Status::NeedsAuth(None));
+                    }
+                    crate::ui::error(&format!("MCP {name}: {e:#}"));
+                }
+            }
+        }));
     }
 
     async fn login_inner(
         &self,
         cfg: &ServerConfig,
         open: impl FnOnce(&str),
+        paste: Option<Paste>,
     ) -> Result<Vec<Box<dyn Tool>>> {
         let Transport::Http { url, headers } = &cfg.transport else {
             bail!(
@@ -1455,37 +2137,44 @@ impl McpManager {
                 cfg.name
             );
         };
-        if self.is_connected(&cfg.name) {
-            self.disconnect(&cfg.name).await?;
-        }
+        self.next_epoch(&cfg.name);
+        self.drop_connection(&cfg.name).await;
+        lock(&self.shared.configs).insert(cfg.name.clone(), cfg.clone());
         // Probe without saved credentials to learn the server's auth challenge.
         let timeout = cfg.options.startup_timeout;
-        let client = Client {
-            server: cfg.name.clone(),
-            mcp: self.downgrade(),
+        let probe = async |mode| {
+            let client = Client {
+                server: cfg.name.clone(),
+                mcp: self.downgrade(),
+            };
+            let config = http_config(url, headers)?;
+            let transport = StreamableHttpClientTransport::with_client(bounded_client(), config);
+            anyhow::Ok(initialize(client, transport, timeout, mode).await)
         };
-        let probe = initialize(
-            client,
-            StreamableHttpClientTransport::with_client(
-                bounded_client(),
-                http_config(url, headers)?,
-            ),
-            timeout,
-        );
-        let challenge = match probe.await {
-            Ok(service) => return self.register(cfg, service, None).await, // no sign-in needed
+        let mut answer = probe(ClientLifecycleMode::Initialize).await?;
+        if matches!(&answer, Err(Init::Failed(e)) if !is_unauthorized(e) && !init_is_redirect(e)) {
+            answer = probe(current_protocol()).await?;
+        }
+        let challenge = match answer {
+            // No sign-in needed.
+            Ok(service) => return self.register(cfg, service, Process::default()).await,
             Err(Init::Failed(e)) if is_unauthorized(&e) => e.auth_challenge().map(String::from),
-            Err(e) => return Err(init_error(&cfg.name, e, false, timeout)),
+            Err(e) => return Err(init_error(&cfg.name, e, false, timeout).error),
         };
 
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .context("opening the sign-in callback listener")?;
+        let port = cfg.options.oauth.callback_port.unwrap_or(0);
+        let listener =
+            TcpListener::bind(("127.0.0.1", port))
+                .await
+                .with_context(|| match port {
+                    0 => "opening the sign-in callback listener".to_string(),
+                    _ => format!("port {port} (oauth.callback_port) is not free for the sign-in"),
+                })?;
         let port = listener.local_addr()?.port();
         let redirect = format!("http://127.0.0.1:{port}/callback");
         let mut manager = AuthorizationManager::new(url.as_str()).await?;
         let endpoint = canonical_endpoint(&cfg.transport)?;
-        let store = self.claim_store(&cfg.name, &endpoint)?;
+        let store = self.claim_store(cfg, &endpoint)?;
         let step_up = lock(&self.shared.step_up).get(&cfg.name).cloned();
         let granted = match step_up {
             Some(_) => store
@@ -1497,7 +2186,8 @@ impl McpManager {
                 .unwrap_or_default(),
             None => Vec::new(),
         };
-        manager.set_credential_store(store);
+        store.hold();
+        manager.set_credential_store(store.clone());
         let metadata = manager
             .resolve_metadata_from_challenge(challenge.as_deref())
             .await
@@ -1514,6 +2204,9 @@ impl McpManager {
         if !scopes.is_empty() {
             request = request.with_scopes(scopes);
         }
+        if let Some(url) = &cfg.options.oauth.client_metadata_url {
+            request = request.with_client_metadata_url(url);
+        }
         if let Some(id) = &cfg.options.oauth.client_id {
             request = request.with_preregistered_client(id);
             if let Some(var) = &cfg.options.oauth.client_secret_env {
@@ -1527,7 +2220,16 @@ impl McpManager {
             .await
             .map_err(|(_, e)| anyhow!("starting sign-in: {e}"))?;
         open(session.get_authorization_url());
-        let callback = tokio::time::timeout(LOGIN_TIMEOUT, wait_for_callback(&listener, port))
+        let callback = async {
+            match &paste {
+                None => wait_for_callback(&listener, port).await,
+                Some(paste) => tokio::select! {
+                    url = wait_for_callback(&listener, port) => url,
+                    url = pasted_callback(paste, port) => url,
+                },
+            }
+        };
+        let callback = tokio::time::timeout(LOGIN_TIMEOUT, callback)
             .await
             .map_err(|_| anyhow!("sign-in timed out after 5 minutes"))??;
         drop(listener);
@@ -1535,18 +2237,38 @@ impl McpManager {
             .handle_callback_url(&callback)
             .await
             .context("completing sign-in")?;
+        lock(&self.shared.restarts).remove(&cfg.name);
+        let tools = match self.connect_inner(cfg, Some(&store)).await {
+            Ok(tools) => tools,
+            Err(e) => {
+                let why = match e.to_string() {
+                    t if t.contains("needs sign-in") => "it still asks for a sign-in".into(),
+                    _ => format!("{e:#}"),
+                };
+                bail!(
+                    "MCP server '{}' did not accept the new sign-in, so nothing was saved: {why}",
+                    cfg.name
+                );
+            }
+        };
         lock(&self.shared.step_up).remove(&cfg.name);
-        self.connect(cfg).await
+        if let Err(e) = store.keep().await {
+            crate::ui::error(&format!(
+                "MCP {}: signed in, but the sign-in could not be saved ({e}); sign in again after restarting nyq",
+                cfg.name
+            ));
+        }
+        Ok(tools)
     }
 
     /// Forget saved OAuth credentials (disconnecting first), revoking the
     /// tokens when the authorization server offers revocation. Returns
-    /// whether any were stored.
-    pub async fn logout(&self, name: &str, endpoint: &str) -> Result<bool> {
-        if self.is_connected(name) {
-            self.disconnect(name).await?;
-        }
-        let path = credential_path(&self.shared.home, name, endpoint)?;
+    /// whether any were stored; says so when they may still work there.
+    pub async fn logout(&self, cfg: &ServerConfig) -> Result<bool> {
+        let name = &cfg.name;
+        let _ = self.disconnect(name).await;
+        let endpoint = &canonical_endpoint(&cfg.transport)?;
+        let path = cfg.credential_path(&self.shared.home, endpoint)?;
         lock(&self.shared.cred_owners).remove(&path);
         let store = FileCredentialStore::new(path);
         if let (Ok(Some(saved)), false) = (store.load().await, endpoint.is_empty()) {
@@ -1555,7 +2277,10 @@ impl McpManager {
                     crate::ui::error(&format!("MCP {name}: could not revoke the sign-in: {e:#}"))
                 }
                 Err(_) => crate::ui::error(&format!("MCP {name}: revoking the sign-in timed out")),
-                Ok(Ok(())) => {}
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => crate::ui::info(&format!(
+                    "MCP {name}: the server offers no way to revoke a sign-in; its tokens may keep working there until they expire."
+                )),
             }
         }
         let existed = store.path.exists();
@@ -1564,14 +2289,42 @@ impl McpManager {
     }
 
     pub async fn disconnect(&self, name: &str) -> Result<()> {
-        let server = lock(&self.shared.servers)
-            .remove(name)
-            .ok_or_else(|| anyhow!("MCP server '{name}' is not connected"))?;
+        self.next_epoch(name);
+        if let Some(login) = lock(&self.shared.logins).remove(name) {
+            login.cancel();
+        }
+        let connected = self.drop_connection(name).await;
+        let starting = matches!(
+            self.status(name),
+            Some(Status::Connecting | Status::Retrying(_))
+        );
+        // Why a server is not connected stays known.
+        anyhow::ensure!(
+            connected || starting,
+            "MCP server '{name}' is not connected"
+        );
         lock(&self.shared.status).remove(name);
-        self.shared.live.set_note(name, None);
-        close(server).await;
         self.changed();
         Ok(())
+    }
+
+    /// Disconnect a server that is no longer configured (or not like this).
+    pub async fn forget(&self, name: &str) {
+        let _ = self.disconnect(name).await;
+        lock(&self.shared.status).remove(name);
+        lock(&self.shared.configs).remove(name);
+        lock(&self.shared.older).remove(name);
+        self.changed();
+    }
+
+    /// Close the connection, if there is one, keeping the server's status.
+    async fn drop_connection(&self, name: &str) -> bool {
+        let Some(server) = lock(&self.shared.servers).remove(name) else {
+            return false;
+        };
+        self.shared.live.set_note(name, None);
+        close(server.service, server.process).await;
+        true
     }
 
     /// (server name, tool count) for connected servers.
@@ -1582,12 +2335,12 @@ impl McpManager {
             .collect()
     }
 
-    /// Connected servers that offer resources, with a handle to each.
-    pub fn resource_servers(&self) -> Vec<(String, Peer<RoleClient>)> {
+    /// Connected servers that offer resources.
+    pub fn resource_servers(&self) -> Vec<String> {
         lock(&self.shared.servers)
             .iter()
             .filter(|(_, s)| s.resources)
-            .map(|(n, s)| (n.clone(), s.service.peer().clone()))
+            .map(|(n, _)| n.clone())
             .collect()
     }
 
@@ -1605,13 +2358,56 @@ impl McpManager {
             .map(|s| s.service.peer().clone())
     }
 
+    /// The name and version a connected server reports, and the protocol
+    /// version in use.
+    pub fn about(&self, name: &str) -> Option<(String, String, String)> {
+        let info = self.peer(name)?.peer_info()?;
+        let (server, version) = info
+            .server_info
+            .as_ref()
+            .map(|s| (s.name.clone(), s.version.clone()))
+            .unwrap_or_default();
+        Some((server, version, info.protocol_version.to_string()))
+    }
+
     pub async fn shutdown(&self) {
         for task in std::mem::take(&mut *lock(&self.shared.tasks)) {
             task.abort();
         }
         let all = std::mem::take(&mut *lock(&self.shared.servers));
         lock(&self.shared.status).clear();
-        futures::future::join_all(all.into_values().map(close)).await;
+        futures::future::join_all(all.into_values().map(|s| close(s.service, s.process))).await;
+    }
+}
+
+struct CallGuard {
+    mcp: WeakManager,
+    server: String,
+}
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        if let Some(mcp) = self.mcp.upgrade() {
+            if let Some(s) = lock(&mcp.shared.servers).get_mut(&self.server) {
+                s.calls = s.calls.saturating_sub(1);
+                s.last_used = Instant::now();
+            }
+        }
+    }
+}
+
+pub(crate) struct QuestionGuard {
+    mcp: WeakManager,
+    server: String,
+}
+
+impl Drop for QuestionGuard {
+    fn drop(&mut self) {
+        if let Some(mcp) = self.mcp.upgrade() {
+            if let Some(n) = lock(&mcp.shared.asking).get_mut(&self.server) {
+                *n = n.saturating_sub(1);
+            }
+        }
     }
 }
 
@@ -1699,10 +2495,10 @@ fn login_scopes(
 }
 
 /// Revoke saved tokens (RFC 7009) when the authorization server lists a
-/// `revocation_endpoint`.
-async fn revoke(url: &str, saved: &StoredCredentials) -> Result<()> {
+/// `revocation_endpoint`; false when it does not.
+async fn revoke(url: &str, saved: &StoredCredentials) -> Result<bool> {
     let Some(token) = &saved.token_response else {
-        return Ok(());
+        return Ok(true);
     };
     let token = serde_json::to_value(token)?;
     let manager = AuthorizationManager::new(url).await?;
@@ -1712,7 +2508,7 @@ async fn revoke(url: &str, saved: &StoredCredentials) -> Result<()> {
         .get("revocation_endpoint")
         .and_then(Value::as_str)
     else {
-        return Ok(());
+        return Ok(false);
     };
     let client = crate::http::mcp_client();
     for hint in ["refresh_token", "access_token"] {
@@ -1740,7 +2536,7 @@ async fn revoke(url: &str, saved: &StoredCredentials) -> Result<()> {
             "the revocation endpoint answered HTTP {status}"
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 fn http_config(
@@ -1772,16 +2568,25 @@ enum Init {
     Failed(Box<ClientInitializeError>),
 }
 
+/// Ask for the current protocol, falling back to `initialize`.
+fn current_protocol() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(ProtocolVersion::V_2025_11_25),
+    }
+}
+
 async fn initialize<T, E, A>(
     client: Client,
     transport: T,
     timeout: Duration,
+    mode: ClientLifecycleMode,
 ) -> std::result::Result<RunningService<RoleClient, Client>, Init>
 where
     T: IntoTransport<RoleClient, E, A>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    match tokio::time::timeout(timeout, client.serve(transport)).await {
+    match tokio::time::timeout(timeout, client.serve_with_lifecycle(transport, mode)).await {
         Ok(r) => r.map_err(|e| Init::Failed(Box::new(e))),
         Err(_) => Err(Init::Timeout),
     }
@@ -1814,8 +2619,9 @@ fn init_is_redirect(e: &ClientInitializeError) -> bool {
     }
 }
 
-fn init_error(name: &str, e: Init, explicit_auth: bool, timeout: Duration) -> anyhow::Error {
-    match e {
+fn init_error(name: &str, e: Init, explicit_auth: bool, timeout: Duration) -> OpenError {
+    let older = matches!(&e, Init::Failed(e) if !init_is_redirect(e) && !is_unauthorized(e));
+    let error = match e {
         Init::Timeout => anyhow!("MCP server '{name}' did not initialize within {} (raise startup_timeout_ms if it needs longer)", secs(timeout)),
         Init::Failed(e) if init_is_redirect(&e) => {
             anyhow!("MCP server '{name}' redirected; {}", crate::http::MCP_REDIRECT_MESSAGE)
@@ -1825,8 +2631,10 @@ fn init_error(name: &str, e: Init, explicit_auth: bool, timeout: Duration) -> an
         }
         Init::Failed(e) if is_unauthorized(&e) => anyhow!("MCP server '{name}' needs sign-in: run /mcp login {name}"),
         Init::Failed(e) => anyhow::Error::new(*e).context(format!("initializing MCP server '{name}'")),
-    }
+    };
+    OpenError { error, older }
 }
+
 /// A 401 from the server, with or without a `WWW-Authenticate` challenge.
 fn is_unauthorized(e: &ClientInitializeError) -> bool {
     if e.is_authorization_required() || e.auth_challenge().is_some() {
@@ -1854,11 +2662,33 @@ fn is_unauthorized(e: &ClientInitializeError) -> bool {
 #[derive(Clone)]
 struct FileCredentialStore {
     path: PathBuf,
+    /// While signing in, new credentials stay here until the server accepts
+    /// them; `None` reads and writes the file.
+    held: Arc<Mutex<Option<Held>>>,
 }
+
+type Held = Option<StoredCredentials>;
 
 impl FileCredentialStore {
     fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            held: Arc::default(),
+        }
+    }
+
+    /// Keep credentials in memory from now on.
+    fn hold(&self) {
+        *lock(&self.held) = Some(None);
+    }
+
+    /// Write what was held to the file, and use the file from now on.
+    async fn keep(&self) -> std::result::Result<(), AuthError> {
+        let held = lock(&self.held).take().flatten();
+        match held {
+            Some(credentials) => self.save(credentials).await,
+            None => Ok(()),
+        }
     }
 }
 
@@ -1869,6 +2699,9 @@ fn store_err(e: impl std::fmt::Display) -> AuthError {
 #[async_trait::async_trait]
 impl CredentialStore for FileCredentialStore {
     async fn load(&self) -> std::result::Result<Option<StoredCredentials>, AuthError> {
+        if let Some(held) = &*lock(&self.held) {
+            return Ok(held.clone());
+        }
         match tokio::fs::read(&self.path).await {
             Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(store_err),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1877,6 +2710,10 @@ impl CredentialStore for FileCredentialStore {
     }
 
     async fn save(&self, credentials: StoredCredentials) -> std::result::Result<(), AuthError> {
+        if let Some(held) = &mut *lock(&self.held) {
+            *held = Some(credentials);
+            return Ok(());
+        }
         let path = self.path.clone();
         let bytes = serde_json::to_vec_pretty(&credentials).map_err(store_err)?;
         tokio::task::spawn_blocking(move || write_private(&path, &bytes))
@@ -1886,6 +2723,10 @@ impl CredentialStore for FileCredentialStore {
     }
 
     async fn clear(&self) -> std::result::Result<(), AuthError> {
+        if let Some(held) = &mut *lock(&self.held) {
+            *held = None;
+            return Ok(());
+        }
         match tokio::fs::remove_file(&self.path).await {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(store_err(e)),
             _ => Ok(()),
@@ -1934,6 +2775,37 @@ fn parse_callback(request_line: &str) -> Callback {
         Callback::Code(target.to_string())
     } else {
         Callback::Denied("the callback is missing code or state".into())
+    }
+}
+
+/// Asks for the address the browser ended up on, given what was wrong with
+/// the last one; `None` when the user gave up.
+pub type Paste = Box<
+    dyn Fn(Option<String>) -> futures::future::BoxFuture<'static, Option<String>> + Send + Sync,
+>;
+
+/// The callback URL in a pasted address (`http://127.0.0.1:PORT/callback?…`).
+fn parse_pasted(text: &str, port: u16) -> Result<String, String> {
+    let wrong = || "that is not the address of the page your browser ended up on".to_string();
+    let url = reqwest::Url::parse(text.trim()).map_err(|_| wrong())?;
+    let target = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+    match parse_callback(&format!("GET {target} HTTP/1.1")) {
+        Callback::Code(target) => Ok(format!("http://127.0.0.1:{port}{target}")),
+        Callback::Denied(why) => Err(why),
+        Callback::Other => Err(wrong()),
+    }
+}
+
+async fn pasted_callback(paste: &Paste, port: u16) -> Result<String> {
+    let mut problem = None;
+    loop {
+        let Some(text) = paste(problem.take()).await else {
+            bail!("sign-in cancelled");
+        };
+        match parse_pasted(&text, port) {
+            Ok(url) => return Ok(url),
+            Err(why) => problem = Some(why),
+        }
     }
 }
 
@@ -1988,14 +2860,9 @@ async fn wait_for_callback(listener: &TcpListener, port: u16) -> Result<String> 
     }
 }
 
-async fn close(mut server: Server) {
-    let _ = server
-        .service
-        .close_with_timeout(Duration::from_secs(3))
-        .await;
-    if let Some(docker) = &server.docker {
-        docker.remove().await;
-    }
+async fn close(mut service: RunningService<RoleClient, Client>, process: Process) {
+    let _ = service.close_with_timeout(Duration::from_secs(3)).await;
+    process.stop().await;
 }
 
 /// Sanitized `mcp__<server>__` prefix actually used on tool names.
@@ -2026,6 +2893,36 @@ fn tool_name(server: &str, tool: &str) -> String {
     let hash = format!("{:08x}", fnv64(raw.as_bytes()) & 0xffff_ffff);
     let keep = 64 - hash.len() - 1;
     format!("{}_{hash}", &raw[..keep])
+}
+
+/// Tools with the name each gets here. Names that become equal once
+/// sanitized get `_2`, `_3`, … in the order of the tools' own names, so the
+/// order a server lists them in does not matter.
+fn unique_names(
+    server: &str,
+    mut listed: Vec<rmcp::model::Tool>,
+) -> Vec<(String, rmcp::model::Tool)> {
+    listed.sort_by(|a, b| a.name.cmp(&b.name));
+    listed.dedup_by(|a, b| a.name == b.name);
+    // A tool whose own name needs no suffix keeps it.
+    let mut taken: HashSet<String> = listed.iter().map(|t| tool_name(server, &t.name)).collect();
+    let mut used = HashSet::new();
+    listed
+        .into_iter()
+        .map(|t| {
+            let base = tool_name(server, &t.name);
+            let mut name = base.clone();
+            let mut n = 2;
+            while used.contains(&name) || (name != base && taken.contains(&name)) {
+                let suffix = format!("_{n}");
+                name = format!("{}{suffix}", &base[..base.len().min(64 - suffix.len())]);
+                n += 1;
+            }
+            taken.insert(name.clone());
+            used.insert(name.clone());
+            (name, t)
+        })
+        .collect()
 }
 
 fn fnv64(bytes: &[u8]) -> u64 {
@@ -2093,6 +2990,30 @@ fn insufficient_scope(error: &str) -> Option<String> {
 }
 
 impl McpTool {
+    /// Put the questions of an `input_required` answer to the user.
+    async fn answer(
+        &self,
+        requests: rmcp::model::InputRequests,
+    ) -> Result<rmcp::model::InputResponses, String> {
+        let client = Client {
+            server: self.server.clone(),
+            mcp: self.mcp.downgrade(),
+        };
+        let mut answers = rmcp::model::InputResponses::new();
+        for (key, request) in requests {
+            let InputRequest::Elicitation(request) = request else {
+                return Err(format!(
+                    "MCP server '{}' asked for something nyq does not offer (sampling or roots), so the call ended.",
+                    self.server
+                ));
+            };
+            let answer = client.elicit(request.params, false).await;
+            let answer = serde_json::to_value(answer).map_err(|e| e.to_string())?;
+            answers.insert(key, answer);
+        }
+        Ok(answers)
+    }
+
     async fn failed(&self, peer: &Peer<RoleClient>, error: String) -> ToolOutput {
         let server = &self.server;
         if let Some(scope) = insufficient_scope(&error) {
@@ -2104,6 +3025,12 @@ impl McpTool {
             };
             return ToolOutput::err(format!(
                 "MCP server '{server}' needs more access for this call{what}. Ask the user to run /mcp login {server} to grant it."
+            ));
+        }
+        if error.contains("Auth required") || error.contains("OAuth authorization required") {
+            self.mcp.sign_in_lost(server);
+            return ToolOutput::err(format!(
+                "MCP server '{server}' did not accept its saved sign-in, so the call did not run. Ask the user to run /mcp login {server}."
             ));
         }
         if peer.is_transport_closed() {
@@ -2183,39 +3110,92 @@ impl Tool for McpTool {
             Ok(p) => p,
             Err(e) => return ToolOutput::err(format!("{e:#}")),
         };
-        let params = CallToolRequestParams::new(self.tool.clone()).with_arguments(arguments);
-        let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-        let options = PeerRequestOptions::with_timeout(self.mcp.operation_timeout(&self.server));
-        let handle = match peer.send_request_with_option(request, options).await {
-            Ok(h) => h,
-            Err(e) => return self.failed(&peer, e.to_string()).await,
-        };
-        let id = handle.id.clone();
-        // rmcp sends a progress token with every request; show what arrives for it.
-        let mut progress = self
-            .mcp
-            .watch_progress(&self.server, &handle.progress_token);
-        let response = handle.await_response();
-        tokio::pin!(response);
-        loop {
-            tokio::select! {
-                res = &mut response => return match res {
-                    Ok(ServerResult::CallToolResult(r)) => convert(r),
-                    Ok(_) => ToolOutput::err("MCP server sent an unexpected response (tasks are not supported)."),
-                    Err(e) => self.failed(&peer, e.to_string()).await,
-                },
-                Some(text) = progress.rx.recv() => crate::ui::tui::tool_progress(&text),
-                _ = ctx.cancel.cancelled() => {
-                    let note = CancelledNotificationParam::new(Some(id), Some("cancelled by user".into()));
-                    let sent = peer.notify_cancelled(note).await.is_ok();
-                    return ToolOutput::err(format!(
-                        "Interrupted by the user while the MCP server was handling this call. nyq {} \
-                         the server may still complete it, so check its effects before repeating it.",
-                        if sent { "asked the server to cancel it, but" } else { "could not reach the server to cancel it;" }
-                    ));
+        let _running = self.mcp.begin_call(&self.server);
+        let mut params = CallToolRequestParams::new(self.tool.clone()).with_arguments(arguments);
+        // Progress restarts `quiet`; nothing extends `cap` but the time the
+        // user takes to answer the server's questions.
+        let quiet = self.mcp.operation_timeout(&self.server);
+        let mut cap = tokio::time::Instant::now() + quiet.max(CALL_CAP);
+        for _ in 0..=INPUT_ROUNDS {
+            let request = ClientRequest::CallToolRequest(CallToolRequest::new(params.clone()));
+            let options = PeerRequestOptions::no_options();
+            let handle = match peer.send_request_with_option(request, options).await {
+                Ok(h) => h,
+                Err(e) => return self.failed(&peer, e.to_string()).await,
+            };
+            let id = handle.id.clone();
+            // rmcp sends a progress token with every request; show what arrives for it.
+            let mut progress = self
+                .mcp
+                .watch_progress(&self.server, &handle.progress_token);
+            let response = handle.await_response();
+            tokio::pin!(response);
+            let mut deadline = tokio::time::Instant::now() + quiet;
+            let asked = loop {
+                tokio::select! {
+                    res = &mut response => match res {
+                        Ok(ServerResult::CallToolResult(r)) => return convert(r),
+                        Ok(ServerResult::InputRequiredResult(r)) => break r,
+                        Ok(_) => return ToolOutput::err("MCP server sent an unexpected response (tasks are not supported)."),
+                        Err(e) => return self.failed(&peer, e.to_string()).await,
+                    },
+                    Some(text) = progress.rx.recv() => {
+                        deadline = tokio::time::Instant::now() + quiet;
+                        crate::ui::tui::tool_progress(&text);
+                    }
+                    _ = tokio::time::sleep_until(deadline.min(cap)) => {
+                        let now = tokio::time::Instant::now();
+                        if self.mcp.asking(&self.server) {
+                            deadline = now + quiet;
+                            cap = cap.max(deadline);
+                            continue;
+                        }
+                        let note = CancelledNotificationParam::new(Some(id), Some("timed out".into()));
+                        let _ = peer.notify_cancelled(note).await;
+                        let what = if now >= cap {
+                            format!("did not finish within {}", secs(quiet.max(CALL_CAP)))
+                        } else {
+                            format!("sent neither an answer nor progress for {}", secs(quiet))
+                        };
+                        return ToolOutput::err(format!(
+                            "MCP server '{}' {what}, so nyq stopped waiting. The tool may still have run: check \
+                             its effects before repeating it. (operation_timeout_ms in the server's config raises the limit.)",
+                            self.server
+                        ));
+                    }
+                    _ = ctx.cancel.cancelled() => {
+                        let note = CancelledNotificationParam::new(Some(id), Some("cancelled by user".into()));
+                        let sent = peer.notify_cancelled(note).await.is_ok();
+                        return ToolOutput::err(format!(
+                            "Interrupted by the user while the MCP server was handling this call. nyq {} \
+                             the server may still complete it, so check its effects before repeating it.",
+                            if sent { "asked the server to cancel it, but" } else { "could not reach the server to cancel it;" }
+                        ));
+                    }
                 }
+            };
+            // The server wants input before it goes on: ask, then send the
+            // call again with the answers, as the protocol has it.
+            let since = tokio::time::Instant::now();
+            let answers = tokio::select! {
+                answers = self.answer(asked.input_requests.unwrap_or_default()) => answers,
+                _ = ctx.cancel.cancelled() => {
+                    return ToolOutput::err("Interrupted by the user while the MCP server was waiting for input.");
+                }
+            };
+            match answers {
+                Ok(answers) => {
+                    params.input_responses = (!answers.is_empty()).then_some(answers);
+                    params.request_state = asked.request_state;
+                }
+                Err(why) => return ToolOutput::err(why),
             }
+            cap += since.elapsed();
         }
+        ToolOutput::err(format!(
+            "MCP server '{}' kept asking for input; nyq stopped after {INPUT_ROUNDS} rounds.",
+            self.server
+        ))
     }
 }
 
@@ -2288,9 +3268,12 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
         let err = manager
-            .login(&cfg, Some(&cancel), |_| {
-                panic!("cancelled login opened browser")
-            })
+            .login(
+                &cfg,
+                Some(&cancel),
+                |_| panic!("cancelled login opened browser"),
+                None,
+            )
             .await
             .err()
             .unwrap();
@@ -2488,7 +3471,7 @@ mod tests {
         let d = ServerOptions::default();
         assert_eq!(
             (d.startup_timeout, d.operation_timeout, d.restart_limit),
-            (STARTUP_TIMEOUT, OPERATION_TIMEOUT, 1)
+            (STARTUP_TIMEOUT, OPERATION_TIMEOUT, RESTART_LIMIT)
         );
     }
 
@@ -2672,6 +3655,7 @@ for line in sys.stdin:
                 cwd: None,
             },
             scope: Scope::Profile,
+            project: None,
             options: Default::default(),
         };
         let mgr = McpManager::new(dir.path().into());
@@ -2747,7 +3731,7 @@ for line in sys.stdin:
     /// Accepts the bearer tokens `static-token` and `good-token`.
     static REVOKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    async fn fake_http_server(protected: bool, oauth: bool) -> String {
+    pub(super) async fn fake_http_server(protected: bool, oauth: bool) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let b = base.clone();
@@ -2821,7 +3805,8 @@ for line in sys.stdin:
         ) {
             ("POST", "/mcp") => {
                 let auth = headers.get("authorization").map(String::as_str);
-                if protected && !matches!(auth, Some("Bearer static-token" | "Bearer good-token")) {
+                let known = matches!(auth, Some("Bearer static-token" | "Bearer good-token"));
+                if protected && (!known || headers.contains_key("x-refuse")) {
                     let challenge = if oauth {
                         format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\"")
                     } else {
@@ -2939,7 +3924,7 @@ for line in sys.stdin:
         sock.shutdown().await
     }
 
-    fn http_cfg(name: &str, url: String, headers: &[(&str, &str)]) -> ServerConfig {
+    pub(super) fn http_cfg(name: &str, url: String, headers: &[(&str, &str)]) -> ServerConfig {
         let headers = headers
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -2949,6 +3934,7 @@ for line in sys.stdin:
             transport: Transport::Http { url, headers },
             scope: Scope::Profile,
             options: Default::default(),
+            project: None,
         }
     }
 
@@ -3129,9 +4115,10 @@ for line in sys.stdin:
                 cwd: None,
             },
             scope: Scope::Profile,
+            project: None,
             options: Default::default(),
         };
-        assert!(mgr.login(&stdio, None, |_| {}).await.is_err());
+        assert!(mgr.login(&stdio, None, |_| {}, None).await.is_err());
     }
 
     #[tokio::test]
@@ -3156,14 +4143,19 @@ for line in sys.stdin:
         let page = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
         let p = page.clone();
         let tools = mgr
-            .login(&cfg, None, move |url| {
-                assert!(url.starts_with(&format!("{base}/authorize?")), "{url}");
-                let url = url.to_string();
-                tokio::spawn(async move {
-                    let body = reqwest::get(url).await.unwrap().text().await.unwrap();
-                    *p.lock().await = body;
-                });
-            })
+            .login(
+                &cfg,
+                None,
+                move |url| {
+                    assert!(url.starts_with(&format!("{base}/authorize?")), "{url}");
+                    let url = url.to_string();
+                    tokio::spawn(async move {
+                        let body = reqwest::get(url).await.unwrap().text().await.unwrap();
+                        *p.lock().await = body;
+                    });
+                },
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(tools.len(), 1);
@@ -3198,13 +4190,13 @@ for line in sys.stdin:
         let tools = mgr.connect(&cfg).await.unwrap();
         assert!(!tools[0].run(serde_json::json!({}), &ctx).await.is_error);
 
-        assert!(mgr.logout("idp server", &endpoint).await.unwrap());
+        assert!(mgr.logout(&cfg).await.unwrap());
         assert!(
             REVOKED.load(std::sync::atomic::Ordering::SeqCst) >= 1,
             "logout revokes the tokens"
         );
         assert!(mgr.connected().is_empty() && !file.exists());
-        assert!(!mgr.logout("idp server", &endpoint).await.unwrap());
+        assert!(!mgr.logout(&cfg).await.unwrap());
         let err = mgr.connect(&cfg).await.err().unwrap();
         assert!(format!("{err:#}").contains("needs sign-in"), "{err:#}");
     }
@@ -3393,11 +4385,11 @@ for line in sys.stdin:
         }
     }
 
-    fn python() -> String {
+    pub(super) fn python() -> String {
         if cfg!(windows) { "python" } else { "python3" }.into()
     }
 
-    async fn until(mut done: impl FnMut() -> bool) {
+    pub(super) async fn until(mut done: impl FnMut() -> bool) {
         for _ in 0..250 {
             if done() {
                 return;
@@ -3412,7 +4404,7 @@ for line in sys.stdin:
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("live.py");
         std::fs::write(&script, LIVE_SERVER).unwrap();
-        let cfg = ServerConfig::new(
+        let mut cfg = ServerConfig::new(
             "live",
             Transport::Stdio {
                 command: python(),
@@ -3422,6 +4414,7 @@ for line in sys.stdin:
             },
             Scope::Profile,
         );
+        cfg.options.restart_limit = 1;
         let mgr = McpManager::new(dir.path().into());
         mgr.set_elicitor(std::sync::Arc::new(Answer));
         let mut reg = crate::tools::Registry::default();
@@ -3497,7 +4490,7 @@ for line in sys.stdin:
         reg.refresh();
         assert!(reg.get("mcp__live__added").is_some());
 
-        // A crash restarts the server once; the next crash is final.
+        // With a limit of 1, a crash restarts the server once; the next is final.
         let out = reg
             .get("mcp__live__crash")
             .unwrap()
@@ -3521,7 +4514,7 @@ for line in sys.stdin:
             .run(serde_json::json!({}), &ctx)
             .await;
         assert!(
-            out.is_error && out.content.contains("restart limit"),
+            out.is_error && out.content.contains("gave up restarting it"),
             "{}",
             out.content
         );
@@ -3566,7 +4559,7 @@ for line in sys.stdin:
         let results = mgr.connect_all(&[cfg]).await;
         assert!(results[0].is_err());
         assert!(matches!(mgr.status("gone"), Some(Status::Failed(_))));
-        assert!(Status::NeedsAuth.label().contains("sign-in"));
+        assert!(Status::NeedsAuth(None).label().contains("sign-in"));
     }
 
     #[cfg(unix)]
@@ -3858,3 +4851,7 @@ for line in sys.stdin:
         );
     }
 }
+
+#[cfg(test)]
+#[path = "mcp_lifecycle_tests.rs"]
+mod lifecycle_tests;

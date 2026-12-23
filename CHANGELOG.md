@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **MCP servers, easier to set up.** `nyq mcp add NAME URL` signs in when the server asks
+  (`--no-login` skips it), `login --no-browser` works over SSH, and `show`, `approve` and
+  `reject` are new; `add` and `remove` take `--project`. `/mcp` opens a menu, signing in
+  no longer blocks the session, and edits to the config files load with your next prompt.
+- **MCP servers, steadier.** nyq speaks MCP `2026-07-28` with servers that do. A server that
+  stops is restarted by itself, and a local one unused for 10 minutes rests until its next
+  call. A tool call may now go 5 minutes without an answer or progress (was 10 in all);
+  `operation_timeout_ms` raises it. `restart_limit` defaults to 8.
+- **MCP sign-ins.** A project server's sign-in is kept for that project only, so sign in to
+  such servers once more. Nothing is saved when the server refuses a new sign-in.
 - **Fixes.** One wrong value in `settings.toml` no longer discards the whole file.
   `nyq mcp add NAME https://…` adds a remote server instead of a command, and
   `/mcp add NAME -- COMMAND` works. Trusted project MCP servers start in editors

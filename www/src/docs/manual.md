@@ -1764,9 +1764,10 @@ Editing a trusted file makes it untrusted again until you re-run `/hooks trust`.
 
 Servers in `~/.nyq/mcp.json` connect at startup, all at once and in the
 background (the prompt is usable meanwhile; their tools appear as they come up,
-and `/status` shows connecting / ready / needs sign-in / failed). Servers in a
-project's `.mcp.json` are only started with `/mcp connect NAME` or once trusted
-(below). Stdio, streamable HTTP and legacy HTTP+SSE (`"type": "sse"`) servers are
+and `/status` shows connecting / ready / idle / retrying / needs sign-in / failed).
+The status line names a server that needs you, such as `linear needs login · /mcp`.
+Servers in a project's `.mcp.json` are only started with `/mcp connect NAME` or once
+trusted (below); that file must be a regular file of at most 1 MiB, not a link. Stdio, streamable HTTP and legacy HTTP+SSE (`"type": "sse"`) servers are
 supported:
 
 ```json
@@ -1806,11 +1807,15 @@ general `file://` allowlist.
 
 Per-server keys: `"enabled": false` keeps a server configured but not started;
 `"required": true` makes startup fail with a clear error when it cannot connect;
-`startup_timeout_ms` (default 30000) and `operation_timeout_ms` (tool calls,
-default 600000); `restart_limit` (default 1) restarts a server that exited on the
-next call; `header_env` (`{"X-Api-Key": "VAR"}`) sends headers from environment
+`startup_timeout_ms` (default 30000); `operation_timeout_ms` (default 300000), how
+long a tool call may go without an answer or progress, with 10 minutes (or this
+setting, when longer) as the limit for the whole call; `restart_limit` (default 8),
+how often in a row a server that stops is started again; `header_env` (`{"X-Api-Key": "VAR"}`) sends headers from environment
 variables; `"oauth": {"client_id": …, "client_secret_env": …, "scopes": [...]}`
-uses a pre-registered OAuth client and scopes. `${VAR}` and `${VAR:-default}` are
+uses a pre-registered OAuth client and scopes, `oauth.callback_port` fixes the port of
+the sign-in callback (`http://127.0.0.1:PORT/callback`), and
+`oauth.client_metadata_url` names an https client metadata document for authorization
+servers that accept one. `${VAR}` and `${VAR:-default}` are
 expanded in commands, arguments, env values, URLs and headers. Streamable HTTP and
 SSE transports do not follow redirects; a redirect is an error, so configured
 credential headers cannot be replayed to another origin. Response bodies are
@@ -1822,21 +1827,38 @@ body at 64 KiB. For compatibility,
 keys such as `servers` are reported. `docker run` servers get a `--cidfile`, and
 their container is removed (`docker rm -f`) when the server is closed.
 
+nyq asks each server for MCP `2026-07-28` first and falls back to `initialize` for older
+ones. A server that stops is started again by itself, 1 to 30 seconds apart; the count
+starts over once it has been up for a minute. A local server without a call for 10
+minutes is stopped (`idle`) and started again by the next call; its tools stay listed,
+but anything it kept in memory is gone. On Linux and macOS each local server has its own
+process group, so what it started stops with it.
+
 Manage them without opening nyq:
 
 ```sh
-nyq mcp list                                   # profile and project servers (no connecting)
+nyq mcp list                                   # servers, their files and states (no connecting)
 nyq mcp list --connect                         # start trusted servers; show tools or errors (--json)
+nyq mcp show fs                                # connect to one: status, version, tools (--json)
+nyq mcp add deepwiki https://mcp.deepwiki.com/mcp   # opens your browser if it asks for a sign-in
+nyq mcp add --no-login --header 'X-Team=${TEAM}' docs https://example.com/mcp
 nyq mcp add fs --env ROOT=. -- npx -y @modelcontextprotocol/server-filesystem .
-nyq mcp add deepwiki --url https://mcp.deepwiki.com/mcp --header 'X-Team=${TEAM}'
-nyq mcp add --transport http docs https://example.com/mcp   # same as --url
-nyq mcp remove fs                              # other entries and keys in mcp.json are kept
+nyq mcp add --project fs -- npx -y some-server # into the project's .mcp.json
+nyq mcp remove fs                              # and its saved sign-in (--project, --global)
 nyq mcp login deepwiki / nyq mcp logout deepwiki  # `mcp auth` is an alias of login
+nyq mcp login --no-browser deepwiki            # over SSH: open the address anywhere, paste the result
+nyq mcp approve NAME|--all / nyq mcp reject NAME  # project servers; shows what each one runs
 nyq mcp trust [list|approve NAME|reject NAME|approve-all|reset]
 ```
 
 `add` refuses an existing name unless `--force`; `--bearer-token-env VAR` and `--cwd DIR`
-are available too. A project's `.mcp.json` server that you trust (`nyq mcp trust
+are available too. It also refuses plain `http://` except to this computer, a written-out
+`Authorization` header in your profile, and a file with a misspelled servers key or that
+is a link. In `list --json` each server has a `status`: `ready`, `idle`, `connecting`,
+`retrying`, `failed`, `needs_login`, `disabled`, `waiting_for_approval`,
+`not_supported`, `missing_env` or `invalid_env`. A usage mistake with `--json` prints
+`{"kind": "mcp_list", "error": …, "code": …}` and exits 2; `show` exits 1 unless the
+server is ready. A project's `.mcp.json` server that you trust (`nyq mcp trust
 approve NAME`, or `/mcp trust …`) connects at startup like a profile server; its
 configuration hash is recorded in `~/.nyq/trusted-mcp.json`, so editing the entry
 makes it untrusted again. `nyq mcp trust reset` also forgets editor-supplied
@@ -1852,13 +1874,17 @@ from the inherited environment; ordinary variables such as `PATH` and `HOME`
 remain, and a server's explicit `"env"` entries are still passed exactly as
 configured.
 
-HTTP servers that require OAuth: run `/mcp login NAME` to sign in through your
-browser (dynamic client registration + PKCE); tokens are stored under
-`~/.nyq/mcp-auth/` (mode 0600) and refreshed automatically. `/mcp logout NAME`
-forgets them and revokes the tokens when the authorization server supports it.
+HTTP servers that require OAuth: adding one starts the sign-in in your browser (dynamic
+client registration + PKCE), and `/mcp login NAME` does so later, while you keep
+working. With `--no-browser` nyq shows the address to open on any device and takes the
+address your browser ends up on. Tokens are stored under `~/.nyq/mcp-auth/` (mode 0600)
+once the server has accepted them, and refreshed automatically; a project server's are
+kept for that project only. When a sign-in stops working nyq says so once. `/mcp logout
+NAME` forgets the tokens and revokes them when the authorization server supports it, or
+tells you that it does not.
 When a server answers that a call needs more access (`insufficient_scope`), the
 next `/mcp login` asks for the extra scopes too. Tools appear as
-`mcp__<server>__<tool>`; their arguments are checked against the tool's input
+`mcp__<server>__<tool>` (names that would be equal get `_2`, `_3`, …); their arguments are checked against the tool's input
 schema before the call, and progress the server reports shows on the tool's
 status line. Servers that change their tools, prompts or resources
 (`list_changed`) are re-listed live. A server's `instructions` are added to the
@@ -1866,7 +1892,8 @@ system prompt and to tool-search results.
 
 Servers may ask you for input (elicitation): in the terminal nyq asks each form
 field in the question pane, and opens URL requests in your browser after you
-agree, then waits up to 10 minutes for the server to finish. Print mode declines;
+agree, then waits up to 10 minutes for the server to finish. Print mode asks on the terminal when stdin, stdout and
+stderr all are one (not with `--json` or `--quiet`) and declines otherwise;
 over ACP the request is forwarded to the editor when it supports elicitation.
 
 Connected MCP tools are deferred by default rather than all sent with every
@@ -1878,12 +1905,14 @@ to make one callable for the rest of the session. Servers that offer resources a
 prompt and sends its messages as your turn; `/help` lists them. A missing
 argument is reported with the server's suggestions (`completion/complete`).
 
-Inside a session, `/mcp` (or `/mcp list`) shows each server's state, permission
-default and tool names. `/mcp add NAME COMMAND [ARGS…]` and
-`/mcp add [--transport http] NAME URL` add a profile server and connect it at once
-(`--force` replaces one; other options are on `nyq mcp add`), `/mcp remove NAME`
-removes and disconnects it, `/mcp reload` re-reads both config files (new servers
-connect, removed ones disconnect, changed ones reconnect, the rest keep running),
+Inside a session, `/mcp` opens a menu: servers that need you first, type to filter,
+Enter opens a server's state, tools and actions (log in or out, connect, approve,
+reject, remove). `/mcp list` prints states, permission defaults and tool names, and
+`/mcp show NAME` one server. `/mcp add`, `remove`, `login`, `logout`, `approve` and
+`reject` take the same options as `nyq mcp` and apply at once. Changes made elsewhere,
+such as your own edit or `nyq mcp add` in another terminal, load with your next prompt
+or `/mcp` command and touch only the servers they change; a project server whose entry
+changed waits for approval again. `/mcp reload` also retries servers that failed,
 and `/mcp path` prints the config path. To look at what a server offers yourself:
 `/mcp resource list|templates SERVER`, `/mcp resource read SERVER URI`,
 `/mcp resource complete SERVER URI-TEMPLATE VAR [VALUE]`, `/mcp prompt list SERVER`
