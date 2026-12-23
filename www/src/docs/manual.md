@@ -1453,9 +1453,12 @@ inject input into your tty through `/dev/tty` or `/dev/pts`.
 Credential stores are hidden as well: the standard stores under both the
 process-home and passwd-account home (`~/.ssh`, `~/.aws`, `~/.gnupg`,
 `~/.config/gcloud`, `~/.kube`, `~/.docker/config.json`, `~/.netrc`,
-`~/.git-credentials`, `~/.config/gh`, `~/.codex`), override locations selected
+`~/.git-credentials`, `~/.config/git/credentials`, `~/.codex`, and the `gh`, `glab`,
+`tea` and `hub` directories in `~/.config`), SSH agent, GnuPG, keyring and D-Bus session
+sockets, override locations selected
 through `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`, `KUBECONFIG`,
-`DOCKER_CONFIG`, `GNUPGHOME`, `CLOUDSDK_CONFIG`, `GH_CONFIG_DIR`,
+`DOCKER_CONFIG`, `GNUPGHOME`, `CLOUDSDK_CONFIG`, `GH_CONFIG_DIR`, `GLAB_CONFIG_DIR`,
+`TEA_CONFIG_DIR`, `HUB_CONFIG`,
 `XDG_CONFIG_HOME`, `NETRC`, `GIT_CONFIG_GLOBAL` and `SSH_AUTH_SOCK`, and nyq's
 profile directory (`$NYQ_HOME`, normally `~/.nyq`) cannot be read by sandboxed
 commands. Symlinked credential paths are protected both under their link
@@ -1469,7 +1472,10 @@ Landlock (kernel 5.13+, TCP rules need 6.7+) plus a seccomp filter that fails
 `socket()` with EACCES for IPv4 and IPv6 of any type — UDP included — and for
 Unix-domain sockets, and fails the `io_uring` syscalls with EPERM so the
 socket filter cannot be bypassed through `IORING_OP_SOCKET`.
-`NYQ_SANDBOX_UNIX=1` re-allows Unix-domain sockets only.
+`--allow-network` does not open Unix-domain sockets, because they reach daemons
+outside the sandbox such as an SSH agent or Docker; `NYQ_SANDBOX_UNIX=1` does, and
+opens nothing else. On macOS `--allow-network` leaves Unix sockets open except
+the agent sockets listed above.
 macOS uses `sandbox-exec`. The profile denies process execution by default and
 allows it only under the system toolchain (`/bin`, `/usr/bin`, `/usr/local/bin`,
 `/opt/homebrew/bin`, Cargo, rustup and npm bin directories) and the workspace.
@@ -1491,10 +1497,10 @@ variables, `YARN_CACHE_FOLDER`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `GOCACHE`,
 `GOMODCACHE`, `GRADLE_USER_HOME`, `SCCACHE_DIR`, `CCACHE_DIR`,
 `PRE_COMMIT_HOME`, `HOMEBREW_CACHE`, `HOMEBREW_LOGS` and `HOMEBREW_TEMP`.
 `MAVEN_ARGS` also gains `-Dmaven.repo.local=` for Maven 3.9 and newer. Because
-sccache's client/daemon protocol uses loopback TCP, a `RUSTC_WRAPPER` naming
-sccache is removed for networkless sandboxed commands with a one-line note;
-`SCCACHE_DIR` is still redirected, and `--allow-network` keeps the wrapper
-when loopback daemon IPC is acceptable. The root honors `XDG_STATE_HOME` when
+sccache's client/daemon protocol uses loopback TCP and a Unix socket, a
+`RUSTC_WRAPPER` naming sccache is removed for sandboxed commands with a one-line
+note; `SCCACHE_DIR` is still redirected, and `--allow-network` (on Linux with
+`NYQ_SANDBOX_UNIX=1`) keeps the wrapper when daemon IPC is acceptable. The root honors `XDG_STATE_HOME` when
 set; otherwise it is `~/.local/state/nyq/sandbox-cache/<workspace-hash>` on
 Linux and `~/Library/Caches/nyq/sandbox-cache/<workspace-hash>` on macOS. It
 is mode 0700 and keyed by the canonical workspace path; it is not project

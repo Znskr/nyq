@@ -32,6 +32,10 @@
   used to save the broader session rule, such as every `npm run` command. It now
   saves the exact command for this workspace, and is not offered for calls
   without an exact rule, such as file edits. Rules saved earlier are unchanged.
+- **Unix sockets stay closed in the Linux sandbox** with `--allow-network` too, so
+  a command cannot use your SSH agent, keyring or Docker. Set
+  `NYQ_SANDBOX_UNIX=1` if you need them. The sandbox also hides the credentials
+  of `git`, `gh`, `glab`, `tea` and `hub` in more locations.
 
 ## v0.0.3
 

@@ -402,6 +402,7 @@ edition = "2021"
     let mut c = Command::new(env!("CARGO_BIN_EXE_nyq"));
     c.arg("__sandbox")
         .arg("--net")
+        .arg("--unix")
         .arg("--write")
         .arg("/tmp")
         .arg("--write")
@@ -547,10 +548,10 @@ fn udp_socket_is_blocked_unless_network_allowed() {
 }
 
 /// io_uring does IORING_OP_SOCKET in the kernel without calling socket(),
-/// which bypassed the seccomp family check. The filter now fails all three
-/// io_uring syscalls with EPERM when the network is off.
+/// which bypassed the seccomp family check. The filter fails all three
+/// io_uring syscalls with EPERM.
 #[test]
-fn io_uring_is_denied_when_network_is_off() {
+fn io_uring_is_denied_while_any_socket_family_is() {
     if !landlock_available() || !socket_filter_supported() || !on_path("python3") {
         return;
     }
@@ -571,13 +572,16 @@ print(ctypes.get_errno() if r == -1 else 0)";
         "io_uring_setup should fail with EPERM: {}",
         String::from_utf8_lossy(&blocked.stderr)
     );
-    // With the network on, no filter is installed and the call behaves the
+    // It could still make Unix sockets when only the network is on.
+    let net = sandboxed_args(&[], true, &[], &probe, dir.path());
+    assert_eq!(String::from_utf8_lossy(&net.stdout).trim(), "1");
+    // With both allowed, no filter is installed and the call behaves the
     // same as it does unsandboxed (success, ENOSYS or a sysctl EPERM).
-    let allowed = sandboxed_args(&[], true, &[], &probe, dir.path());
+    let allowed = sandboxed_args(&[], true, &["--unix"], &probe, dir.path());
     assert_eq!(
         String::from_utf8_lossy(&allowed.stdout).trim(),
         String::from_utf8_lossy(&baseline.stdout).trim(),
-        "with --net the kernel answer should reach the command"
+        "with --net --unix the kernel answer should reach the command"
     );
 }
 
@@ -600,6 +604,15 @@ fn unix_socket_is_blocked_unless_explicitly_allowed() {
         allowed.status.success(),
         "{}",
         String::from_utf8_lossy(&allowed.stderr)
+    );
+    // Network access does not include host daemons such as an SSH agent.
+    let net = sandboxed_args(&[], true, &[], &probe, dir.path());
+    assert!(!net.status.success(), "AF_UNIX should stay denied");
+    let both = sandboxed_args(&[], true, &["--unix"], &probe, dir.path());
+    assert!(
+        both.status.success(),
+        "{}",
+        String::from_utf8_lossy(&both.stderr)
     );
 }
 

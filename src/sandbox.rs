@@ -17,11 +17,11 @@
 //!   and the replacement quarantined for inspection;
 //! - Landlock: reads everywhere, writes only to allowed roots, and TCP
 //!   bind/connect denied on ABI v4+ when the network policy is off;
-//! - a seccomp filter, also only when the network policy is off, that fails
-//!   `socket()` with EACCES for AF_INET/AF_INET6 of any type (covering UDP)
-//!   and for AF_UNIX — `NYQ_SANDBOX_UNIX=1` re-allows AF_UNIX — and fails
-//!   `io_uring_setup`/`io_uring_enter`/`io_uring_register` with EPERM so
-//!   IORING_OP_SOCKET cannot bypass the family check.
+//! - a seccomp filter that fails `socket()` with EACCES for AF_UNIX, whatever
+//!   the network policy (`NYQ_SANDBOX_UNIX=1` re-allows it), and, when the
+//!   network policy is off, for AF_INET/AF_INET6 of any type (covering UDP).
+//!   It also fails `io_uring_setup`/`io_uring_enter`/`io_uring_register` with
+//!   EPERM so IORING_OP_SOCKET cannot bypass the family check.
 //!
 //! macOS wraps the shell in `sandbox-exec` with an equivalent Seatbelt
 //! profile, including deny rules for the same `.git` paths; the link-swap
@@ -63,7 +63,8 @@ pub struct Policy {
     pub mode: Mode,
     /// Allow network access from sandboxed commands.
     pub network: bool,
-    /// Permit AF_UNIX sockets even when `network` is denied
+    /// Permit AF_UNIX sockets, which reach host daemons such as an SSH agent
+    /// or Docker. Denied even when `network` is allowed
     /// (`NYQ_SANDBOX_UNIX=1` sets the default). Only read by the Linux
     /// seccomp filter.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -388,6 +389,15 @@ fn credential_paths_with(
             ".docker/config.json",
             ".netrc",
             ".git-credentials",
+            ".config/git/credentials",
+            ".config/gh",
+            ".config/glab-cli",
+            ".config/tea",
+            ".config/hub",
+            ".config/ssh",
+            ".local/share/ssh",
+            ".1password/agent.sock",
+            ".config/1password/agent.sock",
             ".cargo/credentials",
             ".cargo/credentials.toml",
             ".npmrc",
@@ -409,6 +419,9 @@ fn credential_paths_with(
             "Library/Application Support/op",
             "Library/Application Support/1Password",
             "Library/Application Support/opencode",
+            // SSH agent sockets of 1Password and Secretive.
+            "Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+            "Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh",
             // Browser profile roots carry cookies, cookies databases, login
             // databases, keys and session state. Hiding the profile root is
             // broader than one credential file, but these roots are not a
@@ -447,13 +460,21 @@ fn credential_paths_with(
     if let Some(p) = env("CLOUDSDK_CONFIG") {
         push(p);
     }
-    if let Some(p) = env("GH_CONFIG_DIR") {
-        push(p);
-    } else if let Some(xdg) = env("XDG_CONFIG_HOME") {
-        push(xdg.join("gh"));
-    } else {
-        for home in homes {
-            push(home.join(".config/gh"));
+    // An override does not make the default location (above) readable: a store
+    // from before the override may still be there.
+    for name in [
+        "GH_CONFIG_DIR",
+        "GLAB_CONFIG_DIR",
+        "TEA_CONFIG_DIR",
+        "HUB_CONFIG",
+    ] {
+        if let Some(p) = env(name) {
+            push(p);
+        }
+    }
+    if let Some(xdg) = env("XDG_CONFIG_HOME") {
+        for rel in ["gh", "git/credentials", "glab-cli", "tea", "hub"] {
+            push(xdg.join(rel));
         }
     }
     if let Some(p) = env("NETRC") {
@@ -483,6 +504,29 @@ fn credential_paths_with(
     }
     if let Some(p) = env("SSH_AUTH_SOCK") {
         push(p);
+    }
+    // Sockets of the desktop's credential services. The Linux socket filter
+    // closes them too; this still holds when Unix sockets are allowed.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: geteuid cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let runtime =
+            env("XDG_RUNTIME_DIR").unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
+        for rel in ["gnupg", "keyring", "bus"] {
+            push(runtime.join(rel));
+        }
+    }
+    if let Some(address) = getenv("DBUS_SESSION_BUS_ADDRESS").and_then(|v| v.into_string().ok()) {
+        // `unix:path=/run/user/1000/bus,guid=…;…`
+        for path in address
+            .split(';')
+            .filter_map(|bus| bus.strip_prefix("unix:"))
+            .flat_map(|bus| bus.split(','))
+            .filter_map(|pair| pair.strip_prefix("path="))
+        {
+            push(PathBuf::from(path));
+        }
     }
     // nyq's profile holds provider credentials, sessions and settings. It is
     // `$NYQ_HOME` when overridden, otherwise ~/.nyq.
@@ -1356,14 +1400,14 @@ pub fn shell_command(
         }
         c.envs(plan.env);
     }
-    if policy.mode != Mode::Off && !policy.network && rustc_wrapper_is_sccache() {
-        // sccache's client always talks to its local daemon over loopback
-        // TCP unless the user deliberately configures a Unix socket. The
-        // network sandbox denies that IPC, so keeping the wrapper would make
-        // every rustc invocation fail even with SCCACHE_DIR redirected.
+    // sccache's client talks to its local daemon over loopback TCP and starts
+    // it through a Unix socket. Without either, keeping the wrapper would make
+    // every rustc invocation fail even with SCCACHE_DIR redirected.
+    let sccache_ipc = policy.network && (policy.unix_sockets || !cfg!(target_os = "linux"));
+    if policy.mode != Mode::Off && !sccache_ipc && rustc_wrapper_is_sccache() {
         c.env_remove("RUSTC_WRAPPER");
         print_note_once(
-            "nyq sandbox: disabled RUSTC_WRAPPER=sccache for this command because the sccache daemon needs loopback networking; compilation continues without it (use --allow-network to keep it)",
+            "nyq sandbox: disabled RUSTC_WRAPPER=sccache for this command because the sccache daemon needs loopback networking and Unix sockets; compilation continues without it (use --allow-network to keep it, on Linux with NYQ_SANDBOX_UNIX=1)",
         );
     }
     Ok(c)
@@ -1741,6 +1785,14 @@ fn seatbelt_profile_with_credentials(
         if has {
             s.push_str(")\n");
         }
+        if network {
+            // Connecting to a Unix socket is a network operation, so the read
+            // deny alone would leave an SSH agent listed above reachable.
+            for p in credentials {
+                s.push_str(&format!("(deny network-outbound (literal {}))\n", quote(p)));
+                s.push_str(&format!("(deny network-outbound (subpath {}))\n", quote(p)));
+            }
+        }
     }
     let readonly = git
         .required
@@ -1966,13 +2018,17 @@ pub fn status(policy: &Policy) -> SandboxStatus {
             };
         };
         let mut reasons = Vec::new();
-        if !policy.network {
-            if abi < 4 {
-                reasons.push(format!("Landlock ABI v{abi} cannot deny TCP"));
-            }
-            if !(linux::seccomp::supported() && linux::seccomp::available()) {
-                reasons.push("no seccomp socket filter: UDP and unix sockets stay open".into());
-            }
+        if !policy.network && abi < 4 {
+            reasons.push(format!("Landlock ABI v{abi} cannot deny TCP"));
+        }
+        if !(policy.network && policy.unix_sockets)
+            && !(linux::seccomp::supported() && linux::seccomp::available())
+        {
+            reasons.push(if policy.network {
+                "no seccomp socket filter: unix sockets stay open".into()
+            } else {
+                "no seccomp socket filter: UDP and unix sockets stay open".into()
+            });
         }
         if policy.mode == Mode::WorkspaceWrite && !policy.git_writable {
             match linux::git::probe() {
@@ -2276,8 +2332,11 @@ mod linux {
             Ok(_) => {}
             Err(e) => fail(e),
         }
-        if !spec.network {
-            match seccomp::deny_sockets(spec.unix_sockets) {
+        // Reaching the network and reaching host daemons (an SSH agent, the
+        // keyring, Docker) are separate decisions: Unix sockets stay closed
+        // with the network on unless they were allowed explicitly.
+        if !(spec.network && spec.unix_sockets) {
+            match seccomp::deny_sockets(spec.unix_sockets, spec.network) {
                 // On an architecture the filter does not cover, run anyway
                 // (Landlock still applies); the status report says partial.
                 Err(e) if !seccomp::supported() => {
@@ -2320,8 +2379,8 @@ mod linux {
     }
 
     /// seccomp-bpf that makes `socket()` fail with EACCES for AF_INET,
-    /// AF_INET6 (any type, so UDP too) and, unless the policy allows it,
-    /// AF_UNIX. Landlock can only gate TCP; this closes the UDP and
+    /// AF_INET6 (any type, so UDP too) and AF_UNIX, each unless the policy
+    /// allows it. Landlock can only gate TCP; this closes the UDP and
     /// unix-socket gaps. `io_uring` could repeat `socket()` in the kernel
     /// (`IORING_OP_SOCKET`) without ever calling the syscall, so its three
     /// setup/enter/register syscalls fail with EPERM as well. `socketpair()`
@@ -2357,10 +2416,10 @@ mod linux {
         const AUDIT_ARCH: u32 = 0xC000_00B7; // AUDIT_ARCH_AARCH64
 
         /// Build the BPF program for the socket filter. `allow_unix` leaves
-        /// AF_UNIX open. Kept separate from installation so tests can
+        /// AF_UNIX open and `allow_inet` the network families. Kept separate from installation so tests can
         /// interpret the program.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        fn filter_program(allow_unix: bool) -> Vec<libc::sock_filter> {
+        fn filter_program(allow_unix: bool, allow_inet: bool) -> Vec<libc::sock_filter> {
             const EACCES: u32 = 13;
             const EPERM: u32 = 1;
 
@@ -2393,8 +2452,8 @@ mod linux {
             // io_uring issues IORING_OP_SOCKET (and bind/connect/accept) inside
             // the kernel during io_uring_enter, never touching socket() — it
             // bypassed the family check and reached the host over UDP and unix
-            // sockets. Fail all three io_uring syscalls with EPERM when the
-            // network is off. Numbers are 425/426/427 on both x86_64 and
+            // sockets. Fail all three io_uring syscalls with EPERM whenever
+            // the filter is installed. Numbers are 425/426/427 on both x86_64 and
             // aarch64 (asm-generic). On x86_64 the x32 ABI reuses the same
             // numbers with __X32_SYSCALL_BIT set; deny that variant too.
             let mut uring_nrs = vec![425u32, 426, 427];
@@ -2407,7 +2466,10 @@ mod linux {
             let mut socket_nrs = vec![libc::SYS_socket as u32];
             #[cfg(target_arch = "x86_64")]
             socket_nrs.push((libc::SYS_socket as u32) | 0x4000_0000);
-            let mut denied = vec![libc::AF_INET as u32, libc::AF_INET6 as u32];
+            let mut denied = Vec::new();
+            if !allow_inet {
+                denied.extend([libc::AF_INET as u32, libc::AF_INET6 as u32]);
+            }
             if !allow_unix {
                 denied.push(libc::AF_UNIX as u32);
             }
@@ -2450,10 +2512,10 @@ mod linux {
             f
         }
 
-        /// Install the socket filter. `allow_unix` leaves AF_UNIX open.
+        /// Install the socket filter; see [`filter_program`].
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        pub fn deny_sockets(allow_unix: bool) -> Result<(), String> {
-            let f = filter_program(allow_unix);
+        pub fn deny_sockets(allow_unix: bool, allow_inet: bool) -> Result<(), String> {
+            let f = filter_program(allow_unix, allow_inet);
             let prog = libc::sock_fprog {
                 len: f.len() as u16,
                 filter: f.as_ptr() as *mut libc::sock_filter,
@@ -2475,7 +2537,7 @@ mod linux {
         /// Other architectures have no checked syscall numbers; the command
         /// still runs under Landlock and the status report says partial.
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        pub fn deny_sockets(_allow_unix: bool) -> Result<(), String> {
+        pub fn deny_sockets(_allow_unix: bool, _allow_inet: bool) -> Result<(), String> {
             let _ = available();
             Err("seccomp socket filter is not built for this architecture".into())
         }
@@ -2522,7 +2584,7 @@ mod linux {
 
             #[test]
             fn io_uring_syscalls_fail_with_eperm() {
-                let prog = filter_program(false);
+                let prog = filter_program(false, false);
                 for nr in [425u32, 426, 427] {
                     assert_eq!(run(&prog, nr, AUDIT_ARCH, 0), EPERM_RET, "nr {nr}");
                 }
@@ -2536,7 +2598,7 @@ mod linux {
 
             #[test]
             fn socket_family_and_other_calls_unchanged() {
-                let prog = filter_program(false);
+                let prog = filter_program(false, false);
                 let sock = libc::SYS_socket as u32;
                 assert_eq!(
                     run(&prog, sock, AUDIT_ARCH, libc::AF_INET as u64),
@@ -2559,7 +2621,7 @@ mod linux {
                     ALLOW
                 );
                 // --unix re-allows AF_UNIX only.
-                let prog = filter_program(true);
+                let prog = filter_program(true, false);
                 assert_eq!(run(&prog, sock, AUDIT_ARCH, libc::AF_UNIX as u64), ALLOW);
                 assert_eq!(
                     run(&prog, sock, AUDIT_ARCH, libc::AF_INET as u64),
@@ -2567,6 +2629,21 @@ mod linux {
                 );
                 // io_uring stays denied: IORING_OP_SOCKET ignores AF_UNIX.
                 assert_eq!(run(&prog, 425, AUDIT_ARCH, 0), EPERM_RET);
+            }
+
+            #[test]
+            fn network_access_does_not_open_unix_sockets() {
+                let prog = filter_program(false, true);
+                let sock = libc::SYS_socket as u32;
+                assert_eq!(run(&prog, sock, AUDIT_ARCH, libc::AF_INET as u64), ALLOW);
+                assert_eq!(run(&prog, sock, AUDIT_ARCH, libc::AF_INET6 as u64), ALLOW);
+                assert_eq!(
+                    run(&prog, sock, AUDIT_ARCH, libc::AF_UNIX as u64),
+                    EACCES_RET
+                );
+                assert_eq!(run(&prog, 425, AUDIT_ARCH, 0), EPERM_RET);
+                assert_eq!(run(&prog, libc::SYS_openat as u32, AUDIT_ARCH, 0), ALLOW);
+                assert_eq!(run(&prog, sock, 0x4000_0028, 0), KILL_RET);
             }
         }
     }
@@ -3727,7 +3804,7 @@ mod tests {
         ));
         let empty = GitTargets::default();
         let networked = seatbelt_profile(&[], true, &empty, true, false);
-        assert!(!networked.contains("deny network"));
+        assert!(!networked.contains("deny network*"));
         assert!(
             !networked.contains(r#"(deny mach-lookup (global-name "com.apple.trustd"))"#),
             "trustd must stay available when the network is on: {networked}"
@@ -4279,6 +4356,73 @@ mod tests {
             let expected = effective.join(rel);
             assert!(paths.contains(&expected), "missing {expected:?}");
         }
+    }
+
+    #[test]
+    fn forge_and_agent_locations_are_masked() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let xdg = t.path().join("xdg");
+        let run = t.path().join("run");
+        let bus = t.path().join("session-bus");
+        let mut map = std::collections::HashMap::new();
+        for (name, path) in [
+            ("GH_CONFIG_DIR", t.path().join("gh")),
+            ("GLAB_CONFIG_DIR", t.path().join("glab")),
+            ("TEA_CONFIG_DIR", t.path().join("tea")),
+            ("HUB_CONFIG", t.path().join("hub")),
+            ("XDG_CONFIG_HOME", xdg.clone()),
+            ("XDG_RUNTIME_DIR", run.clone()),
+        ] {
+            map.insert(name, path.into_os_string());
+        }
+        map.insert(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("tcp:host=x;unix:path={},guid=1f", bus.display()).into(),
+        );
+        let paths =
+            credential_paths_with(std::slice::from_ref(&home), &|name| map.get(name).cloned());
+        // An override does not expose the default location.
+        let mut expected: Vec<PathBuf> = [
+            ".config/gh",
+            ".config/git/credentials",
+            ".config/glab-cli",
+            ".config/tea",
+            ".config/hub",
+            ".config/ssh",
+            ".local/share/ssh",
+        ]
+        .iter()
+        .map(|rel| home.join(rel))
+        .collect();
+        expected.extend(["gh", "glab", "tea", "hub"].map(|leaf| t.path().join(leaf)));
+        expected.extend(["gh", "git/credentials", "glab-cli", "tea", "hub"].map(|r| xdg.join(r)));
+        expected.push(bus);
+        if cfg!(target_os = "linux") {
+            expected.extend(["gnupg", "keyring", "bus"].map(|r| run.join(r)));
+        }
+        for path in expected {
+            assert!(paths.contains(&path), "missing {path:?}");
+        }
+    }
+
+    #[test]
+    fn seatbelt_denies_connecting_to_agent_sockets_with_the_network_on() {
+        let sock = PathBuf::from("/private/tmp/agent.sock");
+        let profile = |network, hide| {
+            seatbelt_profile_with_credentials(
+                &[],
+                network,
+                &GitTargets::default(),
+                hide,
+                false,
+                std::slice::from_ref(&sock),
+            )
+        };
+        let rule = "(deny network-outbound (literal \"/private/tmp/agent.sock\"))";
+        assert!(profile(true, true).contains(rule));
+        assert!(!profile(true, false).contains(rule));
+        assert!(profile(false, true).contains("(deny network*)"));
     }
 
     #[test]
