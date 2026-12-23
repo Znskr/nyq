@@ -200,6 +200,7 @@ impl Agent {
             session_id: Some(session.id.clone()),
             hooks: self.hooks.clone(),
             subagent_dir: Some(dir.clone()),
+            events: self.trace().map(|t| t.path),
             shared_tools: self.tools.shared(),
             file_ledger: self.tools.file_ledger(),
             ..Default::default()
@@ -277,7 +278,21 @@ impl Agent {
         }
     }
 
+    /// Run the loop for one turn and record how it began and ended.
     pub(super) async fn drive(
+        &mut self,
+        ui: &mut dyn Ui,
+        cancel: CancellationToken,
+        continue_note: bool,
+    ) -> Result<TurnEnd> {
+        self.record_turn_start(continue_note);
+        let started = std::time::Instant::now();
+        let result = self.drive_steps(ui, cancel, continue_note).await;
+        self.record_turn_end(&result, started.elapsed().as_millis() as u64);
+        result
+    }
+
+    async fn drive_steps(
         &mut self,
         ui: &mut dyn Ui,
         cancel: CancellationToken,
@@ -311,6 +326,7 @@ impl Agent {
         let mut time_final_step = None;
         let mut time_exhausted = false;
         for step in 0.. {
+            self.events.step = step;
             if cancel.is_cancelled() {
                 return Ok(TurnEnd::Cancelled);
             }
@@ -377,27 +393,38 @@ impl Agent {
             });
             let started = std::time::Instant::now();
             let mut partial = String::new();
+            let mut retries: Vec<String> = Vec::new();
             let result = {
                 let req = Request {
                     system: &system,
                     items: &items,
                     tools: &specs,
                 };
+                self.record_model_request(&req);
                 let mut sink = |ev: StreamEvent| {
-                    if let StreamEvent::Text(text) = &ev {
-                        partial.push_str(text);
+                    match &ev {
+                        StreamEvent::Text(text) => partial.push_str(text),
+                        StreamEvent::Retrying(why) => retries.push(why.clone()),
+                        _ => {}
                     }
                     super::journal::note_retry(&mut self.session, &ev, &partial);
                     ui.stream(&ev)
                 };
+                // Biased: a stop wins over a reply that arrives with it.
                 let r = tokio::select! {
-                    r = crate::provider::stream_with_retry(self.provider.as_ref(), req, &mut sink) => Some(r),
+                    biased;
                     _ = cancel.cancelled() => None,
+                    r = crate::provider::stream_with_retry(self.provider.as_ref(), req, &mut sink) => Some(r),
                 };
                 self.stats.api_time += started.elapsed();
                 r
             };
             ui.end_message();
+            self.record_model_result(
+                result.as_ref(),
+                &retries,
+                started.elapsed().as_millis() as u64,
+            );
             let Some(result) = result else {
                 crate::trace::log("provider", || "cancelled".into());
                 // Keep what was said, so the next turn knows it was cut short.
@@ -477,6 +504,7 @@ impl Agent {
                     "Stopped at the turn cost ceiling (${turn_cost:.4} of ${:.4} used; NYQ_MAX_AGENT_COST_USD or max_agent_cost_usd in settings).",
                     max_cost.unwrap_or_default()
                 ));
+                self.events.limit = Some("cost_limit");
                 self.submitted = self.items.len();
                 return Ok(TurnEnd::Done);
             }
@@ -487,6 +515,11 @@ impl Agent {
                 // result is submitted only once it has been recorded, so a
                 // compaction cannot split a call from its result.
                 self.submitted = self.items.len();
+                // After a stop, queued messages stay with the user instead of
+                // joining a turn that is ending.
+                if cancel.is_cancelled() {
+                    return Ok(TurnEnd::Cancelled);
+                }
                 // Queued input keeps the run going: steering first, then one
                 // follow-up at a time.
                 let mut queued = self.take_steering(ui);
@@ -582,6 +615,9 @@ impl Agent {
             if let Some(end) = self.task_after_round(ui, &cancel).await? {
                 return Ok(end);
             }
+            if cancel.is_cancelled() {
+                return Ok(TurnEnd::Cancelled);
+            }
             for item in self.take_steering(ui) {
                 self.push_counted(item);
             }
@@ -589,6 +625,7 @@ impl Agent {
         if time_exhausted {
             let max = max_seconds.unwrap_or_default();
             self.task_out_of_time(ui);
+            self.events.limit = Some("time_limit");
             ui.notice(&format!(
                 "Stopped after the {max}-second turn time budget (+{TIME_GRACE_STEPS} model steps to finish) without a final answer. \
                  The cap is NYQ_MAX_AGENT_SECONDS or max_agent_seconds in settings; 0 is unlimited."
@@ -600,6 +637,7 @@ impl Agent {
         let max_steps = max_steps.unwrap_or_default();
         // W9: a typed task that never got a result is exhausted.
         self.task_out_of_steps(ui);
+        self.events.limit = Some("step_limit");
         // Not an error: the work so far is kept and the user can go on.
         ui.notice(&format!(
             "Stopped after {max_steps} model steps (+{GRACE_STEPS} to finish) without a final answer. Send a \

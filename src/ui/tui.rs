@@ -38,6 +38,8 @@ use crate::tools::ToolOutput;
 use crate::types::{Item, StreamEvent, Usage};
 
 const MAX_PREVIEW: usize = 14;
+/// The working-line label between an interrupt and the end of the turn.
+const STOPPING: &str = "Stopping";
 const MENU_ROWS: usize = 8;
 /// Rows of a running command's output shown live.
 const LIVE_OUTPUT_ROWS: usize = 5;
@@ -2773,8 +2775,23 @@ impl Screen {
     }
 
     fn set_label(&mut self, label: &str) {
+        // Once the user asked to stop, progress updates don't hide that the
+        // turn is winding down rather than working.
+        let stopping = self
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled);
         if let Some((l, _)) = &mut self.busy {
-            *l = one_line(label, 120);
+            *l = one_line(if stopping { STOPPING } else { label }, 120);
+        }
+    }
+
+    /// Ask the running work to stop. The working line says "Stopping" until
+    /// the turn has actually ended (commands killed, results saved).
+    fn interrupt(&mut self) {
+        if let Some(c) = &self.cancel {
+            c.cancel();
+            self.set_label(STOPPING);
         }
     }
 
@@ -3658,9 +3675,7 @@ impl Screen {
                     return self.redraw();
                 }
                 let _ = a.reply.send((Approval::No, None));
-                if let Some(c) = &self.cancel {
-                    c.cancel();
-                }
+                self.interrupt();
                 if ctrl && key.code == KeyCode::Char('d') {
                     let _ = commands.send(Command::Exit);
                 }
@@ -3764,9 +3779,7 @@ impl Screen {
                 if let Some(q) = self.question.take() {
                     let _ = q.reply.send(None);
                 }
-                if let Some(c) = &self.cancel {
-                    c.cancel();
-                }
+                self.interrupt();
                 if ctrl && key.code == KeyCode::Char('d') {
                     let _ = commands.send(Command::Exit);
                 }
@@ -4003,9 +4016,7 @@ impl Screen {
                 }
             }
             Action::Interrupt => {
-                if let Some(c) = &self.cancel {
-                    c.cancel();
-                }
+                self.interrupt();
                 if !busy && !self.editor.is_empty() {
                     if let Some(key) = self.keys.hint(KeyAction::Interrupt) {
                         self.hint = Some(format!("{key} again to clear"));
@@ -4019,9 +4030,7 @@ impl Screen {
             }
             Action::CtrlC { exit } => {
                 if busy && was_empty {
-                    if let Some(c) = &self.cancel {
-                        c.cancel();
-                    }
+                    self.interrupt();
                 } else if exit && !busy {
                     let _ = commands.send(Command::Exit);
                 } else if was_empty && !busy {
@@ -4036,9 +4045,7 @@ impl Screen {
             }
             Action::Exit if !self.confirm_quit() => {}
             Action::Exit => {
-                if let Some(c) = &self.cancel {
-                    c.cancel();
-                }
+                self.interrupt();
                 let _ = commands.send(Command::Exit);
             }
             Action::Dequeue => {
@@ -7020,6 +7027,28 @@ mod tests {
         assert!(lock(&screen).question.is_some());
         drop(fut);
         assert!(lock(&screen).question.is_none());
+    }
+
+    #[test]
+    fn interrupting_shows_stopping_until_the_turn_ends() {
+        let mut s = screen();
+        let cancel = CancellationToken::new();
+        s.set_busy(Some("Working"), Some(cancel.clone()));
+        s.set_label("Running bash");
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        for _ in 0..2 {
+            s.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &cmd_tx);
+        }
+        assert!(cancel.is_cancelled());
+        assert_eq!(s.busy.as_ref().unwrap().0, STOPPING);
+        // Progress from work that is still winding down keeps the label.
+        s.set_label("Running edit file");
+        assert_eq!(s.busy.as_ref().unwrap().0, STOPPING);
+        // The turn ended: the next one starts fresh.
+        s.set_busy(None, None);
+        s.set_busy(Some("Working"), Some(CancellationToken::new()));
+        s.set_label("Thinking");
+        assert_eq!(s.busy.as_ref().unwrap().0, "Thinking");
     }
 
     #[test]

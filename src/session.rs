@@ -1619,6 +1619,7 @@ pub fn delete(dir: &Path, which: &str, cwd: &Path) -> Result<Meta> {
     if let Some(home) = dir.parent() {
         crate::tools::artifacts::remove_session(home, &meta.id);
         crate::usage::remove_session(home, &meta.id);
+        crate::events::remove(home, &meta.path, &meta.id);
         let _ = fs::remove_file(home.join("tapes").join(format!("{}.cast", meta.id)));
     }
     Ok(meta)

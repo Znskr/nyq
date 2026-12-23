@@ -2207,8 +2207,12 @@ impl Tool for McpTool {
                 Some(text) = progress.rx.recv() => crate::ui::tui::tool_progress(&text),
                 _ = ctx.cancel.cancelled() => {
                     let note = CancelledNotificationParam::new(Some(id), Some("cancelled by user".into()));
-                    let _ = peer.notify_cancelled(note).await;
-                    return ToolOutput::err("Cancelled by user.");
+                    let sent = peer.notify_cancelled(note).await.is_ok();
+                    return ToolOutput::err(format!(
+                        "Interrupted by the user while the MCP server was handling this call. nyq {} \
+                         the server may still complete it, so check its effects before repeating it.",
+                        if sent { "asked the server to cancel it, but" } else { "could not reach the server to cancel it;" }
+                    ));
                 }
             }
         }
@@ -2708,7 +2712,13 @@ for line in sys.stdin:
             cancel.cancel();
         });
         let out = tools[0].run(serde_json::json!({"sleep": 5}), &slow).await;
-        assert!(out.is_error && out.content.contains("Cancelled"));
+        assert!(
+            out.is_error
+                && out.content.contains("Interrupted by the user")
+                && out.content.contains("asked the server to cancel it"),
+            "{}",
+            out.content
+        );
         assert!(started.elapsed() < Duration::from_secs(2));
 
         // Reconnecting replaces the old client.

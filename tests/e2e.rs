@@ -16,13 +16,20 @@ fn fake_server(replies: Vec<Vec<Value>>) -> (String, Arc<Mutex<Vec<Value>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     thread::spawn(move || {
-        for (stream, chunks) in listener.incoming().zip(replies) {
+        let mut replies = replies.into_iter();
+        for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut len = 0;
+            let mut hung_up = false;
             loop {
                 let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
+                // A client that connected and hung up without a request (a
+                // cancelled turn) does not use up a reply.
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    hung_up = true;
+                    break;
+                }
                 if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
                     len = v.trim().parse().unwrap();
                 }
@@ -30,6 +37,10 @@ fn fake_server(replies: Vec<Vec<Value>>) -> (String, Arc<Mutex<Vec<Value>>>) {
                     break;
                 }
             }
+            if hung_up {
+                continue;
+            }
+            let Some(chunks) = replies.next() else { break };
             let mut body = vec![0; len];
             reader.read_exact(&mut body).unwrap();
             log.lock()
@@ -236,6 +247,14 @@ fn print_command(work: &std::path::Path, home: &std::path::Path, url: &str) -> C
     cmd
 }
 
+/// [`print_command`] with a window nothing here fills.
+#[cfg(unix)]
+fn roomy_command(work: &std::path::Path, home: &std::path::Path, url: &str) -> Command {
+    let mut cmd = print_command(work, home, url);
+    cmd.env("NYQ_CONTEXT_WINDOW", "100000");
+    cmd
+}
+
 fn tool_call(name: &str, args: Value) -> Value {
     delta(
         json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
@@ -352,14 +371,26 @@ fn auto_compaction_and_resume_discard_earlier_tool_output() {
         let following = seen[2]["messages"].as_array().unwrap();
         assert_eq!(following.len(), 2);
         assert_eq!(following[1]["role"], "user");
-        assert!(following[1]["content"].as_str().unwrap().ends_with(summary));
+        // The model's summary, then the user's own words verbatim.
+        let carried = following[1]["content"].as_str().unwrap();
+        assert!(
+            carried.contains(&format!("{summary}\n\n## The user's messages (verbatim")),
+            "{carried}"
+        );
+        assert!(
+            carried.contains("<user_message>\nread the notes\n</user_message>"),
+            "{carried}"
+        );
         assert!(!seen[2]["messages"]
             .to_string()
             .contains("earlier unique tool output"));
     }
     assert!(session_items(home.path())
         .iter()
-        .any(|item| item["type"] == "compaction" && item["summary"] == summary));
+        .any(|item| item["type"] == "compaction"
+            && item["summary"]
+                .as_str()
+                .is_some_and(|s| s.starts_with(summary) && s.contains("read the notes"))));
     assert_success(
         &print_command(work.path(), home.path(), &url)
             .args(["-c", "next"])
@@ -370,7 +401,7 @@ fn auto_compaction_and_resume_discard_earlier_tool_output() {
     assert_eq!(seen.len(), 4);
     let resumed = seen[3]["messages"].as_array().unwrap();
     assert_eq!(resumed.len(), 3);
-    assert!(resumed[1]["content"].as_str().unwrap().ends_with(summary));
+    assert!(resumed[1]["content"].as_str().unwrap().contains(summary));
     assert_eq!(resumed[2]["role"], "user");
     assert_eq!(without_note(&resumed[2]["content"]), "next");
 }
@@ -1182,5 +1213,226 @@ fn a_simple_shell_read_allows_a_following_edit() {
     assert_eq!(
         std::fs::read_to_string(work.path().join("code.txt")).unwrap(),
         "alpha\ngamma\n"
+    );
+}
+
+/// The tool result the model was sent for `id`, from a recorded request.
+fn sent_result(request: &Value, id: &str) -> String {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+        .map(|m| m["content"].as_str().unwrap_or("").to_string())
+        .unwrap_or_else(|| panic!("no result for {id} in {request}"))
+}
+
+/// nyq is killed after a command's side effect but before its result is
+/// saved. Resuming must not claim the command never ran, and the model must
+/// be told to check before repeating it.
+#[cfg(unix)]
+#[test]
+fn a_crash_while_a_command_runs_resumes_with_an_unknown_outcome() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (url, seen) = fake_server(vec![
+        vec![tool_call(
+            "bash",
+            json!({"command": "touch deployed && kill -9 $PPID"}),
+        )],
+        vec![delta(json!({"content": "Checked: it was deployed."}))],
+    ]);
+    let crashed = roomy_command(work.path(), home.path(), &url)
+        .arg("deploy it")
+        .output()
+        .unwrap();
+    assert!(!crashed.status.success(), "nyq should have been killed");
+    assert!(
+        work.path().join("deployed").exists(),
+        "the side effect happened"
+    );
+
+    let out = roomy_command(work.path(), home.path(), &url)
+        .args(["-c", "did it work?"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Recovered: 1 call may have run") && stderr.contains("kill -9"),
+        "{stderr}"
+    );
+    let seen = seen.lock().unwrap();
+    let result = sent_result(&seen[1], "call_1");
+    assert!(
+        result.contains("OUTCOME UNKNOWN") && result.contains("Do not repeat it blindly"),
+        "{result}"
+    );
+    assert!(!result.contains("did not run"), "{result}");
+    // The repair is saved once and the journal is settled.
+    assert!(std::fs::read_dir(home.path().join("sessions"))
+        .unwrap()
+        .all(|e| e.unwrap().path().extension().is_none_or(|x| x != "calls")));
+}
+
+/// Interrupting a turn while a command runs keeps the output it printed and
+/// says the command was stopped part-way.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_command_keeps_its_output_and_says_it_may_have_partly_run() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (url, seen) = fake_server(vec![
+        vec![tool_call(
+            "bash",
+            json!({"command": "echo step-one-done; kill -INT $PPID; sleep 30; echo never"}),
+        )],
+        vec![delta(json!({"content": "ok"}))],
+    ]);
+    let out = roomy_command(work.path(), home.path(), &url)
+        .arg("migrate")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let items = session_items(home.path());
+    let result = items
+        .iter()
+        .find(|i| i["type"] == "tool_result")
+        .expect("result saved");
+    let text = result["output"].as_str().unwrap();
+    assert!(
+        text.contains("step-one-done") && !text.contains("never"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Interrupted by the user") && text.contains("may have partly"),
+        "{text}"
+    );
+
+    // Resuming needs no repair: the interrupted call has its result.
+    let out = roomy_command(work.path(), home.path(), &url)
+        .args(["-c", "status?"])
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("Recovered:"));
+    let seen = seen.lock().unwrap();
+    // The interrupted run made no further model request after the stop.
+    assert_eq!(seen.len(), 2);
+    assert!(sent_result(&seen[1], "call_1").contains("step-one-done"));
+}
+
+/// Diagnostics without a terminal recording: the session's records connect
+/// the turn, each model request and each tool call with its outcome, and
+/// `NYQ_RECORD_REQUESTS` saves what the model was sent, without credentials.
+#[test]
+fn session_events_and_recorded_requests_explain_a_turn() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (url, _seen) = fake_server(vec![
+        vec![tool_call(
+            "write_file",
+            json!({"path": ".git/hooks/x", "content": "x"}),
+        )],
+        vec![delta(json!({"content": "Could not write it."}))],
+    ]);
+    // Print mode without --yolo denies the write: a permission denial.
+    let out = Command::new(env!("CARGO_BIN_EXE_nyq"))
+        .args([
+            "--print",
+            "--sandbox",
+            "off",
+            "--provider",
+            "openai",
+            "write it; token=hunter2hunter2",
+        ])
+        .current_dir(work.path())
+        .env("NYQ_HOME", home.path())
+        .env("HOME", home.path())
+        .env("NYQ_BASE_URL", &url)
+        .env("NYQ_MODEL", "fake-model")
+        .env("NYQ_RECORD_REQUESTS", "1")
+        .env_remove("NYQ_API_KEY")
+        .output()
+        .unwrap();
+    assert_success(&out);
+
+    let events = Command::new(env!("CARGO_BIN_EXE_nyq"))
+        .args(["session", "events", "last", "--json"])
+        .current_dir(work.path())
+        .env("NYQ_HOME", home.path())
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert_success(&events);
+    let records: Vec<Value> = String::from_utf8_lossy(&events.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let kinds: Vec<&str> = records
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "turn_start",
+            "model_request",
+            "model_response",
+            "tool_end",
+            "model_request",
+            "model_response",
+            "turn_end"
+        ],
+        "{records:?}"
+    );
+    let turn = &records[0]["turn"];
+    assert!(records
+        .iter()
+        .all(|r| &r["turn"] == turn && r["agent"] == "root"));
+    assert_eq!(records[3]["outcome"], "denied");
+    assert_eq!(records[3]["call_id"], "call_1");
+    assert_eq!(records[6]["outcome"], "done");
+
+    // The sidecar files are not mistaken for saved sessions.
+    let listed = Command::new(env!("CARGO_BIN_EXE_nyq"))
+        .args(["sessions", "--json"])
+        .current_dir(work.path())
+        .env("NYQ_HOME", home.path())
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
+
+    let dir = std::fs::read_dir(home.path().join("requests"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 2);
+    let first: Value = serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+    assert_eq!(first["model"], "fake-model");
+    assert!(first["system"].as_str().unwrap().len() > 100);
+    assert!(first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "write_file"));
+    let text = first.to_string();
+    assert!(
+        text.contains("write it") && !text.contains("hunter2hunter2"),
+        "{text}"
     );
 }

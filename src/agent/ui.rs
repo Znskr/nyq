@@ -70,6 +70,18 @@ pub trait Ui: Send {
     async fn ask(&mut self, _question: &str, _options: &[String]) -> Option<String> {
         None
     }
+    /// A shell command failed in a way the sandbox likely caused. Return a
+    /// looser policy to run it again under, and whether to keep that policy
+    /// for the rest of the session; None leaves the failure as it is.
+    /// `command` is the whole command, `summary` how its card is titled.
+    async fn sandbox_retry(
+        &mut self,
+        _command: &str,
+        _summary: &str,
+        _policy: &crate::sandbox::Policy,
+    ) -> Option<(crate::sandbox::Policy, bool)> {
+        None
+    }
     /// A shareable handle that asks the same person (or editor) for approval,
     /// for work that runs outside this loop — e.g. a subagent's tool calls.
     /// None means such calls cannot be approved and must be denied.

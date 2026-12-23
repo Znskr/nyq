@@ -53,6 +53,16 @@ pub enum Mode {
     WorkspaceWrite,
 }
 
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::ReadOnly => "read-only",
+            Mode::WorkspaceWrite => "workspace-write",
+        }
+    }
+}
+
 /// An environment flag counts as set when it is non-empty and not "0".
 fn env_flag(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty() && v.to_str() != Some("0"))

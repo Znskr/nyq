@@ -4,7 +4,7 @@
 pub(crate) mod artifacts;
 pub(crate) mod background;
 mod bash;
-pub(crate) use bash::{live_tail, run_shell};
+pub(crate) use bash::{interrupted_run, live_tail, live_tail_of, run_shell};
 mod fs;
 pub(crate) use fs::FileLedger;
 pub(crate) mod deferred;
@@ -338,6 +338,10 @@ pub struct ToolCtx {
     /// Soft wall-clock deadline of the turn that owns this call. Long-running
     /// tools use it to avoid consuming time reserved for finishing.
     pub deadline: Option<std::time::Instant>,
+    /// The model's id for this call; empty outside the agent loop.
+    pub call_id: String,
+    /// The session's diagnostic log, for tools that run agents of their own.
+    pub events: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -359,6 +363,8 @@ pub struct ToolOutput {
     /// inherited taint and the files it changed (see `crate::taint`).
     /// Boxed: most results have none.
     pub provenance: Option<Box<crate::taint::Provenance>>,
+    /// A shell command failed in a way its sandbox likely caused.
+    pub sandbox_denied: bool,
 }
 
 impl ToolOutput {

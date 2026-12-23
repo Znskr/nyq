@@ -919,7 +919,10 @@ ends with a note that is never saved (so the cached prompt prefix stays the same
 the task and its budget, the latest build state, the working set, recent intents,
 and the session state (permission mode, whether it can ask questions, and which
 background processes are running, with any server URL they printed). Pressing Esc twice while a reply
-streams keeps the partial text, marked `[interrupted by the user]`. An interactive turn
+streams keeps the partial text, marked `[interrupted by the user]`. Interrupting a running
+command ends its processes but keeps the output it printed, and its result says it may have
+partly completed; calls that had not started are marked as not run. The status reads
+**Stopping** until that is done. An interactive turn
 has no step limit by default: it runs until the model finishes, you press Esc twice, or a task
 budget ends it. Headless/print turns default to 200 model steps. With a cap
 (`max_agent_steps` / `NYQ_MAX_AGENT_STEPS`; 0 is unlimited) nyq tells the model at 80%
@@ -1107,7 +1110,8 @@ with the file tools (the rest of `~/.nyq` stays off limits).
 (`name: "scout"`) the subagent is kept for the session: later calls with that name
 send it follow-up messages, and it still has everything it read before. The model
 can also `list`, `inspect`, `stop` and `resume` them (resume reopens a stopped one or
-finishes a message that was interrupted). They are saved next to the session
+finishes a message that was interrupted). Interrupting your turn stops them too; the
+notice names them, and they keep their work for `resume`. They are saved next to the session
 (`~/.nyq/sessions/<id>.agents/<name>.json`, mode 0600), so `nyq -r` / `/resume`
 brings them back, and deleting the session deletes them. While subagents work, each
 shows a live line under the tool rows (`↳ scout: Find parser · 3 tool calls ·
@@ -1638,15 +1642,15 @@ Hooks are shell commands nyq runs at conversation events, configured in
 
 Each hook gets the event as JSON on stdin (`event`, `session_id`, `cwd`, plus
 `tool`/`args` for tool events, `output`/`is_error` for PostToolUse, `prompt`,
-`assistant_text` or `source`) and runs unsandboxed in the project directory;
-its stderr is shown to you. `matcher` is a tool-name glob (`bash`, `write_*`,
+`assistant_text` or `source`) and runs unsandboxed, with your permissions, in the
+project directory; its stderr is shown to you. `matcher` is a tool-name glob (`bash`, `write_*`,
 `mcp__*`) for the tool events; `timeout_secs` defaults to 60.
 
 - `PreToolUse` runs before permissions; a non-zero exit or
   `{"decision":"block","reason":"…"}` on stdout blocks the call and tells the
   model why. `{"updatedInput":{…}}` replaces the call's arguments (permissions
-  then judge the new ones; the last hook that sets it wins). Subagents' calls
-  go through the same tool hooks.
+  then judge the new ones; the last hook that sets it wins), and the call's
+  result tells the model what ran. Subagents' calls go through the same tool hooks.
 - `PostToolUse` sees each call that ran and its output.
 - `UserPromptSubmit` runs before a prompt is sent: plain stdout (or
   `{"context":"…"}`) is added to the conversation; `{"decision":"block"}` drops
@@ -1819,10 +1823,21 @@ over stdio (one JSON object per line). An extension is a directory with an
 
 in `~/.nyq/extensions/<dir>/` or the project's `.nyq/extensions/<dir>/`. Project
 extensions start only once you trust them (`/extensions trust` records a hash of the
-directory's files in `~/.nyq/trusted-extensions.json`; any change needs trusting
-again). `word-tools = false` under `[extensions]` in `settings.toml` disables one. They
-start in the background (print mode and ACP wait for them), run unsandboxed, log
-their stderr to `~/.nyq/logs/ext-<name>.log`, and are restarted once if they crash.
+directory's files, dependency folders such as `node_modules` included, in
+`~/.nyq/trusted-extensions.json`; any change needs trusting again). One that contains
+a link, or whose manifest names a path outside its directory (`../shared/ext.py`,
+`PYTHONPATH=/opt/lib`), cannot be trusted; `/extensions` says why. `word-tools = false` under `[extensions]` in `settings.toml` disables one. They
+start in the background (print mode and ACP wait for them), run unsandboxed with your
+permissions, log their stderr to `~/.nyq/logs/ext-<name>.log`, and are restarted once
+if they crash.
+
+An extension that needs a newer protocol than this nyq speaks (`1`) can say so with
+`"protocol": 2` in `extension.json` or in its `initialize` answer; nyq then does not run
+it and asks you to upgrade. When you interrupt a tool call, nyq stops waiting and sends
+the notification `{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":7}}` with
+the id of the `tool/call` request; extensions that don't know it can ignore it. After an
+interrupt, crash or timeout, the model is told that a tool that is not read-only may or
+may not have taken effect.
 
 In the `initialize` handshake an extension registers:
 
@@ -1838,8 +1853,9 @@ In the `initialize` handshake an extension registers:
 - a **status** text, updated later with `status/set`.
 
 Extensions can also show notices, ask yes/no or text questions, and send messages as
-the user (`ui/notify`, `ui/confirm`, `ui/input`, `session/send`). Commands and the
-status line are terminal-UI features; tools and events work in print mode and ACP too.
+the user (`ui/notify`, `ui/confirm`, `ui/input`, `session/send`). The status line is a
+terminal-UI feature; commands also work in editors (ACP), and tools and events in print
+mode too.
 
 ```sh
 nyq extensions list                            # alias: nyq ext
@@ -1883,9 +1899,24 @@ always for this session, reject). The session mode is **Ask**, **Auto** or
 A saved Yolo mode starts as Ask here. Start it with `"args": ["acp", "--yolo"]` or `"args": ["acp", "--permission-mode", "auto"]` to set the mode.
 An editor cannot switch the session to Yolo afterwards unless your own `settings.toml` (not a project's `.nyq/settings.toml`) sets `acp.allow_bypass_modes = true`.
 HTTP and SSE servers the editor passes are trusted the same way as stdio servers: nyq shows the name, URL and headers and asks before connecting, including in Yolo.
-flags such as `--sandbox` and `--model` work before or after `acp`. The model picker
-lists the same models as `/model`. Saved sessions can be listed and reopened from
-the editor, and `session/resume` reconnects without replaying history.
+Flags such as `--sandbox` and `--model` work before or after `acp`.
+
+The editor's session settings hold the **Model** (the same list as `/model`),
+**Reasoning** (when the model offers a choice), **Fast mode** (when it has one) and the
+**Sandbox**: read only, workspace write, or workspace write with network. Turning the
+sandbox off there needs `acp.allow_bypass_modes = true`, like Yolo. A change made during
+a turn applies from the next one. While a command runs, its card shows the newest
+output. When the sandbox seems to have blocked a command, nyq asks whether to run it
+again with network access or without the sandbox; the network can also stay on for the
+session.
+
+The `/` menu offers `/compact`, `/reset` (which leaves background processes running),
+`/undo`, your prompt templates, skills, MCP prompts (`/mcp:server:prompt`) and extension
+commands. Other terminal commands are not available in the editor.
+
+Saved sessions can be listed and reopened from the editor with the model, effort and
+fast mode they last used (unless `--model` or `--provider` is given), and
+`session/resume` reconnects without replaying history.
 `--add-dir`, `--no-additional-dirs` and the directories saved with `nyq workspace`
 apply to each session's folder. `nyq acp --log-file PATH` appends request and error
 logs to a file, since stdout carries the protocol. `ask_user_question` is not
@@ -1930,7 +1961,8 @@ Sessions survive crashes: calls with side effects are journalled before they run
 and a session reopened after a crash tells the model which calls never started,
 which may have run (check before repeating), and which reads are safe to repeat;
 nyq never re-runs a call by itself. Failed model requests are kept in the session
-for audit but never shown to the model.
+for audit but never shown to the model. What is and isn't guaranteed is in
+[docs/reliability.md](https://github.com/Znskr/nyq/blob/main/docs/reliability.md).
 
 `nyq export ID|last [--redact] [--format jsonl|sharegpt] [-o PATH]` writes a
 session (or every session with `--all -o DIR`) for your own use; nothing is
@@ -1951,7 +1983,9 @@ compacts, cheapest step first: it prunes old tool output from the request (long
 results, superseded file reads, old errors and images; no model call), and only if
 that isn't enough asks the model to summarize the oldest messages while the newest
 stay verbatim. The summary keeps the intent log, the task's goal and schema, and the
-latest build state. A request the provider rejects as too long compacts and retries
+latest build state. nyq adds your own messages word for word (the first and as many of
+the newest as fit in 12,000 characters), so your instructions don't depend on the
+model's paraphrase. A request the provider rejects as too long compacts and retries
 once, and compaction never switches itself off. `/compact` summarizes on demand. The
 window defaults to the model's listed context window, else 128k (32k for Ollama); set
 `NYQ_CONTEXT_WINDOW` to match your model (0 disables automatic compaction).
@@ -2070,8 +2104,21 @@ To turn auto-upgrade off, set `auto_upgrade = false` in `~/.nyq/settings.toml`
 
 `/feedback` opens the [issue page](https://github.com/Znskr/nyq/issues/new).
 `/trace` writes a diagnostic bundle to `~/.nyq/traces/` (mode 0600: version,
-platform, model, settings and the last 50 conversation events as short excerpts,
-with keys, tokens and passwords redacted) and copies its path.
+platform, model, settings, the last 50 conversation events as short excerpts and the
+newest diagnostic records, with keys, tokens and passwords redacted) and copies its path.
+
+Each session keeps diagnostic records in `<id>.events` next to its transcript (mode
+0600, at most 4 MB, deleted with the session): turns, model requests with timing,
+retries and token counts, and each tool call with a short redacted summary and how it
+ended (`ok`, `failed`, `tool_error`, `denied`, `blocked`, `cancelled`, `unknown` or
+`invalid`). They hold no message text or tool output.
+`nyq session events [ID] [--limit N] [--json]` prints them.
+
+With `NYQ_RECORD_REQUESTS=1`, nyq also saves every model request (system prompt, tool
+definitions and the conversation as sent) under `~/.nyq/requests/<session>/`, to see
+exactly what a model was given. Authentication is never part of it and known secret
+shapes are scrubbed, but the files contain your conversation and code. They are deleted
+with the session, and `nyq status` shows whether this is on.
 
 Every response that reports tokens (including compaction and subagents) is recorded
 privately in `<NYQ_HOME>/usage.jsonl` (default `~/.nyq/usage.jsonl`). `/usage [24h|7d|30d]`
@@ -2136,6 +2183,7 @@ compares two result files.
 | `NYQ_NO_OPEN_BROWSER=1` | sign-in flows print the URL instead of opening a browser (also when stdin is not a terminal) |
 | `NYQ_SOUND=off\|on\|max` | overrides the sound setting |
 | `NYQ_RECORD=PATH` | record interactive sessions to this tape, even without `--record`; `NYQ_RECORD_INPUT=1` also records keystrokes (never typed API keys) |
+| `NYQ_RECORD_REQUESTS=1` | save every model request under `~/.nyq/requests/<session>/` (see [diagnostics](#usage-and-diagnostics)) |
 | `NYQ_TRACE=1` or `NYQ_TRACE=provider,tool,mcp,acp` | live debug trace (all or some scopes) to stderr, or appended to `NYQ_TRACE_LOG=PATH` (and `nyq acp --log-file`). The file is created mode 0600, or tightened to 0600 if it already exists; a new parent directory is mode 0700; a symlink is refused. `nyq status` shows it |
 
 `--context-limit NAME=BYTES|off` (repeatable) overrides a prompt budget for one run;
