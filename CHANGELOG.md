@@ -10,6 +10,10 @@
   `nyq session ID` shows control characters in saved text instead of sending
   them to the terminal. In libnyq, `provider`, `models` and `effort` in
   `settings` take effect, and choosing a model leaves the terminal's default alone.
+- **The first sandboxed command in a workspace starts at once.** nyq no longer copies
+  the package caches first: they are linked, and prepared for writing in the
+  background. Unpacked packages stay links, so a private cache takes far less space,
+  and those of workspaces unused for 30 days are removed.
 - **Compatible providers can say more about themselves.** In `providers.json` a
   connection can use the OpenAI Responses API, read its key and extra headers from
   environment variables, set its own timeouts, declare its models (context window,

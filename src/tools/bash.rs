@@ -165,6 +165,7 @@ impl Tool for Bash {
                 .get("interactive")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            crate::sandbox::cache::warm(&ctx.sandbox, &ctx.cwd, command).await;
             return super::background::started_message(
                 command,
                 &ctx.cwd,
@@ -307,6 +308,12 @@ fn sandbox_hint(content: &str, cwd: &std::path::Path, sandbox: &crate::sandbox::
                 path.display()
             );
         }
+        if crate::sandbox::cache::still_preparing(sandbox, cwd, &path) {
+            return format!(
+                "(This workspace's private copy of the cache at `{}` was not ready for writing yet. It is being prepared now: run the command again.)",
+                path.display()
+            );
+        }
         let cache = if sandbox.shared_caches {
             "`sandbox_shared_caches` is already on"
         } else {
@@ -355,6 +362,7 @@ async fn run_command(
     } else {
         Vec::new()
     };
+    crate::sandbox::cache::warm(sandbox, cwd, command).await;
     // Records the .git symlinks a sandboxed command could swap; finish()
     // after the wait (Drop on the early-return paths) reverts a swap.
     let mut git_guard = crate::sandbox::GitLinkGuard::watch(sandbox, cwd);

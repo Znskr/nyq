@@ -1611,20 +1611,42 @@ Linux and `~/Library/Caches/nyq/sandbox-cache/<workspace-hash>` on macOS. It
 is mode 0700 and keyed by the canonical workspace path; it is not project
 content.
 
-The private cache is seeded with a read-through snapshot of selected existing
-cache trees (Cargo `registry` and `git`, npm `_cacache`, the pnpm store, Go
-modules, Gradle cache/wrapper/JDK trees, Maven's repository, and the matching
-XDG cache subtrees). Files are copy-on-write clones where the filesystem
-supports them (`clonefile` on APFS, `FICLONE` on Linux), small metadata files
-are copied, and large files fall back to symlinks. Hard links are never used:
-a hard-linked cache file could be rewritten in place and poison the shared
-cache. A symlinked large artifact remains readable, while an in-place rewrite
-through it fails closed because its target is outside the writable roots.
-Cache formats that replace entries atomically then write the replacement in
-the private tree. This keeps warm caches useful without making global cache
-entries mutable. Package-manager credential and configuration files such as
+Selected existing cache trees show through in the private cache: Cargo
+`registry` and `git`, npm `_cacache`, the pnpm store, Go modules, Gradle
+cache/wrapper/JDK trees, Maven's repository, and the matching XDG cache
+subtrees. Each starts as a link to the shared tree, so the first command starts
+at once and can read all of it. nyq then replaces the links with private
+directories, level by level. Files in them are copy-on-write clones where the
+filesystem supports them (`clonefile` on APFS, `FICLONE` on Linux), copies when
+small, and links when large. Unpacked packages that tools never change stay one
+link each: Cargo crate sources and git checkouts, Go modules, Yarn packages, pre-commit environments, and Gradle distributions and JDKs. Hard
+links are never used: a hard-linked cache file could be rewritten in place and
+poison the shared cache. Anything linked is readable, while a write through the
+link fails closed because its target is outside the writable roots; a build
+script that writes into its own crate's source directory fails for that reason,
+and `go mod verify`, which does not accept links, has to run outside the sandbox.
+Entries a tool adds or replaces are private to the workspace and always win
+over shared ones. New shared entries are added once a day. uv cannot install from
+a linked wheel, so wheels are copied whole: the newest, up to 50,000 files and
+folders, with very large wheels last. uv downloads any other wheel again.
+
+A command that names a tool, or a workspace that has its project file (such as
+`Cargo.toml` or `package.json`, also one folder down), gets that tool's caches
+prepared completely, and the command waits up to two seconds for them. Everything
+else happens in the background, and caches without such a sign are prepared only
+up to 2,000 entries each. When a command is refused because a cache was not ready
+for writing yet, the result says so and running it again works.
+
+**Clean-up.** Once a day nyq removes the private caches of workspaces in which no
+sandboxed command ran for 30 days. It only removes its own folders in
+`sandbox-cache` (named by a workspace hash), never one that a running command
+still uses, and it removes links without following them. The shared caches and
+your project are not touched; the next command there starts with a new private
+cache.
+
+Package-manager credential and configuration files such as
 `~/.cargo/credentials.toml`, `~/.npmrc`, `~/.pypirc`,
-`~/.gradle/gradle.properties` and Maven `settings.xml` are not seeded; they
+`~/.gradle/gradle.properties` and Maven `settings.xml` are not included; they
 remain read-masked and unwritable. Toolchain installation state is not cache:
 rustup toolchains, Cargo-installed binaries, the Homebrew prefix and
 Homebrew's cellar are still not writable.

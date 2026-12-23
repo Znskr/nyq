@@ -4,13 +4,13 @@
 //! cache entries are inputs to later builds of unrelated projects, so a write
 //! there is a cross-project supply-chain write. Instead, workspace-write
 //! commands receive cache environment variables pointing at a nyq-managed
-//! directory for this workspace. Existing global cache data is seeded into
-//! that directory as a read-through snapshot: files are clone/reflink copies
-//! where the filesystem supports them, small metadata files are copied, and
-//! large files fall back to symlinks. A symlinked large artifact remains
-//! readable, but an attempt to rewrite it in place is denied because the
-//! target is outside the writable roots; replacement writes land in the
-//! private directory. New cache entries are always private to the workspace.
+//! directory for this workspace. Existing global cache data shows through there
+//! (see `seed`): files are clone/reflink copies where the filesystem supports
+//! them, small files are copied, and large files, unpacked packages and
+//! directories not yet prepared are symlinks. A symlinked entry remains
+//! readable, but an attempt to write through it is denied because the target is
+//! outside the writable roots; replacement writes land in the private
+//! directory. New cache entries are always private to the workspace.
 
 use std::ffi::OsString;
 use std::io;
@@ -19,6 +19,11 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::{Mode, Policy};
+
+#[cfg(unix)]
+mod prune;
+#[cfg(unix)]
+mod seed;
 
 /// One global cache directory mirrored into the private cache tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -397,174 +402,67 @@ fn private_dir_all(path: &Path) -> io::Result<()> {
     std::fs::create_dir_all(path)
 }
 
-const MAX_SEED_ENTRIES: usize = 50_000;
-const COPY_FILE_BYTES: u64 = 256 * 1024;
-const COPY_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
-const REFRESH_SECS: u64 = 24 * 60 * 60;
-
-#[cfg(target_os = "linux")]
-fn clone_file(source: &Path, target: &Path) -> io::Result<bool> {
-    use std::os::unix::io::AsRawFd;
-    let src = std::fs::File::open(source)?;
-    let dst = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(target)?;
-    let ok = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) } == 0;
-    if ok {
-        if let Ok(md) = std::fs::metadata(source) {
-            let _ = std::fs::set_permissions(target, md.permissions());
-        }
-    } else {
-        drop(dst);
-        let _ = std::fs::remove_file(target);
-    }
-    Ok(ok)
-}
-
-#[cfg(target_os = "macos")]
-fn clone_file(source: &Path, target: &Path) -> io::Result<bool> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    extern "C" {
-        fn clonefile(
-            src: *const libc::c_char,
-            dst: *const libc::c_char,
-            flags: libc::c_int,
-        ) -> libc::c_int;
-    }
-    let src = CString::new(source.as_os_str().as_bytes())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let dst = CString::new(target.as_os_str().as_bytes())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    Ok(unsafe { clonefile(src.as_ptr(), dst.as_ptr(), 0) } == 0)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn clone_file(_source: &Path, _target: &Path) -> io::Result<bool> {
-    Ok(false)
-}
-
-#[cfg(unix)]
-fn link_file(source: &Path, target: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(source, target)
-}
-
-fn fresh_enough(stamp: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(stamp) else {
-        return false;
-    };
-    let Ok(at) = text.trim().parse::<u64>() else {
-        return false;
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    now.saturating_sub(at) < REFRESH_SECS
-}
-
-/// Seed one read-through cache view. Existing private entries always win;
-/// only missing entries are materialized. Large files on filesystems without
-/// clone support become symlinks, which fail closed if a tool attempts an
-/// in-place rewrite through them.
-pub fn seed_view(source: &Path, target: &Path) -> io::Result<()> {
-    if !source.is_dir() {
-        return Ok(());
-    }
-    private_dir_all(target)?;
-    // Concurrent sandboxed commands in the same workspace share this cache.
-    // Serialize first seeding/refresh so two processes cannot interleave a
-    // copy of the same cache entry. The lock file itself is nyq metadata and
-    // never mirrors anything from the global cache.
-    #[cfg(unix)]
-    let _seed_lock = {
-        use std::os::unix::io::AsRawFd;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(target.join(".nyq-seed.lock"))?;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Some(file)
-    };
-    #[cfg(not(unix))]
-    let _seed_lock: Option<std::fs::File> = None;
-    let stamp = target.join(".nyq-seed-stamp");
-    if fresh_enough(&stamp) {
-        return Ok(());
-    }
-    let mut entries = 0usize;
-    let mut copied = 0u64;
-    let mut stack = vec![source.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let rel = dir.strip_prefix(source).unwrap_or(Path::new(""));
-        private_dir_all(&target.join(rel))?;
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            if entries >= MAX_SEED_ENTRIES {
-                break;
-            }
-            entries += 1;
-            let src = entry.path();
-            let rel = match src.strip_prefix(source) {
-                Ok(rel) => rel,
-                Err(_) => continue,
-            };
-            let dst = target.join(rel);
-            if dst.exists() || dst.is_symlink() {
-                continue;
-            }
-            let Ok(md) = std::fs::symlink_metadata(&src) else {
-                continue;
-            };
-            if md.is_dir() {
-                private_dir_all(&dst)?;
-                stack.push(src);
-            } else if md.file_type().is_symlink() {
-                #[cfg(unix)]
-                if let Ok(link) = std::fs::read_link(&src) {
-                    let _ = std::os::unix::fs::symlink(link, &dst);
-                }
-            } else if md.is_file() {
-                let mut done = clone_file(&src, &dst).unwrap_or(false);
-                if !done && md.len() <= COPY_FILE_BYTES && copied + md.len() <= COPY_TOTAL_BYTES {
-                    done = std::fs::copy(&src, &dst).is_ok();
-                    if done {
-                        copied += md.len();
-                    }
-                }
-                #[cfg(unix)]
-                if !done {
-                    let _ = link_file(&src, &dst);
-                }
-            }
-        }
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    std::fs::write(stamp, now.to_string())?;
-    Ok(())
-}
-
 impl Plan {
-    /// Create the private tree and seed its read-through views. The state is
-    /// user-only; caches can contain package tarballs that embed private
-    /// source code.
-    pub fn prepare(&self) -> io::Result<()> {
-        private_dir_all(&self.root)?;
-        for view in &self.views {
-            seed_view(&view.source, &view.target)?;
-        }
-        Ok(())
+    /// Make the private caches usable and return the open root. While it, or a
+    /// copy a command inherited, stays open, the caches are never pruned. The
+    /// state is user-only; caches can contain package tarballs that embed
+    /// private source code.
+    #[cfg(unix)]
+    pub fn prepare(&self, cwd: &Path, script: &str) -> io::Result<std::fs::File> {
+        let root = self.attach()?;
+        self.seed(root.try_clone()?, cwd, script, false);
+        Ok(root)
     }
+
+    /// Windows has no shell sandbox; commands there use the shared caches.
+    #[cfg(not(unix))]
+    pub fn prepare(&self, _cwd: &Path, _script: &str) -> io::Result<()> {
+        private_dir_all(&self.root)
+    }
+}
+
+/// Give the caches the command `script` may use a moment to become ready.
+/// Call it before starting the command; without it the command starts at
+/// once and may find a cache readable but not yet writable.
+pub async fn warm(policy: &Policy, cwd: &Path, script: &str) {
+    #[cfg(unix)]
+    if let Some(plan) = plan(policy, cwd) {
+        let (cwd, script) = (cwd.to_path_buf(), script.to_string());
+        let _ = tokio::task::spawn_blocking(move || {
+            // An unusable cache folder is reported when the command starts.
+            if let Ok(root) = plan.attach() {
+                plan.seed(root, &cwd, &script, true);
+            }
+        })
+        .await;
+    }
+    #[cfg(not(unix))]
+    let _ = (policy, cwd, script);
+}
+
+/// Whether the sandbox refused `path` only because that private cache was not
+/// ready yet; it is being prepared now.
+pub fn still_preparing(policy: &Policy, cwd: &Path, path: &Path) -> bool {
+    #[cfg(unix)]
+    return plan(policy, cwd).is_some_and(|plan| plan.denied(path, cwd));
+    #[cfg(not(unix))]
+    {
+        let _ = (policy, cwd, path);
+        false
+    }
+}
+
+/// The shared directories private caches link into. macOS judges a program by
+/// the path behind the links, and tools run programs from their caches.
+pub fn linked_sources() -> Vec<PathBuf> {
+    let Some(home) = super::effective_home() else {
+        return Vec::new();
+    };
+    plan_with(&home, Path::new("/"), &|name| std::env::var_os(name))
+        .views
+        .into_iter()
+        .map(|view| view.source)
+        .collect()
 }
 
 #[cfg(test)]
@@ -663,37 +561,5 @@ mod tests {
         let files = cargo_lock_files_with(home, &getenv(&env));
         assert!(files.contains(&home.join(".cargo/.package-cache")));
         assert!(files.contains(&home.join(".cargo/.global-cache")));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn seeding_preserves_reads_without_hardlinks() {
-        let t = tempfile::tempdir().unwrap();
-        let source = t.path().join("source");
-        let target = t.path().join("target");
-        std::fs::create_dir_all(source.join("sub")).unwrap();
-        std::fs::write(source.join("sub/small"), "small").unwrap();
-        std::fs::write(
-            source.join("large"),
-            vec![b'x'; COPY_FILE_BYTES as usize + 1],
-        )
-        .unwrap();
-        seed_view(&source, &target).unwrap();
-        assert_eq!(std::fs::read(target.join("sub/small")).unwrap(), b"small");
-        assert_eq!(
-            std::fs::metadata(target.join("large")).unwrap().len(),
-            COPY_FILE_BYTES + 1
-        );
-        if target.join("large").is_symlink() {
-            // The fallback is never a hardlink: rewriting through it is a
-            // write to the global path and the sandbox denies it.
-            assert_eq!(
-                std::fs::read_link(target.join("large")).unwrap(),
-                source.join("large")
-            );
-        }
-        // A private replacement never changes the source.
-        std::fs::write(target.join("sub/small"), "private").unwrap();
-        assert_eq!(std::fs::read(source.join("sub/small")).unwrap(), b"small");
     }
 }
