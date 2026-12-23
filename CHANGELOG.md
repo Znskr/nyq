@@ -55,6 +55,10 @@
   the notice names subagents that stopped too.
 - **Your messages survive compaction word for word.** nyq adds them to the summary
   itself instead of relying on the model's paraphrase.
+- **Compaction loses less.** Summaries keep numbered entries that later ones add to
+  instead of rewriting, carry the newest final replies word for word, and mark claims
+  the conversation doesn't support. The replaced turns, tool calls and summaries are
+  saved with the session, and the model can open or search them.
 - **Calmer compaction.** The working line shows `Compacting 66%` with its own time.
   Up to four of the newest turns stay word for word, also with `/compact`. Automatic
   summaries reuse the prompt cache; others run without reasoning, and fall back once to a

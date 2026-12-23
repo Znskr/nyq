@@ -367,16 +367,18 @@ fn auto_compaction_and_resume_discard_earlier_tool_output() {
         assert_eq!(last["role"], "user");
         let prompt = last["content"].as_str().unwrap();
         assert!(prompt.starts_with("Summarize this conversation so far"));
-        assert!(prompt.ends_with("Do not call tools."));
+        assert!(prompt.contains("Do not call tools."));
+        assert!(prompt.ends_with("T1 read_file: notes.txt"), "{prompt}");
         let following = seen[2]["messages"].as_array().unwrap();
         assert_eq!(following.len(), 2);
         assert_eq!(following[1]["role"], "user");
         // The model's summary, then the user's own words verbatim.
         let carried = following[1]["content"].as_str().unwrap();
         assert!(
-            carried.contains(&format!("{summary}\n\n## The user's messages (verbatim")),
+            carried.contains(&format!("{summary}\n\n## Saved turns and tool calls\n")),
             "{carried}"
         );
+        assert!(carried.contains("\n- T1 read_file: notes.txt"), "{carried}");
         assert!(
             carried.contains("<user_message>\nread the notes\n</user_message>"),
             "{carried}"

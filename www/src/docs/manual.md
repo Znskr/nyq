@@ -2068,7 +2068,17 @@ for (a fifth of the window, or half the threshold if that is less, without the s
 prompt and tools). The summary keeps the intent log, the task's goal and schema, and the
 latest build state. nyq adds your own messages word for word (the first and as many of
 the newest as fit in 12,000 characters), so your instructions don't depend on the
-model's paraphrase.
+model's paraphrase, and the newest final replies in the same way (8,000 characters).
+
+Goals, decisions, intents, open questions and files are numbered entries (`[D3]`). A
+later summary adds entries or replaces one by its number; it never rewrites the others.
+nyq marks an entry `[check: …]` when it quotes something that is not in the
+conversation, names a tool call that does not exist, or calls a failed one a success.
+
+What a summary replaces is saved word for word with the session's stored results, with
+secrets removed: turns (`M1`), tool calls (`T1`) and earlier summaries (`L1`). The model
+opens or searches them with `read_tool_result`, and text from the web or other untrusted
+sources stays marked as such. If they can't be saved, nyq does not compact.
 
 `/compact` summarizes on demand and keeps the newest turns in the same way. While a
 summary is written, the working line shows how much of it is there, such as

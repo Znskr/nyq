@@ -136,10 +136,15 @@ The latest build, test and lint commands with their results, and the exact error
 ## Next step
 The exact next action.
 
-Preserve exact paths, commands, identifiers and error messages. If the conversation starts with \
-an earlier summary, merge it: keep what is still true and drop what is stale. The user's own \
-messages are attached to your summary verbatim, so do not copy them in full. Do not mention \
-this request. Do not call tools.";
+Preserve exact paths, commands, identifiers and error messages, in backticks. If the conversation \
+starts with an earlier summary, its numbered entries are kept without you: write only what is new, \
+and start an entry with \"(replaces D3)\" when it takes the place of one that is no longer true. The \
+last two sections always describe the present. The user's own messages and your final replies are \
+attached to your summary verbatim, so do not copy them in full. Do not mention this request. \
+Do not call tools.";
+
+/// Characters of numbered entries a summary holds at most.
+const ENTRIES_ROOM: usize = 40_000;
 
 /// Intents (the session's intent log, newest last) given to the summary.
 const COMPACT_INTENTS: usize = 32;
@@ -897,16 +902,61 @@ impl Agent {
                 "\n\nAdditional instructions for this summary:\n{extra}"
             ));
         }
+        // What is replaced, whole: unpruned, with the paths of its images.
+        let replaced = self
+            .fit_images(Cow::Borrowed(&self.items[..split]))
+            .into_owned();
+        let records = self.records(&replaced);
+        let ids = records.as_ref().map(|r| r.request()).unwrap_or_default();
+        if !ids.is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(&ids);
+        }
         let mut items = self.request_items()[..split].to_vec();
-        items.push(Item::user(prompt));
-        let Some(summary) = self.write_summary(&items, cached, ui, cancel).await? else {
+        items.push(Item::user(prompt.as_str()));
+        let Some(written) = self.write_summary(&items, cached, ui, cancel).await? else {
             return Ok(false);
         };
-        let mut summary = super::carry::neutralize(summary.trim_end());
+        let earlier = match &replaced[0] {
+            Item::Compaction { summary } => super::carry::model_part(summary),
+            _ => "",
+        };
+        let text = format!("{}\n{prompt}", super::records::searchable(&self.items));
+        let (turns, tools) = records.as_ref().map_or((0, 0), |r| r.highest());
+        let failed = records.as_ref().map(|r| r.failed()).unwrap_or_default();
+        let sources = super::notes::Sources {
+            text: &text,
+            turns,
+            tools,
+            failed: &failed,
+        };
+        let room = match self.context_window {
+            0 => ENTRIES_ROOM,
+            w => ENTRIES_ROOM.min((w / 3) as usize),
+        };
+        let merged = super::notes::merge(earlier, &written, &sources, room);
+        let mut summary = super::carry::neutralize(&merged);
         let subagents = self.subagent_section();
         if !subagents.is_empty() {
             summary.push_str("\n\n");
             summary.push_str(&super::carry::neutralize(&subagents));
+        }
+        if let Some(records) = &records {
+            summary.push_str(&format!(
+                "\n\n{}\n{}",
+                super::records::HEADING,
+                super::carry::neutralize(&records.section())
+            ));
+        }
+        let turn = |item: usize| records.as_ref().and_then(|r| r.turn_of(item));
+        let complete = self
+            .items
+            .get(split)
+            .is_none_or(|next| super::carry::prompt_text(next).is_some());
+        let replies = self.carried_replies(&replaced, complete, &turn);
+        if !replies.is_empty() {
+            summary.push_str("\n\n");
+            summary.push_str(&replies);
         }
 
         // A summary is derived untrusted data whenever any visible context it
@@ -920,6 +970,10 @@ impl Agent {
             .visible_untrusted_labels(&self.cwd, trust)
             .into_iter()
             .collect();
+        // Before anything is replaced: a failure leaves the conversation whole.
+        if let Some(records) = &records {
+            records.save(&replaced, &labels)?;
+        }
         if !labels.is_empty() {
             self.taint.note_input(
                 &format!("[compaction-summary:{}]", uuid::Uuid::new_v4()),
@@ -929,7 +983,7 @@ impl Agent {
         }
         // The user's words come after what was labelled above: they stay the
         // user's, whatever else the summary condenses.
-        let carried = self.carried_messages(&self.fit_images(Cow::Borrowed(&self.items[..split])));
+        let carried = self.carried_messages(&replaced, &turn);
         if !carried.is_empty() {
             summary.push_str("\n\n");
             summary.push_str(&carried);
@@ -2221,6 +2275,114 @@ mod tests {
 
     fn says_done(text: &str) -> Item {
         Item::Assistant { text: text.into() }
+    }
+
+    #[tokio::test]
+    async fn what_a_summary_replaces_is_saved_and_later_summaries_add_to_it() {
+        let written = [
+            "## Decisions\n- Keep the `lexer` (T1)",
+            "## Decisions\n- Drop the parser (T2)",
+        ];
+        let (provider, log) = fake(move |_, n| Ok(says(written[n], 100)));
+        let mut agent = agent_with(provider);
+        let home = tempfile::tempdir().unwrap();
+        Arc::make_mut(&mut agent.permissions).path = home.path().join("permissions.json");
+        agent.session = Some(Session::create(home.path(), &agent.cwd, "fake").unwrap());
+        let live = CancellationToken::new();
+        let web = crate::taint::Label::Web("evil.example".into());
+        let long = format!("Kept the lexer. {}", "z".repeat(5_000));
+
+        agent.push(Item::user("look at the lexer"));
+        agent.push(call(
+            "c",
+            "bash",
+            serde_json::json!({"command": "cat lexer"}),
+        ));
+        agent.push(Item::ToolResult {
+            id: "c".into(),
+            output: "lexer source".into(),
+            is_error: true,
+            labels: vec![web],
+        });
+        agent.push(says_done(&long));
+        agent.submitted = agent.items.len();
+        assert!(agent.compact(&mut QuietUi, &live).await.unwrap());
+        let Item::Compaction { summary } = &agent.items[0] else {
+            panic!("no summary");
+        };
+        assert!(
+            summary.starts_with("## Decisions\n- [D1] Keep the `lexer` (T1)\n"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("\n- T1 bash: cat lexer (failed)"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("<final_reply>\nKept the lexer."),
+            "{summary}"
+        );
+        assert!(summary.contains("[clipped; M1 has all of it]"), "{summary}");
+        let first = summary.clone();
+
+        let id = agent.session.as_ref().unwrap().id.clone();
+        let key = crate::tools::artifacts::session_key(Some(&id));
+        let read = |id: &str| {
+            crate::tools::artifacts::read(home.path(), &key, id, 0, 50_000, None).unwrap()
+        };
+        assert!(read("T1").contains("lexer source") && read("T1").contains("evil.example"));
+        assert!(read("M1").contains("look at the lexer") && read("M1").contains(&long));
+
+        agent.push(Item::user("now the parser"));
+        agent.push(call(
+            "c",
+            "bash",
+            serde_json::json!({"command": "cat parser"}),
+        ));
+        agent.push(result("c", "parser source", false));
+        agent.push(says_done("Dropped it."));
+        agent.submitted = agent.items.len();
+        assert!(agent.compact(&mut QuietUi, &live).await.unwrap());
+        let Item::Compaction { summary } = &agent.items[0] else {
+            panic!("no summary");
+        };
+        // The first entry is untouched although the model didn't repeat it.
+        assert!(
+            summary.starts_with(
+                "## Decisions\n- [D1] Keep the `lexer` (T1)\n- [D2] Drop the parser (T2)\n"
+            ),
+            "{summary}"
+        );
+        assert_eq!(summary.matches(crate::agent::records::HEADING).count(), 1);
+        for reply in [
+            "<final_reply>\nKept the lexer.",
+            "<final_reply>\nDropped it.",
+        ] {
+            assert!(summary.contains(reply), "{summary}");
+        }
+        assert!(read("T2").contains("parser source") && read("M2").contains("Dropped it."));
+        assert!(read("L1").contains(&first[..40]) && read("T1").contains("lexer source"));
+        assert_eq!(log.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_replaced_when_it_cannot_be_saved() {
+        let (provider, _) = fake(|_, _| Ok(says("SUMMARY", 100)));
+        let mut agent = agent_with(provider);
+        let home = tempfile::tempdir().unwrap();
+        Arc::make_mut(&mut agent.permissions).path = home.path().join("permissions.json");
+        agent.session = Some(Session::create(home.path(), &agent.cwd, "fake").unwrap());
+        std::fs::write(home.path().join("artifacts"), "not a folder").unwrap();
+        agent.push(Item::user("one"));
+        agent.push(says_done("answer"));
+        agent.submitted = agent.items.len();
+        let before = agent.items.clone();
+        let error = agent
+            .compact(&mut QuietUi, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("saving M1"), "{error:#}");
+        assert_eq!(agent.items, before);
     }
 
     /// Compact a conversation of these prompts by hand: how many items stay
