@@ -91,7 +91,10 @@ impl Provider for SummaryProvider {
     }
     fn set_model(&mut self, _: String) {}
     fn fork(&self) -> Box<dyn Provider> {
-        unimplemented!()
+        Box::new(SummaryProvider {
+            response: self.response.clone(),
+            cancel: self.cancel.clone(),
+        })
     }
     async fn stream(&self, req: Request<'_>, _: EventSink<'_>) -> Result<Response> {
         assert!(req.tools.is_empty());

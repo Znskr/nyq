@@ -327,8 +327,7 @@ fn headless_yolo_workspace_reads_and_local_commands_do_not_hit_the_boundary() {
 fn auto_compaction_and_resume_discard_earlier_tool_output() {
     let work = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
-    // Larger than the newest ~16% of the window that a summary keeps
-    // verbatim, so the summary has to cover the tool output too.
+    // Larger than the part of the window that a summary keeps verbatim, so the summary has to cover the tool output too.
     let notes = format!(
         "earlier unique tool output\n{}",
         "filler line\n".repeat(300)
@@ -359,7 +358,8 @@ fn auto_compaction_and_resume_discard_earlier_tool_output() {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
         let compact = &seen[1];
-        assert!(compact.get("tools").is_none());
+        // The same tools as the turn, so that the prompt cache still applies.
+        assert_eq!(compact["tools"], seen[0]["tools"]);
         let messages = compact["messages"].as_array().unwrap();
         assert_eq!(messages[messages.len() - 2]["role"], "tool");
         assert_eq!(messages[messages.len() - 2]["tool_call_id"], "call_1");
@@ -367,16 +367,18 @@ fn auto_compaction_and_resume_discard_earlier_tool_output() {
         assert_eq!(last["role"], "user");
         let prompt = last["content"].as_str().unwrap();
         assert!(prompt.starts_with("Summarize this conversation so far"));
-        assert!(prompt.ends_with("Do not call tools."));
+        assert!(prompt.contains("Do not call tools."));
+        assert!(prompt.ends_with("T1 read_file: notes.txt"), "{prompt}");
         let following = seen[2]["messages"].as_array().unwrap();
         assert_eq!(following.len(), 2);
         assert_eq!(following[1]["role"], "user");
         // The model's summary, then the user's own words verbatim.
         let carried = following[1]["content"].as_str().unwrap();
         assert!(
-            carried.contains(&format!("{summary}\n\n## The user's messages (verbatim")),
+            carried.contains(&format!("{summary}\n\n## Saved turns and tool calls\n")),
             "{carried}"
         );
+        assert!(carried.contains("\n- T1 read_file: notes.txt"), "{carried}");
         assert!(
             carried.contains("<user_message>\nread the notes\n</user_message>"),
             "{carried}"
@@ -453,10 +455,12 @@ fn prompt_attaches_workspace_image() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert_image(&seen[0]["messages"][1]);
-    assert_eq!(
-        without_note(&seen[0]["messages"][1]["content"][0]["text"]),
-        "describe @shot.png"
-    );
+    // The model also learns where nyq saved the image.
+    let text = without_note(&seen[0]["messages"][1]["content"][0]["text"]);
+    let (typed, saved) = text.split_once("\n\n[Attached, and saved at: ").unwrap();
+    assert_eq!(typed, "describe @shot.png");
+    let saved = std::fs::read(saved.strip_suffix(']').unwrap()).unwrap();
+    assert_eq!(saved, std::fs::read(work.path().join("shot.png")).unwrap());
 }
 
 #[test]

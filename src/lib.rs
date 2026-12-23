@@ -332,6 +332,7 @@ async fn run() -> Result<()> {
         color_warnings.push(format!("theme: {e:#}; using nyq's own colors"));
     }
     let trust_repo = cli.trust_repo || user_settings.ci_trust_repo;
+    agent::start_auto_compact(user_settings.auto_compact)?;
     settings::install(user_settings);
     prompt::configure_ci_instructions(profiles::is_ci(), trust_repo);
     if profiles::is_ci() && crate::git_repo::local_extraheader_present(&cwd) {
@@ -1248,7 +1249,15 @@ async fn converse(
                 agent.session.as_ref().map(|s| s.path.as_path()),
                 started_at,
             )),
-            Err(e) => ui::error(&format!("{e:#}")),
+            Err(e) => {
+                ui::error(&format!("{e:#}"));
+                if agent.take_prompt_returned() {
+                    let mut s = tui.screen();
+                    let queued = s.editor.text();
+                    s.editor.set_text(format!("{line}\n\n{queued}").trim_end());
+                    s.redraw();
+                }
+            }
         }
         // Keep queue order: a slash command is a barrier, so a later message
         // does not run before it, and an earlier message is not held behind it.

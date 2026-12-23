@@ -732,7 +732,7 @@ shows both lists.
 | Permission mode | ask/auto/yolo | ask prompts, auto lets a classifier decide, yolo never asks. Also `--permission-mode` and `/permissions`. Shown on the status line. A saved `yolo` applies only to interactive sessions; print/piped runs and ACP need an explicit flag or `NYQ_PERMISSION_MODE=yolo` |
 | Classifier model (`classifier_model`) | auto, or a listed model | the model that reviews calls in auto mode; `auto` uses the session model. Any id can be set in `settings.toml` |
 | Default sandbox | workspace-write/read-only/off | used when `--sandbox` isn't given, from the next start |
-| Auto-compact at | off, 50–90% | share of the context window that triggers compaction |
+| Auto-compact at (`auto_compact`) | off, 10–90% | share of the context window that triggers compaction. `NYQ_AUTO_COMPACT_PERCENT` (10 to 80) wins over it; nyq does not start with any other value there |
 | Sound level (`/sound [on\|off\|max]`) | off/on/max | a system chime (macOS sounds, or the freedesktop theme via `paplay` in a local desktop session; otherwise the terminal bell) when a long turn ends or nyq waits for an approval or answer, which also always rings the bell; `max` sounds after every turn |
 | Desktop notifications (`/notifications [on\|off\|after N]`) | on/off | `notify-send`/`osascript` in a local desktop session, otherwise the terminal's OSC 9 / OSC 777 notification (passed through tmux) |
 | Long turn after | seconds | threshold for the bell and notifications |
@@ -2122,12 +2122,40 @@ names them (and sessions over 64 MB) with a recovery hint.
 When a request uses 80% of the context window (the "Auto-compact at" setting), nyq
 compacts, cheapest step first: it prunes old tool output from the request (long
 results, superseded file reads, old errors and images; no model call), and only if
-that isn't enough asks the model to summarize the oldest messages while the newest
-stay verbatim. The summary keeps the intent log, the task's goal and schema, and the
+that isn't enough asks the model to summarize the oldest messages while up to four of
+the newest turns stay verbatim, as far as they fit in 40% of the room compaction aims
+for (a fifth of the window, or half the threshold if that is less, without the system
+prompt and tools). The summary keeps the intent log, the task's goal and schema, and the
 latest build state. nyq adds your own messages word for word (the first and as many of
 the newest as fit in 12,000 characters), so your instructions don't depend on the
-model's paraphrase. A request the provider rejects as too long compacts and retries
-once, and compaction never switches itself off. `/compact` summarizes on demand. The
+model's paraphrase, and the newest final replies in the same way (8,000 characters).
+
+Goals, decisions, intents, open questions and files are numbered entries (`[D3]`). A
+later summary adds entries or replaces one by its number; it never rewrites the others.
+nyq marks an entry `[check: …]` when it quotes something that is not in the
+conversation, names a tool call that does not exist, or calls a failed one a success.
+
+What a summary replaces is saved word for word with the session's stored results, with
+secrets removed: turns (`M1`), tool calls (`T1`) and earlier summaries (`L1`). The model
+opens or searches them with `read_tool_result`, and text from the web or other untrusted
+sources stays marked as such. If they can't be saved, nyq does not compact.
+
+`/compact` summarizes on demand and keeps the newest turns in the same way. While a
+summary is written, the working line shows how much of it is there, such as
+`Compacting 66% (15s)`, and the turn's own clock stands still; `✓ Context compacted
+(2m10s)` stays in the transcript. With OpenAI and Anthropic models `/compact` first warns
+that the model's saved thinking may be lost.
+
+Automatic compaction asks for the summary with the turn's own request (same tools and
+effort), so the provider can use its prompt cache. `/compact`, a retry, and compaction
+after a rejected request send a separate request without tools and with the model's
+lowest effort. If that fails too, nyq asks one model of another family, when the
+same connection lists one that costs no more. Summaries never use fast mode. After a
+failure that may already have been billed nyq sends nothing more. A compaction that fails
+leaves the conversation as it was and the turn goes on.
+
+A request the provider rejects as too long compacts and retries once. If it is still too
+long, the turn ends and your message returns to the input to be shortened. The
 window defaults to the model's listed context window, else 128k (32k for Ollama); set
 `NYQ_CONTEXT_WINDOW` to match your model (0 disables automatic compaction).
 Resumed sessions start from the latest summary, with the working set and intents
@@ -2135,14 +2163,29 @@ restored.
 
 ## Images
 
-Mention an image as `@path/to/shot.png` (or paste/drag a path to an existing
-image) to attach it to your message. The model can also look at workspace images
-with `view_image`. PNG, JPEG, GIF and WebP up to 20 MB. When the models.dev catalog
-says the current model can't read images, attached images are saved under
-`~/.nyq/artifacts/<session>/images/` and the model gets a `vision` tool instead of
+Mention an image as `@path/to/shot.png` (put a path with spaces in quotes:
+`@"My shot.png"`), or drag image files into the terminal, to attach them to your
+message. The model can also look at workspace images with `read_file` or `view_image`.
+Attachments can be PNG, JPEG, GIF or WebP files up to 20 MB.
+
+An image is sent when it is at most 3.75 MiB and 8,000 pixels per side, or 2,000 pixels
+per side in a request with more than 20 images. For a larger one the model gets a note
+instead and can make a smaller copy. nyq saves every attached image under
+`~/.nyq/artifacts/<session>/images/` and tells the model the path. The model's file
+tools can open those copies; sandboxed commands can't read them, so a command
+that shrinks one needs your approval to run outside the sandbox.
+
+One request carries at most 30 MiB of images and 100 of them. Beyond that the oldest are
+left out, a block of up to 25 images or 7.5 MiB at a time, each replaced by a note with
+its path. The saved conversation keeps them. If a provider still refuses a request as too
+large, nyq retries with fewer images and stays at the lower limit for that model until you
+start a new conversation or restart.
+
+When the models.dev catalog
+says the current model can't read images, the model gets a `vision` tool instead of
 `view_image`: it sends the images and a question to a vision-capable model of the same
 provider (the connection's `vision_model`, `NYQ_VISION_MODEL`, or the catalog model with
-the most similar name) and returns its description.
+the most similar name) and returns its description. In `ask` mode nyq asks you first.
 
 `/image PATH` attaches an image to your next message (as do `@path`, `/paste`
 and `Ctrl+V`). An attached image shows as an `[Image #N]` token in the input;

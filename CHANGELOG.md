@@ -15,6 +15,9 @@
   to the model. Permissions and approvals are those of a direct call.
 - **MCP sign-ins.** A project server's sign-in is kept for that project only, so sign in to
   such servers once more. Nothing is saved when the server refuses a new sign-in.
+- **Newer Claude models in turns with several steps.** Claude 5.1 and later refuse
+  saved thinking once anything before it has changed, which could end a turn after
+  its first tool call. nyq no longer sends earlier thinking back to them.
 - **Fixes.** One wrong value in `settings.toml` no longer discards the whole file.
   `nyq mcp add NAME https://…` adds a remote server instead of a command, and
   `/mcp add NAME -- COMMAND` works. Trusted project MCP servers start in editors
@@ -68,6 +71,24 @@
   the notice names subagents that stopped too.
 - **Your messages survive compaction word for word.** nyq adds them to the summary
   itself instead of relying on the model's paraphrase.
+- **Compaction loses less.** Summaries keep numbered entries that later ones add to
+  instead of rewriting, carry the newest final replies word for word, and mark claims
+  the conversation doesn't support. The replaced turns, tool calls and summaries are
+  saved with the session, and the model can open or search them.
+- **Calmer compaction.** The working line shows `Compacting 66%` with its own time.
+  Up to four of the newest turns stay word for word, also with `/compact`. Automatic
+  summaries reuse the prompt cache; others run without reasoning, and fall back once to a
+  model of another family on the same connection. A failed compaction no longer ends the
+  turn, and a message that is too long even afterwards returns to the input.
+  With Claude 5.1 and later, kept turns are sent without their saved thinking, which
+  those models reject once a summary has replaced what came before it.
+  `NYQ_AUTO_COMPACT_PERCENT` (10 to 80) sets the threshold for one run.
+- **Images that don't break requests.** nyq sends an image only when it is at most
+  3.75 MiB and 8,000 pixels per side, keeps a request within 30 MiB and 100 images, and
+  retries with fewer when a provider still refuses the size. What it leaves out becomes a
+  note with the path of a saved copy. Dragging image files into the terminal attaches
+  them, paths with spaces work, `read_file` shows images, and `ask` mode asks before
+  images go to another model for a description.
 - **Diagnostic records.** `nyq session events` shows a session's turns, model requests,
   retries and tool outcomes; `/trace` includes the newest. `NYQ_RECORD_REQUESTS=1`
   also saves each full model request.

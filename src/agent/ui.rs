@@ -40,6 +40,19 @@ pub struct ApprovalRequest<'a> {
     pub trust_session: bool,
 }
 
+/// "✓ Context compacted (2m10s)".
+pub(crate) fn compacted_line(took: std::time::Duration) -> String {
+    format!("✓ Context compacted ({})", short_time(took))
+}
+
+/// A duration in whole seconds, e.g. `15s` or `2m10s`.
+pub(crate) fn short_time(took: std::time::Duration) -> String {
+    match took.as_secs() {
+        s if s < 60 => format!("{s}s"),
+        s => format!("{}m{:02}s", s / 60, s % 60),
+    }
+}
+
 /// Everything the loop needs from a frontend.
 #[async_trait::async_trait]
 pub trait Ui: Send {
@@ -57,6 +70,13 @@ pub trait Ui: Send {
     fn usage(&mut self, _usage: &Usage) {}
     /// A short status message from the loop (e.g. "Compacting…").
     fn notice(&mut self, _msg: &str) {}
+    /// A compaction has written this percentage of its summary; None when it
+    /// ended without one.
+    fn compacting(&mut self, _percent: Option<u8>) {}
+    /// A compaction succeeded after `took`.
+    fn compacted(&mut self, took: std::time::Duration) {
+        self.notice(&compacted_line(took));
+    }
     /// Messages the user typed while the agent was working, delivered before
     /// the next model request ("steering").
     fn take_steering(&mut self) -> Vec<Item> {
