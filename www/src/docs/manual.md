@@ -95,6 +95,13 @@ context windows, output caps, efforts and thinking style come from the live Mode
 API, with models.dev as the fallback (and for prices). The default model is
 `claude-opus-5-5` (or `ANTHROPIC_MODEL`).
 
+Claude 5.1 and later accept their own earlier thinking only behind an unchanged system
+prompt, tool list and conversation. nyq sends a thinking block back only when it can tell
+that nothing before it changed. It leaves out thinking from before a compaction, a new
+or removed tool (an MCP server that connects, a deferred tool that loads), a changed
+system prompt, or a resume. If a provider refuses it all the same, nyq repeats the
+request without thinking and sends that model none until you restart.
+
 ```sh
 export ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic   # nyq appends /v1 when missing
 export ANTHROPIC_AUTH_TOKEN=...   # sent as Authorization: Bearer instead of x-api-key
@@ -1007,10 +1014,13 @@ record: it reads a file before editing it even when its parent already did.
 
 **Working set.** `open` adds a file to the working set, `focus` shows it in full,
 `unfocus` turns it back into an outline, `close` drops it, and `workset` lists them.
-Every request shows the working set as it is on disk now: focused files in full
-with line numbers, source files as outlines (signatures and types), docs pinned in
-full. It is saved with the session. `note_intent` records what the model just did
-and why; recent intents are shown back on every request and survive compaction.
+nyq reads the set from disk for every request and shows the model each file once:
+focused files in full with line numbers, source files as outlines (signatures and
+types), docs pinned in full. When a file changes, only the change follows, usually as a
+diff. Once these updates have used as many tokens as the set itself may, a changed file is
+only named, until the next compaction. The set is saved with the session. `note_intent`
+records what the model just did and why; intents are shown back once and survive
+compaction.
 
 ```toml
 [workset]

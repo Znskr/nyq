@@ -2,6 +2,7 @@
 //! [`Response`], reporting incremental [`StreamEvent`]s along the way.
 
 pub mod anthropic;
+mod binding;
 pub mod connection;
 pub mod custom;
 pub mod deepseek;

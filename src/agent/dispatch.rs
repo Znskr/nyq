@@ -1623,12 +1623,14 @@ impl Agent {
         self.taint
             .sync_with_mcp(projected.as_ref(), &self.cwd, self.tools.mcp_origins());
         self.taint.reconcile_context(projected.as_ref());
-        // MCP server instructions are embedded in the system prompt on every
-        // request. They are externally supplied control-plane text even when
+        // MCP server instructions are in the notes requests carry, also after
+        // the server disconnected. They are externally supplied text even when
         // the model arrived through a meta-tool rather than `mcp__server__*`.
-        // Re-arm after transcript reconciliation because system-prompt text is
-        // policy-visible rather than a User/ToolResult transcript item.
-        for (server, note) in self.tools.mcp_notes() {
+        // Re-arm after transcript reconciliation because notes are not
+        // User/ToolResult transcript items.
+        let mut instructions = self.compaction.notes.mcp.clone();
+        instructions.extend(self.tools.mcp_notes());
+        for (server, note) in instructions {
             self.taint.note_input(
                 &format!("[mcp-instructions:{server}]"),
                 vec![crate::taint::Label::Mcp(server)],
@@ -1642,7 +1644,7 @@ impl Agent {
         // detection, and promote it to a visible input only when the user or
         // model explicitly selected a deferred schema into context. Server
         // instructions above remain active because they are genuinely embedded
-        // in the system prompt; actual tool results are labeled when used.
+        // in the request's notes; actual tool results are labeled when used.
         for spec in self
             .tools
             .advertised()

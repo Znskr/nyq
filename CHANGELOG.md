@@ -17,7 +17,11 @@
   such servers once more. Nothing is saved when the server refuses a new sign-in.
 - **Newer Claude models in turns with several steps.** Claude 5.1 and later refuse
   saved thinking once anything before it has changed, which could end a turn after
-  its first tool call. nyq no longer sends earlier thinking back to them.
+  its first tool call. nyq now only adds to a conversation: the session state, the
+  working set and MCP server instructions are sent once and then only when they
+  change, a changed file as a diff. Saved thinking goes back to these models as long as
+  nothing before it changed, and prompt caches of all providers reach further. After
+  compaction, a changed tool list or a resume, the thinking from before is left out.
 - **Fixes.** One wrong value in `settings.toml` no longer discards the whole file.
   `nyq mcp add NAME https://…` adds a remote server instead of a command, and
   `/mcp add NAME -- COMMAND` works. Trusted project MCP servers start in editors

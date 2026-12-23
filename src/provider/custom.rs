@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use super::{
     anthropic::{self, AnthropicProvider},
+    binding,
     connection::{
         self, Auth, Credentials, FromEnv, Identity, Info, ModelOptions, Ordered, Timeouts,
         ToolChoiceMode,
@@ -873,6 +874,24 @@ impl CustomProvider {
         req: Request<'_>,
         on_event: EventSink<'_>,
     ) -> Result<Response> {
+        let body = self.body(req);
+        if self.definition.protocol != Protocol::Anthropic {
+            return self.send_body(credentials, &body, on_event).await;
+        }
+        match self.send_body(credentials, &body, on_event).await {
+            Err(e) if binding::refused(&e, &body) => {
+                self.send_body(credentials, &self.body(req), on_event).await
+            }
+            done => done,
+        }
+    }
+
+    async fn send_body(
+        &self,
+        credentials: &Credentials,
+        body: &Value,
+        on_event: EventSink<'_>,
+    ) -> Result<Response> {
         let d = &self.definition;
         connection::check_transport(d, credentials).await?;
         // Keys and headers must never follow a redirect to another host.
@@ -888,7 +907,7 @@ impl CustomProvider {
         if d.protocol == Protocol::Anthropic {
             request = request.header("anthropic-version", anthropic::VERSION);
         }
-        let (request, default_limit) = super::json_request(request, &self.body(req))?;
+        let (request, default_limit) = super::json_request(request, body)?;
         let limit = d.timeouts.first_response().unwrap_or(default_limit);
         let mut http =
             crate::http::send_with_header_timeout(authorize(request, credentials), limit)
@@ -900,7 +919,13 @@ impl CustomProvider {
         let result = match d.protocol {
             Protocol::Openai => OpenAiProvider::read_stream(http, on_event).await,
             Protocol::Responses => responses::read_stream(http, &d.id, on_event).await,
-            Protocol::Anthropic => anthropic::read_stream(http, &d.id, on_event).await,
+            Protocol::Anthropic => {
+                let reply = anthropic::read_stream(http, &d.id, on_event).await;
+                if let Ok(reply) = &reply {
+                    binding::Prefix::of(body).bind(&reply.items);
+                }
+                reply
+            }
         };
         result.map_err(|e| self.explain_timeout(e))
     }

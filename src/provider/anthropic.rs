@@ -65,10 +65,11 @@ fn claude_version(id: &str) -> Option<(u32, u32)> {
 
 /// Whether a model rejects signed thinking once anything before it has
 /// changed (<https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks>):
-/// Claude 5.1 and later.
+/// Claude 5.1 and later, and any Claude whose version its id does not tell.
+/// They get only the thinking `binding` proves unchanged.
 pub(crate) fn binds_thinking(model: &str) -> bool {
     let id = model.to_ascii_lowercase();
-    id.contains("claude") && claude_version(&id).is_some_and(|v| v >= (5, 1))
+    id.contains("claude") && claude_version(&id).is_none_or(|v| v >= (5, 1))
 }
 
 /// Whether an item is thinking signed by a Claude model.
@@ -125,22 +126,22 @@ impl AnthropicProvider {
     }
 
     pub(super) fn body(&self, req: Request<'_>) -> Value {
-        // Every request ends with a note the next one no longer has, so these
-        // models would refuse the thinking that followed it with a 400. They
-        // accept a conversation without any of it.
-        let unbound: Vec<Item>;
-        let items = if binds_thinking(&self.model) {
-            unbound = req
-                .items
-                .iter()
-                .filter(|item| !is_signed_thinking(item))
-                .cloned()
-                .collect();
-            unbound.as_slice()
-        } else {
-            req.items
-        };
-        let mut messages = wire_messages(items, Reasoning::Signed);
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "stream": true,
+        });
+        if !req.system.is_empty() {
+            body["system"] =
+                json!([{"type":"text","text":req.system,"cache_control":{"type":"ephemeral"}}]);
+        }
+        if !req.tools.is_empty() {
+            body["tools"] = req.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters})).collect();
+        }
+        let mut messages = wire_messages(req.items, Reasoning::Signed);
+        if binds_thinking(&self.model) {
+            super::binding::keep_provable(&body, &mut messages);
+        }
         // Cache the conversation prefix up to the newest message, and up to
         // the previous user message (where the last request's breakpoint
         // was), so long tool rounds still find it. With the system prompt
@@ -164,19 +165,7 @@ impl AnthropicProvider {
                 block["cache_control"] = json!({"type":"ephemeral"});
             }
         }
-        let mut body = json!({
-            "model": self.model,
-            "max_tokens": self.max_tokens,
-            "stream": true,
-            "messages": messages,
-        });
-        if !req.system.is_empty() {
-            body["system"] =
-                json!([{"type":"text","text":req.system,"cache_control":{"type":"ephemeral"}}]);
-        }
-        if !req.tools.is_empty() {
-            body["tools"] = req.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters})).collect();
-        }
+        body["messages"] = messages.into();
         let thinking = match self.thinking {
             Thinking::Unknown => infer_thinking(&self.model),
             known => known,
@@ -388,6 +377,8 @@ pub async fn read_stream_opts(
     // A stop_reason finishes the message. Later content blocks are rejected;
     // `message_stop` still ends the stream.
     let mut terminal = false;
+    // A block nyq does not know, and so cannot send back.
+    let mut unknown: Option<u64> = None;
     while let Some(event) = events.next().await {
         let event = event.map_err(sse::event_error)?;
         let data: Value = serde_json::from_str(&event.data)?;
@@ -445,7 +436,10 @@ pub async fn read_stream_opts(
                             json: String::new(),
                         }
                     }
-                    _ => continue,
+                    _ => {
+                        unknown = Some(unknown.map_or(index, |first| first.min(index)));
+                        continue;
+                    }
                 };
                 blocks.insert(index, new);
             }
@@ -549,6 +543,19 @@ pub async fn read_stream_opts(
         }
         .into());
     }
+    let empty = |b: &Block| matches!(b, Block::Text(text) if text.is_empty());
+    let left_out = blocks.iter().find(|(_, b)| empty(b)).map(|(i, _)| *i);
+    if let Some(first) = left_out.into_iter().chain(unknown).min() {
+        for block in blocks.range(first..).map(|(_, b)| b) {
+            if let Block::Thinking {
+                signature: mark, ..
+            }
+            | Block::Redacted(mark) = block
+            {
+                super::binding::doubt(mark);
+            }
+        }
+    }
     let items = blocks
         .into_values()
         .filter_map(|block| match block {
@@ -610,31 +617,44 @@ impl Provider for AnthropicProvider {
         Box::new(self.clone())
     }
     async fn stream(&self, req: Request<'_>, on_event: EventSink<'_>) -> Result<Response> {
+        let body = self.body(req);
+        match self.send(&body, on_event).await {
+            Err(e) if super::binding::refused(&e, &body) => {
+                self.send(&self.body(req), on_event).await
+            }
+            done => done,
+        }
+    }
+}
+
+impl AnthropicProvider {
+    async fn send(&self, body: &Value, on_event: EventSink<'_>) -> Result<Response> {
         // x-api-key is not an Authorization header: never forward it through
         // redirects (including redirects to another host).
         let client = crate::http::no_redirect_builder()
             .build()
             .context("creating Messages client")?;
-        let body = self.body(req);
         let (request, header_timeout) = super::json_request(
             client
                 .post(format!("{}/messages", self.base_url.trim_end_matches('/')))
                 .header("anthropic-version", VERSION)
                 .header("accept", "text/event-stream"),
-            &body,
+            body,
         )?;
         let mut request = authorize(request, self.api_key.as_deref(), self.bearer);
         for (k, v) in &self.headers {
             request = request.header(k, v);
         }
-        read_stream(
+        let response = read_stream(
             crate::http::send_with_header_timeout(request, header_timeout)
                 .await
                 .context("sending request")?,
             &self.label,
             on_event,
         )
-        .await
+        .await?;
+        super::binding::Prefix::of(body).bind(&response.items);
+        Ok(response)
     }
 }
 
@@ -852,7 +872,7 @@ mod tests {
             "opencode".into(),
             url,
             Some("key".into()),
-            "claude-test".into(),
+            "claude-opus-5".into(),
         )
     }
 
@@ -862,6 +882,7 @@ mod tests {
             "claude-opus-5-6",
             "anthropic/claude-haiku-5.5",
             "claude-fable-5-1",
+            "claude-opus-latest",
         ] {
             assert!(binds_thinking(yes), "{yes}");
         }

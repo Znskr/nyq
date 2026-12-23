@@ -7,7 +7,6 @@ use anyhow::Result;
 use tokio_util::sync::CancellationToken;
 
 use super::compact::Reduced;
-use super::note::with_trailing_note;
 use super::task::NoSubmit;
 use super::{Agent, TurnEnd, Ui};
 use crate::tools::ToolCtx;
@@ -135,8 +134,6 @@ fn time_final_note(max: u64) -> String {
     )
 }
 
-const CONTINUE_NOTE: &str = "\n\nThe previous response was interrupted or cut off. Continue from where you stopped. Do not repeat text you already wrote.";
-
 /// Appended to a reply that a new message from the user stopped.
 const STEERED: &str = "[stopped here: the user sent a new message]";
 
@@ -163,18 +160,10 @@ async fn steered(steering: Option<&dyn super::Steering>) {
 }
 
 impl Agent {
-    /// The system prompt as sent: stable between requests (so providers can
-    /// cache it); per-request state goes in a trailing note instead.
-    pub(super) fn request_system(&self, continue_note: bool) -> String {
-        let mut system = self.system.clone();
-        if let Some(section) = crate::tools::mcp_search::notes_section(&self.tools.mcp_notes()) {
-            system.push_str("\n\n");
-            system.push_str(&section);
-        }
-        if continue_note {
-            system.push_str(CONTINUE_NOTE);
-        }
-        system
+    /// The system prompt as sent. It stays the same between requests, so
+    /// providers can cache it; what changes goes in a note (see `note.rs`).
+    pub(super) fn request_system(&self) -> String {
+        self.system.clone()
     }
 
     /// Whether the turn stops here because the next message needs one of its
@@ -368,6 +357,7 @@ impl Agent {
         let mut time_warned = false;
         let mut time_final_step = None;
         let mut time_exhausted = false;
+        let mut resuming = continue_note;
         for step in 0.. {
             self.events.step = step;
             if cancel.is_cancelled() {
@@ -426,12 +416,13 @@ impl Agent {
             let mut specs = self.advertised();
             // W9: `submit` for a typed task; the `intent` field.
             self.task_specs(&mut specs);
-            let system = self.request_system(continue_note);
+            let system = self.request_system();
             // Older items as pruned by compaction (tier 1), with the images
-            // that fit, then the note.
+            // that fit, then the notes.
+            self.update_note(std::mem::take(&mut resuming));
             let projected = super::compact::project(&self.items, &self.compaction);
             let projected = self.fit_images(projected);
-            let items = with_trailing_note(&projected, &self.trailing_note());
+            let items = self.with_notes(projected);
             let sent_images = super::images::carried(&items);
             if let Some(notice) = self.provider.take_notice() {
                 ui.notice(&notice);

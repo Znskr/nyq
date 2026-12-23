@@ -1958,10 +1958,9 @@ mod tests {
             last.find("[Task]") < last.find("[Recent intents]"),
             "{last}"
         );
-        assert!(
-            last.find("[Recent intents]") < last.find("[Session state]"),
-            "{last}"
-        );
+        // The session state did not change since the first request's note.
+        assert!(!last.contains("[Session state]"), "{last}");
+        assert!(seen[0].last.contains("[Session state]"));
         // A read-only tool gets no intent field.
         f.agent.tools.add(Box::new(ReadOnly));
         let mut specs = f.agent.advertised();
