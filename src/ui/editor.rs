@@ -80,6 +80,8 @@ pub struct Editor {
     anchor: Option<Pos>,
     /// Preferred display column while moving up and down.
     goal: Option<usize>,
+    /// Rows Page Up and Page Down move by.
+    pub page: usize,
     /// Wrap width of the last render, for moving by display rows.
     width: Cell<usize>,
     /// Folded pastes: (placeholder, text), expanded on submit.
@@ -153,6 +155,7 @@ impl Editor {
             kills: Vec::new(),
             anchor: None,
             goal: None,
+            page: 10,
             width: Cell::new(usize::MAX),
             pastes: Vec::new(),
             paste_tainted: false,
@@ -190,6 +193,8 @@ impl Editor {
                 | KeyCode::Down
                 | KeyCode::Home
                 | KeyCode::End
+                | KeyCode::PageUp
+                | KeyCode::PageDown
         );
         let selecting = shift && moving;
         let mut bound = key;
@@ -238,7 +243,9 @@ impl Editor {
                     self.anchor = None;
                     return Action::Copy(self.remove(sel.0, sel.1));
                 }
-                KeyCode::Backspace | KeyCode::Delete => {
+                KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('h')
+                    if ctrl || key.code != KeyCode::Char('h') =>
+                {
                     self.anchor = None;
                     self.remove(sel.0, sel.1);
                     return Action::None;
@@ -263,7 +270,10 @@ impl Editor {
                     self.jump(false);
                 }
                 KeyCode::Backspace => self.backspace(),
+                KeyCode::Char('h') if ctrl && !sup => self.backspace(),
                 KeyCode::Delete => self.delete(),
+                // Unless `dequeue` still has it (see below).
+                KeyCode::Up if alt => self.paragraph(true),
                 KeyCode::Char(c) if !ctrl && !alt && !sup && !c.is_control() => {
                     self.insert(&c.to_string());
                     if !c.is_whitespace() {
@@ -294,7 +304,26 @@ impl Editor {
                 self.esc_armed = !busy && !self.is_empty();
                 return Action::Interrupt;
             }
+            KeyAction::Dequeue if selecting => self.paragraph(true),
             KeyAction::Dequeue => return Action::Dequeue,
+            KeyAction::ParagraphDown => {
+                let at = self.pos();
+                self.paragraph(false);
+                if self.pos() == at && self.anchor.is_none() {
+                    self.recall(false);
+                }
+            }
+            KeyAction::PageUp | KeyAction::PageDown => {
+                let up = act == KeyAction::PageUp;
+                let mut goal = goal;
+                for _ in 0..self.page.max(1) {
+                    if !self.vertical(up, goal) {
+                        self.jump(up);
+                        break;
+                    }
+                    goal = self.goal;
+                }
+            }
             KeyAction::Exit => {
                 if self.is_empty() {
                     return Action::Exit;
@@ -323,7 +352,14 @@ impl Editor {
                 self.kill(self.pos(), end, prev, true);
             }
             KeyAction::DeleteWordForward => self.kill_word_right(prev),
-            KeyAction::DeleteToLineStart => self.kill((self.row, 0), self.pos(), prev, true),
+            KeyAction::DeleteToLineStart => {
+                let start = if self.col == 0 && self.row > 0 {
+                    (self.row - 1, self.lines[self.row - 1].chars().count())
+                } else {
+                    (self.row, 0)
+                };
+                self.kill(start, self.pos(), prev, true);
+            }
             KeyAction::DeleteToLineEnd => {
                 let end = if self.col < self.len() || self.row + 1 == self.lines.len() {
                     (self.row, self.len())
@@ -340,12 +376,12 @@ impl Editor {
             KeyAction::LineStart => self.col = 0,
             KeyAction::LineEnd => self.col = self.len(),
             KeyAction::HistoryPrev => {
-                if !self.vertical(true, goal) && self.anchor.is_none() {
+                if !self.vertical(true, goal) && !self.reach_edge(true) && self.anchor.is_none() {
                     self.recall(true);
                 }
             }
             KeyAction::HistoryNext => {
-                if !self.vertical(false, goal) && self.anchor.is_none() {
+                if !self.vertical(false, goal) && !self.reach_edge(false) && self.anchor.is_none() {
                     self.recall(false);
                 }
             }
@@ -620,12 +656,13 @@ impl Editor {
         head[start..].strip_prefix('@').map(str::to_owned)
     }
 
-    /// Replace the `@query` at the cursor with `@path `.
-    pub fn complete_at(&mut self, path: &str) {
+    /// Replace the `@query` at the cursor with `@path `, or with a folder's
+    /// `@path/` left `open` to go on typing.
+    pub fn complete_at(&mut self, path: &str, open: bool) {
         let Some(query) = self.at_query() else { return };
         let before = (self.lines.clone(), self.pos());
         self.remove((self.row, self.col - query.chars().count() - 1), self.pos());
-        self.insert(&format!("@{path} "));
+        self.insert(&format!("@{path}{}", if open { "" } else { " " }));
         self.record(before);
     }
 
@@ -733,6 +770,34 @@ impl Editor {
         } else {
             self.row = self.lines.len() - 1;
             self.col = self.len();
+        }
+    }
+    /// From the first or last row, go to the start or end of the draft. False
+    /// when the cursor is there already, or an earlier prompt is shown (the
+    /// next key goes on to the next one).
+    fn reach_edge(&mut self, start: bool) -> bool {
+        if self.browsing.is_some() {
+            return false;
+        }
+        let at = self.pos();
+        self.jump(start);
+        self.pos() != at
+    }
+    /// Go to the start of this paragraph, or of the one before it; or to the
+    /// start of the next one (the end of the draft after the last). Blank
+    /// lines separate paragraphs.
+    pub fn paragraph(&mut self, up: bool) {
+        let blank = |r: usize| self.lines[r].trim().is_empty();
+        let starts = |r: &usize| !blank(*r) && (*r == 0 || blank(*r - 1));
+        let at = self.pos();
+        let found = if up {
+            (0..=self.row).rev().filter(starts).find(|r| (*r, 0) < at)
+        } else {
+            (self.row + 1..self.lines.len()).find(starts)
+        };
+        match found {
+            Some(row) => (self.row, self.col) = (row, 0),
+            None => self.jump(up),
         }
     }
     /// Start columns of the display rows that line `row` wraps into.
@@ -1262,6 +1327,8 @@ mod tests {
         assert_eq!(e.text(), "draft\n界🙂");
         assert_eq!((e.row, e.col), (0, 4));
         plain(&mut e, Up);
+        assert_eq!(e.pos(), (0, 0), "the start first, then the history");
+        plain(&mut e, Up);
         assert_eq!(e.text(), "newer");
         plain(&mut e, Up);
         plain(&mut e, Up);
@@ -1682,6 +1749,8 @@ mod tests {
         plain(&mut e, Up);
         plain(&mut e, Up);
         plain(&mut e, Up);
+        assert_eq!(e.pos(), (0, 0));
+        plain(&mut e, Up);
         assert_eq!(e.text(), "old");
         // From the extra row after a full row, Up lands on that row's start.
         e.set_text("abcdefgh\nx");
@@ -1695,6 +1764,44 @@ mod tests {
         e.col = 7;
         plain(&mut e, Up);
         assert_eq!(e.pos(), (0, 3));
+    }
+
+    #[test]
+    fn paragraphs_pages_and_line_joins() {
+        let mut e = Editor::new(vec!["old".into()], vec![]);
+        e.set_text("one\ntwo\n\n\nthree\nfour");
+        let alt = |e: &mut Editor, code| key(e, code, M::ALT);
+        assert_eq!(alt(&mut e, Up), Action::Dequeue, "the queue comes first");
+        e.paragraph(true);
+        assert_eq!(e.pos(), (4, 0));
+        e.paragraph(true);
+        assert_eq!(e.pos(), (0, 0));
+        alt(&mut e, Down);
+        assert_eq!(e.pos(), (4, 0));
+        alt(&mut e, Down);
+        assert_eq!(e.pos(), (5, 4));
+        key(&mut e, Up, M::ALT | M::SHIFT);
+        assert_eq!(ctrl(&mut e, 'c'), Action::Copy("three\nfour".into()));
+        e.page = 3;
+        e.jump(false);
+        plain(&mut e, PageUp);
+        assert_eq!(e.row, 2);
+        plain(&mut e, PageUp);
+        assert_eq!(e.pos(), (0, 0));
+        plain(&mut e, PageDown);
+        assert_eq!(e.row, 3);
+
+        e.set_text("ab\ncd");
+        plain(&mut e, Home);
+        ctrl(&mut e, 'u');
+        assert_eq!((e.text().as_str(), e.pos()), ("abcd", (0, 2)));
+        ctrl(&mut e, 'h');
+        assert_eq!(e.text(), "acd");
+        key(&mut e, Delete, M::SUPER);
+        assert_eq!(e.text(), "a");
+        e.set_text("one two");
+        key(&mut e, Backspace, M::CONTROL);
+        assert_eq!(e.text(), "one ");
     }
 
     #[test]
@@ -1751,7 +1858,7 @@ mod tests {
         let mut e = Editor::default();
         e.set_text("see @src/ma");
         assert_eq!(e.at_query().as_deref(), Some("src/ma"));
-        e.complete_at("src/main.rs");
+        e.complete_at("src/main.rs", false);
         assert_eq!(e.text(), "see @src/main.rs ");
         assert_eq!(e.at_query(), None);
         ctrl(&mut e, '_');

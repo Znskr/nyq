@@ -1019,7 +1019,7 @@ async fn converse(
         // A prompt given with `-r` waits in the editor until a session is picked.
         tui.screen().editor.set_text(text.trim());
         text.clear();
-        open_sessions(tui, sessions_dir, agent)?;
+        open_sessions(tui, sessions_dir, agent, false)?;
     }
     let mut pending: std::collections::VecDeque<String> = (!text.trim().is_empty())
         .then_some(text)
@@ -1983,9 +1983,14 @@ async fn resume_session(
     Ok(())
 }
 
-/// Open the session picker (this folder's sessions first); without a
-/// terminal, list them.
-fn open_sessions(tui: &Tui, sessions_dir: &std::path::Path, agent: &Agent) -> Result<()> {
+/// Open the session picker, on this folder's sessions or `everywhere`;
+/// without a terminal, list them.
+fn open_sessions(
+    tui: &Tui,
+    sessions_dir: &std::path::Path,
+    agent: &Agent,
+    everywhere: bool,
+) -> Result<()> {
     if !ui::menus_available() {
         ui::list(&session_lines(sessions_dir)?);
         ui::info("  Resume one with /resume ID or /resume last.");
@@ -1993,7 +1998,8 @@ fn open_sessions(tui: &Tui, sessions_dir: &std::path::Path, agent: &Agent) -> Re
     }
     let all = session::list(sessions_dir)?;
     let current = agent.session.as_ref().map(|s| s.id.as_str());
-    tui.screen().open_sessions(all, &agent.cwd, current);
+    tui.screen()
+        .open_sessions(all, &agent.cwd, current, everywhere);
     Ok(())
 }
 
@@ -2118,8 +2124,9 @@ async fn slash(
             }
         }
         "/resume" => match arg.first() {
+            Some(&"all") => open_sessions(tui, sessions_dir, agent, true)?,
             Some(which) => resume_session(agent, sessions_dir, which).await?,
-            None => open_sessions(tui, sessions_dir, agent)?,
+            None => open_sessions(tui, sessions_dir, agent, false)?,
         },
         "/tools" => tool_list::command(agent, tui, &arg),
         "/mcp" => mcp_slash::command(agent, mcp, servers, tui, &arg).await?,

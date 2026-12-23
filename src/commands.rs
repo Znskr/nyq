@@ -227,6 +227,7 @@ pub async fn permissions(agent: &mut Agent, tui: &Tui, home: &Path, args: &[&str
             list_rules(agent);
         }
         ["rules"] => list_rules(agent),
+        ["full", "access"] => apply_mode(home, agent, crate::permissions::Mode::Yolo),
         [name] => match crate::permissions::Mode::parse(name) {
             Some(mode) => apply_mode(home, agent, mode),
             None => ui::error(&format!(
@@ -299,6 +300,19 @@ pub async fn run(cmd: &str, args: &[&str], ctx: Ctx<'_>) -> Result<()> {
         templates,
     } = ctx;
     match cmd {
+        "/settings" if args.first() == Some(&"startup-scrollback") => {
+            let on = match args[1..] {
+                [] => !settings::current().startup_scrollback,
+                ["on"] => true,
+                ["off"] => false,
+                _ => anyhow::bail!("Use: /settings startup-scrollback [on|off]."),
+            };
+            persist(home, |s| s.startup_scrollback = on)?;
+            ui::info(&format!(
+                "  Startup scrollback {}.",
+                if on { "on" } else { "off" }
+            ));
+        }
         "/settings" if ui::menu_or_hint(SETTINGS_HINT) => tui.screen().open_settings(Category::All),
         "/settings" => {}
         "/statusline" if args.is_empty() && ui::menu_or_hint(SETTINGS_HINT) => {

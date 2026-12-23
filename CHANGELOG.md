@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Keys and pickers.** `@` finds folders too: `Tab` opens one, `Enter` takes it. `Ctrl+J`
+  and `Ctrl+K` move in menus. `↑` on an empty input takes a queued message back, and goes to
+  the start of a draft before the history. New: `Alt+↑`/`Alt+↓` by paragraph, `PgUp`/`PgDn`
+  in a long input, `Ctrl+H`, `Ctrl+Backspace`, `Cmd+R` and `/resume all`. `Ctrl+C` on an
+  approval now answers no and lets the turn go on; `Esc` still stops it.
 - **MCP servers, easier to set up.** `nyq mcp add NAME URL` signs in when the server asks
   (`--no-login` skips it), `login --no-browser` works over SSH, and `show`, `approve` and
   `reject` are new; `add` and `remove` take `--project`. `/mcp` opens a menu, signing in

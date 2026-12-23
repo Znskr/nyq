@@ -398,7 +398,7 @@ The input always accepts text, even while nyq is working:
 |---|---|
 | `Enter` | send; while working, **steer**: nyq stops the reply it is writing, moves a running command to the background, and answers your message next ([steering](#steering-a-running-turn)) |
 | `Alt+Enter` | while working, queue a **follow-up** (runs when the current task is done) |
-| `Alt+↑` | pull the newest queued message back into the input to edit; press again for the next |
+| `↑` on an empty input, `Alt+↑` | pull the newest queued message back into the input to edit; press again for the next |
 | `Esc` twice | interrupt (queued messages return to the input); when idle, clear the input |
 | `Ctrl+P` or `/model` | **model switcher**: every model from nyq Pro (when signed in), local Ollama, the configured OpenAI-compatible endpoint, each hosted provider with a key and each saved compatible provider; `Tab` switches provider tab, type to filter (words, or letters in order: `gpt55`) |
 | `/model ID\|QUERY [effort] [fast\|normal]` | switch directly: an exact id (`gpt-5.5`, `opencode/claude-sonnet-5`) or the only model matching a search; several matches open the switcher filtered by it. The effort and fast mode are checked against what the model offers (`/model gpt-5.5 high fast`). An id no provider lists is set on the current provider |
@@ -411,12 +411,14 @@ The input always accepts text, even while nyq is working:
 | `Ctrl+O` or `/transcript` | **full transcript**: the whole conversation with expanded tool output, full screen; `↑↓`/`PgUp`/`PgDn`/`Home`/`End` or the mouse wheel scroll, `←`/`→` (or `Tab`) switch between the compact and full view, `/` or `Ctrl+F` searches, `n`/`N` jump between matches, `q`/`Esc` closes |
 | `Ctrl+V` or `/paste` | attach an image from the clipboard (wl-paste, xclip, pngpaste or PowerShell) |
 | `Shift+Enter` / `Ctrl+J` / trailing `\` | newline |
-| `↑` / `↓`, `Ctrl+N` | move by screen row (keeping the column) in a long input; history on the first/last row, this workspace's prompts first |
+| `↑` / `↓`, `Ctrl+N` | move by screen row (keeping the column) in a long input; on the first/last row go to the start/end, then through the history, this workspace's prompts first |
 | `Ctrl+X`, `↓` on an empty input, or `/instances` | list the open conversations and switch between them (see [several conversations](#several-conversations)) |
 | `/launch`, `/close` | open another conversation in this folder; close this one |
+| `Cmd+R` or `/resume all` | saved sessions of every workspace (the terminal has to pass on `Cmd`; the input has to be empty) |
+| `Ctrl+J` / `Ctrl+K` in a menu | down / up, like the arrow keys |
 | `Ctrl+R` | search history backwards (type to refine, `Ctrl+R` again for older, `Esc` or `Ctrl+G` restores the draft) |
 | `/` | command menu: exact, then prefix, then substring matches (`/ode` finds `/model`), then letters in order (`/mdl`) and aliases, scrolling over every command; after a command and a space it offers its subcommands (`/permissions `, `/mcp `, `/allowlist local `, …). `↑↓` + `Enter` runs, `Tab` completes; skills follow the commands |
-| `@` | **file picker**: fuzzy search over workspace files (ignore files apply); `Tab` or `Enter` inserts `@path`, `Esc` closes |
+| `@` | **file picker**: search over workspace files and folders (ignore files apply), exact names first, then the start of a name, whole words and scattered letters; `Enter` inserts `@path`, `Tab` does too but opens a folder to search in it, `Esc` closes |
 | `$` | skill picker: inserts `$skill-name`, which sends that skill's `SKILL.md` with your message |
 | `/help` | every command by category (General, Session, Account, Model, Appearance, Security, Workspace, Media, Agents, Extensions, Product): `Tab`/`Shift+Tab` picks a category, type to filter, `Enter` runs |
 | `Ctrl+G` | when the status line says `update ready`, reload into the installed upgrade on the same conversation (see [upgrades](#upgrades)) |
@@ -431,9 +433,12 @@ Editing keys in the input:
 |---|---|
 | `Ctrl+A` / `Ctrl+E`, `Home` / `End` | start / end of the line |
 | `Ctrl+Home` / `Ctrl+End`, `Alt+<` / `Alt+>` | start / end of the whole input |
+| `Alt+↑` / `Alt+↓` | previous / next paragraph (`Alt+↑` takes back a queued message first) |
+| `PgUp` / `PgDn` | a page up / down in a long input |
 | `Ctrl+B` / `Ctrl+F`, `Alt+B` / `Alt+F`, `Ctrl+←` / `Ctrl+→` | character / word left and right |
-| `Ctrl+W`, `Alt+Backspace` / `Alt+D`, `Ctrl+Delete` | delete the word before / after the cursor |
-| `Ctrl+U` / `Ctrl+K` | delete to the start / end of the line (at the end, `Ctrl+K` joins the next line) |
+| `Backspace`, `Ctrl+H` | delete the character before the cursor |
+| `Ctrl+W`, `Alt+Backspace`, `Ctrl+Backspace` / `Alt+D`, `Ctrl+Delete` | delete the word before / after the cursor |
+| `Ctrl+U` / `Ctrl+K` | delete to the start / end of the line (at the start, `Ctrl+U` joins the line above; at the end, `Ctrl+K` joins the next) |
 | `Ctrl+Y` | paste back the last text deleted with the keys above (consecutive deletes join) |
 | `Ctrl+_` | undo; `Alt+_` or `Ctrl+Shift+Z` redo |
 | `Shift+←→↑↓`, `Shift+Home/End` | select; typing or `Backspace` replaces it, `Ctrl+C` copies, `Ctrl+X` cuts (system clipboard and OSC 52) |
@@ -899,6 +904,7 @@ next start.
 | `expand_tools` | `ctrl+o` | full transcript with every tool call (and the review of a pending approval); the same key closes it |
 | `paste_image` | `ctrl+v` | attach an image from the clipboard |
 | `model_menu` | `ctrl+p` | model switcher |
+| `all_sessions` | `super+r` | saved sessions of every workspace |
 | `cycle_effort` | `ctrl+t` | next reasoning effort |
 | `cycle_permissions` | `shift+tab` | next permission mode, for this session |
 | `redraw` | `ctrl+l` | redraw the input area |
@@ -909,9 +915,11 @@ next start.
 | `interrupt` | `esc` | twice: interrupt, or clear an idle input |
 | `clear` | `ctrl+c` | clear the input; on an empty input interrupt, or twice to quit |
 | `exit` | `ctrl+d` | quit on an empty input; otherwise delete the next character |
-| `dequeue` | `alt+up` | pull the newest queued message back into the input |
+| `dequeue` | `alt+up` | pull the newest queued message back into the input; with none, the previous paragraph |
+| `paragraph_down` | `alt+down` | next paragraph; on the last one, newer prompt |
+| `page_up`, `page_down` | `pageup` / `pagedown` | a page up / down in a long input |
 | `history_search` | `ctrl+r` | reverse history search (again for older matches) |
-| `history_prev`, `history_next` | `up` / `down`, `ctrl+n` | move by row; history on the first/last row |
+| `history_prev`, `history_next` | `up` / `down`, `ctrl+n` | move by row; on the first/last row the start/end, then history |
 | `complete` | `tab` | complete a command |
 | `undo` | `ctrl+_`, `ctrl+7`, `ctrl+-`, `super+z` | undo |
 | `redo` | `alt+_`, `ctrl+shift+z`, `super+shift+z` | redo |
@@ -919,10 +927,10 @@ next start.
 | `word_left`, `word_right` | `ctrl+left`, `alt+left`, `alt+b` / `ctrl+right`, `alt+right`, `alt+f` | word left / right |
 | `line_start`, `line_end` | `home`, `ctrl+a`, `super+left` / `end`, `ctrl+e`, `super+right` | start / end of the line |
 | `input_start`, `input_end` | `ctrl+home`, `super+up`, `super+home`, `alt+<` / `ctrl+end`, `super+down`, `super+end`, `alt+>` | start / end of the input |
-| `delete_word` | `alt+backspace`, `ctrl+w` | delete the word before the cursor |
+| `delete_word` | `alt+backspace`, `ctrl+w`, `ctrl+backspace` | delete the word before the cursor |
 | `delete_word_forward` | `alt+d`, `ctrl+delete`, `alt+delete` | delete the word after the cursor |
-| `delete_to_line_start` | `ctrl+u`, `super+backspace` | delete to the start of the line |
-| `delete_to_line_end` | `ctrl+k` | delete to the end of the line |
+| `delete_to_line_start` | `ctrl+u`, `super+backspace` | delete to the start of the line, or join it to the line above |
+| `delete_to_line_end` | `ctrl+k`, `super+delete` | delete to the end of the line |
 | `yank` | `ctrl+y` | paste back the last deleted text |
 
 Bindings match their modifiers exactly (`ctrl+o` is not `ctrl+alt+o`). The
@@ -933,9 +941,10 @@ in the file replaces its variants too, and a default key you move to another
 action takes its variants with it. `Shift` with an arrow, `Home` or `End` still
 selects while moving like the bound key.
 Some keys stay fixed: approval prompts (`y`/`a`/`s`/`l`/`n`, digits, `Enter`,
-`Tab` for a note, `v` to review, `Esc`/`Ctrl+C`/`Ctrl+D` to deny), questions and
-secret prompts, everything inside menus and pickers (`↑↓`, `Enter`, `Tab`, `Esc`
-in `/`, `@`, `/model`, `/settings`, `/help`, the transcript viewer), `Esc`/`Ctrl+G`/`Ctrl+C`
+arrows, `Tab` for a note, `v` to review, `Ctrl+C` to answer no, `Esc` to deny and stop the turn), questions and
+secret prompts, everything inside menus and pickers (`↑↓`, `Ctrl+J`/`Ctrl+K`, `Enter`, `Tab`, `Esc`
+in `/`, `@`, `/model`, `/settings`, `/help`, the transcript viewer; in the `/` and `@`
+popups a key you set in the file wins), `Esc`/`Ctrl+G`/`Ctrl+C`
 during a history search, `Backspace`/`Delete`, and with a selection `Ctrl+C`/`Ctrl+X`
 (copy/cut) and `Super+A` (select all). Modified keys never answer an approval,
 whatever they are bound to.

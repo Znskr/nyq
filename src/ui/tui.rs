@@ -940,6 +940,7 @@ impl Screen {
     pub(super) fn set_size(&mut self, w: u16, h: u16) {
         self.width = (w as usize).max(1);
         self.height = (h as usize).max(1);
+        self.editor.page = self.height.saturating_sub(4).max(1);
     }
 
     /// Give the terminal to another conversation's screen.
@@ -1878,6 +1879,9 @@ impl Screen {
             rows.extend(m.render(w, self.height));
             return true;
         }
+        let mut shown_rows = MENU_ROWS;
+        // The characters of each label that match what was typed.
+        let mut marks: Vec<Vec<usize>> = Vec::new();
         let (header, items, selected, keys): (String, Vec<MenuItem>, usize, Vec<(&str, &str)>) =
             if let Some(m) = &self.instances {
                 let open = instances::rows();
@@ -2230,19 +2234,39 @@ impl Screen {
                     paint(fg(BRIGHT).bold(), "Files"),
                     paint(fg(GRAY), &found.len().to_string())
                 );
+                let folder = found
+                    .get(self.file_selected.min(found.len() - 1))
+                    .is_some_and(super::files::Hit::is_folder);
+                if self.height >= 24 {
+                    shown_rows = 10;
+                }
                 let items = found
                     .into_iter()
-                    .map(|f| MenuItem {
-                        label: sanitize_text(&f),
-                        detail: String::new(),
-                        tag: String::new(),
+                    .map(|f| {
+                        let label = sanitize_text(&f.path);
+                        // Marks fit only a path that is shown as it is.
+                        marks.push(if label == f.path { f.at } else { Vec::new() });
+                        MenuItem {
+                            label,
+                            detail: String::new(),
+                            tag: String::new(),
+                        }
                     })
                     .collect();
                 (
                     header,
                     items,
                     self.file_selected,
-                    vec![("↑↓", "Navigate"), ("Tab", "Insert"), ("Esc", "Close")],
+                    if folder {
+                        vec![
+                            ("↑↓", "Navigate"),
+                            ("Tab", "Open"),
+                            ("Enter", "Insert"),
+                            ("Esc", "Close"),
+                        ]
+                    } else {
+                        vec![("↑↓", "Navigate"), ("Tab", "Insert"), ("Esc", "Close")]
+                    },
                 )
             } else {
                 let s = self.editor.suggestions();
@@ -2310,7 +2334,7 @@ impl Screen {
             rows.push(paint(fg(GRAY), "  No saved sessions found."));
         }
         let selected = selected.min(items.len().saturating_sub(1));
-        let start = selected.saturating_sub(MENU_ROWS - 1);
+        let start = selected.saturating_sub(shown_rows - 1);
         let label_w = items
             .iter()
             .map(|i| i.label.chars().count())
@@ -2318,7 +2342,7 @@ impl Screen {
             .unwrap_or(0)
             .min(32)
             + 3;
-        for (i, item) in items.iter().enumerate().skip(start).take(MENU_ROWS) {
+        for (i, item) in items.iter().enumerate().skip(start).take(shown_rows) {
             let sel = i == selected;
             let lead = if sel {
                 paint(fg(BRIGHT), "› ")
@@ -2338,10 +2362,18 @@ impl Screen {
             } else {
                 format!("{label:<label_w$}")
             };
-            let label = if sel {
-                paint(fg(BRIGHT).bold(), &label)
-            } else {
-                paint(fg(MID), &label)
+            let base = if sel { fg(BRIGHT).bold() } else { fg(MID) };
+            let label = match marks.get(i) {
+                Some(at) if !at.is_empty() => {
+                    let on = (0..label.chars().count()).map(|c| at.contains(&c));
+                    super::menu::highlight_at(
+                        &label,
+                        on.collect(),
+                        base,
+                        fg(YELLOW).bold().underline(),
+                    )
+                }
+                _ => paint(base, &label),
             };
             let room = w.saturating_sub(label_w + 4 + tag_w);
             let left = format!(
@@ -2354,7 +2386,7 @@ impl Screen {
         let range = if items.is_empty() {
             String::new()
         } else {
-            format!("{}–{}", start + 1, (start + MENU_ROWS).min(items.len()))
+            format!("{}–{}", start + 1, (start + shown_rows).min(items.len()))
         };
         rows.push(spread(&hints(&keys), &paint(fg(GRAY), &range), w));
         true
@@ -2903,6 +2935,8 @@ impl Screen {
         self.paused = Duration::ZERO;
         self.pause_start = None;
         self.compacting = None;
+        // The turn may have added or removed files.
+        self.files = None;
         self.tally.clear();
         self.turn_tokens = (0, 0);
         if self.closing {
@@ -3030,7 +3064,13 @@ impl Screen {
     }
 
     /// Open the session picker over `all` (as from `session::list`).
-    pub fn open_sessions(&mut self, all: Vec<Meta>, cwd: &std::path::Path, current: Option<&str>) {
+    pub fn open_sessions(
+        &mut self,
+        all: Vec<Meta>,
+        cwd: &std::path::Path,
+        current: Option<&str>,
+        everywhere: bool,
+    ) {
         self.menu = None;
         self.settings = None;
         self.modes = None;
@@ -3040,7 +3080,9 @@ impl Screen {
         self.skills = None;
         self.tools_menu = None;
         self.mcp_menu = None;
-        self.sessions = Some(SessionMenu::new(all, cwd, current));
+        let mut menu = SessionMenu::new(all, cwd, current);
+        menu.all |= everywhere;
+        self.sessions = Some(menu);
         self.redraw();
     }
 
@@ -3565,7 +3607,7 @@ impl Screen {
     }
 
     /// Files matching the `@word` at the cursor while the picker is open.
-    fn file_matches(&self) -> Option<Vec<String>> {
+    fn file_matches(&self) -> Option<Vec<super::files::Hit>> {
         let query = self.editor.at_query().filter(|_| !self.files_closed)?;
         let found = super::files::matches(self.files.as_ref()?, &query, 50);
         (!found.is_empty()).then_some(found)
@@ -3584,6 +3626,18 @@ impl Screen {
             _ => return false,
         }
         true
+    }
+
+    /// The newest queued message comes back first, ahead of the draft.
+    fn dequeue_newest(&mut self) {
+        if let Some((_, text)) = self.queue.pop() {
+            let draft = self.editor.text();
+            self.editor.set_text(&if draft.is_empty() {
+                text
+            } else {
+                format!("{text}\n\n{draft}")
+            });
+        }
     }
 
     /// Images stay while the input or a queued message has their token.
@@ -3835,8 +3889,9 @@ impl Screen {
             }
             return self.open_instances();
         }
+        let list = self.keys.in_list(key, false);
         if self.instances.is_some() {
-            return self.on_instances_key(key);
+            return self.on_instances_key(list);
         }
         if self.approval.is_some() && self.viewer.is_some() {
             // The full-screen review (or transcript) is over the prompt.
@@ -3868,9 +3923,12 @@ impl Screen {
                 self.redraw();
                 return;
             }
-            if key.code == KeyCode::Esc
-                || (ctrl && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('c')))
-            {
+            if ctrl && key.code == KeyCode::Char('c') {
+                // No, and the turn goes on: Esc is the one that stops it.
+                let _ = a.reply.send((Approval::No, None));
+                return self.redraw();
+            }
+            if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('d')) {
                 if ctrl && key.code == KeyCode::Char('d') && !self.confirm_quit() {
                     self.approval = Some(a);
                     return self.redraw();
@@ -3888,8 +3946,12 @@ impl Screen {
             let page = MAX_PREVIEW - 1;
             let mut moved = true;
             match key.code {
-                KeyCode::Up => a.selected = Some(a.selected.map_or(n - 1, |i| (i + n - 1) % n)),
-                KeyCode::Down => a.selected = Some(a.selected.map_or(0, |i| (i + 1) % n)),
+                KeyCode::Up | KeyCode::Left => {
+                    a.selected = Some(a.selected.map_or(n - 1, |i| (i + n - 1) % n))
+                }
+                KeyCode::Down | KeyCode::Right => {
+                    a.selected = Some(a.selected.map_or(0, |i| (i + 1) % n))
+                }
                 KeyCode::PageUp => a.scroll = a.scroll.saturating_sub(page),
                 KeyCode::PageDown => a.scroll = a.scroll.saturating_add(page),
                 _ => moved = false,
@@ -3942,34 +4004,34 @@ impl Screen {
             return self.on_viewer_key(key);
         }
         if self.menu.is_some() {
-            return self.on_menu_key(key, commands);
+            return self.on_menu_key(list, commands);
         }
         if self.settings.is_some() {
-            return self.on_settings_key(key, commands);
+            return self.on_settings_key(list, commands);
         }
         if self.efforts.is_some() {
-            return self.on_efforts_key(key, commands);
+            return self.on_efforts_key(list, commands);
         }
         if self.modes.is_some() {
-            return self.on_modes_key(key, commands);
+            return self.on_modes_key(list, commands);
         }
         if self.themes.is_some() {
-            return self.on_themes_key(key);
+            return self.on_themes_key(list);
         }
         if self.help.is_some() {
-            return self.on_help_key(key, commands);
+            return self.on_help_key(list, commands);
         }
         if self.skills.is_some() {
-            return self.on_skills_key(key, commands);
+            return self.on_skills_key(list, commands);
         }
         if self.tools_menu.is_some() {
-            return self.on_tools_key(key, commands);
+            return self.on_tools_key(list, commands);
         }
         if self.mcp_menu.is_some() {
-            return self.on_mcp_key(key, commands);
+            return self.on_mcp_key(list, commands);
         }
         if self.sessions.is_some() {
-            return self.on_sessions_key(key, commands);
+            return self.on_sessions_key(list, commands);
         }
         if self.question.is_some() {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
@@ -3993,7 +4055,12 @@ impl Screen {
         if let Some(q) = &mut self.question {
             let n = q.options.len().max(1);
             let arrows = self.editor.is_empty() || q.menu.is_some();
-            match key.code {
+            let code = if q.menu.is_some() {
+                list.code
+            } else {
+                key.code
+            };
+            match code {
                 KeyCode::Up if arrows => q.selected = q.selected.checked_sub(1).unwrap_or(n - 1),
                 KeyCode::Down if arrows => q.selected = (q.selected + 1) % n,
                 KeyCode::Char(d @ '1'..='9')
@@ -4039,6 +4106,18 @@ impl Screen {
                 let _ = commands.send(Command::Submit("/model".into()));
                 return;
             }
+            Some(KeyAction::AllSessions) => {
+                if self.is_busy() {
+                    self.hint = Some("Saved sessions open once this turn ends".into());
+                    return self.redraw();
+                }
+                if !self.editor.is_empty() {
+                    self.hint = Some("Send or clear your draft first".into());
+                    return self.redraw();
+                }
+                let _ = commands.send(Command::Submit("/resume all".into()));
+                return;
+            }
             Some(KeyAction::CycleEffort) => {
                 if self.is_busy() && !self.footer.efforts.is_empty() {
                     // The app loop repeats this step once the turn ends.
@@ -4079,9 +4158,10 @@ impl Screen {
         }
         // The `@` file picker takes arrows, Tab, Enter and Esc while it shows.
         let searching = self.editor.searching();
+        let popup = self.keys.in_list(key, true);
         if let Some(found) = self.file_matches().filter(|_| !searching) {
             let n = found.len();
-            match key.code {
+            match popup.code {
                 KeyCode::Up => {
                     self.file_selected = self.file_selected.checked_sub(1).unwrap_or(n - 1);
                     return self.redraw();
@@ -4091,8 +4171,9 @@ impl Screen {
                     return self.redraw();
                 }
                 KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => {
-                    self.editor
-                        .complete_at(&found[self.file_selected.min(n - 1)]);
+                    let pick = &found[self.file_selected.min(n - 1)];
+                    let open = pick.is_folder() && key.code == KeyCode::Tab;
+                    self.editor.complete_at(&pick.path, open);
                     self.file_selected = 0;
                     return self.redraw();
                 }
@@ -4111,7 +4192,7 @@ impl Screen {
         };
         if !suggestions.is_empty() {
             let pick = &suggestions[self.slash_selected.min(suggestions.len() - 1)];
-            match key.code {
+            match popup.code {
                 KeyCode::Up => {
                     self.slash_selected = self
                         .slash_selected
@@ -4181,6 +4262,15 @@ impl Screen {
         }
         let busy = self.is_busy();
         let was_empty = self.editor.is_empty();
+        // Up takes a waiting message back before it goes to the history.
+        if was_empty
+            && !searching
+            && !self.queue.is_empty()
+            && self.keys.matches(KeyAction::HistoryPrev, &key)
+        {
+            self.dequeue_newest();
+            return self.redraw();
+        }
         let again = self
             .interrupt_armed
             .take()
@@ -4277,17 +4367,8 @@ impl Screen {
                 self.interrupt();
                 let _ = commands.send(Command::Exit);
             }
-            Action::Dequeue => {
-                // The newest queued message comes back first, ahead of the draft.
-                if let Some((_, text)) = self.queue.pop() {
-                    let draft = self.editor.text();
-                    self.editor.set_text(&if draft.is_empty() {
-                        text
-                    } else {
-                        format!("{text}\n\n{draft}")
-                    });
-                }
-            }
+            Action::Dequeue if self.queue.is_empty() => self.editor.paragraph(true),
+            Action::Dequeue => self.dequeue_newest(),
         }
         if let Some(status) = self.editor.search_status() {
             self.hint = Some(status);
@@ -6590,6 +6671,62 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_answers_no_and_keeps_the_turn() {
+        let mut s = screen();
+        let cancel = CancellationToken::new();
+        s.cancel = Some(cancel.clone());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (answer, mut reply) = oneshot::channel();
+        let mut a = pending_approval(answer, None);
+        a.note = "not sent".into();
+        s.approval = Some(a);
+        s.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), &tx);
+        assert_eq!(s.approval.as_ref().unwrap().selected, Some(0));
+        s.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), &tx);
+        assert!(s.approval.as_ref().unwrap().selected > Some(0), "wraps");
+        s.on_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert_eq!(reply.try_recv().unwrap(), (Approval::No, None));
+        assert!(s.approval.is_none() && !cancel.is_cancelled());
+    }
+
+    #[test]
+    fn list_keys_queue_and_sessions_shortcut() {
+        let mut s = screen();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        s.sessions = Some(SessionMenu::new(
+            vec![meta("a", "/here", 1), meta("b", "/here", 2)],
+            std::path::Path::new("/here"),
+            None,
+        ));
+        s.on_key(ctrl('j'), &tx);
+        assert_eq!(s.sessions.as_ref().unwrap().selected, 1);
+        s.on_key(ctrl('k'), &tx);
+        assert_eq!(s.sessions.as_ref().unwrap().selected, 0);
+        s.on_key(plain(KeyCode::Esc), &tx);
+
+        // Up on an empty input takes a waiting message back; with none it
+        // is the history again.
+        s.editor.push_history("before");
+        s.queue = vec![(Queued::Steer, "waiting".into())];
+        s.on_key(plain(KeyCode::Up), &tx);
+        assert_eq!((s.editor.text().as_str(), s.queue.len()), ("waiting", 0));
+        let sessions = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::SUPER);
+        s.on_key(sessions, &tx);
+        assert!(rx.try_recv().is_err(), "a draft is not left behind");
+        s.editor.set_text("");
+        s.on_key(plain(KeyCode::Up), &tx);
+        assert_eq!(s.editor.text(), "before");
+        s.editor.set_text("");
+        s.on_key(sessions, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Command::Submit(t)) if t == "/resume all"));
+    }
+
+    #[test]
     fn approval_shortcuts_require_plain_or_shift_keys() {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         for ch in "yYaAsSlLnNvV1".chars() {
@@ -7612,9 +7749,19 @@ mod tests {
         // `@` opens the file picker; Tab inserts the pick, Esc closes it.
         s.files = Some(vec!["README.md".into(), "src/main.rs".into()]);
         s.editor.set_text("open @mai");
-        assert_eq!(s.file_matches(), Some(vec!["src/main.rs".to_string()]));
+        assert_eq!(s.file_matches().unwrap()[0].path, "src/main.rs");
         s.on_key(key(KeyCode::Tab), &tx);
         assert_eq!(s.editor.text(), "open @src/main.rs ");
+        // On a folder Tab goes in, and Enter takes the folder itself.
+        s.files = Some(vec!["src/".into(), "src/main.rs".into()]);
+        s.editor.set_text("@sr");
+        s.on_key(key(KeyCode::Tab), &tx);
+        assert_eq!(s.editor.text(), "@src/");
+        assert_eq!(s.file_matches().unwrap()[0].path, "src/main.rs");
+        s.editor.set_text("@sr");
+        s.on_key(key(KeyCode::Enter), &tx);
+        assert_eq!(s.editor.text(), "@src/ ");
+        s.files = Some(vec!["README.md".into(), "src/main.rs".into()]);
         s.editor.set_text("@r");
         s.on_key(key(KeyCode::Down), &tx);
         assert_eq!(s.file_selected, 1);

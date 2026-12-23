@@ -24,6 +24,7 @@ pub enum KeyAction {
     ExpandTools,
     PasteImage,
     ModelMenu,
+    AllSessions,
     CycleEffort,
     CyclePermissions,
     Instances,
@@ -36,6 +37,9 @@ pub enum KeyAction {
     Clear,
     Exit,
     Dequeue,
+    ParagraphDown,
+    PageUp,
+    PageDown,
     HistorySearch,
     HistoryPrev,
     HistoryNext,
@@ -113,6 +117,13 @@ pub const SPECS: &[Spec] = &[
         Global,
         &["ctrl+p"],
         "Switch model (/model)",
+    ),
+    spec(
+        A::AllSessions,
+        "all_sessions",
+        Global,
+        &["super+r"],
+        "Saved sessions of every workspace (/resume all)",
     ),
     spec(
         A::CycleEffort,
@@ -196,7 +207,28 @@ pub const SPECS: &[Spec] = &[
         "dequeue",
         Editor,
         &["alt+up"],
-        "Move the newest queued message back into the input",
+        "Move the newest queued message back into the input; with none, the previous paragraph",
+    ),
+    spec(
+        A::ParagraphDown,
+        "paragraph_down",
+        Editor,
+        &["alt+down"],
+        "Next paragraph; on the last one, the newer prompt",
+    ),
+    spec(
+        A::PageUp,
+        "page_up",
+        Editor,
+        &["pageup"],
+        "Up a page in a long input",
+    ),
+    spec(
+        A::PageDown,
+        "page_down",
+        Editor,
+        &["pagedown"],
+        "Down a page in a long input",
     ),
     spec(
         A::HistorySearch,
@@ -210,14 +242,14 @@ pub const SPECS: &[Spec] = &[
         "history_prev",
         Editor,
         &["up"],
-        "Up a row; on the first row, the older prompt",
+        "Up a row; on the first row, the start, then the older prompt. On an empty input, takes back a queued message",
     ),
     spec(
         A::HistoryNext,
         "history_next",
         Editor,
         &["down", "ctrl+n"],
-        "Down a row; on the last row, the newer prompt",
+        "Down a row; on the last row, the end, then the newer prompt",
     ),
     spec(
         A::Complete,
@@ -300,7 +332,7 @@ pub const SPECS: &[Spec] = &[
         A::DeleteWord,
         "delete_word",
         Editor,
-        &["alt+backspace", "ctrl+w"],
+        &["alt+backspace", "ctrl+w", "ctrl+backspace"],
         "Delete the previous word",
     ),
     spec(
@@ -315,13 +347,13 @@ pub const SPECS: &[Spec] = &[
         "delete_to_line_start",
         Editor,
         &["ctrl+u", "super+backspace"],
-        "Delete to the start of the line",
+        "Delete to the start of the line (joins at the start)",
     ),
     spec(
         A::DeleteToLineEnd,
         "delete_to_line_end",
         Editor,
-        &["ctrl+k"],
+        &["ctrl+k", "super+delete"],
         "Delete to the end of the line (joins at the end)",
     ),
     spec(
@@ -447,7 +479,6 @@ pub const VARIANTS: &[(KeyAction, &[&str])] = &[
     (
         A::HistoryNext,
         &[
-            "alt+down",
             "ctrl+down",
             "ctrl+alt+down",
             "ctrl+shift+n",
@@ -927,6 +958,30 @@ impl Keymap {
         &self.keys[index(action)]
     }
 
+    /// `key` as a list reads it: Ctrl+K and Ctrl+J move, Ctrl+H deletes. In
+    /// the popups of the input (`popup`) a key set in keybindings.toml keeps
+    /// what it was set to.
+    pub fn in_list(&self, key: KeyEvent, popup: bool) -> KeyEvent {
+        let code = match key.code {
+            KeyCode::Char('k') => KeyCode::Up,
+            KeyCode::Char('j') => KeyCode::Down,
+            KeyCode::Char('h') => KeyCode::Backspace,
+            _ => return key,
+        };
+        let chord = Chord::of(&key);
+        let set = |(keys, custom): (&Vec<Chord>, &bool)| *custom && keys.contains(&chord);
+        if chord.mods != KeyModifiers::CONTROL
+            || (popup && self.keys.iter().zip(&self.custom).any(set))
+        {
+            return key;
+        }
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            ..key
+        }
+    }
+
     pub fn matches(&self, action: KeyAction, key: &KeyEvent) -> bool {
         self.keys(action).contains(&Chord::of(key))
     }
@@ -1333,6 +1388,30 @@ mod tests {
         })
     }
 
+    /// Keys that changed on purpose: the first two deleted one character,
+    /// and Alt+Down still goes to the newer prompt on the last paragraph.
+    const CHANGED: &[&str] = &[
+        "ctrl+backspace",
+        "super+delete",
+        "alt+down",
+        "alt+shift+down",
+    ];
+
+    #[test]
+    fn list_keys_yield_to_the_file_only_in_popups() {
+        let j = ev(Char('j'), M::CONTROL);
+        let (k, _) = Keymap::parse("newline = \"ctrl+j\"");
+        assert_eq!(k.in_list(j, false).code, Down);
+        assert_eq!(k.in_list(j, true), j, "the file binds it");
+        let k = Keymap::default();
+        assert_eq!(k.in_list(j, true), ev(Down, M::NONE));
+        let up = ev(Char('k'), M::CONTROL);
+        assert_eq!(k.in_list(up, true), ev(Up, M::NONE));
+        for typed in [ev(Char('j'), M::NONE), ev(Char('j'), M::CONTROL | M::ALT)] {
+            assert_eq!(k.in_list(typed, false), typed);
+        }
+    }
+
     /// Every key that did something before still does the same by default
     /// (the old checks ignored extra modifiers, so the defaults list them).
     #[test]
@@ -1363,12 +1442,9 @@ mod tests {
                 }
                 let now = new_action(&k, ev(code, m));
                 if let Some(old) = old_action(code, m) {
-                    if old != now {
-                        missing.push(format!(
-                            "MISSING {:?} {}",
-                            old,
-                            Chord::of(&ev(code, m)).label()
-                        ));
+                    let label = Chord::of(&ev(code, m)).label();
+                    if old != now && !CHANGED.contains(&label.as_str()) {
+                        missing.push(format!("MISSING {:?} {}", old, label));
                     }
                 }
             }

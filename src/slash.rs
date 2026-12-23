@@ -342,7 +342,15 @@ const USAGE: &[ArgOption] = &[
     ("month", "since the first of this month", false),
     ("30d", "the last 30 days", false),
 ];
-const RESUME: &[ArgOption] = &[("last", "the newest conversation here", false)];
+const RESUME: &[ArgOption] = &[
+    ("last", "the newest conversation here", false),
+    ("all", "choose from every workspace", false),
+];
+const SETTINGS: &[ArgOption] = &[(
+    "startup-scrollback",
+    "keep earlier shell output above nyq: on or off",
+    false,
+)];
 const NYQ_PRO: &[ArgOption] = &[("zalthar", "nyq Pro", false)];
 
 /// Completions for the next argument of `cmd`, given the words already
@@ -380,6 +388,7 @@ pub fn arg_options(cmd: &str, prior: &[&str]) -> &'static [ArgOption] {
         ("/memory", []) => MEMORY,
         ("/usage", []) => USAGE,
         ("/resume", []) => RESUME,
+        ("/settings", []) => SETTINGS,
         ("/login" | "/logout", []) => NYQ_PRO,
         _ => &[],
     }
