@@ -315,6 +315,7 @@ impl Agent {
             return Ok(TurnEnd::Done);
         };
         self.push_counted(input);
+        ui.accepted();
         let naming = self.start_naming();
         let end = self.drive(ui, cancel, false).await;
         self.finish_naming(naming, matches!(end, Ok(TurnEnd::Done)))
@@ -355,6 +356,17 @@ impl Agent {
         anyhow::ensure!(!self.items.is_empty(), "Nothing to continue.");
         self.bind_conversation();
         self.drive(ui, cancel, true).await
+    }
+
+    /// Go on with a turn that stopped at a safe point for its frontend
+    /// ([`Ui::next_turn_waits`]). The model is not told.
+    pub(crate) async fn pick_up_turn(
+        &mut self,
+        ui: &mut dyn Ui,
+        cancel: CancellationToken,
+    ) -> Result<TurnEnd> {
+        self.bind_conversation();
+        self.drive(ui, cancel, false).await
     }
 
     /// Whether the session model cannot read images (see `tools::image::VISION`).

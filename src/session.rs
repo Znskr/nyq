@@ -508,7 +508,7 @@ pub(crate) fn meta_records(path: &Path) -> Vec<serde_json::Value> {
 
 /// Append one record to `<id>.meta` (created 0600). `sync` makes it durable
 /// before returning (compaction markers order against transcript writes).
-fn append_meta(path: &Path, record: &serde_json::Value, sync: bool) -> Result<()> {
+pub(crate) fn append_meta(path: &Path, record: &serde_json::Value, sync: bool) -> Result<()> {
     let path = meta_path(path);
     let mut line = serde_json::to_string(record)?;
     line.push('\n');
@@ -650,7 +650,11 @@ impl Session {
     /// New session. The file is only created on the first append so that
     /// empty sessions leave nothing behind.
     pub fn create(dir: &Path, cwd: &Path, model: &str) -> Result<Self> {
-        let id = uuid::Uuid::new_v4().to_string();
+        Self::create_as(dir, cwd, model, uuid::Uuid::new_v4().to_string())
+    }
+
+    /// [`Session::create`] with an id the caller made: a UUID not in use.
+    pub fn create_as(dir: &Path, cwd: &Path, model: &str, id: String) -> Result<Self> {
         let header = Header {
             version: current_version(),
             id: id.clone(),
@@ -1699,6 +1703,8 @@ pub fn delete(dir: &Path, which: &str, cwd: &Path) -> Result<Meta> {
     let _ = fs::remove_file(meta_path(&meta.path));
     let _ = fs::remove_file(summary_path(&meta.path));
     let _ = fs::remove_file(history::queue_path(&meta.path));
+    // Updates kept for an embedding program.
+    let _ = fs::remove_file(meta.path.with_extension("stream"));
     // Its named subagents go with it.
     let _ = fs::remove_dir_all(crate::subagents::store_dir(&meta.path));
     if let Some(home) = dir.parent() {

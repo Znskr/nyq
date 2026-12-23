@@ -1507,6 +1507,18 @@ pub fn set_embedded_helper(
     cwd: &Path,
     add_dirs: &[PathBuf],
 ) -> anyhow::Result<()> {
+    let path = embedded_helper(path, cwd, add_dirs)?;
+    *EMBEDDED_HELPER.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    Ok(())
+}
+
+/// The checked helper [`set_embedded_helper`] would use.
+#[cfg(target_os = "linux")]
+pub fn embedded_helper(
+    path: Option<PathBuf>,
+    cwd: &Path,
+    add_dirs: &[PathBuf],
+) -> anyhow::Result<PathBuf> {
     use anyhow::Context as _;
     const FIX: &str =
         "install the matching nyq, set helperPath to it, or set sandbox to \"off\" to run commands unconfined";
@@ -1538,8 +1550,7 @@ pub fn set_embedded_helper(
         "the sandbox helper {} is `{version}`, but this library is `{want}`: {FIX}",
         path.display()
     );
-    *EMBEDDED_HELPER.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
-    Ok(())
+    Ok(path)
 }
 
 /// Refuse a helper that the commands it confines, or another user, could

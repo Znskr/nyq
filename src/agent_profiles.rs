@@ -209,6 +209,10 @@ fn one_line(s: &str) -> String {
 /// Every profile that loads, by name (the user's before a project's of the
 /// same name), and the problems of the others.
 pub fn discover(home: &Path, cwd: &Path) -> (Vec<Profile>, Vec<String>) {
+    // An embedding program that chose its tools gets nothing of the user's.
+    if crate::embed::only_given() {
+        return Default::default();
+    }
     let mut found: BTreeMap<String, Profile> = BTreeMap::new();
     let mut problems = Vec::new();
     for source in [Source::User, Source::Project] {

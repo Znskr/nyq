@@ -6,6 +6,8 @@
 //!
 //! stdout carries JSON-RPC only: everything else goes to stderr.
 
+mod library;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -63,10 +65,13 @@ pub struct Options {
     /// prompts go to the model as sent, `/` included, and a command the
     /// sandbox blocked is never offered again with fewer restrictions.
     pub embedded: bool,
+    /// The rest of what such a program asked for.
+    pub library: crate::embed::Library,
 }
 
 /// Report a problem on stderr and in the log file (`--log-file`).
 fn warn(msg: String) {
+    crate::events::warning(&msg);
     crate::trace::log("acp", || format!("error: {msg}"));
     eprintln!("nyq: {msg}");
 }
@@ -196,7 +201,8 @@ fn new_state(opts: Options) -> anyhow::Result<Arc<State>> {
             result
         })
     };
-    Ok(State::new(home, opts, policy, factory, true))
+    let list_models = !opts.library.skip_listing;
+    Ok(State::new(home, opts, policy, factory, list_models))
 }
 
 /// The requested sandbox, or the saved setting where supported (else off, with
@@ -285,6 +291,8 @@ struct Live {
     steers: Arc<steer::Steers>,
     /// What opening the session had to warn about.
     notes: Mutex<Vec<String>>,
+    /// What libnyq adds.
+    lib: library::Shared,
 }
 
 struct Inner {
@@ -295,6 +303,16 @@ struct Inner {
     ext: crate::extensions::Extensions,
     /// The session's title as last sent; None while it has none.
     title: Option<String>,
+    /// Added to the system prompt by an embedding program.
+    instructions: String,
+}
+
+impl Inner {
+    /// Rebuild the system prompt after a change to what it describes.
+    fn sync_prompt(&mut self) {
+        commands::sync_prompt(&mut self.agent, &self.skills);
+        library::instruct(&mut self.agent, &self.instructions);
+    }
 }
 
 /// The session settings the editor can change, as last set.
@@ -387,10 +405,10 @@ impl Change {
                 let policy = Arc::make_mut(&mut agent.sandbox);
                 policy.mode = mode;
                 policy.network = network;
-                commands::sync_prompt(agent, &inner.skills);
+                inner.sync_prompt();
             }
         }
-        agent.sync_prefs();
+        inner.agent.sync_prefs();
     }
 }
 
@@ -463,6 +481,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The error for a provider that cannot be set up: -32000 when a sign-in or
 /// a key is missing, so the editor can offer one and try again.
 fn provider_error(e: anyhow::Error) -> sdk::Error {
+    if crate::embed::running() {
+        return library::coded(e);
+    }
     let missing = e.is::<config::NoModel>() || e.is::<crate::provider::hosted::MissingKey>();
     let error = anyhow_error(e);
     if missing {
@@ -477,6 +498,9 @@ fn internal(e: impl std::fmt::Display) -> sdk::Error {
 }
 
 fn anyhow_error(e: anyhow::Error) -> sdk::Error {
+    if crate::embed::running() {
+        return library::coded(e);
+    }
     let msg = format!("{e:#}");
     crate::trace::log("acp", || format!("error: {msg}"));
     internal(msg)
@@ -485,7 +509,7 @@ fn anyhow_error(e: anyhow::Error) -> sdk::Error {
 // ------------------------------------------------------------------ server
 
 async fn serve(state: Arc<State>, transport: impl ConnectTo<sdk::Agent>) -> anyhow::Result<()> {
-    let s10 = state.clone();
+    let (s10, s11) = (state.clone(), state.clone());
     let (s1, s2, s3, s4, s5, s6, s7, s8, s9) = (
         state.clone(),
         state.clone(),
@@ -503,7 +527,8 @@ async fn serve(state: Arc<State>, transport: impl ConnectTo<sdk::Agent>) -> anyh
         .on_receive_request(
             async move |req: acp::InitializeRequest,
                         responder: Responder<acp::InitializeResponse>,
-                        _cx: ConnectionTo<Client>| {
+                        cx: ConnectionTo<Client>| {
+                library::connect(&s1, &cx);
                 *lock(&s1.elicitation) = req.client_capabilities.elicitation.clone();
                 let session = req.client_capabilities.session.as_ref();
                 let notices = session.is_some_and(|s| s.notices.is_some());
@@ -571,6 +596,10 @@ async fn serve(state: Arc<State>, transport: impl ConnectTo<sdk::Agent>) -> anyh
                         responder: Responder<acp::PromptResponse>,
                         cx: ConnectionTo<Client>| {
                 let st = s4.clone();
+                if st.opts.embedded {
+                    library::prompt(&st, cx, req, responder).await;
+                    return Ok(());
+                }
                 let request_cancel = responder.cancellation();
                 tokio::spawn(async move {
                     let r = prompt(&st, &cx, req, request_cancel).await;
@@ -583,7 +612,10 @@ async fn serve(state: Arc<State>, transport: impl ConnectTo<sdk::Agent>) -> anyh
         .on_receive_notification(
             async move |n: acp::CancelNotification, _cx: ConnectionTo<Client>| {
                 if let Ok(live) = s5.get(&n.session_id) {
-                    for (_, t) in lock(&live.cancels).iter() {
+                    // A program can tell its prompts apart (`$/cancel_request`):
+                    // this stops the one that runs.
+                    let all = if s5.opts.embedded { 1 } else { usize::MAX };
+                    for (_, t) in lock(&live.cancels).iter().take(all) {
                         t.cancel();
                     }
                 }
@@ -635,6 +667,14 @@ async fn serve(state: Arc<State>, transport: impl ConnectTo<sdk::Agent>) -> anyh
                     let _ = responder.respond(acp::CloseSessionResponse::new());
                 });
                 Ok(())
+            },
+            sdk::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: sdk::UntypedMessage,
+                        responder: Responder<serde_json::Value>,
+                        cx: ConnectionTo<Client>| {
+                library::request(&s11, cx, req, responder).await
             },
             sdk::on_receive_request!(),
         )
@@ -715,20 +755,29 @@ async fn new_session(
     log_request("session/new", || format!("cwd={}", req.cwd.display()));
     let servers = opening::servers(&params, &req.mcp_servers, &req.cwd)?;
     let instructions = opening::instructions(&params)?;
-    let provider = (state.make_provider)().map_err(provider_error)?;
-    let session =
-        Session::create(&state.sessions_dir(), &req.cwd, provider.model()).map_err(anyhow_error)?;
+    let options = library::SessionOptions::read(state, req.meta.as_ref())?;
+    let provider = options
+        .provider(state)
+        .unwrap_or_else(|| (state.make_provider)())
+        .map_err(provider_error)?;
+    let mut session = options.session(state, &req.cwd, provider.model())?;
+    let mut restored = match &options.checkpoint {
+        Some(text) => Some(library::restore(text, &mut session)?),
+        None => None,
+    };
+    let items = restored.as_mut().map(|r| r.take_items());
     let live = open(
         state,
         cx,
         req.cwd,
         provider,
         session,
-        Vec::new(),
+        items.unwrap_or_default(),
         None,
         servers,
+        &options,
     )
-    .await;
+    .await?;
     if let Some(text) = instructions {
         let agent = &mut live.inner.lock().await.agent;
         agent.sync_prefs();
@@ -736,10 +785,15 @@ async fn new_session(
             session.set_instructions(text).map_err(anyhow_error)?;
         }
     }
+    let mismatch = match &restored {
+        Some(r) => r.mismatch(&live.inner.lock().await.agent),
+        None => None,
+    };
     let (modes, options) = describe(state, &live, cx);
     Ok(acp::NewSessionResponse::new(live.id.clone())
         .modes(modes)
-        .config_options(options))
+        .config_options(options)
+        .meta(mismatch))
 }
 
 async fn load_session(
@@ -755,7 +809,8 @@ async fn load_session(
     log_request("session/load", || {
         format!("{} cwd={}", req.session_id, req.cwd.display())
     });
-    let live = reopen(state, cx, &req.session_id, req.cwd, servers).await?;
+    let options = library::SessionOptions::read(state, req.meta.as_ref())?;
+    let live = reopen(state, cx, &req.session_id, req.cwd, servers, &options).await?;
     {
         let mut inner = live.inner.lock().await;
         replay(cx, &live.id, &inner.agent);
@@ -789,7 +844,8 @@ async fn resume_session(
     let live = match held {
         Some(live) if live.cwd == req.cwd => live,
         _ => {
-            let live = reopen(state, cx, &req.session_id, req.cwd, servers).await?;
+            let options = library::SessionOptions::read(state, req.meta.as_ref())?;
+            let live = reopen(state, cx, &req.session_id, req.cwd, servers, &options).await?;
             recovery_notice(state, cx, &live.id, &live.inner.lock().await.agent);
             live
         }
@@ -807,6 +863,7 @@ async fn reopen(
     session_id: &acp::SessionId,
     cwd: PathBuf,
     servers: Servers,
+    options: &library::SessionOptions,
 ) -> Result<Arc<Live>, sdk::Error> {
     let id = session_id.0.to_string();
     // The live copy holds the session file lock. Release it before reopening,
@@ -846,7 +903,15 @@ async fn reopen(
         let given = state.opts.provider.as_deref();
         given.is_none_or(|given| given.eq_ignore_ascii_case(&p.provider))
     });
-    let (provider, prefs) = match crate::provider::custom::blocked(&state.home, same) {
+    let chosen = options.provider(state);
+    let blocked = crate::provider::custom::blocked(&state.home, same);
+    let (provider, prefs) = match blocked.filter(|_| chosen.is_none()) {
+        _ if chosen.is_some() => (
+            chosen
+                .unwrap_or_else(|| (state.make_provider)())
+                .map_err(anyhow_error)?,
+            None,
+        ),
         Some((provider, why)) => {
             warn(why);
             (provider, None)
@@ -857,7 +922,10 @@ async fn reopen(
             prefs.filter(|_| state.opts.model.is_none() && state.opts.provider.is_none()),
         ),
     };
-    Ok(open(state, cx, cwd, provider, session, items, prefs, servers).await)
+    open(
+        state, cx, cwd, provider, session, items, prefs, servers, options,
+    )
+    .await
 }
 
 /// Build the agent for a session, connect MCP servers and register it.
@@ -871,7 +939,11 @@ async fn open(
     items: Vec<Item>,
     prefs: Option<&session::Prefs>,
     from_client: Servers,
-) -> Arc<Live> {
+    options: &library::SessionOptions,
+) -> Result<Arc<Live>, sdk::Error> {
+    let instructions = options.instructions(state)?;
+    // Only what an embedding program passes, not what the user set up.
+    let only_given = state.opts.library.only_given;
     let mut notes = Vec::new();
     let mut note = |msg: String| {
         warn(msg.clone());
@@ -907,8 +979,13 @@ async fn open(
     for n in prompt_notices {
         note(n);
     }
-    let (ext, warnings) =
-        crate::extensions::Extensions::load(&state.home, &cwd, crate::extensions::Mode::Acp);
+    let mode = crate::extensions::Mode::Acp;
+    let (ext, warnings) = if only_given {
+        let none = crate::extensions::Extensions::none(&state.home, &cwd, mode);
+        (none, Vec::new())
+    } else {
+        crate::extensions::Extensions::load(&state.home, &cwd, mode)
+    };
     for w in warnings {
         note(w);
     }
@@ -955,15 +1032,27 @@ async fn open(
         agent.provider.set_fast(true);
     }
     commands::restore_prefs(&state.home, &mut agent, prefs);
-    let skills = if crate::profiles::feature("skills") {
+    options.tune(state, agent.provider.as_mut()).await?;
+    let mut skills = if crate::profiles::feature("skills") && !only_given {
         skills::discover(&state.home, &cwd)
     } else {
         Vec::new()
     };
+    let given = &state.opts.library.skills;
+    if !given.is_empty() {
+        // The program's skill replaces the user's of the same name.
+        skills.retain(|s| !given.iter().any(|g| g.id == s.id));
+        skills.splice(0..0, given.iter().cloned());
+    }
     commands::sync_prompt(&mut agent, &skills);
     if !skills.is_empty() {
-        skills::register(&mut agent.tools, skills.clone(), &state.home, &cwd);
+        if only_given {
+            skills::register_given(&mut agent.tools, skills.clone());
+        } else {
+            skills::register(&mut agent.tools, skills.clone(), &state.home, &cwd);
+        }
     }
+    library::instruct(&mut agent, &instructions);
     let reserved: Vec<&str> = BUILTIN_COMMANDS.iter().map(|(c, _)| *c).collect();
     ext.reserve(reserved.iter().map(|c| c.to_string()));
     let templates = templates::discover(&state.home, &cwd, &reserved);
@@ -1007,7 +1096,7 @@ async fn open(
             caps,
         }));
     }
-    let (servers, warnings) = if crate::profiles::feature("mcp") {
+    let (servers, warnings) = if crate::profiles::feature("mcp") && !only_given {
         mcp::load_configs(&state.home, &cwd)
     } else {
         (Vec::new(), Vec::new())
@@ -1024,7 +1113,9 @@ async fn open(
         .collect();
     if crate::profiles::feature("mcp") {
         for cfg in from_client.client {
-            if !editor_server_allowed(cx, &session_id, &state.home, &cwd, &cfg).await {
+            if !options.trusts(&cfg.name)
+                && !editor_server_allowed(cx, &session_id, &state.home, &cwd, &cfg).await
+            {
                 let msg = format!(
                     "MCP server `{}` was not trusted, so it was not started.",
                     cfg.name
@@ -1052,6 +1143,7 @@ async fn open(
     crate::hooks::session_start(&agent, source).await;
 
     let picker = Picker::of(&agent);
+    let lib = library::Shared::new(state, agent.session.as_ref());
     let live = Arc::new(Live {
         id: session_id,
         cwd,
@@ -1062,6 +1154,7 @@ async fn open(
             templates,
             ext,
             title: None,
+            instructions,
         }),
         cancels: Mutex::new(Vec::new()),
         mode: Arc::new(AtomicU8::new(startup_mode(&state.opts).code())),
@@ -1070,9 +1163,10 @@ async fn open(
         announced: Mutex::new(Vec::new()),
         steers: Default::default(),
         notes: Mutex::new(notes),
+        lib,
     });
     lock(&state.sessions).insert(live.id.0.to_string(), live.clone());
-    live
+    Ok(live)
 }
 
 /// A tool that runs in the embedding program.
@@ -1094,21 +1188,40 @@ impl crate::tools::Tool for HostToolProxy {
     fn needs_approval(&self, _args: &serde_json::Value) -> bool {
         self.tool.needs_approval
     }
+    fn effects(&self, _args: &serde_json::Value) -> crate::tools::Effects {
+        match self.tool.read_only {
+            true => crate::tools::Effects::reads_only(),
+            false => Default::default(),
+        }
+    }
+    fn normalize(&self, args: &mut serde_json::Value) {
+        library::fit_schema(args, &self.tool.input_schema);
+    }
     fn summary(&self, args: &serde_json::Value) -> String {
         args.to_string()
     }
-    async fn run(&self, args: serde_json::Value, _ctx: &crate::tools::ToolCtx) -> ToolOutput {
+    async fn run(&self, args: serde_json::Value, ctx: &crate::tools::ToolCtx) -> ToolOutput {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Reply {
+            #[serde(default)]
             content: String,
             #[serde(default)]
             is_error: bool,
+            #[serde(default)]
+            images: Vec<ReplyImage>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ReplyImage {
+            mime_type: String,
+            data: String,
         }
         let params = serde_json::json!({
             "sessionId": self.session,
             "name": self.tool.name,
             "arguments": args,
+            "callId": ctx.call_id,
         });
         let request = match sdk::UntypedMessage::new(crate::embed::TOOL_CALL_METHOD, params) {
             Ok(r) => r,
@@ -1120,7 +1233,20 @@ impl crate::tools::Tool for HostToolProxy {
         };
         match reply {
             Ok(r) if r.is_error => ToolOutput::err(r.content),
-            Ok(r) => ToolOutput::ok(r.content),
+            Ok(r) => {
+                let images: Vec<_> = r
+                    .images
+                    .into_iter()
+                    .map(|i| (i.mime_type, i.data))
+                    .collect();
+                match library::tool_images(&images) {
+                    Ok(images) => ToolOutput {
+                        images,
+                        ..ToolOutput::ok(r.content)
+                    },
+                    Err(e) => ToolOutput::err(format!("The tool ran, but {e}.\n{}", r.content)),
+                }
+            }
             Err(e) => ToolOutput::err(format!("tool call failed: {e}")),
         }
     }
@@ -1715,6 +1841,7 @@ async fn prompt(
             session: live.id.clone(),
             cwd: live.cwd.clone(),
             mode: live.mode.clone(),
+            log: None,
         });
         // A command answered without a turn must not report the last one's.
         inner.agent.events.limit = None;
@@ -1772,7 +1899,7 @@ async fn prompt(
         ui.end_retry();
         // The user loosened the sandbox for the rest of the session.
         if ui.sandbox_changed {
-            commands::sync_prompt(&mut inner.agent, &inner.skills);
+            inner.sync_prompt();
             let mut picker = lock(&live.picker);
             picker.sandbox = inner.agent.sandbox.mode;
             picker.network = inner.agent.sandbox.network;
@@ -2392,6 +2519,8 @@ struct Asker {
     session: acp::SessionId,
     cwd: PathBuf,
     mode: Arc<AtomicU8>,
+    /// Where an embedding program's updates are kept.
+    log: Option<Arc<library::StreamLog>>,
 }
 
 /// What a permission request is about, nothing left out: for `bash`, `detail`
@@ -2410,6 +2539,9 @@ fn yolo_skips_permission_request(yolo: bool, needs_person: bool) -> bool {
 
 impl Asker {
     fn notify(&self, update: acp::SessionUpdate) {
+        if let Some(log) = &self.log {
+            log.write("update", serde_json::to_value(&update).unwrap_or_default());
+        }
         let _ = self
             .cx
             .send_notification(acp::SessionNotification::new(self.session.clone(), update));
@@ -2582,6 +2714,7 @@ struct AcpUi {
     asked: Option<(String, serde_json::Value)>,
     /// Calls that were let through and have not ended: id, name, summary, arguments.
     calls: VecDeque<(String, String, String, serde_json::Value)>,
+    lib: Option<library::Hooks>,
 }
 
 impl AcpUi {
@@ -2601,6 +2734,7 @@ impl AcpUi {
             retry: None,
             asked: None,
             calls: VecDeque::new(),
+            lib: None,
         }
     }
 
@@ -2710,6 +2844,9 @@ impl Ui for AcpUi {
         match event {
             StreamEvent::Text(t) if !t.is_empty() => {
                 self.end_retry();
+                if let Some(lib) = &mut self.lib {
+                    lib.said(t);
+                }
                 let chunk = chunk(t, &mut self.message);
                 self.notify(acp::SessionUpdate::AgentMessageChunk(chunk))
             }
@@ -2761,6 +2898,9 @@ impl Ui for AcpUi {
     }
 
     fn take_steering(&mut self) -> Vec<Item> {
+        if let Some(lib) = &mut self.lib {
+            return lib.take_steering(&self.asker);
+        }
         let Some(steers) = &self.steers else {
             return Vec::new();
         };
@@ -2773,6 +2913,26 @@ impl Ui for AcpUi {
         texts.into_iter().map(Item::user).collect()
     }
 
+    fn accepted(&mut self) {
+        if let Some(lib) = &self.lib {
+            lib.accepted(&self.asker);
+        }
+    }
+
+    fn steering(&self) -> Option<Arc<dyn crate::agent::Steering>> {
+        self.lib.as_ref().map(|lib| lib.steering())
+    }
+
+    fn next_turn_waits(&self) -> bool {
+        self.lib.as_ref().is_some_and(|lib| lib.yields())
+    }
+
+    fn tool_call(&mut self, id: &str, tool: &str, args: &serde_json::Value) {
+        if let Some(lib) = &mut self.lib {
+            lib.call(id, tool, args);
+        }
+    }
+
     fn tool_start(&mut self, tool: &str, summary: &str) {
         let file = matches!(
             tool,
@@ -2783,14 +2943,19 @@ impl Ui for AcpUi {
             let before = read_small(&path);
             (path, before)
         });
-        let args = self.arguments(tool, summary);
+        let (input, meta) = self
+            .lib
+            .as_ref()
+            .and_then(library::Hooks::started)
+            .map_or((None, None), |(input, meta)| (Some(input), Some(meta)));
+        let input = input.or_else(|| self.arguments(tool, summary));
         let id = match self.pending.take() {
             Some(id) => {
                 let fields = acp::ToolCallUpdateFields::new()
                     .status(acp::ToolCallStatus::InProgress)
-                    .raw_input(args);
+                    .raw_input(input);
                 self.notify(acp::SessionUpdate::ToolCallUpdate(
-                    acp::ToolCallUpdate::new(id.clone(), fields),
+                    acp::ToolCallUpdate::new(id.clone(), fields).meta(meta),
                 ));
                 id
             }
@@ -2800,7 +2965,8 @@ impl Ui for AcpUi {
                     .kind(tool_kind(tool))
                     .status(acp::ToolCallStatus::InProgress)
                     .locations(locations(tool, summary, &self.asker.cwd))
-                    .raw_input(args);
+                    .raw_input(input)
+                    .meta(meta);
                 self.notify(acp::SessionUpdate::ToolCall(call));
                 id
             }
@@ -2813,6 +2979,7 @@ impl Ui for AcpUi {
 
     fn tool_end(&mut self, tool: &str, output: &ToolOutput) {
         self.stop_live();
+        let meta = self.lib.as_mut().map(|lib| lib.ended(tool, output));
         let running = self
             .running
             .take()
@@ -2828,7 +2995,8 @@ impl Ui for AcpUi {
                     acp::ToolCallStatus::Completed
                 })
                 .content(vec![text_content(&shorten(&output.content))])
-                .raw_input(self.asked_arguments(tool));
+                .raw_input(self.asked_arguments(tool))
+                .meta(meta);
             self.notify(acp::SessionUpdate::ToolCall(call));
             return;
         };
@@ -2859,7 +3027,7 @@ impl Ui for AcpUi {
             })
             .content(content);
         self.notify(acp::SessionUpdate::ToolCallUpdate(
-            acp::ToolCallUpdate::new(id, fields),
+            acp::ToolCallUpdate::new(id, fields).meta(meta),
         ));
     }
 
@@ -3148,13 +3316,15 @@ mod tests {
     }
 
     #[derive(Clone)]
-    enum Step {
+    pub(super) enum Step {
         Reply(Vec<Item>),
         /// Try twice more, then reply.
         Retried(Vec<Item>),
         /// Reply once the test says `go`.
         Held(Vec<Item>),
         Fail,
+        /// Stream this and wait like `Hang`.
+        Partial(&'static str),
         Hang,
     }
 
@@ -3234,6 +3404,10 @@ mod tests {
                         }),
                     })
                 }
+                Some(Step::Partial(text)) => {
+                    on_event(StreamEvent::Text(text.into()));
+                    std::future::pending().await
+                }
                 Some(Step::Hang) => std::future::pending().await,
                 Some(Step::Fail) => anyhow::bail!("the model is broken"),
                 None => anyhow::bail!("script exhausted"),
@@ -3241,16 +3415,16 @@ mod tests {
         }
     }
 
-    struct Harness {
-        state: Arc<State>,
-        client: tokio::io::DuplexStream,
-        started: Arc<tokio::sync::Notify>,
-        asked: Arc<Mutex<Vec<String>>>,
+    pub(super) struct Harness {
+        pub(super) state: Arc<State>,
+        pub(super) client: tokio::io::DuplexStream,
+        pub(super) started: Arc<tokio::sync::Notify>,
+        pub(super) asked: Arc<Mutex<Vec<String>>>,
         system: Arc<Mutex<String>>,
         go: Arc<tokio::sync::Notify>,
         /// Set while the provider has no key.
         signed_out: Arc<AtomicBool>,
-        _home: tempfile::TempDir,
+        pub(super) home: tempfile::TempDir,
     }
 
     fn harness(steps: Vec<Step>) -> Harness {
@@ -3258,7 +3432,19 @@ mod tests {
     }
 
     fn harness_with(steps: Vec<Step>, mode: sandbox::Mode, embedded: bool) -> Harness {
-        let home = tempfile::tempdir().unwrap();
+        let opts = Options {
+            sandbox: Some(mode),
+            embedded,
+            ..Options::default()
+        };
+        harness_opts(steps, opts, tempfile::tempdir().unwrap())
+    }
+
+    pub(super) fn harness_opts(
+        steps: Vec<Step>,
+        opts: Options,
+        home: tempfile::TempDir,
+    ) -> Harness {
         let started = Arc::new(tokio::sync::Notify::new());
         let provider = Scripted {
             steps: Arc::new(steps),
@@ -3279,13 +3465,8 @@ mod tests {
             }
             Ok(Box::new(provider.clone()) as Box<dyn Provider>)
         });
-        let opts = Options {
-            sandbox: Some(mode),
-            embedded,
-            ..Options::default()
-        };
         let policy = sandbox::Policy {
-            mode,
+            mode: opts.sandbox.unwrap_or(sandbox::Mode::Off),
             ..Default::default()
         };
         let state = State::new(home.path().to_path_buf(), opts, policy, factory, false);
@@ -3308,7 +3489,7 @@ mod tests {
             system,
             go,
             signed_out,
-            _home: home,
+            home,
         }
     }
 

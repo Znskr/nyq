@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Chat</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+    body { max-width: 42rem; margin: 0 auto; padding: 1rem; }
+    #log > p { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .you { font-weight: 600; }
+    .tool, .note { opacity: 0.7; font-size: 0.875rem; }
+    form { display: flex; gap: 0.5rem; position: sticky; bottom: 0; padding: 0.5rem 0; background: Canvas; }
+    input { flex: 1; min-width: 0; font: inherit; padding: 0.5rem; }
+    button { font: inherit; padding: 0.5rem 1rem; }
+  </style>
+  <div id="log" aria-live="polite"></div>
+  <form>
+    <input aria-label="Message" placeholder="Message" autocomplete="off" autofocus />
+    <button>Send</button>
+    <button type="button" id="stop" disabled>Stop</button>
+  </form>
+  <script type="module">
+    const log = document.querySelector('#log')
+    const input = document.querySelector('input')
+    const stop = document.querySelector('#stop')
+    let answer
+
+    function add(text, kind = '') {
+      const line = document.createElement('p')
+      line.className = kind
+      line.textContent = text
+      log.append(line)
+      line.scrollIntoView({ block: 'end' })
+      return line
+    }
+
+    function show(event) {
+      if (event.type === 'text_delta') {
+        answer ??= add('')
+        answer.textContent += event.delta
+        return
+      }
+      answer = undefined
+      if (event.type === 'turn_started' || event.type === 'user_message') add(event.text ?? '', 'you')
+      if (event.type === 'tool_start') add(`Using ${event.name}`, 'tool')
+      if (event.type === 'done' && event.reason !== 'done') add(`Ended: ${event.reason}`, 'note')
+      if (event.type === 'turn_started') stop.disabled = false
+      if (event.type === 'done') stop.disabled = true
+    }
+
+    // The server keeps the events, so a reload or a lost connection only needs
+    // the number of the last one.
+    let after = 0
+    async function follow() {
+      const response = await fetch(`/events?after=${after}`)
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+      for (let rest = ''; ; ) {
+        const { value, done } = await reader.read()
+        if (done) return
+        const lines = (rest + value).split('\n')
+        rest = lines.pop()
+        for (const event of lines.map((line) => JSON.parse(line))) {
+          after = event.seq
+          show(event)
+        }
+      }
+    }
+    ;(async () => {
+      for (;;) {
+        await follow().catch(() => {})
+        await new Promise((again) => setTimeout(again, 1000))
+      }
+    })()
+
+    document.querySelector('form').addEventListener('submit', async (event) => {
+      event.preventDefault()
+      const text = input.value.trim()
+      if (!text) return
+      input.value = ''
+      const body = JSON.stringify({ text, messageId: crypto.randomUUID() })
+      // The same id each time: the server runs the message once.
+      for (let tries = 0; tries < 3; tries++) {
+        const sent = await fetch('/prompt', { method: 'POST', body }).catch(() => undefined)
+        if (sent?.ok) return
+        if (sent) break
+        await new Promise((again) => setTimeout(again, 1000))
+      }
+      add('The message was not sent.', 'note')
+      input.value ||= text
+    })
+    stop.addEventListener('click', () => fetch('/stop', { method: 'POST' }))
+  </script>
+</html>
