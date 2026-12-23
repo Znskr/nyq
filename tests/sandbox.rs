@@ -554,6 +554,49 @@ fn credential_stores_are_masked_and_override_restores_them() {
     );
 }
 
+/// The staging directory was named after the helper's pid. In a PID namespace
+/// that pid repeats, and anyone could create the directory first; either way
+/// the command was refused.
+#[test]
+fn a_taken_staging_name_does_not_stop_the_sandbox() {
+    if !landlock_available() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+    std::fs::write(home.path().join(".ssh/id_rsa"), "dummy-ssh").unwrap();
+    // `exec` keeps the pid, so the shell can take the helper's old name.
+    let out = Command::new("bash")
+        .args([
+            "-c",
+            r#"mkdir "$TMPDIR/nyq-credential-mask-$$" && exec "$@""#,
+            "bash",
+            env!("CARGO_BIN_EXE_nyq"),
+            "__sandbox",
+            "--write",
+            "/dev/null",
+            "--",
+            "bash",
+            "-c",
+            r#"cat "$HOME/.ssh/id_rsa" 2>/dev/null; echo ssh:$?"#,
+        ])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("NYQ_HOME", home.path().join(".nyq"))
+        .env("TMPDIR", tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ssh:1\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Only the planted directory is left behind.
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn read_only_mode_blocks_workspace_writes() {
     if !landlock_available() {

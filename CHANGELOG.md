@@ -39,6 +39,9 @@
 - **Secret environment variables no longer reach sandboxed commands.** Names such
   as `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY` and `SSH_AUTH_SOCK` are dropped. List the
   ones your commands need in `sandbox_env_passthrough` in `~/.nyq/settings.toml`.
+- **Concurrent sandboxed commands no longer fail with "File exists"** when nyq
+  runs in several containers that share a temp directory. The directory used to
+  hide credentials now has a random name.
 
 ## v0.0.3
 

@@ -3197,6 +3197,24 @@ mod linux {
             sanitize_config_listing(&output.stdout)
         }
 
+        /// Create a private temporary directory with an unpredictable name.
+        /// The helper can run in a PID namespace, so a name made from its pid
+        /// can both be guessed and collide with a concurrent sandbox.
+        /// Creation is atomic: an existing path is an error, never reused.
+        pub(super) fn private_tempdir(prefix: &str) -> Result<PathBuf, String> {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                // The umask may have removed owner bits.
+                .and_then(|()| {
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                })
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            Ok(dir)
+        }
+
         /// Pin `targets.pin` with self-binds, bind every read-only path and
         /// over-mount credential stores with inaccessible empty placeholders,
         /// then drop CAP_SYS_ADMIN from the bounding set so the command
@@ -3246,13 +3264,7 @@ mod linux {
             let staging = if existing.is_empty() {
                 None
             } else {
-                let dir = std::env::temp_dir()
-                    .join(format!("nyq-credential-mask-{}", std::process::id()));
-                std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("{}: {e}", dir.display()))?;
-                Some(dir)
+                Some(private_tempdir("nyq-credential-mask")?)
             };
             let mut masks = Vec::new();
             if let Some(stage) = &staging {
@@ -3367,7 +3379,7 @@ mod linux {
 
         fn probe_once() -> Option<Result<(), String>> {
             let exe = std::env::current_exe().ok()?;
-            let dir = std::env::temp_dir().join(format!("nyq-gitprobe-{}", std::process::id()));
+            let dir = private_tempdir("nyq-gitprobe").ok()?;
             let found = (|| {
                 std::fs::create_dir_all(dir.join(".git/hooks")).ok()?;
                 std::fs::write(dir.join(".git/config"), "").ok()?;
@@ -3426,6 +3438,18 @@ mod linux {
             assert!(parse(&["--bogus".into(), "--".into(), "x".into()]).is_err());
             let exposed = parse(&["--expose-credentials".into(), "--".into(), "x".into()]).unwrap();
             assert!(exposed.expose_credentials);
+        }
+
+        #[test]
+        fn private_tempdirs_are_unique_and_private() {
+            use std::os::unix::fs::PermissionsExt;
+            let dirs = [(); 2].map(|()| git::private_tempdir("nyq-test-private").unwrap());
+            assert_ne!(dirs[0], dirs[1]);
+            for dir in dirs {
+                let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+                std::fs::remove_dir(&dir).unwrap();
+                assert_eq!(mode & 0o777, 0o700);
+            }
         }
 
         #[test]
