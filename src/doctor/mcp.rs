@@ -94,12 +94,16 @@ async fn connect(
                     }
                     check(server.name.clone(), true, detail, "")
                 }
-                Ok(Err(_)) if manager.status(&server.name) == Some(Status::NeedsAuth) => info(
-                    server.name.clone(),
-                    false,
-                    "needs sign-in",
-                    format!("nyq mcp login {}", server.name),
-                ),
+                Ok(Err(_))
+                    if matches!(manager.status(&server.name), Some(Status::NeedsAuth(..))) =>
+                {
+                    info(
+                        server.name.clone(),
+                        false,
+                        "needs sign-in",
+                        format!("nyq mcp login {}", server.name),
+                    )
+                }
                 Ok(Err(e)) => check(
                     server.name.clone(),
                     false,

@@ -40,12 +40,30 @@ pub struct ApprovalRequest<'a> {
     pub trust_session: bool,
 }
 
+/// "✓ Context compacted (2m10s)".
+pub(crate) fn compacted_line(took: std::time::Duration) -> String {
+    format!("✓ Context compacted ({})", short_time(took))
+}
+
+/// A duration in whole seconds, e.g. `15s` or `2m10s`.
+pub(crate) fn short_time(took: std::time::Duration) -> String {
+    match took.as_secs() {
+        s if s < 60 => format!("{s}s"),
+        s => format!("{}m{:02}s", s / 60, s % 60),
+    }
+}
+
 /// Everything the loop needs from a frontend.
 #[async_trait::async_trait]
 pub trait Ui: Send {
     fn stream(&mut self, event: &StreamEvent);
     /// Called once the model response is complete (flush partial lines).
     fn end_message(&mut self);
+    /// Called instead when the output limit cut the response off: its text
+    /// may continue in the next one.
+    fn end_cut_message(&mut self) {
+        self.end_message();
+    }
     fn tool_start(&mut self, tool: &str, summary: &str);
     fn tool_end(&mut self, tool: &str, output: &ToolOutput);
     async fn approve(&mut self, req: &ApprovalRequest<'_>) -> Approval;
@@ -57,10 +75,31 @@ pub trait Ui: Send {
     fn usage(&mut self, _usage: &Usage) {}
     /// A short status message from the loop (e.g. "Compacting…").
     fn notice(&mut self, _msg: &str) {}
+    /// A compaction has written this percentage of its summary; None when it
+    /// ended without one.
+    fn compacting(&mut self, _percent: Option<u8>) {}
+    /// A compaction succeeded after `took`.
+    fn compacted(&mut self, took: std::time::Duration) {
+        self.notice(&compacted_line(took));
+    }
     /// Messages the user typed while the agent was working, delivered before
     /// the next model request ("steering").
     fn take_steering(&mut self) -> Vec<Item> {
         Vec::new()
+    }
+    /// How long the loop keeps trying to reach a provider.
+    fn patience(&self) -> crate::provider::Patience {
+        crate::provider::UNATTENDED
+    }
+    /// Tells when a steering message is waiting, so the loop can stop a
+    /// response, or leave a running command to the background, for it.
+    fn steering(&self) -> Option<std::sync::Arc<dyn Steering>> {
+        None
+    }
+    /// A queued message needs a turn of its own (it brings an image or a
+    /// skill): the running turn ends and leaves the queue to the frontend.
+    fn next_turn_waits(&self) -> bool {
+        false
     }
     /// A message queued to run once the agent would otherwise stop.
     fn take_follow_up(&mut self) -> Option<Item> {
@@ -88,6 +127,13 @@ pub trait Ui: Send {
     fn approver(&self) -> Option<std::sync::Arc<dyn Approver>> {
         None
     }
+}
+
+/// See [`Ui::steering`].
+#[async_trait::async_trait]
+pub trait Steering: Send + Sync {
+    /// Returns once a message is waiting; at once if one already is.
+    async fn waiting(&self);
 }
 
 /// Asks for approval from outside the agent loop (see `Ui::approver`).

@@ -2828,6 +2828,8 @@ pub struct Provenance {
     pub labels: Labels,
     /// Absolute paths the call changed.
     pub writes: Vec<PathBuf>,
+    /// Set when an MCP server answered the call: its data for `nyq mcp call`.
+    pub answer: Option<crate::tools::Answer>,
 }
 
 /// Text an agent was given that follows untrusted content (a tainted
@@ -2989,6 +2991,11 @@ impl Index {
     /// taint) and whatever their predecessors consumed.
     pub fn begin_script(&mut self, seed: &BTreeSet<Label>) {
         self.script = Some(seed.clone());
+    }
+
+    /// Whether a script runs now.
+    pub fn in_script(&self) -> bool {
+        self.script.is_some()
     }
 
     /// The script finished (or was cancelled): taint stops being sticky.
@@ -4854,6 +4861,7 @@ paraphrased child report";
                 Label::External("claude".into()),
             ],
             writes: vec![PathBuf::from("/w/src/lib.rs"), PathBuf::from("notes.md")],
+            ..Default::default()
         };
         index.note_derived(&provenance, cwd);
         let read = |index: &Index, path: &str| {
@@ -4879,6 +4887,7 @@ paraphrased child report";
             &Provenance {
                 labels: Vec::new(),
                 writes: vec![PathBuf::from("/w/clean.rs")],
+                ..Default::default()
             },
             cwd,
         );
@@ -4913,6 +4922,7 @@ paraphrased child report";
             &Provenance {
                 labels: vec![Label::External("claude".into())],
                 writes: vec![PathBuf::from("/w/src/lib.rs")],
+                ..Default::default()
             },
             cwd,
         );

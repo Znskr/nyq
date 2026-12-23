@@ -8,6 +8,7 @@ const KNOWN: &[&str] = &[
     "NYQ_ANTHROPIC_BASE_URL",
     "NYQ_API_KEY",
     "NYQ_AUTO_COMPACT",
+    "NYQ_AUTO_COMPACT_PERCENT",
     "NYQ_AUTO_UPGRADE",
     "NYQ_BACKGROUND_MAX_ENTRIES",
     "NYQ_BACKGROUND_MAX_OUTPUT_BYTES",
@@ -63,7 +64,12 @@ const KNOWN: &[&str] = &[
 ];
 
 /// Families of names that are set by nyq itself or by tests.
-const INTERNAL: &[&str] = &["NYQ_SANDBOX_SOURCE_", "NYQ_MCP_TEST_", "NYQ_TEST_"];
+const INTERNAL: &[&str] = &[
+    "NYQ_SANDBOX_SOURCE_",
+    "NYQ_MCP_FD",
+    "NYQ_MCP_TEST_",
+    "NYQ_TEST_",
+];
 
 const WHOLE: &[&str] = &[
     "NYQ_BACKGROUND_MAX_ENTRIES",

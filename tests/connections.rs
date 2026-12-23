@@ -281,8 +281,8 @@ fn a_responses_connection() {
 }
 
 #[test]
-fn a_responses_reply_cut_at_the_output_limit_is_kept() {
-    let stub = Stub::new(|_, s| {
+fn a_responses_reply_cut_at_the_output_limit_continues() {
+    let cut = |s: &mut TcpStream| {
         respond(
             s,
             200,
@@ -293,15 +293,40 @@ fn a_responses_reply_cut_at_the_output_limit_is_kept() {
                 json!({"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}, "usage": {"input_tokens": 1, "output_tokens": 2}}}),
             ]),
         )
+    };
+    let stub = Stub::new(move |seen, s| {
+        if !seen.body.to_string().contains("[Output limit]") {
+            return cut(s);
+        }
+        respond(
+            s,
+            200,
+            &sse(&[
+                json!({"type": "response.output_text.delta", "delta": "wer"}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "content": [{"type": "output_text", "text": "wer"}]}}),
+                json!({"type": "response.completed", "response": {"usage": {"input_tokens": 1, "output_tokens": 2}}}),
+            ]),
+        )
     });
     let setup = Setup::new(&stub.base, json!({"protocol": "openai-responses"}));
     let out = setup.ask(&["--json"], &[]);
-    answered(&out, "half an ans");
+    answered(&out, "half an answer");
     let run: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(run["final_output"], "half an answer");
+    assert_eq!(run["stop_reason"], "done");
     assert_eq!(run["tool_calls"], json!([]));
     assert!(run["notices"].to_string().contains("output limit"), "{run}");
 
-    // Any other reason is still a failure.
+    // Cut again and again: an error, not a finished answer.
+    let stub = Stub::new(move |_, s| cut(s));
+    let setup = Setup::new(&stub.base, json!({"protocol": "openai-responses"}));
+    let out = setup.ask(&["--json"], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    let run: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(run["stop_reason"], "output_limit");
+    assert_eq!(stub.seen().len(), 3);
+
+    // The content filter is a refusal, and the request is not sent again.
     let stub = Stub::new(|_, s| {
         respond(
             s,
@@ -312,7 +337,8 @@ fn a_responses_reply_cut_at_the_output_limit_is_kept() {
         )
     });
     let setup = Setup::new(&stub.base, json!({"protocol": "openai-responses"}));
-    failed(&setup.ask(&[], &[]), &[]);
+    failed(&setup.ask(&[], &[]), &["content filter", "rephrase"]);
+    assert_eq!(stub.seen().len(), 1);
 }
 
 #[test]

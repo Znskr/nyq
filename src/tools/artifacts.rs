@@ -53,7 +53,13 @@ pub(crate) fn remove_session(home: &Path, session_id: &str) {
 /// copied transcript still work.
 pub(crate) fn copy_session(home: &Path, from: &str, to: &str) -> std::io::Result<()> {
     let (from, to) = (dir(home, &safe(from)), dir(home, &safe(to)));
-    let entries = match std::fs::read_dir(&from) {
+    copy_files(&from, &to)?;
+    copy_files(&from.join("images"), &to.join("images"))
+}
+
+/// Copy the files directly in `from`, if it exists.
+fn copy_files(from: &Path, to: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(from) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
@@ -65,7 +71,7 @@ pub(crate) fn copy_session(home: &Path, from: &str, to: &str) -> std::io::Result
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(&to)?;
+    builder.create(to)?;
     for entry in entries {
         let entry = entry?;
         if entry.file_type()?.is_file() {
@@ -231,6 +237,111 @@ pub(crate) fn store_open(home: &Path, key: &str, tool: &str) -> std::io::Result<
     })
 }
 
+/// First line of a record: the sources of its text, as JSON.
+const RECORD: &str = "[nyq record ";
+
+/// `T12` as its kind and number: a turn (M), tool call (T) or replaced
+/// summary (L) saved by a compaction.
+fn record_id(id: &str) -> Option<(char, usize)> {
+    let digits = id.strip_prefix(['M', 'T', 'L'])?;
+    let plain = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    Some((id.chars().next()?, digits.parse().ok().filter(|_| plain)?))
+}
+
+/// The numbers of the records of one kind, lowest first.
+fn record_numbers(home: &Path, key: &str, kind: char) -> Vec<usize> {
+    let mut numbers: Vec<usize> = std::fs::read_dir(dir(home, key))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let (k, number) = record_id(name.to_str()?.strip_suffix(".txt")?)?;
+            (k == kind).then_some(number)
+        })
+        .collect();
+    numbers.sort_unstable();
+    numbers
+}
+
+pub(crate) fn highest_record(home: &Path, key: &str, kind: char) -> usize {
+    record_numbers(home, key, kind).pop().unwrap_or(0)
+}
+
+/// Save a record a compaction refers to, with where its text came from.
+pub(crate) fn store_record(
+    home: &Path,
+    key: &str,
+    id: &str,
+    labels: &std::collections::BTreeSet<&crate::taint::Label>,
+    text: &str,
+) -> std::io::Result<()> {
+    let text = format!("{RECORD}{}]\n{text}", json!(labels));
+    crate::session::write_private(
+        &dir(home, key).join(format!("{id}.txt")),
+        redact::scrub(&text).as_bytes(),
+    )
+}
+
+/// The sources a record names in its first line.
+fn record_labels(home: &Path, key: &str, id: &str) -> crate::taint::Labels {
+    let id = id.trim().trim_end_matches(".txt");
+    let ids: Vec<String> = match (record_id(id), id) {
+        (Some(_), _) => vec![id.to_string()],
+        (None, "M" | "T" | "L") => {
+            let kind = id.chars().next().unwrap_or('T');
+            let numbers = record_numbers(home, key, kind);
+            numbers.iter().map(|n| format!("{id}{n}")).collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut labels: crate::taint::Labels = ids
+        .iter()
+        .filter_map(|id| std::fs::read_to_string(dir(home, key).join(format!("{id}.txt"))).ok())
+        .filter_map(|text| {
+            let raw = text
+                .lines()
+                .next()?
+                .strip_prefix(RECORD)?
+                .strip_suffix(']')?;
+            serde_json::from_str::<Vec<String>>(raw).ok()
+        })
+        .flatten()
+        .filter_map(|raw| crate::taint::Label::parse(&raw))
+        .collect();
+    labels.sort();
+    labels.dedup();
+    labels
+}
+
+/// The lines containing `query` in every record of one kind, newest first.
+fn search_records(home: &Path, key: &str, kind: &str, query: &str) -> String {
+    let mut out = format!("[records {kind}: lines containing {query:?}, newest first]\n");
+    let mut n = 0;
+    let numbers = record_numbers(home, key, kind.chars().next().unwrap_or('T'));
+    'all: for number in numbers.into_iter().rev() {
+        let Ok(text) = std::fs::read_to_string(dir(home, key).join(format!("{kind}{number}.txt")))
+        else {
+            continue;
+        };
+        for (i, line) in redact::scrub(&text).lines().enumerate().skip(1) {
+            if !line.contains(query) {
+                continue;
+            }
+            if n == QUERY_MAX_MATCHES || out.len() + line.len() > READ_MAX {
+                out.push_str("[more matches not shown; refine the query or open one record]\n");
+                break 'all;
+            }
+            out.push_str(&format!("{kind}{number}:{}|{line}\n", i + 1));
+            n += 1;
+        }
+    }
+    if n == 0 {
+        out.push_str("(no matches)\n");
+    }
+    out.trim_end().to_string()
+}
+
 /// A byte range of a stored result, or the lines containing `query`.
 pub(crate) fn read(
     home: &Path,
@@ -243,6 +354,9 @@ pub(crate) fn read(
     let id = id.trim().trim_end_matches(".txt");
     if id.is_empty() || safe(id) != id {
         return Err(format!("invalid tool result id \"{id}\""));
+    }
+    if let ("M" | "T" | "L", Some(query)) = (id, query.map(str::trim).filter(|q| !q.is_empty())) {
+        return Ok(search_records(home, key, id, query));
     }
     let path = dir(home, key).join(format!("{id}.txt"));
     let text = std::fs::read_to_string(&path).map_err(|_| {
@@ -289,7 +403,8 @@ impl Tool for ReadToolResult {
         ToolSpec {
             name: TOOL.into(),
             description: "Page through (offset/limit, bytes) or search (query) a large tool result stored in this \
-                session, by the id its truncated output gives."
+                session, by the id its truncated output gives. After a compaction also what the summary replaced: \
+                turns (M1), tool calls (T1) and earlier summaries (L1); id \"T\" with a query searches every call."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -337,7 +452,17 @@ impl Tool for ReadToolResult {
             num("limit").unwrap_or(READ_DEFAULT),
             query,
         ) {
-            Ok(s) => ToolOutput::ok(s),
+            Ok(s) => {
+                let labels = record_labels(&crate::config::home(), &key, id);
+                let provenance = crate::taint::Provenance {
+                    labels,
+                    ..Default::default()
+                };
+                ToolOutput {
+                    provenance: (!provenance.labels.is_empty()).then(|| Box::new(provenance)),
+                    ..ToolOutput::ok(s)
+                }
+            }
             Err(e) => ToolOutput::err(e),
         }
     }
@@ -373,10 +498,40 @@ mod tests {
         let folder = dir(home.path(), "old");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("r1.txt"), "stored").unwrap();
+        std::fs::create_dir_all(folder.join("images")).unwrap();
+        std::fs::write(folder.join("images/a.png"), "image").unwrap();
         copy_session(home.path(), "old", "new").unwrap();
         remove_session(home.path(), "old");
+        assert!(dir(home.path(), "new").join("images/a.png").is_file());
         let copied = dir(home.path(), "new").join("r1.txt");
         assert_eq!(std::fs::read_to_string(copied).unwrap(), "stored");
+    }
+
+    #[test]
+    fn records_are_numbered_searched_and_keep_their_sources() {
+        use crate::taint::Label;
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let web = Label::Web("evil.example".into());
+        store_record(h, "s", "T9", &Default::default(), "clean needle").unwrap();
+        store_record(h, "s", "T10", &[&web].into(), "a\nneedle from the web").unwrap();
+        store_record(h, "s", "M2", &Default::default(), "a turn").unwrap();
+        std::fs::write(dir(h, "s").join("T99x.txt"), "a result").unwrap();
+        assert_eq!(highest_record(h, "s", 'T'), 10);
+        assert_eq!(highest_record(h, "s", 'L'), 0);
+
+        let found = read(h, "s", "T", 0, 1000, Some("needle")).unwrap();
+        let newest = found.find("T10:3|needle from the web").unwrap();
+        assert!(newest < found.find("T9:2|clean needle").unwrap(), "{found}");
+        assert!(!found.contains("nyq record"));
+        assert!(read(h, "s", "T10", 0, 1000, None)
+            .unwrap()
+            .contains("needle from the web"));
+
+        assert_eq!(record_labels(h, "s", "T10"), std::slice::from_ref(&web));
+        assert_eq!(record_labels(h, "s", "T"), [web]);
+        assert!(record_labels(h, "s", "T9").is_empty());
+        assert!(record_labels(h, "s", "T99x").is_empty());
     }
 
     #[test]

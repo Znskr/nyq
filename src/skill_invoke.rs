@@ -29,31 +29,31 @@ pub fn leading<'a>(
 
 /// Every skill `text` names, in the order of `skills`.
 pub fn named<'a>(skills: &'a [Skill], text: &str) -> Vec<&'a Skill> {
+    skills.iter().filter(|s| names(&s.id, text)).collect()
+}
+
+/// Whether `text` names the skill `id`.
+pub fn names(id: &str, text: &str) -> bool {
+    let name = id.to_lowercase();
     let lower = text.to_lowercase();
-    let words: Vec<&str> = text
-        .split_whitespace()
-        .map(|w| w.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']))
-        .collect();
-    let first = words.first().copied().unwrap_or("");
-    skills
+    let word = |w: &str| {
+        w.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\''])
+            .to_string()
+    };
+    let mut words = lower.split_whitespace().map(word);
+    words
+        .next()
+        .is_some_and(|w| w == format!("/{name}") || w == format!("${name}"))
+        || words.any(|w| w == format!("${name}"))
+        || [
+            format!("use the {name} skill"),
+            format!("use {name} skill"),
+            format!("using the {name} skill"),
+            format!("use the skill {name}"),
+            format!("use skill {name}"),
+        ]
         .iter()
-        .filter(|s| {
-            let name = s.id.to_lowercase();
-            first.eq_ignore_ascii_case(&format!("/{name}"))
-                || words
-                    .iter()
-                    .any(|w| w.eq_ignore_ascii_case(&format!("${name}")))
-                || [
-                    format!("use the {name} skill"),
-                    format!("use {name} skill"),
-                    format!("using the {name} skill"),
-                    format!("use the skill {name}"),
-                    format!("use skill {name}"),
-                ]
-                .iter()
-                .any(|p| lower.contains(p.as_str()))
-        })
-        .collect()
+        .any(|p| lower.contains(p.as_str()))
 }
 
 /// The turn text with each skill's instructions ahead of the request.

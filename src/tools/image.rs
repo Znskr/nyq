@@ -41,25 +41,101 @@ pub(crate) fn text_only(provider: &str, model: &str) -> bool {
     text_only
 }
 
-/// Where images shown to a text-only model are kept for `vision`.
+/// Whether `provider`'s current model reads images: what its saved
+/// connection says, else the catalog.
+pub(crate) fn reads_images(provider: &dyn crate::provider::Provider) -> bool {
+    match provider.connection().and_then(|c| c.image_input) {
+        Some(reads) => reads,
+        None => !text_only(provider.pricing_provider(), provider.model()),
+    }
+}
+
+/// The largest image a request carries, before encoding, and its longest side.
+const MAX_SEND: usize = 15 * 1024 * 1024 / 4;
+pub(crate) const MAX_SEND_SIDE: u32 = 8_000;
+
+fn byte_len(image: &Image) -> usize {
+    let data = image.data.trim_end_matches('=');
+    data.len() * 3 / 4
+}
+
+/// Type, dimensions and size, e.g. `image/png, 800×600, 1.2 MiB`.
+pub(crate) fn describe(image: &Image) -> String {
+    let size = crate::usage::tokens::image_size(&image.data)
+        .map(|(w, h)| format!(", {w}×{h}"))
+        .unwrap_or_default();
+    let bytes = match byte_len(image) {
+        n if n < 1024 * 1024 => format!("{} KiB", n.div_ceil(1024)),
+        n => format!("{:.1} MiB", n as f64 / (1024.0 * 1024.0)),
+    };
+    format!("{}{size}, {bytes}", image.media_type)
+}
+
+/// Why no request can carry this image, if it is too large.
+pub(crate) fn too_large(image: &Image) -> Option<String> {
+    let wide = crate::usage::tokens::image_size(&image.data)
+        .is_some_and(|(w, h)| w.max(h) > MAX_SEND_SIDE);
+    (byte_len(image) > MAX_SEND || wide).then(|| {
+        format!(
+            "it is too large to look at ({}; the limit is 3.75 MiB and {MAX_SEND_SIDE} pixels per side). \
+             Make a smaller copy with an image tool and open that.",
+            describe(image)
+        )
+    })
+}
+
+/// Where a session's images are kept.
 fn attachments(home: &Path, session_key: &str) -> PathBuf {
     home.join("artifacts").join(session_key).join("images")
 }
 
+/// Keep an image with the session, named by its content, and return the path.
+pub(crate) fn store(home: &Path, session_key: &str, image: &Image) -> Option<PathBuf> {
+    use sha2::Digest;
+    let digest: String = sha2::Sha256::digest(image.data.as_bytes())
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let ext = match image.media_type.as_str() {
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    };
+    let path = attachments(home, session_key).join(format!("{digest}.{ext}"));
+    if path.is_file() {
+        return Some(path);
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&image.data)
+        .ok()?;
+    crate::session::write_private(&path, &bytes).ok()?;
+    Some(path)
+}
+
+/// Whether `path` is an image nyq saved with a session. Those may be read
+/// although they are inside nyq's own directory.
+pub(crate) fn is_saved(path: &Path) -> bool {
+    let (Ok(root), Ok(path)) = (
+        crate::winpath::canonicalize(crate::config::home().join("artifacts")),
+        crate::winpath::canonicalize(path),
+    ) else {
+        return false;
+    };
+    path.strip_prefix(root).is_ok_and(|rest| {
+        let parts: Vec<_> = rest.components().collect();
+        parts.len() == 3 && parts[1].as_os_str() == "images"
+    })
+}
+
 /// Store images for a text-only model and say how to look at them.
 pub(crate) fn park_images(home: &Path, session_key: &str, images: &[Image]) -> String {
-    let mut paths = Vec::new();
-    for image in images {
-        let ext = image.media_type.rsplit('/').next().unwrap_or("png");
-        let path =
-            attachments(home, session_key).join(format!("{}.{ext}", uuid::Uuid::new_v4().simple()));
-        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&image.data) else {
-            continue;
-        };
-        if crate::session::write_private(&path, &bytes).is_ok() {
-            paths.push(super::slash_path(&path));
-        }
-    }
+    let paths: Vec<String> = images
+        .iter()
+        .filter_map(|image| store(home, session_key, image))
+        .map(|path| super::slash_path(&path))
+        .collect();
     if paths.is_empty() {
         return "[Image(s) were attached, but the current model cannot read images and they could not be stored.]".into();
     }
@@ -78,20 +154,6 @@ anything unusual that bears on the question. Say when something is unreadable; n
 /// return its textual description. Offered only while the session model is
 /// text-only.
 struct Vision;
-
-impl Vision {
-    /// Images in this session's attachment store are always readable.
-    fn parked(raw: &str) -> bool {
-        let artifacts = crate::config::home().join("artifacts");
-        let (Ok(root), Ok(path)) = (
-            crate::winpath::canonicalize(artifacts),
-            crate::winpath::canonicalize(raw),
-        ) else {
-            return false;
-        };
-        path.starts_with(root) && path.parent().is_some_and(|p| p.ends_with("images"))
-    }
-}
 
 #[async_trait::async_trait]
 impl Tool for Vision {
@@ -114,15 +176,22 @@ impl Tool for Vision {
     }
 
     fn summary(&self, args: &Value) -> String {
-        args["question"].as_str().unwrap_or("").to_string()
+        let names: Vec<&str> = args["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|p| p.rsplit('/').next().unwrap_or(p))
+            .collect();
+        let question = args["question"].as_str().unwrap_or("");
+        format!("{}: {question}", names.join(", "))
     }
 
     fn needs_approval_for(&self, args: &Value, cwd: &Path) -> bool {
         args["paths"].as_array().is_some_and(|paths| {
             paths.iter().filter_map(Value::as_str).any(|raw| {
                 let path = resolve(cwd, raw);
-                !Self::parked(&path.to_string_lossy())
-                    && !crate::agent::inside(cwd, &path.to_string_lossy())
+                !is_saved(&path) && !crate::agent::inside(cwd, &path.to_string_lossy())
             })
         })
     }
@@ -145,13 +214,14 @@ impl Tool for Vision {
         let mut images = Vec::new();
         for raw in &paths {
             let path = resolve(&ctx.cwd, raw);
-            if !Self::parked(&path.to_string_lossy()) {
-                if let Some(msg) = super::SecretRoots::load().reject(raw, &path) {
-                    return ToolOutput::err(format!("vision: {msg}"));
-                }
+            if let Some(msg) = super::SecretRoots::load().reject(raw, &path) {
+                return ToolOutput::err(format!("vision: {msg}"));
             }
             match load(&path) {
-                Ok(image) => images.push(image),
+                Ok(image) => match too_large(&image) {
+                    Some(why) => return ToolOutput::err(format!("vision: {raw}: {why}")),
+                    None => images.push(image),
+                },
                 Err(e) => return ToolOutput::err(format!("vision: {e:#}")),
             }
         }
@@ -256,13 +326,161 @@ pub fn load(path: &Path) -> Result<Image> {
     })
 }
 
+/// `read_file` on an image: show it to a model that reads images, and point
+/// any other model at `vision`.
+pub(crate) fn read_file(reader: impl std::io::Read, raw: &str, ctx: &ToolCtx) -> ToolOutput {
+    use std::io::Read;
+    if ctx
+        .provider
+        .as_ref()
+        .is_some_and(|p| !reads_images(p.as_ref()))
+    {
+        return ToolOutput::err(format!(
+            "read_file: {raw} is an image, and the current model cannot see images. Call {VISION} with this path \
+             and a question to learn what it shows."
+        ));
+    }
+    let mut bytes = Vec::new();
+    if let Err(e) = reader.take(MAX_BYTES + 1).read_to_end(&mut bytes) {
+        return ToolOutput::err(format!("read_file: {e}: {raw}"));
+    }
+    let Some(media_type) = media_type(&bytes) else {
+        return ToolOutput::err(format!("read_file: {raw} is a binary file."));
+    };
+    let image = Image {
+        media_type: media_type.into(),
+        data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+    };
+    match too_large(&image) {
+        Some(why) => ToolOutput::err(format!("read_file: {raw}: {why}")),
+        None => ToolOutput {
+            content: format!("{raw} is an image ({}); it follows.", describe(&image)),
+            images: vec![image],
+            ..ToolOutput::default()
+        },
+    }
+}
+
+/// Undo a `file://` URL's percent-encoding.
+fn percent_decode(raw: &str) -> String {
+    let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (b, ..) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
 fn resolve(cwd: &Path, raw: &str) -> PathBuf {
-    let raw = raw.strip_prefix("file://").unwrap_or(raw);
+    if let Some(url) = raw.strip_prefix("file://") {
+        // As written first: nyq also accepts a plain path after `file://`.
+        let plain = cwd.join(url);
+        return if plain.exists() {
+            plain
+        } else {
+            cwd.join(percent_decode(url))
+        };
+    }
     let expanded = match raw.strip_prefix("~/") {
         Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
         None => PathBuf::from(raw),
     };
     cwd.join(expanded)
+}
+
+/// `text` split into words the way terminals write a dropped path: a word in
+/// quotes and a backslash before a space keep the path together. Quotes count
+/// only around a whole word, so prose with apostrophes splits as usual. Each
+/// word comes with whether an `@` was in front.
+fn words(text: &str) -> Vec<(bool, String)> {
+    let mut out = Vec::new();
+    let mut rest = text.trim_start();
+    while !rest.is_empty() {
+        let explicit = rest.starts_with('@');
+        let body = rest.trim_start_matches('@');
+        let quoted = body
+            .chars()
+            .next()
+            .filter(|q| matches!(q, '\'' | '"'))
+            .and_then(|q| {
+                let (word, after) = body[1..].split_once(q)?;
+                let ends = after
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || c.is_ascii_punctuation());
+                ends.then_some((word.to_string(), after))
+            });
+        let (word, after) = quoted.unwrap_or_else(|| {
+            let mut word = String::new();
+            let mut chars = body.char_indices().peekable();
+            let mut end = body.len();
+            while let Some((i, c)) = chars.next() {
+                if c.is_whitespace() {
+                    end = i;
+                    break;
+                }
+                match chars.peek() {
+                    // Windows separates directories with a backslash.
+                    Some(&(_, next)) if c == '\\' && !(cfg!(windows) && next.is_alphanumeric()) => {
+                        word.push(next);
+                        chars.next();
+                    }
+                    _ => word.push(c),
+                }
+            }
+            (word, &body[end..])
+        });
+        out.push((explicit, word));
+        rest = after.trim_start();
+    }
+    out
+}
+
+fn has_image_extension(raw: &str) -> bool {
+    Path::new(raw)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// The images a paste consists of when it is nothing but absolute paths to
+/// image files, as terminals paste files dragged into them; else None.
+pub(crate) fn dropped(pasted: &str) -> Option<Vec<(Image, String)>> {
+    if pasted.len() > 16 * 1024 {
+        return None;
+    }
+    let words = words(pasted);
+    let images: Option<Vec<_>> = words
+        .iter()
+        .map(|(explicit, raw)| {
+            let path = resolve(Path::new(""), raw);
+            if *explicit || !path.is_absolute() || !has_image_extension(raw) || !path.is_file() {
+                return None;
+            }
+            let label = path.file_name()?.to_string_lossy().into_owned();
+            Some((load(&path).ok()?, label))
+        })
+        .collect();
+    images.filter(|images| !images.is_empty())
+}
+
+/// Whether `text` names an image file: `@path`, or a bare path that exists.
+pub fn names_image(text: &str, cwd: &Path) -> bool {
+    words(text).iter().any(|(explicit, word)| {
+        let raw = word.trim_matches(|c| c == '\'' || c == '"');
+        has_image_extension(raw) && (*explicit || resolve(cwd, raw).is_file())
+    })
 }
 
 /// Build a user message, attaching images referenced as `@path` or as a bare
@@ -272,16 +490,9 @@ fn resolve(cwd: &Path, raw: &str) -> PathBuf {
 pub fn user_message(text: &str, cwd: &Path) -> Result<(Item, Vec<String>)> {
     let mut images = Vec::new();
     let mut attached = Vec::new();
-    for token in text.split_whitespace() {
-        let explicit = token.starts_with('@');
-        let raw = token
-            .trim_start_matches('@')
-            .trim_matches(|c| c == '\'' || c == '"');
-        let is_image = Path::new(raw)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
-        if !is_image || attached.iter().any(|a| a == raw) {
+    for (explicit, word) in words(text) {
+        let raw = word.trim_matches(|c| c == '\'' || c == '"');
+        if !has_image_extension(raw) || attached.iter().any(|a| a == raw) {
             continue;
         }
         let path = resolve(cwd, raw);
@@ -331,10 +542,10 @@ impl Tool for ViewImage {
     }
 
     fn needs_approval_for(&self, args: &Value, cwd: &Path) -> bool {
-        args["path"]
-            .as_str()
-            .is_some_and(|raw| !crate::agent::inside(cwd, &resolve(cwd, raw).to_string_lossy()))
-            || super::likely_secret_path_arg(args, cwd)
+        args["path"].as_str().is_some_and(|raw| {
+            let path = resolve(cwd, raw);
+            !is_saved(&path) && !crate::agent::inside(cwd, &path.to_string_lossy())
+        }) || super::likely_secret_path_arg(args, cwd)
     }
 
     fn effects(&self, _args: &Value) -> super::Effects {
@@ -350,9 +561,12 @@ impl Tool for ViewImage {
             return ToolOutput::err(format!("view_image: {msg}"));
         }
         match load(&path) {
-            Ok(image) => ToolOutput {
-                images: vec![image],
-                ..ToolOutput::ok(format!("Loaded {raw}; the image follows."))
+            Ok(image) => match too_large(&image) {
+                Some(why) => ToolOutput::err(format!("view_image: {raw}: {why}")),
+                None => ToolOutput {
+                    images: vec![image],
+                    ..ToolOutput::ok(format!("Loaded {raw}; the image follows."))
+                },
             },
             Err(e) => ToolOutput::err(format!("view_image: {e:#}")),
         }
@@ -509,6 +723,107 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(path).unwrap(), PNG);
         assert!(note.contains("call vision"), "{note}");
+    }
+
+    #[test]
+    fn paths_with_spaces_are_attached_and_dropped_files_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        let shot = dir.path().join("My Shot 1.png");
+        std::fs::write(&shot, PNG).unwrap();
+        std::fs::write(dir.path().join("b.png"), PNG).unwrap();
+        let count = |text: &str| user_message(text, dir.path()).unwrap().1.len();
+        assert_eq!(count("don't miss @\"My Shot 1.png\", it's 'b.png'"), 2);
+        #[cfg(not(windows))]
+        assert_eq!(count(r"what is in My\ Shot\ 1.png?"), 0);
+        #[cfg(not(windows))]
+        assert_eq!(count(r"what is My\ Shot\ 1.png"), 1);
+        assert_eq!(count("the user's dog isn't in 'here"), 0);
+
+        let full = shot.display().to_string();
+        let b = dir.path().join("b.png").display().to_string();
+        let names = |pasted: &str| -> Option<Vec<String>> {
+            dropped(pasted).map(|d| d.into_iter().map(|(_, name)| name).collect())
+        };
+        let one = Some(vec!["My Shot 1.png".to_string()]);
+        assert_eq!(names(&format!("'{full}'")), one);
+        #[cfg(not(windows))]
+        {
+            assert_eq!(names(&format!("{} ", full.replace(' ', "\\ "))), one);
+            assert_eq!(
+                names(&format!("file://{}\n", full.replace(' ', "%20"))),
+                one
+            );
+            assert_eq!(names(&format!("'{full}' {b}")).unwrap().len(), 2);
+        }
+        // Anything else is text: prose around a path, a relative or missing one.
+        assert_eq!(names(&format!("look at {b}")), None);
+        assert_eq!(names("b.png"), None);
+        assert_eq!(names("/nonexistent/x.png"), None);
+        assert_eq!(names(""), None);
+    }
+
+    /// The header of a `side`×1 PNG.
+    fn wide(side: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        bytes.extend(side.to_be_bytes());
+        bytes.extend(1u32.to_be_bytes());
+        bytes.extend([8, 6, 0, 0, 0]);
+        bytes
+    }
+
+    #[tokio::test]
+    async fn read_file_shows_images_up_to_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolCtx {
+            cwd: dir.path().into(),
+            ..Default::default()
+        };
+        std::fs::write(dir.path().join("ok.png"), wide(8_000)).unwrap();
+        std::fs::write(dir.path().join("wide.png"), wide(8_001)).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "GIF89a is a format\n").unwrap();
+        let mut tools = Registry::builtin();
+        tools.refresh();
+        let read = tools.get("read_file").unwrap();
+        let out = read.run(json!({"path": "ok.png"}), &ctx).await;
+        assert!(!out.is_error && out.images.len() == 1, "{}", out.content);
+        assert!(out.content.contains("8000×1"), "{}", out.content);
+        for tool in ["read_file", "view_image"] {
+            let tool = tools.get(tool).unwrap();
+            let out = tool.run(json!({"path": "wide.png"}), &ctx).await;
+            assert!(out.is_error && out.images.is_empty());
+            assert!(out.content.contains("smaller copy"), "{}", out.content);
+        }
+        let out = read.run(json!({"path": "notes.txt"}), &ctx).await;
+        assert!(out.content.contains("GIF89a is a format") && out.images.is_empty());
+    }
+
+    #[test]
+    fn saved_images_may_be_opened_although_nyq_home_is_closed() {
+        let _lock = crate::provider::sse::tests::ENV
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("NYQ_HOME");
+        std::env::set_var("NYQ_HOME", home.path());
+        let image = image_from_bytes(PNG, "image/png").unwrap();
+        let path = store(home.path(), "s1", &image).unwrap();
+        assert_eq!(store(home.path(), "s1", &image).unwrap(), path);
+        let other = home.path().join("artifacts/s1/bash-1.txt");
+        std::fs::write(&other, "text").unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let roots = crate::tools::SecretRoots::load();
+        let raw = path.display().to_string();
+        let args = json!({"path": raw});
+        let allowed = roots.reject(&raw, &path).is_none()
+            && !ViewImage.needs_approval_for(&args, work.path())
+            && !crate::tools::outside_path_arg(work.path(), &args);
+        let closed = roots.reject("x", &other).is_some()
+            && roots.reject("x", &home.path().join("auth.json")).is_some();
+        match old_home {
+            Some(v) => std::env::set_var("NYQ_HOME", v),
+            None => std::env::remove_var("NYQ_HOME"),
+        }
+        assert!(allowed && closed);
     }
 
     #[tokio::test]

@@ -66,6 +66,39 @@ impl std::fmt::Display for IncompleteStream {
 
 impl std::error::Error for IncompleteStream {}
 
+/// Marks an [`HttpError`] that arrived inside an accepted reply rather than
+/// as the HTTP status: the request may have been processed.
+#[derive(Clone, Copy, Debug)]
+pub struct InReply;
+
+impl std::fmt::Display for InReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the reply ended with an error")
+    }
+}
+
+/// The provider refused to answer: its content filter stopped the reply, or
+/// the model declined. The request was processed (and billed), so it is never
+/// sent again by itself.
+#[derive(Debug)]
+pub struct Refused {
+    pub message: String,
+    /// What the refused request used, when the provider said.
+    pub usage: Option<crate::types::Usage>,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}; rephrase your message, or switch to another model",
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// The configured provider stream limits, with zeroes treated as their
 /// defaults so a partly populated settings table cannot disable a bound.
 pub fn stream_limits() -> crate::settings::ProviderStreamLimits {
@@ -714,6 +747,15 @@ pub mod tests {
                 .collect(),
         )
         .await
+    }
+
+    /// An address that refuses connections while the socket is kept. Freeing
+    /// the port instead would let another test's server take it.
+    pub fn refusing() -> (tokio::net::TcpSocket, String) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        (socket, url)
     }
 
     /// Like [`server`], with extra raw header lines (`"Name: value\r\n"`) per reply.

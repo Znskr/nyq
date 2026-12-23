@@ -49,6 +49,12 @@ pub trait Provider: Send + Sync {
     fn max_output_tokens(&self) -> Option<u64> {
         None
     }
+    /// Ask for a larger output limit (`on`) after the provider's own default
+    /// cut a reply short, or go back. Returns the limit now asked for; None
+    /// when requests already carry one, or the provider cannot set it.
+    fn raise_output_limit(&mut self, _on: bool) -> Option<u64> {
+        None
+    }
     /// Fast mode, where the model offers one.
     fn fast(&self) -> bool {
         false
@@ -81,6 +87,16 @@ pub trait Provider: Send + Sync {
     fn fork(&self) -> Box<dyn Provider>;
     /// Stream one response. Cancellation is done by dropping the future.
     async fn stream(&self, req: Request<'_>, on_event: EventSink<'_>) -> anyhow::Result<Response>;
+}
+
+/// The output limit to ask for when a listing or catalog says `limit`. A limit
+/// as large as the whole context window only says there is none: asking for it
+/// would leave no room for the prompt.
+pub(crate) fn usable_output_limit(limit: u64, window: Option<u64>) -> u64 {
+    match window {
+        Some(window) if limit >= window => 65_536.min(window / 8).max(1),
+        _ => limit,
+    }
 }
 
 /// What a provider's live model listing said.
@@ -218,11 +234,29 @@ fn backoff(attempt: u32) -> Duration {
     jittered((BACKOFF * 2u32.pow(attempt)).min(MAX_DELAY))
 }
 
-/// How much of the total retry budget a failure may use. `Full` is for
-/// failures that cannot duplicate provider-side work; `AfterSend` is bounded
+/// How long to keep sending a request that no server has accepted: it could
+/// not connect, or the server turned it away (429, 503, 529). Every other
+/// failure keeps to [`RETRIES`], since it may already have been processed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Patience {
+    /// At most [`RETRIES`] times (titles, reviews, compaction).
+    Brief,
+    /// For this long after the first failure.
+    For(Duration),
+    /// Until it works; the user can stop it.
+    Forever,
+}
+
+/// How long unattended runs and editors wait for a provider to come back.
+pub const UNATTENDED: Patience = Patience::For(Duration::from_secs(5 * 60));
+
+/// How much of the total retry budget a failure may use. `NotAccepted` and
+/// `Full` are for failures that should not duplicate provider-side work, and
+/// only the first is certain not to (see [`Patience`]); `AfterSend` is bounded
 /// separately because the request may already be processed and billed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RetryBudget {
+    NotAccepted,
     Full,
     AfterSend,
 }
@@ -291,6 +325,7 @@ fn retry_decision(error: &anyhow::Error, attempt: u32) -> Option<RetryDecision> 
                 // Explicit refusals mean the request was not processed. The
                 // proxy statuses can in rare cases have reached an upstream,
                 // but they are the standard retryable proxy failures.
+                429 | 503 | 529 if !error.is::<sse::InReply>() => RetryBudget::NotAccepted,
                 429 | 502 | 503 | 504 | 529 => RetryBudget::Full,
                 // A 500 can be emitted after model processing started.
                 500 => RetryBudget::AfterSend,
@@ -312,7 +347,7 @@ fn retry_decision(error: &anyhow::Error, attempt: u32) -> Option<RetryDecision> 
             return Some(match crate::http::send_failure_stage(e) {
                 Some(crate::http::SendFailureStage::BeforeSend) => Some(RetryDecision {
                     delay: backoff,
-                    budget: RetryBudget::Full,
+                    budget: RetryBudget::NotAccepted,
                 }),
                 Some(crate::http::SendFailureStage::AfterSend) => Some(RetryDecision {
                     delay: backoff,
@@ -323,6 +358,38 @@ fn retry_decision(error: &anyhow::Error, attempt: u32) -> Option<RetryDecision> 
         }
         None
     })?
+}
+
+/// Whether nothing listens at an address on this computer: a server that was
+/// not started or a wrong port, rather than a lost network.
+fn no_local_server(error: &anyhow::Error) -> bool {
+    let local = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .and_then(|e| e.url()?.host_str())
+            .is_some_and(|host| {
+                let host = host.trim_matches(['[', ']']);
+                host == "localhost"
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            })
+    });
+    local
+        && error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+        })
+}
+
+/// Whether the server turned the request down as malformed (HTTP 400 or 422).
+pub(crate) fn bad_request(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<sse::HttpError>()
+            .is_some_and(|e| matches!(e.status, 400 | 422))
+    })
 }
 
 /// Whether the failure never received an HTTP response (DNS, connect, TLS or
@@ -366,6 +433,22 @@ pub async fn stream_with_retry(
     req: Request<'_>,
     on_event: EventSink<'_>,
 ) -> anyhow::Result<Response> {
+    stream_patiently(provider, req, Patience::Brief, on_event).await
+}
+
+/// [`stream_with_retry`], going on for as long as `patience` says while no
+/// server accepts the request. The wait is counted down through
+/// [`StreamEvent::RetryStatus`].
+pub async fn stream_patiently(
+    provider: &dyn Provider,
+    req: Request<'_>,
+    patience: Patience,
+    on_event: EventSink<'_>,
+) -> anyhow::Result<Response> {
+    let mut first_failure: Option<std::time::Instant> = None;
+    // Retries that count against RETRIES: all of them when brief, otherwise
+    // only those of requests that may have been accepted.
+    let mut counted = 0;
     let mut retries = 0;
     let mut after_send_retries = 0;
     let after_send_limit = configured_request_retries_after_send();
@@ -379,16 +462,41 @@ pub async fn stream_with_retry(
             provider.stream(req, &mut sink).await
         };
         let error = match result {
-            Err(e) if !produced && retries < RETRIES => e,
-            Err(e) if !produced && retries > 0 => {
-                let context = retry_failure_context(&e, retries);
-                return Err(e.context(context));
-            }
+            Err(e) if !produced => e,
             result => return result,
         };
-        let Some(decision) = retry_decision(&error, retries) else {
-            return Err(error);
+        let give_up = |error: anyhow::Error| {
+            Err(if retries > 0 {
+                let context = retry_failure_context(&error, retries);
+                error.context(context)
+            } else {
+                error
+            })
         };
+        let Some(decision) = retry_decision(&error, retries.min(RETRIES)) else {
+            // Only a chain that ran out is explained; other errors are final.
+            return if counted >= RETRIES {
+                give_up(error)
+            } else {
+                Err(error)
+            };
+        };
+        let since = first_failure.get_or_insert_with(std::time::Instant::now);
+        let patient = decision.budget == RetryBudget::NotAccepted
+            && match patience {
+                Patience::Brief => false,
+                // Nobody is there to start it.
+                Patience::For(_) => !no_local_server(&error),
+                Patience::Forever => true,
+            };
+        let stop = match patience {
+            Patience::For(limit) if patient => since.elapsed() + decision.delay > limit,
+            Patience::Forever if patient => false,
+            _ => counted >= RETRIES,
+        };
+        if stop {
+            return give_up(error);
+        }
         if decision.budget == RetryBudget::AfterSend && after_send_retries >= after_send_limit {
             let (failure, advice) = retry_failure_parts(&error, retries);
             let context = format!(
@@ -397,6 +505,9 @@ pub async fn stream_with_retry(
             return Err(error.context(context));
         }
         retries += 1;
+        if !patient {
+            counted += 1;
+        }
         if decision.budget == RetryBudget::AfterSend {
             after_send_retries += 1;
         }
@@ -408,16 +519,47 @@ pub async fn stream_with_retry(
             .take(120)
             .collect();
         let progress = match decision.budget {
-            RetryBudget::Full => format!("{retries}/{RETRIES}"),
+            _ if patient => format!("try {}", retries + 1),
             RetryBudget::AfterSend => format!(
                 "after send {after_send_retries}/{after_send_limit}; may duplicate the request"
             ),
+            _ => format!("{counted}/{RETRIES}"),
         };
-        on_event(StreamEvent::Retrying(format!(
-            "Retrying in {:.0}s ({progress}) · {reason}",
-            decision.delay.as_secs_f64().ceil()
+        let status = |left: Duration| {
+            format!(
+                "Retrying in {:.0}s ({progress}) · {reason}",
+                left.as_secs_f64().ceil()
+            )
+        };
+        on_event(StreamEvent::Retrying(status(decision.delay)));
+        let mut left = decision.delay;
+        while left > Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            left -= Duration::from_secs(1);
+            on_event(StreamEvent::RetryStatus(status(left)));
+        }
+        tokio::time::sleep(left).await;
+        on_event(StreamEvent::RetryStatus(format!(
+            "Retrying now ({progress}) · {reason}"
         )));
-        tokio::time::sleep(decision.delay).await;
+    }
+}
+
+/// A question for the user when only they can make the request work: no
+/// credit, a spent plan, or a login the provider no longer takes. The provider
+/// did nothing for it, so sending it again is safe.
+pub(crate) fn needs_user(error: &anyhow::Error) -> Option<&'static str> {
+    let e = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<sse::HttpError>())?;
+    match e.status {
+        _ if e.plan_quota => Some("The plan's usage limit is reached."),
+        401 => Some("The provider refused the login."),
+        402 => Some("The provider says the account is out of credits."),
+        429 if e.retry_after.is_some_and(|after| after > GIVE_UP_AFTER) => {
+            Some("A usage limit is reached.")
+        }
+        _ => None,
     }
 }
 
@@ -439,16 +581,25 @@ mod tests {
         let (url, mut requests, task) = server_with_headers(replies).await;
         let provider = OpenAiProvider::new(url, None, "m".into());
         let mut events = Vec::new();
-        let result = stream_with_retry(
+        let mut sink = |e| {
+            if !matches!(e, StreamEvent::RetryStatus(_)) {
+                events.push(e)
+            }
+        };
+        let call = stream_with_retry(
             &provider,
             Request {
                 system: "",
                 items: &[],
                 tools: &[],
             },
-            &mut |e| events.push(e),
-        )
-        .await;
+            &mut sink,
+        );
+        // Not the variable, which another test sets.
+        let retries = crate::settings::DEFAULT_REQUEST_RETRIES_AFTER_SEND;
+        let result = REQUEST_RETRIES_AFTER_SEND_OVERRIDE
+            .scope(retries, call)
+            .await;
         task.await.unwrap();
         let mut seen = 0;
         while requests.try_recv().is_ok() {
@@ -532,6 +683,118 @@ mod tests {
         assert_eq!((events.len(), seen), (3, 4));
     }
 
+    #[test]
+    fn an_output_limit_as_large_as_the_window_is_not_a_limit() {
+        assert_eq!(usable_output_limit(8_000, Some(100_000)), 8_000);
+        assert_eq!(usable_output_limit(100_000, Some(100_000)), 12_500);
+        assert_eq!(usable_output_limit(2_000_000, Some(1_000_000)), 65_536);
+        assert_eq!(usable_output_limit(8_000, None), 8_000);
+    }
+
+    #[tokio::test]
+    async fn a_filtered_reply_is_refused_and_never_sent_again() {
+        let filtered = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
+        let (result, events, seen) = run(vec![(200, "", filtered)]).await;
+        let error = result.unwrap_err();
+        let refused = error.downcast_ref::<sse::Refused>().unwrap();
+        assert_eq!(refused.usage.unwrap().input_tokens, 9);
+        assert!(events.is_empty() && seen == 1);
+    }
+
+    /// Fails with the scripted errors, then answers.
+    struct Flaky(std::sync::Mutex<Vec<anyhow::Error>>);
+
+    #[async_trait::async_trait]
+    impl Provider for Flaky {
+        fn name(&self) -> &str {
+            "flaky"
+        }
+        fn model(&self) -> &str {
+            "m"
+        }
+        fn set_model(&mut self, _: String) {}
+        fn fork(&self) -> Box<dyn Provider> {
+            unimplemented!()
+        }
+        async fn stream(&self, _: Request<'_>, _: EventSink<'_>) -> anyhow::Result<Response> {
+            match self.0.lock().unwrap().pop() {
+                Some(e) => Err(e),
+                None => Ok(Response::default()),
+            }
+        }
+    }
+
+    fn http(status: u16) -> anyhow::Error {
+        sse::HttpError {
+            status,
+            retry_after: Some(Duration::ZERO),
+            plan_quota: false,
+            message: format!("HTTP {status}"),
+        }
+        .into()
+    }
+
+    async fn patiently(
+        errors: Vec<anyhow::Error>,
+        patience: Patience,
+    ) -> (anyhow::Result<Response>, Vec<String>) {
+        let provider = Flaky(std::sync::Mutex::new(errors));
+        let req = Request {
+            system: "",
+            items: &[],
+            tools: &[],
+        };
+        let mut waits = Vec::new();
+        let result = stream_patiently(&provider, req, patience, &mut |e| {
+            if let StreamEvent::Retrying(s) = e {
+                waits.push(s)
+            }
+        })
+        .await;
+        (result, waits)
+    }
+
+    #[tokio::test]
+    async fn requests_no_server_accepted_are_retried_past_the_usual_limit() {
+        let refused = || (0..9).map(|_| http(503)).collect::<Vec<_>>();
+        for patience in [Patience::Forever, UNATTENDED] {
+            let (result, waits) = patiently(refused(), patience).await;
+            assert!(result.is_ok() && waits.len() == 9);
+            assert!(waits[8].contains("(try 10) · HTTP 503"), "{waits:?}");
+        }
+        assert_eq!(patiently(refused(), Patience::Brief).await.1.len(), 3);
+        let (result, waits) = patiently(refused(), Patience::For(Duration::ZERO)).await;
+        assert!(result.is_err() && waits.len() <= 1, "{waits:?}");
+    }
+
+    #[tokio::test]
+    async fn patience_never_extends_retries_of_requests_that_may_have_been_accepted() {
+        // A proxy failure, and an overload reported inside an accepted reply.
+        let in_reply = || http(529).context(sse::InReply);
+        for error in [|| http(502), in_reply] {
+            let errors = (0..9).map(|_| error()).collect();
+            let (result, waits) = patiently(errors, Patience::Forever).await;
+            assert!(result.is_err());
+            assert_eq!(waits.len(), RETRIES as usize, "{waits:?}");
+        }
+        let (result, waits) = REQUEST_RETRIES_AFTER_SEND_OVERRIDE
+            .scope(1, async {
+                patiently((0..9).map(|_| http(500)).collect(), Patience::Forever).await
+            })
+            .await;
+        assert!(result.is_err() && waits.len() == 1, "{waits:?}");
+    }
+
+    #[test]
+    fn only_the_user_can_settle_credits_and_logins() {
+        for status in [401, 402] {
+            assert!(needs_user(&http(status)).is_some(), "{status}");
+        }
+        for status in [400, 403, 429, 500, 503] {
+            assert!(needs_user(&http(status)).is_none(), "{status}");
+        }
+    }
+
     #[tokio::test]
     async fn no_retry_after_output() {
         // The stream broke after text was shown: retrying would repeat it.
@@ -543,18 +806,18 @@ mod tests {
 
     #[tokio::test]
     async fn retries_connection_failures() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        let (_port, url) = sse::tests::refusing();
         let provider = OpenAiProvider::new(url, None, "m".into());
         let mut events = Vec::new();
-        let result = stream_with_retry(
+        // Unattended too: no one will start the missing local server.
+        let result = stream_patiently(
             &provider,
             Request {
                 system: "",
                 items: &[],
                 tools: &[],
             },
+            UNATTENDED,
             &mut |e| events.push(e),
         )
         .await;
@@ -564,6 +827,7 @@ mod tests {
             text.contains("after 4 attempts (3 retries); check your network or endpoint"),
             "{text}"
         );
+        events.retain(|e| matches!(e, StreamEvent::Retrying(_)));
         assert_eq!(events.len(), 3, "{events:?}");
     }
 

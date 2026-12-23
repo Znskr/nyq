@@ -223,7 +223,15 @@ mod tests {
         assert!(!due(&current));
 
         drop(held);
-        prune(&current);
+        // A process that another test is just starting has copies of the
+        // locks for a moment; until then the cache is rightly kept.
+        for _ in 0..100 {
+            prune(&current);
+            if !in_use.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(!in_use.exists());
     }
 }

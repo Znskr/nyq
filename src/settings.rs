@@ -1031,7 +1031,7 @@ fn load_layered_parts(
     }
     merge(&mut merged, &layered);
     merge(&mut merged, &workspace);
-    let settings: Settings = serde_json::from_value(Value::Object(merged))
+    let mut settings: Settings = serde_json::from_value(Value::Object(merged))
         .or_else(|e| {
             warnings.push(format!(
                 "profile, project or workspace settings: {e} (using your settings.toml)"
@@ -1047,6 +1047,14 @@ fn load_layered_parts(
             warnings.push(format!("{}: {e} (using default settings)", file::FILE));
             Settings::default()
         });
+    if !matches!(settings.auto_compact, 0 | 10..=100) {
+        let default = Settings::default().auto_compact;
+        warnings.push(format!(
+            "auto_compact = {}: use a percentage from 10, or 0 to turn it off (using {default})",
+            settings.auto_compact
+        ));
+        settings.auto_compact = default;
+    }
     let unknown = crate::tools::unknown_tool_names(&settings.disabled_tools);
     if !unknown.is_empty() {
         warnings.push(format!(
@@ -1554,7 +1562,9 @@ pub fn options(id: Id, live: &Live) -> Vec<String> {
             .chain(live.models.iter().cloned())
             .collect(),
         Id::Sandbox => list(&["workspace-write", "read-only", "off"]),
-        Id::AutoCompact => list(&["off", "50%", "60%", "70%", "80%", "90%"]),
+        Id::AutoCompact => list(&[
+            "off", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%",
+        ]),
         Id::Sound => list(&["off", "on", "max"]),
         Id::NotifyAfter => list(&["0s", "5s", "10s", "30s", "60s", "120s"]),
         Id::Theme => crate::themes::names(&crate::config::home()),
@@ -2482,6 +2492,25 @@ mod tests {
         assert_eq!(layers.source_of(&["theme".into()]), "cli");
         assert!(apply_set(&mut s, &["badpair".to_string()]).is_err());
         assert!(apply_set(&mut s, &["a..b=1".to_string()]).is_err());
+    }
+
+    #[test]
+    fn a_threshold_out_of_range_is_reported_and_replaced() {
+        let (home, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for (value, used, warned) in [
+            (0, 0, false),
+            (10, 10, false),
+            (95, 95, false),
+            (5, 80, true),
+            (150, 80, true),
+        ] {
+            let text = format!("auto_compact = {value}\nsound = \"max\"\n");
+            std::fs::write(home.path().join(file::FILE), text).unwrap();
+            let (s, warnings) = load_layered(home.path(), cwd.path());
+            assert_eq!((s.auto_compact, s.sound.as_str()), (used, "max"));
+            let told = warnings.iter().any(|w| w.contains("auto_compact"));
+            assert_eq!(told, warned, "{warnings:?}");
+        }
     }
 
     #[test]

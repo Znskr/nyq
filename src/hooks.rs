@@ -1095,15 +1095,9 @@ pub async fn session_start(agent: &crate::agent::Agent, source: &str) {
 /// Stop hooks after an agent's turn, with its final answer. Returns the
 /// reason a hook gave for continuing the turn.
 pub async fn stop(agent: &crate::agent::Agent, cancel: &CancellationToken) -> Option<String> {
-    let last = agent.items.iter().rev().find_map(|i| match i {
-        crate::types::Item::Assistant { text } => Some(text.as_str()),
-        _ => None,
-    });
+    let last = crate::agent::final_answer(&agent.items);
     let session = agent.session.as_ref().map(|s| s.id.as_str());
-    agent
-        .hooks
-        .stop(last.unwrap_or(""), &agent.cwd, session, cancel)
-        .await
+    agent.hooks.stop(&last, &agent.cwd, session, cancel).await
 }
 
 /// UserPromptSubmit hooks for a prompt; any context they add is placed in

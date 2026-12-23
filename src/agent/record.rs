@@ -50,12 +50,21 @@ impl Agent {
         );
     }
 
-    pub(super) fn record_turn_end(&self, result: &Result<TurnEnd>, ms: u64) {
-        let outcome = match result {
+    /// How the last turn ended, in one word for scripts and records: `done`,
+    /// `cancelled`, `step_limit`, `time_limit`, `cost_limit`, `output_limit`,
+    /// `refused` or `error`.
+    pub fn stop_reason(&self, result: &Result<TurnEnd>) -> &'static str {
+        match result {
             Ok(TurnEnd::Done) => self.events.limit.unwrap_or("done"),
             Ok(TurnEnd::Cancelled) => "cancelled",
+            Err(e) if e.is::<super::OutputLimit>() => "output_limit",
+            Err(e) if e.is::<crate::provider::sse::Refused>() => "refused",
             Err(_) => "error",
-        };
+        }
+    }
+
+    pub(super) fn record_turn_end(&self, result: &Result<TurnEnd>, ms: u64) {
+        let outcome = self.stop_reason(result);
         let mut fields = json!({"outcome": outcome, "ms": ms});
         if let Err(e) = result {
             fields["error"] = format!("{e:#}").into();
