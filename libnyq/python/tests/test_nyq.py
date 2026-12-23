@@ -122,6 +122,14 @@ class NyqTest(unittest.TestCase):
             for other in ["PROMPT-ONE", "PROMPT-TWO"]:
                 self.assertEqual(other in system, other == text, f"{other} with {text}")
 
+    def test_an_unfinished_answer_says_so(self):
+        session = self.agent().session()
+        turn = session.prompt("cut")
+        notices = [e.text for e in turn if e.type == "notice"]
+        self.assertIn("output limit", notices[0])
+        self.assertEqual(turn.result().stop_reason, "max_tokens")
+        self.assertEqual(session.prompt("filtered").result().stop_reason, "refusal")
+
     def test_cancel_and_busy(self):
         session = self.agent().session()
         turn = session.prompt("slow")
