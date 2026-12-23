@@ -599,7 +599,14 @@ async fn reopen(
         }
         old.inner.lock().await.mcp.shutdown().await;
     }
-    let provider = (state.make_provider)().map_err(anyhow_error)?;
+    // A session on a connection that has since changed must not go elsewhere.
+    let provider = match crate::provider::custom::blocked(&state.home, meta.prefs.as_ref()) {
+        Some((provider, why)) => {
+            warn(why);
+            provider
+        }
+        None => (state.make_provider)().map_err(anyhow_error)?,
+    };
     Ok(open(state, cx, cwd, provider, session, items, mcp_servers).await)
 }
 

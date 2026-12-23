@@ -102,6 +102,10 @@ pub struct Prefs {
     pub effort: Option<String>,
     #[serde(default)]
     pub fast: bool,
+    /// The saved connection in use, when the provider is one: the session
+    /// only goes on while it is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<crate::provider::connection::Identity>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -404,6 +408,8 @@ pub struct Session {
     intents: Vec<serde_json::Value>,
     /// Side-effecting calls without a saved result (mirrors `<id>.calls`).
     calls: BTreeMap<String, CallEntry>,
+    /// Given a title in this run.
+    titled: bool,
     /// Where an open compaction stands (see [`Compacting`]).
     compacting: Compacting,
     /// What loading had to repair; empty for a new or clean session.
@@ -657,6 +663,7 @@ impl Session {
             workset: None,
             intents: Vec::new(),
             calls: BTreeMap::new(),
+            titled: false,
             compacting: Compacting::No,
             recovery: Recovery::default(),
             taint_seq: 0,
@@ -944,7 +951,12 @@ impl Session {
         let line = serde_json::to_string(&serde_json::json!({ "type": "title", "title": title }))
             .with_context(|| format!("encoding a session title for {}", self.id))?;
         self.queued.push(line);
+        self.titled = true;
         self.flush_queue()
+    }
+
+    pub(crate) fn is_titled(&self) -> bool {
+        self.titled
     }
 
     /// Record the session's permission state (skipped when unchanged). The
@@ -1832,6 +1844,7 @@ pub fn load(dir: &Path, which: &str, cwd: &Path) -> Result<(Session, Meta, Vec<I
         workset,
         intents,
         calls: BTreeMap::new(),
+        titled: false,
         compacting: Compacting::No,
         recovery: Recovery::default(),
         taint_seq,
@@ -3350,6 +3363,7 @@ mod tests {
             model: model.into(),
             effort: effort.map(Into::into),
             fast,
+            connection: None,
         }
     }
 

@@ -2,6 +2,7 @@
 //! [`Response`], reporting incremental [`StreamEvent`]s along the way.
 
 pub mod anthropic;
+pub mod connection;
 pub mod custom;
 pub mod deepseek;
 pub mod hosted;
@@ -64,6 +65,16 @@ pub trait Provider: Send + Sync {
     /// A small model for the auto-mode permission classifier when the
     /// `classifier_model` setting is unset (None: the session model).
     fn reviewer_model(&self) -> Option<String> {
+        None
+    }
+    /// What a saved connection says about itself and the current model; None
+    /// for every other provider.
+    fn connection(&self) -> Option<connection::Info> {
+        None
+    }
+    /// Something the user should know about how requests are sent, each
+    /// thing once per session.
+    fn take_notice(&self) -> Option<String> {
         None
     }
     /// A fresh provider with the same settings (for subagents).

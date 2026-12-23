@@ -109,7 +109,15 @@ fn keep(name: &OsStr, passthrough: &[String]) -> bool {
 /// the shell as its own child, so both inherit the scrubbed set and neither
 /// sees the original ambient secrets.
 pub(crate) fn apply(cmd: &mut tokio::process::Command, passthrough: &[String]) {
-    let kept = scrub(std::env::vars_os(), passthrough);
+    // Names a saved connection reads its key or headers from can be anything.
+    let connections = crate::provider::custom::env_names(&crate::config::home());
+    let vars = std::env::vars_os().filter(|(name, _)| {
+        name.to_str().is_none_or(|name| {
+            passthrough.iter().any(|allowed| names_equal(allowed, name))
+                || !connections.iter().any(|used| names_equal(used, name))
+        })
+    });
+    let kept = scrub(vars, passthrough);
     cmd.env_clear();
     cmd.envs(kept);
 }

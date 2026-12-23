@@ -1330,6 +1330,13 @@ async fn model_command(
             };
             // Fast mode is checked against the provider when it is applied.
             models::check_options(&choice, wanted.effort.as_deref(), None)?;
+            // Its connection was changed: this choice accepts it as it is now.
+            if !provider::custom::is_current(home, agent.provider.as_ref()) {
+                if switch_model(home, agent, &choice) {
+                    apply_model_options(home, agent, None, &wanted);
+                }
+                return Ok(());
+            }
             agent.provider.set_model(choice.model.clone());
             ui::info(&format!(
                 "  Model set to {} (not in the model list).",
@@ -1357,7 +1364,9 @@ async fn model_command(
         }
     };
     models::check_options(&choice, wanted.effort.as_deref(), wanted.fast)?;
-    let same = choice.provider == agent.provider.name() && choice.model == agent.provider.model();
+    let same = choice.provider == agent.provider.name()
+        && choice.model == agent.provider.model()
+        && provider::custom::is_current(home, agent.provider.as_ref());
     if !same && !switch_model(home, agent, &choice) {
         return Ok(());
     }
