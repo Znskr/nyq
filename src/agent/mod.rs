@@ -134,6 +134,8 @@ pub struct Agent {
     /// structurally by canonical path and content hash rather than by text in
     /// attacker-controlled tool output.
     pub(crate) nested_instructions: HashMap<String, NestedInstructions>,
+    /// Shares the permission mode with this agent's subagents.
+    pub(crate) mode_link: ModeLink,
     /// The session working set (`open`/`focus`/`close`, plus the intent log).
     /// Contents are rendered from disk into the trailing note; membership is
     /// saved with the session (`Session::save_workset`).
@@ -143,6 +145,34 @@ pub struct Agent {
     pub task: TaskRuntime,
     /// Diagnostic records: who this agent is in them (see `crate::events`).
     pub events: crate::events::Scope,
+}
+
+/// How subagents follow the permission mode of the agent that started them:
+/// it may change while they work.
+#[derive(Default)]
+pub(crate) struct ModeLink {
+    /// This agent's mode, as a [`Mode::code`](crate::permissions::Mode::code).
+    own: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// The parent's mode, and the strictest mode asked for this agent.
+    parent: Option<ParentMode>,
+}
+
+type ParentMode = (
+    std::sync::Arc<std::sync::atomic::AtomicU8>,
+    crate::permissions::Mode,
+);
+
+impl ModeLink {
+    /// The link of a subagent whose mode is never looser than `cap`.
+    pub(crate) fn child(
+        parent: std::sync::Arc<std::sync::atomic::AtomicU8>,
+        cap: crate::permissions::Mode,
+    ) -> Self {
+        Self {
+            own: Default::default(),
+            parent: Some((parent, cap)),
+        }
+    }
 }
 
 /// A folder's instruction file the model was given.
@@ -232,6 +262,30 @@ impl Agent {
         if let Some(s) = &self.session {
             self.provider.set_conversation(&s.id);
         }
+    }
+
+    /// Take over a change of the parent's permission mode, and pass this
+    /// agent's on to its own subagents.
+    pub(crate) fn sync_mode(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if let Some((parent, cap)) = &self.mode_link.parent {
+            let parent = crate::permissions::Mode::from_code(parent.load(SeqCst));
+            self.permission_mode = parent.stricter(*cap);
+        }
+        self.mode_link
+            .own
+            .store(self.permission_mode.code(), SeqCst);
+    }
+
+    /// A turn without a new message, for what subagents reported since the
+    /// last one: the step loop puts that into the conversation first.
+    pub async fn report_turn(
+        &mut self,
+        ui: &mut dyn Ui,
+        cancel: CancellationToken,
+    ) -> Result<TurnEnd> {
+        self.bind_conversation();
+        self.drive(ui, cancel, false).await
     }
 
     /// Run one user turn to completion (or cancellation).

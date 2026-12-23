@@ -354,11 +354,18 @@ pub fn prompt_files(cwd: &Path, home: &Path) -> Vec<PathBuf> {
 
 /// The base prompt (built in, from `system.md`, or `ask --system`), the
 /// sandbox guidance, then any `append-system.md` text.
-fn base_prompt(cwd: &Path, home: &Path, sandbox: &crate::sandbox::Policy) -> String {
-    let over = BASE_OVERRIDE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+fn base_prompt(
+    cwd: &Path,
+    home: &Path,
+    sandbox: &crate::sandbox::Policy,
+    own: Option<&str>,
+) -> String {
+    let over = own.map(str::to_string).or_else(|| {
+        BASE_OVERRIDE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    });
     let (base, appends) = match over {
         Some(text) => (Some(text), Vec::new()),
         None => {
@@ -375,7 +382,27 @@ fn base_prompt(cwd: &Path, home: &Path, sandbox: &crate::sandbox::Policy) -> Str
 }
 
 pub fn system(cwd: &Path, sandbox: &crate::sandbox::Policy) -> String {
-    let mut s = base_prompt(cwd, &crate::config::home(), sandbox);
+    system_with(cwd, sandbox, None)
+}
+
+/// Instructions of a project's agent profile, as untrusted project text.
+pub(crate) fn profile_section(name: &str, text: &str) -> String {
+    let path = format!(".nyq/agents/{name}/prompt.md");
+    instruction_section(
+        &format!("Project instructions (agent profile {name})"),
+        &path,
+        text,
+        "project",
+    )
+}
+
+/// [`system`] with `base` in the place of the usual base prompt.
+pub(crate) fn system_with(
+    cwd: &Path,
+    sandbox: &crate::sandbox::Policy,
+    base: Option<&str>,
+) -> String {
+    let mut s = base_prompt(cwd, &crate::config::home(), sandbox, base);
     s.push_str(&format!(
         "\n\nEnvironment:\n- Working directory: {}\n- Platform: {}\n- Date: {}",
         cwd.display(),
@@ -696,24 +723,24 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(cwd.join(".nyq")).unwrap();
         let policy = Policy::default();
-        let plain = base_prompt(&cwd, &home, &policy);
+        let plain = base_prompt(&cwd, &home, &policy, None);
         assert!(plain.starts_with("You are nyq"), "{plain}");
         assert!(prompt_files(&cwd, &home).is_empty());
 
         // A blank user file changes nothing; a user system.md still replaces
         // the built-in base because it is the user's own configuration.
         std::fs::write(home.join("system.md"), "  \n").unwrap();
-        assert_eq!(base_prompt(&cwd, &home, &policy), plain);
+        assert_eq!(base_prompt(&cwd, &home, &policy, None), plain);
         std::fs::write(home.join("system.md"), "User base.").unwrap();
         std::fs::write(home.join("append-system.md"), "User extra.").unwrap();
-        let text = base_prompt(&cwd, &home, &policy);
+        let text = base_prompt(&cwd, &home, &policy, None);
         assert!(text.starts_with("User base.\n- "), "{text}");
         assert!(text.ends_with("\n\nUser extra."), "{text}");
 
         // Project overrides are ignored until their exact content is trusted.
         std::fs::write(cwd.join(".nyq/system.md"), "Project base.").unwrap();
         std::fs::write(cwd.join(".nyq/append-system.md"), "Project extra.").unwrap();
-        let text = base_prompt(&cwd, &home, &policy);
+        let text = base_prompt(&cwd, &home, &policy, None);
         assert!(text.starts_with("User base."), "{text}");
         assert!(!text.contains("Project base."), "{text}");
         assert!(!text.contains("Project extra."), "{text}");
@@ -730,7 +757,7 @@ mod tests {
         );
 
         trust_project_files_for_test(&home, &cwd).unwrap();
-        let text = base_prompt(&cwd, &home, &policy);
+        let text = base_prompt(&cwd, &home, &policy, None);
         assert!(text.starts_with("User base."), "{text}");
         assert!(
             text.contains("# Trusted project system instructions (.nyq/system.md)"),
@@ -758,7 +785,7 @@ mod tests {
 
         // Changing either file invalidates its recorded content hash.
         std::fs::write(cwd.join(".nyq/system.md"), "Project base. changed").unwrap();
-        let text = base_prompt(&cwd, &home, &policy);
+        let text = base_prompt(&cwd, &home, &policy, None);
         assert!(!text.contains("Project base. changed"), "{text}");
         assert!(text.contains("Project extra."), "{text}");
     }

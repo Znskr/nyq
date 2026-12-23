@@ -214,6 +214,11 @@ impl Mode {
         }
     }
 
+    /// The one of the two that asks more.
+    pub fn stricter(self, other: Self) -> Self {
+        Mode::from_code(self.code().min(other.code()))
+    }
+
     /// Shift+Tab: ask → auto → full access → ask.
     pub fn next(self) -> Self {
         Mode::from_code((self.code() + 1) % 3)

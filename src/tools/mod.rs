@@ -377,6 +377,9 @@ pub struct ToolCtx {
     pub call_id: String,
     /// The session's diagnostic log, for tools that run agents of their own.
     pub events: Option<PathBuf>,
+    /// The calling agent's permission mode as it changes, which its subagents
+    /// follow. None keeps them in `permission_mode`.
+    pub parent_mode: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
     /// Tells when the user sent a message, for which a running command moves
     /// to the background. None where commands always run to their end.
     pub steering: Option<std::sync::Arc<dyn crate::agent::Steering>>,

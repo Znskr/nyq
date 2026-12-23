@@ -1156,15 +1156,28 @@ server printed (with a warning when the process has stopped), and
 
 **Child orchestration.** The model can call `subagent` with `action: "spawn"`,
 `name` and `task` to schedule independent work, and `action: "send"` to queue a
-follow-up for that name. Up to three children execute concurrently; each child
-processes its inbox in order. Optional `request_id` makes exact retries return
+follow-up for that name. Up to eight children execute concurrently, and up to 64
+tasks may wait; each child processes its inbox in order. Optional `request_id` makes exact retries return
 the existing task. Children cannot create or message other children.
 
 The parent can keep working. Completed reports enter its context between model
-requests; before finishing it waits for outstanding child work, without model
-status polling. `/agents` lists task IDs, queue states and pending results;
+requests, without status polling. In the terminal its turn may end while children
+still work: the prompt is yours again, their live lines stay, and a report that
+arrives while nyq is idle starts the next turn. Print mode and editors (ACP) have
+nobody to come back to, so there the parent waits for its children before it
+finishes. `Esc` stops the children started in the turn it interrupts; those from
+earlier turns keep working (`/agents stop NAME`). Leaving the conversation (`/new`,
+`/resume`, quitting) stops them all and says how many were working.
+
+A message sent to a child that is working joins its conversation before its next
+model request. `wait_agent` returns early when a child sends a message or you type
+one. The model sees who its children are and what they do, and is told when a
+child's command has printed nothing for two minutes. A child that needs a decision
+ends with its question as the report; the answer goes back with `send`.
+
+`/agents` lists task IDs, queue states and pending results;
 `/agents show NAME` inspects the child's saved transcript,
-`/agents send NAME MESSAGE` queues a follow-up for the next parent turn,
+`/agents send NAME MESSAGE` sends it a message and starts it at once,
 `/agents resume NAME` reopens a stopped child, and `/agents stop NAME`
 cancels its active and queued work. Existing synchronous `run` and named-agent
 follow-ups remain supported.
@@ -1273,19 +1286,48 @@ with the file tools (the rest of `~/.nyq` stays off limits).
 (`name: "scout"`) the subagent is kept for the session: later calls with that name
 send it follow-up messages, and it still has everything it read before. The model
 can also `list`, `inspect`, `stop` and `resume` them (resume reopens a stopped one or
-finishes a message that was interrupted). Interrupting your turn stops them too; the
-notice names them, and they keep their work for `resume`. They are saved next to the session
+finishes a message that was interrupted). Interrupting your turn stops those it
+started; the notice names them, and they keep their work for `resume`. They are saved next to the session
 (`~/.nyq/sessions/<id>.agents/<name>.json`, mode 0600), so `nyq -r` / `/resume`
 brings them back, and deleting the session deletes them. While subagents work, each
 shows a live line under the tool rows (`↳ scout: Find parser · 3 tool calls ·
 grep fn parse (12s)`). `/agents` lists them (mode, status, turns, tool calls),
 `/agents show NAME` prints its recent transcript, `/agents stop NAME` stops it and
-`/agents delete NAME` forgets it. A call may pick the subagent's `model`, `effort`
+`/agents close NAME` stops and forgets it (the model can `close` one too); a session
+keeps up to 256. A subagent has no time limit while you are there to stop it, and 15
+minutes per message where nobody can answer. A call may pick the subagent's `model`, `effort`
 and `permission_mode` (never more permissive than the session's). Its `mode` and
 `isolation` are fixed at creation: follow-ups are approved according to the stored
 mode even when they omit it, and a conflicting mode or isolation is rejected.
+A change of the session's permission mode reaches working subagents before their next
+step, but never makes one less strict than the `permission_mode` it was given.
 Subagents get the session's skills, and `general` ones its MCP tools too. Approval
 prompts from subagents running in parallel are shown one at a time.
+
+**Agent profiles.** A profile is a saved setup for subagents, chosen by name with the
+`subagent` tool's `profile` ("use the reviewer profile"). It is a folder in
+`~/.nyq/agents/` (every workspace) or `.nyq/agents/` (this one), named with lowercase
+letters, digits, `-` and `_`, holding `profile.toml` and, for instructions,
+`prompt.md`:
+
+```toml
+# ~/.nyq/agents/reviewer/profile.toml
+description = "Reviews a diff for bugs"   # required; the model chooses by it
+tools = ["*", "!web_fetch"]               # "*" is all, "!name" leaves one out
+mcp_servers = []                          # none; leave the key out to keep all
+permission_mode = "ask"
+model = "claude-sonnet-5"
+effort = "high"
+prompt = "append"                         # or "replace" nyq's own prompt
+```
+
+A profile only narrows: it never gives a subagent a tool, server or permission mode
+it would not have without it. A subagent keeps its profile for as long as it exists.
+Your profile wins over a project's of the same name. A project's profile cannot set
+`permission_mode`, `model` or `prompt = "replace"`, its `prompt.md` is given to the
+model as untrusted project text, and `--profile ci` does not use it. (`--profile` is
+something else: it chooses settings.) nyq reports a profile it cannot use at startup
+and in `nyq doctor skills`.
 
 **Typed, isolated and external subagents.** With `output_schema` (and optionally
 `validators`: `build`, `tests`, `lint`, `cmd:<shell>`, `exists:<pointer>`) the child
@@ -2479,7 +2521,8 @@ installed version.
   behind by deleted ones. `--deep` reads every session and `--fix` removes the leftover
   files, except those changed within a day. Either flag alone checks only sessions.
 - `git`: git, the repository, and whether `gh` is signed in and can read it.
-- `skills` and `themes`: files that do not load, and bad `theme_colors` entries.
+- `skills` and `themes`: files that do not load, agent profiles included, and bad
+  `theme_colors` entries.
 
 Each problem has a `fix:` line. `!` marks something to look at; `✗` marks a failed check,
 which makes doctor exit with 1. An unknown area exits with 2 and suggests the closest.

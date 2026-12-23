@@ -168,6 +168,7 @@ pub fn apply_setting(
 pub fn cycle_permission_mode(agent: &mut Agent) {
     let mode = agent.permission_mode.next();
     agent.permission_mode = mode;
+    agent.sync_mode();
     ui::info(&format!(
         "  Permission mode for this session: {} ({}).",
         mode.label(),
@@ -177,6 +178,7 @@ pub fn cycle_permission_mode(agent: &mut Agent) {
 
 fn apply_mode(home: &Path, agent: &mut Agent, mode: crate::permissions::Mode) {
     agent.permission_mode = mode;
+    agent.sync_mode();
     save(home, |s| s.permission_mode = mode.as_str().into());
     ui::info(&format!(
         "  Permission mode: {} ({}).",
@@ -541,6 +543,10 @@ pub fn sync_prompt(agent: &mut Agent, skills: &[Skill]) {
         agent
             .system
             .push_str(&format!("\n\n{}", crate::skills::prompt_section(skills)));
+    }
+    let profiles = crate::agent_profiles::section(agent);
+    if !profiles.is_empty() {
+        agent.system.push_str(&format!("\n\n{profiles}"));
     }
 }
 

@@ -389,6 +389,8 @@ async fn run_command(
         instance: crate::instance::current(),
         session: store.as_ref().map(|(_, key)| key.clone()),
         summary: summary_of(command),
+        member: crate::team::MEMBER.try_with(|m| m.name.clone()).ok(),
+        started,
     };
     let tail = std::sync::Arc::new(std::sync::Mutex::new(Capture {
         store,
@@ -629,10 +631,13 @@ struct Capture {
     stored: Option<(String, Option<super::artifacts::OpenResult>)>,
     /// The background process the command became: its output goes there.
     forward: Option<u32>,
+    /// When it last wrote something.
+    wrote: Option<std::time::Instant>,
 }
 
 impl Capture {
     fn push(&mut self, mut chunk: &[u8]) {
+        self.wrote = Some(std::time::Instant::now());
         if let Some(id) = self.forward {
             return super::background::push_output(id, chunk);
         }
@@ -714,6 +719,9 @@ struct LiveKey {
     /// one instance (`nyq acp`).
     session: Option<String>,
     summary: String,
+    /// The subagent that runs it.
+    member: Option<String>,
+    started: std::time::Instant,
 }
 
 /// Lists a command's output in `RUNNING` while it runs.
@@ -736,6 +744,27 @@ impl Drop for Running {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(_, t)| !std::sync::Arc::ptr_eq(t, &self.0));
     }
+}
+
+/// The commands subagent `member` runs that have written nothing for `quiet`:
+/// when each began, what it is, and since when it is silent.
+pub(crate) fn quiet_commands(
+    member: &str,
+    quiet: std::time::Duration,
+) -> Vec<(std::time::Instant, String, std::time::Duration)> {
+    let here = crate::instance::current();
+    RUNNING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(key, _)| key.instance == here && key.member.as_deref() == Some(member))
+        .filter_map(|(key, tail)| {
+            let capture = tail.lock().unwrap_or_else(|e| e.into_inner());
+            let silent = capture.wrote.unwrap_or(key.started).elapsed();
+            (silent >= quiet && capture.forward.is_none())
+                .then(|| (key.started, key.summary.clone(), silent))
+        })
+        .collect()
 }
 
 /// The last `n` non-blank output lines of `of`'s newest running command (raw

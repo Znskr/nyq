@@ -684,10 +684,16 @@ pub fn parse(args: &[&str]) -> Command {
     }
 }
 
-/// Pick up skills added, changed or removed since the last prompt. True when
-/// there were any; the system prompt is only rebuilt then.
+/// Pick up skills and agent profiles added, changed or removed since the last
+/// prompt. True when skills changed; the system prompt is only rebuilt when
+/// something did.
 pub fn refresh(agent: &mut crate::agent::Agent, skills: &mut Vec<Skill>, home: &Path) -> bool {
     if !crate::profiles::feature("skills") || skills::discover(home, &agent.cwd) == *skills {
+        let profiles = crate::agent_profiles::section(agent);
+        let listed = agent.system.contains(crate::agent_profiles::HEADING);
+        if !agent.system.contains(&profiles) || (profiles.is_empty() && listed) {
+            crate::commands::sync_prompt(agent, skills);
+        }
         return false;
     }
     reload(agent, skills, home);

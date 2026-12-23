@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Subagents work while you do.** In the terminal a turn can end while subagents
+  still work, and their report starts the next one. `Esc` stops only those started in the
+  interrupted turn; `/new`, `/resume` and quitting stop them all. Up to eight run at once (was
+  three), without the 15-minute limit when you are there to stop them. A message to a
+  working subagent reaches it before its next step, `/agents send` starts it at once, and
+  `/agents close NAME` forgets one.
+- **Agent profiles.** `~/.nyq/agents/NAME/profile.toml` and `prompt.md` save a setup for
+  subagents: instructions, tools, MCP servers, permission mode, model and effort. A profile
+  can only narrow what a subagent may do, and a project's in `.nyq/agents` is untrusted.
 - **Skills and instruction files are found in more places.** Project skills and
   `AGENTS.md`/`CLAUDE.md` now come from every parent folder below your home directory,
   with or without a repository. `~/.nyq/AGENTS.md` and linked skills may live anywhere in

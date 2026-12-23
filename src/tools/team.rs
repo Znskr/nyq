@@ -202,7 +202,7 @@ impl Tool for Team {
             ),
             Kind::Send => spec(
                 "send_message",
-                "Send a message to a named child (queued as its next task) or, from a child, to \"parent\" (delivered between the parent's steps as evidence). Messages carry the sender's name.",
+                "Send a message to a named child (it joins its work at its next step, or starts its next task) or, from a child, to \"parent\" (delivered between the parent's steps as evidence). Messages carry the sender's name.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -214,7 +214,7 @@ impl Tool for Team {
             ),
             Kind::Wait => spec(
                 "wait_agent",
-                "Wait until the given orchestration task ids or child names have no queued or running work, or the timeout passes (default 60 s, at most 600 s). Returns each task's state and result; returned results are not delivered again. A timeout is not an error: it reports current states.",
+                "Wait until the given orchestration task ids or child names have no queued or running work, or the timeout passes (default 60 s, at most 600 s). Ends early when a child sends you a message or the user writes. Returns each task's state and result; returned results are not delivered again. A timeout is not an error: it reports current states.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -367,7 +367,9 @@ fn send(args: Value, dir: PathBuf, who: String, ctx: &ToolCtx) -> Result<ToolOut
     }
     let err = |e: anyhow::Error| ToolOutput::err(format!("{e:#}"));
     if to == PARENT {
-        let id = crate::orchestration::post(&dir, &who, text).map_err(err)?;
+        let labels = ctx.delegation.as_ref().map(|d| d.taint.clone());
+        let id = crate::orchestration::post(&dir, &who, text, labels.unwrap_or_default())
+            .map_err(err)?;
         return Ok(ToolOutput::ok(format!(
             "Message {id} queued for the parent; it arrives between its steps."
         )));
@@ -383,18 +385,21 @@ fn send(args: Value, dir: PathBuf, who: String, ctx: &ToolCtx) -> Result<ToolOut
             "`{to}` is stopped; the parent must resume it first."
         )));
     }
-    let job = json!({
-        "action": "send",
-        "name": to,
-        "task": format!("[message from {who}] {text}"),
-        "mode": record.mode,
-    });
+    let job = crate::tools::subagent::with_delegation(
+        json!({
+            "action": "send",
+            "name": to,
+            "task": format!("[message from {who}] {text}"),
+            "mode": record.mode,
+        }),
+        ctx,
+    );
     let id = crate::orchestration::enqueue(&dir, to, &job).map_err(err)?;
     if ctx.subagent_dir.is_some() {
         let _ = crate::tools::subagent::pump(ctx);
     }
     Ok(ToolOutput::ok(format!(
-        "Message queued for `{to}` as task {id}; it runs after its current work."
+        "Message queued for `{to}` as task {id}; a working child reads it at its next step."
     )))
 }
 
@@ -413,7 +418,18 @@ async fn wait(args: Value, dir: PathBuf, ctx: &ToolCtx) -> Result<ToolOutput, To
     let deadline = Instant::now() + Duration::from_secs_f64(secs);
     let err = |e: anyhow::Error| ToolOutput::err(format!("{e:#}"));
     let busy = |j: &crate::orchestration::Job| matches!(j.state.as_str(), "queued" | "running");
-    let (jobs, timed_out) = loop {
+    let message = |j: &crate::orchestration::Job| {
+        !j.delivered && j.result.is_some() && j.args["action"] == "message"
+    };
+    let user = async {
+        match &ctx.steering {
+            Some(steering) => steering.waiting().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(user);
+    let mut asked = false;
+    let (jobs, waiting) = loop {
         if ctx.subagent_dir.is_some() {
             let _ = crate::tools::subagent::pump(ctx);
         }
@@ -435,7 +451,8 @@ async fn wait(args: Value, dir: PathBuf, ctx: &ToolCtx) -> Result<ToolOutput, To
         }
         let waiting = jobs.iter().any(busy);
         let now = Instant::now();
-        if !waiting || now >= deadline || ctx.cancel.is_cancelled() {
+        let stop = asked || ctx.cancel.is_cancelled() || jobs.iter().any(message);
+        if !waiting || now >= deadline || stop {
             break (jobs, waiting);
         }
         let tick = (deadline - now).min(Duration::from_millis(100));
@@ -443,14 +460,28 @@ async fn wait(args: Value, dir: PathBuf, ctx: &ToolCtx) -> Result<ToolOutput, To
             _ = &mut notified => {}
             _ = tokio::time::sleep(tick) => {}
             _ = ctx.cancel.cancelled() => {}
+            _ = &mut user, if !asked => asked = true,
         }
     };
     let mut out = ToolOutput::default();
     let mut lines = Vec::new();
     for job in &jobs {
-        lines.push(format!("task {} · {} · {}", job.id, job.name, job.state));
+        let doing = crate::subagents::activity(&dir, &job.name).filter(|_| job.state == "running");
+        lines.push(format!(
+            "task {} · {} · {}",
+            job.id,
+            job.name,
+            doing.as_deref().unwrap_or(&job.state)
+        ));
         if let Some(result) = &job.result {
             lines.push(truncate(result, MAX_RESULT));
+            if !job.labels.is_empty() {
+                // What the child had seen stays attached to what it says.
+                out.provenance
+                    .get_or_insert_with(Default::default)
+                    .labels
+                    .extend(job.labels.iter().cloned());
+            }
             if !job.delivered && !busy(job) {
                 crate::orchestration::acknowledge(&dir, &job.id).map_err(err)?;
                 if let Some(mut o) =
@@ -463,7 +494,13 @@ async fn wait(args: Value, dir: PathBuf, ctx: &ToolCtx) -> Result<ToolOutput, To
     }
     if ctx.cancel.is_cancelled() {
         lines.push("(cancelled while waiting)".into());
-    } else if timed_out {
+    } else if waiting && asked {
+        lines.push(
+            "(stopped waiting: the user sent a message. Answer it before you wait again.)".into(),
+        );
+    } else if waiting && jobs.iter().any(message) {
+        lines.push("(stopped waiting for a message; work is still in progress)".into());
+    } else if waiting {
         lines.push(format!(
             "(timed out after {secs}s; work is still in progress)"
         ));
@@ -608,6 +645,71 @@ mod tests {
         );
     }
 
+    struct Ready;
+    #[async_trait::async_trait]
+    impl crate::agent::Steering for Ready {
+        async fn waiting(&self) {}
+    }
+
+    #[tokio::test]
+    async fn wait_agent_ends_for_the_user_and_for_a_childs_message() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ctx = ctx(d.path());
+        let store = ctx.subagent_dir.clone().unwrap();
+        crate::orchestration::store(&store)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .commit(vec![job("a", "running", None)])
+            .unwrap();
+        let args = json!({"ids": ["child-a"], "timeout": 600});
+        let label = crate::taint::Label::Mcp("wiki".into());
+        crate::orchestration::post(&store, "child-a", "Which port?", vec![label.clone()]).unwrap();
+        let out = call(Kind::Wait, args.clone(), &ctx).await;
+        assert!(out.content.contains("Which port?"), "{}", out.content);
+        assert!(out.content.contains("still in progress"), "{}", out.content);
+        assert_eq!(out.provenance.unwrap().labels, [label]);
+        // The message was handed over; now only the user can end the wait.
+        ctx.steering = Some(std::sync::Arc::new(Ready));
+        let out = call(Kind::Wait, args, &ctx).await;
+        assert!(
+            out.content.contains("the user sent a message"),
+            "{}",
+            out.content
+        );
+    }
+
+    #[tokio::test]
+    async fn messages_carry_the_taint_of_their_sender() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ctx = ctx(d.path());
+        let store = ctx.subagent_dir.clone().unwrap();
+        crate::subagents::save(&store, &crate::subagents::Record::new("w", "explore", "")).unwrap();
+        let label = crate::taint::Label::Mcp("wiki".into());
+        ctx.delegation = Some(crate::taint::Delegation {
+            taint: vec![label.clone()],
+            request: "look".into(),
+        });
+        let send = |to: &str| json!({"to": to, "text": "hello"});
+        call(Kind::Send, send("w"), &ctx).await;
+        let member = crate::team::Member {
+            dir: store.clone(),
+            name: "w".into(),
+        };
+        crate::team::MEMBER
+            .scope(member, call(Kind::Send, send("parent"), &ctx))
+            .await;
+        let jobs = crate::orchestration::matching(&store, &["w".into()]).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs[0]
+            .args
+            .get(crate::tools::subagent::DELEGATION_ARG)
+            .is_some());
+        assert_eq!(jobs[1].labels, [label]);
+        // A tainted message gets a turn of its own, under its delegation.
+        assert!(crate::orchestration::join(&store, "w").unwrap().is_empty());
+    }
+
     fn job(id: &str, state: &str, result: Option<&str>) -> Job {
         Job {
             id: id.into(),
@@ -617,6 +719,7 @@ mod tests {
             result: result.map(str::to_string),
             delivered: false,
             labels: Vec::new(),
+            joined: None,
         }
     }
 

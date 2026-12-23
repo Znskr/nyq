@@ -484,6 +484,17 @@ async fn alongside<T>(
 #[path = "command_calls.rs"]
 mod command_calls;
 
+const SEND_MESSAGE: &str = "send_message";
+const WAIT_AGENT: &str = "wait_agent";
+
+/// The numbers of the `[Image #N]` tokens in `text`.
+fn image_tokens(text: &str) -> std::collections::BTreeSet<usize> {
+    text.split("[Image #")
+        .skip(1)
+        .filter_map(|rest| rest.split_once(']')?.0.parse().ok())
+        .collect()
+}
+
 impl Agent {
     /// The call's tentative wave footprint from its raw arguments. Calls
     /// that cannot be classified (unknown tool, malformed JSON) are treated
@@ -742,6 +753,40 @@ impl Agent {
             labels: self.taint.labels_of(id),
         });
         out.images
+    }
+
+    /// Subagents don't see the user's images: put the file a named one was
+    /// saved in where the task or message says `[Image #N]`.
+    fn name_images(&self, home: &Path, args: &mut Value) {
+        for key in ["task", "text"] {
+            let Some(text) = args.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            let named: std::collections::BTreeSet<usize> = image_tokens(text);
+            if named.is_empty() {
+                continue;
+            }
+            let store =
+                crate::tools::artifacts::session_key(self.session.as_ref().map(|s| s.id.as_str()));
+            let mut text = text.to_string();
+            for n in named {
+                let token = format!("[Image #{n}]");
+                // The attached images follow those named by path, in order.
+                let image = self.items.iter().rev().find_map(|item| match item {
+                    Item::User { text, images, .. } => {
+                        let tokens = image_tokens(text);
+                        let at = tokens.iter().rev().position(|t| *t == n)?;
+                        images.get(images.len().checked_sub(at + 1)?)
+                    }
+                    _ => None,
+                });
+                let path = image.and_then(|image| crate::tools::image::store(home, &store, image));
+                if let Some(path) = path {
+                    text = text.replace(&token, &crate::tools::slash_path(&path));
+                }
+            }
+            args[key] = Value::String(text);
+        }
     }
 
     /// After a successful call, append any `AGENTS.md` (or `CLAUDE.md`)
@@ -1471,6 +1516,10 @@ impl Agent {
         if let Some(out) = self.task_prepare_call(name, &mut args) {
             return Prepared::Done(out);
         }
+        if matches!(name, crate::tools::subagent::NAME | SEND_MESSAGE) {
+            self.name_images(&crate::config::home(), &mut args);
+        }
+        self.sync_mode();
         let mut ctx = ToolCtx {
             cwd: self.cwd.clone(),
             cancel: cancel.clone(),
@@ -1478,6 +1527,7 @@ impl Agent {
             provider: Some(std::sync::Arc::from(self.provider.fork())),
             yolo: self.permission_mode.is_yolo(),
             permission_mode: self.permission_mode,
+            parent_mode: Some(self.mode_link.own.clone()),
             review_cache: std::sync::Arc::clone(&self.review_cache),
             allowed: self.allowed.clone(),
             approver: ui.approver(),
@@ -1503,10 +1553,11 @@ impl Agent {
             events: self.trace().map(|t| t.path),
             // A command must not outlive its writer lease while children work.
             steering: ui.steering().filter(|_| {
-                !self
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| crate::orchestration::enabled(&s.id))
+                name == WAIT_AGENT
+                    || !self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| crate::orchestration::enabled(&s.id))
             }),
             line: None,
         };
@@ -1712,7 +1763,8 @@ parameters: {}",
         // A child delegated with tainted arguments inherits the taint: its
         // task is evidence, and only the request that authorized this turn
         // (this agent's own, or the one it was delegated under) authorizes.
-        if name == crate::tools::subagent::NAME {
+        // A message between agents is no different.
+        if matches!(name, crate::tools::subagent::NAME | SEND_MESSAGE) {
             let mut inherited = taint.labels.clone();
             // A child task is chosen by a model that can see the parent's
             // whole context. Even when it copies no untrusted text verbatim,
@@ -5030,6 +5082,29 @@ mod tests {
             .unwrap();
         assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
         assert!(results(&agent)[0].contains("changed after the approval preview"));
+    }
+
+    #[test]
+    fn a_childs_task_names_the_saved_file_of_an_image() {
+        let mut agent = scripted(vec![]);
+        let image = |byte: &str| crate::types::Image {
+            media_type: "image/png".into(),
+            data: byte.into(),
+        };
+        agent.items = vec![Item::User {
+            text: "compare a.png with [Image #2] and [Image #3]".into(),
+            images: ["AAAA", "BBBB", "CCCC"].map(image).into(),
+            labels: Vec::new(),
+        }];
+        let mut args = serde_json::json!({"task": "Look at [Image #3], not [Image #7]."});
+        let home = tempfile::tempdir().unwrap();
+        agent.name_images(home.path(), &mut args);
+        let task = args["task"].as_str().unwrap();
+        let path = task
+            .strip_prefix("Look at ")
+            .and_then(|t| t.strip_suffix(", not [Image #7]."))
+            .unwrap_or_else(|| panic!("{task}"));
+        assert_eq!(std::fs::read(path).unwrap(), [8, 32, 130]);
     }
 
     #[tokio::test]

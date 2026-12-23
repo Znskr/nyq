@@ -71,6 +71,7 @@ pub(crate) fn test_agent() -> Agent {
         taint: Default::default(),
         workset: Default::default(),
         nested_instructions: Default::default(),
+        mode_link: Default::default(),
         task: Default::default(),
         events: Default::default(),
     }
@@ -132,6 +133,7 @@ pub(crate) fn agent(response: Response, cancel: Option<CancellationToken>) -> Ag
         taint: Default::default(),
         workset: Default::default(),
         nested_instructions: Default::default(),
+        mode_link: Default::default(),
         task: Default::default(),
         events: Default::default(),
     }

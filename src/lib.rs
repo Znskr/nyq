@@ -4,6 +4,7 @@
 mod account;
 mod acp;
 mod agent;
+mod agent_profiles;
 mod auto_upgrade;
 mod bench;
 mod catalog;
@@ -137,7 +138,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/undo", "revert the last file change nyq made"),
     ("/tools", "every tool, whether it is on and how it is approved (with --debug): /tools [list|info|disable|enable|trust|untrust NAME]"),
     ("/skills", "skills: browse, use and manage skills; /skills [list|install SOURCE [--project]|remove NAME|info NAME|create NAME|path]"),
-    ("/agents", "named subagents: /agents [list|show NAME|stop NAME|delete NAME]"),
+    ("/agents", "named subagents: /agents [list|show NAME|send NAME TEXT|stop NAME|close NAME]"),
     ("/login", "sign in to nyq Pro (the only sign-in; other providers use API key env vars or /setup)"),
     ("/logout", "sign out of nyq Pro and remove sign-ins older versions stored"),
     ("/setup", "connections, default provider, credential source"),
@@ -506,7 +507,8 @@ async fn run() -> Result<()> {
         resume.as_deref().filter(|_| !pick),
     )?;
     let (prompt_warnings, prompt_notices) = prompt::startup_messages(&l.cwd, &l.home);
-    for w in &prompt_warnings {
+    let (_, profile_problems) = agent_profiles::discover(&l.home, &l.cwd);
+    for w in prompt_warnings.iter().chain(&profile_problems) {
         ui::error(w);
     }
     for n in &prompt_notices {
@@ -842,6 +844,7 @@ impl Conversation {
             taint: Default::default(),
             workset: Default::default(),
             nested_instructions: Default::default(),
+            mode_link: Default::default(),
             task: Default::default(),
             events: Default::default(),
         };
@@ -924,6 +927,9 @@ impl Conversation {
 
     /// Stop its commands, servers and extensions, and close its session.
     async fn close(self) {
+        if let Some(s) = &self.agent.session {
+            leave_subagents(&s.path);
+        }
         tools::background::kill_all();
         self.mcp.shutdown().await;
         self.ext.shutdown().await;
@@ -1029,6 +1035,8 @@ async fn converse(
     let mut current: Option<models::ModelChoice> = None;
     // The session whose last turn was checked for an interruption.
     let mut checked: Option<String> = None;
+    // Where its subagents are kept.
+    let mut left: Option<PathBuf> = None;
     if resumed.is_none() && !pick && pending.is_empty() {
         let (dir, cwd) = (sessions_dir.to_path_buf(), cwd.to_path_buf());
         tokio::task::spawn_blocking(move || {
@@ -1050,6 +1058,10 @@ async fn converse(
         let id = agent.session.as_ref().map(|s| s.id.clone());
         if id != checked {
             checked = id;
+            let path = agent.session.as_ref().map(|s| s.path.clone());
+            if let Some(before) = std::mem::replace(&mut left, path) {
+                leave_subagents(&before);
+            }
             if pending.is_empty() && offer_to_continue(agent, tui).await {
                 pending.push_back("/continue".into());
             }
@@ -1075,6 +1087,10 @@ async fn converse(
                         continue;
                     }
                     Some(UiCommand::Submit(queued.join("\n\n")))
+                }
+                _ = subagents::news(left.as_deref()) => {
+                    pending.extend(report_turn(agent, tui).await);
+                    continue;
                 }
             },
         };
@@ -1324,6 +1340,51 @@ async fn converse(
     }
 }
 
+/// Stop what subagents do in a conversation that is left, and say so.
+fn leave_subagents(session: &std::path::Path) {
+    match subagents::leave(session) {
+        0 => {}
+        1 => ui::info("Stopped 1 task of a subagent in the conversation you left."),
+        n => ui::info(&format!(
+            "Stopped {n} tasks of subagents in the conversation you left."
+        )),
+    }
+}
+
+/// The turn a subagent's report starts while the main agent is idle. Returns
+/// what the user queued meanwhile.
+async fn report_turn(agent: &mut Agent, tui: &mut Tui) -> Vec<String> {
+    let cancel = CancellationToken::new();
+    tui.screen().set_busy(Some("Working"), Some(cancel.clone()));
+    let started = std::time::Instant::now();
+    let started_at = chrono::Utc::now();
+    ui::info("A subagent reported.");
+    let result = agent
+        .report_turn(&mut tui.ui(agent.cwd.clone()), cancel)
+        .await;
+    if !matches!(result, Ok(TurnEnd::Cancelled)) {
+        notify::notify(&notify::Event::TurnEnd {
+            secs: started.elapsed().as_secs(),
+            failed: result.is_err(),
+        });
+    }
+    if matches!(result, Ok(TurnEnd::Done)) {
+        let mut s = tui.screen();
+        s.set_busy(None, None);
+        let queued = s.queue.drain(..).map(|(_, t)| t).collect();
+        return queue_leftovers(queued).into_iter().collect();
+    }
+    tui.screen().idle();
+    match result {
+        Err(e) => ui::error(&format!("{e:#}")),
+        Ok(_) => ui::info(&subagents::interrupted_notice(
+            agent.session.as_ref().map(|s| s.path.as_path()),
+            started_at,
+        )),
+    }
+    Vec::new()
+}
+
 /// After opening a session that nyq stopped in the middle of a turn, ask
 /// whether to go on. The last request may already have been answered and
 /// billed, so it is never sent again unasked.
@@ -1357,6 +1418,9 @@ fn prepare_relaunch(
 ) -> std::result::Result<auto_upgrade::Relaunch, String> {
     if let Some(notice) = auto_upgrade::apply_refusal(&tui.screen().upgrade_facts()) {
         return Err(notice.to_string());
+    }
+    if subagents::working(tui.id) {
+        return Err("upgrade paused while subagents work; try again when they are done".into());
     }
     let resume = match agent.session.as_mut() {
         Some(s) => {
@@ -2067,10 +2131,15 @@ async fn slash(
         "/workspace" => commands::workspace_cmd(agent, skills, ws, &arg.join(" "))?,
         "/sessions" => ui::list(&session_lines(sessions_dir)?),
         "/skills" => skill_install::command(agent, tui, skills, &arg).await?,
-        "/agents" => ui::list(&subagents::command(
-            agent.session.as_ref().map(|s| s.path.as_path()),
-            &arg,
-        )?),
+        "/agents" => {
+            ui::list(&subagents::command(
+                agent.session.as_ref().map(|s| s.path.as_path()),
+                &arg,
+            )?);
+            if arg.first() == Some(&"send") {
+                agent.start_children(&tui.ui(agent.cwd.clone()))?;
+            }
+        }
         "/memory" => tools::memory::slash(&config::home(), &arg, &mut agent.system),
         "/background" => tools::background::slash(&arg).await,
         "/undo" if agent.undo.is_empty() => ui::info("  Nothing to undo."),
