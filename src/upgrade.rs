@@ -1,6 +1,6 @@
 //! `nyq upgrade`: find the newest GitHub release on the selected channel,
 //! download the archive for this platform, verify it against the release's
-//! SHA256SUMS and atomically replace the running executable. The same steps
+//! signed SHA256SUMS and atomically replace the running executable. The same steps
 //! back the background auto-upgrade of interactive sessions (`auto_upgrade`).
 
 use std::cmp::Ordering;
@@ -11,6 +11,8 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::release_signature;
 
 pub const REPO: &str = "Znskr/nyq";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -728,7 +730,7 @@ pub(crate) async fn newest(gh: &mut Github, channel: Channel) -> Result<(Release
 }
 
 /// Download the archive `name` of `release` and verify it against the
-/// release's SHA256SUMS.
+/// release's SHA256SUMS, after checking who signed those.
 pub(crate) async fn download_verified(
     gh: &Github,
     release: &Release,
@@ -743,7 +745,25 @@ pub(crate) async fn download_verified(
             release.tag_name
         )
     })?;
-    let sums = String::from_utf8_lossy(&gh.download(sums).await?).into_owned();
+    let signature = |name: &str| {
+        release.asset(name).cloned().with_context(|| {
+            format!(
+                "release {} has no {name}: refusing to install an unsigned release",
+                release.tag_name
+            )
+        })
+    };
+    let ed25519 = signature(release_signature::ED25519_ASSET)?;
+    let mldsa = signature(release_signature::MLDSA_ASSET)?;
+    let (sums, ed25519, mldsa) = futures::try_join!(
+        gh.download(sums),
+        gh.download(&ed25519),
+        gh.download(&mldsa)
+    )?;
+    let version = release.tag_name.trim_start_matches('v');
+    release_signature::verify(version, &sums, &ed25519, &mldsa)
+        .with_context(|| format!("refusing to install release {}", release.tag_name))?;
+    let sums = String::from_utf8_lossy(&sums).into_owned();
     let expected =
         checksum_for(&sums, name).with_context(|| format!("SHA256SUMS has no entry for {name}"))?;
     let bytes = gh.download(asset).await?;

@@ -2344,7 +2344,7 @@ to publish.
 `nyq upgrade` installs the newest release of `Znskr/nyq` from GitHub:
 `--channel stable` (default) skips prereleases, `--channel latest` (or `dev`) includes them; the
 choice is remembered. It downloads the archive for your platform, verifies it against
-the release's `SHA256SUMS`, validates the new binary's executable format and CPU
+the release's signed `SHA256SUMS`, validates the new binary's executable format and CPU
 architecture without running it, and atomically replaces the running executable
 (on Windows the old one is renamed to `nyq.exe.old`).
 `--check` only reports. Release checks use GitHub's public API; if you hit its
@@ -2352,7 +2352,7 @@ anonymous rate limit, set `GITHUB_TOKEN`.
 
 Interactive sessions upgrade themselves in the background: 10 seconds after start,
 and then every 30 minutes, nyq checks the saved channel and, when a newer release
-exists, downloads it, verifies it against `SHA256SUMS`, validates its format and
+exists, downloads it, verifies its signatures and `SHA256SUMS`, validates its format and
 architecture without executing it, and installs it over the executable, the same
 way `nyq upgrade` does, without asking.
 The status line shows `upgrading to X.Y.Z...` meanwhile, then
@@ -2367,14 +2367,12 @@ the input holds a draft. While other conversations are open in the window it ask
 them first (`/instances`), since only one is resumed. Print mode (`-p`, `nyq ask`), `nyq acp` and binaries run
 from a cargo `target/debug` or `target/release` directory never auto-upgrade.
 
-Security note: `SHA256SUMS` verifies that the archive matches the checksum file
-in the same GitHub release; it is not publisher authentication. Release signing
-(for example with an offline key or Sigstore identity pinned by the updater) is
-still outstanding because no signing key has been chosen yet. Until signatures
-are verified, a compromised GitHub release could replace both files consistently;
-the updater's remaining pre-install check is strictly non-executing format and
-architecture validation. If that supply-chain risk is unacceptable, disable
-auto-upgrade and upgrade manually after reviewing the release.
+Security note: releases are signed. `SHA256SUMS` carries an Ed25519 and an ML-DSA-65
+(post-quantum) signature, made on the maintainer's machine with keys that are never on
+GitHub. nyq has both public keys built in and refuses an upgrade unless both signatures
+are valid for that version and those checksums, so a compromised GitHub release cannot
+replace nyq or pass off an old version as a new one. The install script checks
+`SHA256SUMS` only: a first install trusts GitHub.
 
 On macOS the updater stages the replacement with a quarantine attribute and runs
 `/usr/bin/codesign --verify --strict` plus `codesign -dv` and

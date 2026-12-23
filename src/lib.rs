@@ -52,6 +52,7 @@ mod profiles;
 mod prompt;
 mod provider;
 mod record_tape;
+mod release_signature;
 mod sandbox;
 mod scripting;
 mod session;

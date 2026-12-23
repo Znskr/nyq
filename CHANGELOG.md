@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Signed upgrades.** `nyq upgrade` and automatic upgrades only install a release signed
+  by the maintainer, with an Ed25519 and a post-quantum ML-DSA-65 signature.
 - **MCP servers, easier to set up.** `nyq mcp add NAME URL` signs in when the server asks
   (`--no-login` skips it), `login --no-browser` works over SSH, and `show`, `approve` and
   `reject` are new; `add` and `remove` take `--project`. `/mcp` opens a menu, signing in
