@@ -1782,12 +1782,16 @@ fn seatbelt_profile_with_credentials(
         "(deny mach-lookup (global-name-regex \"^com\\\\.apple\\\\.xpc\\\\.launchd\\\\.domain\\\\.\"))\n",
     );
     s.push_str("(deny job-creation)\n");
-    s.push_str("(deny file-write*)\n(allow file-write*");
-    for r in roots {
-        let kind = if r.is_dir() { "subpath" } else { "literal" };
-        s.push_str(&format!(" ({kind} {})", quote(r)));
+    s.push_str("(deny file-write*)\n");
+    // Without a filter the rule would allow every write.
+    if !roots.is_empty() {
+        s.push_str("(allow file-write*");
+        for r in roots {
+            let kind = if r.is_dir() { "subpath" } else { "literal" };
+            s.push_str(&format!(" ({kind} {})", quote(r)));
+        }
+        s.push_str(")\n");
     }
-    s.push_str(")\n");
     // SBPL allows above override the initial write deny. Package-manager
     // credential files often live inside cache homes (`~/.gradle`,
     // `~/.m2`, a custom CARGO_HOME), so even a user-approved writable cache
@@ -3878,6 +3882,7 @@ mod tests {
             "keychain and authorization IPC stay denied with the network on: {networked}"
         );
         assert!(!seatbelt_profile(&[], false, &empty, true, false).contains(".git/hooks"));
+        assert!(!seatbelt_profile(&[], false, &empty, true, false).contains("allow file-write"));
 
         let profile = seatbelt_profile_with_credentials(
             &[],
