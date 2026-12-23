@@ -26,8 +26,7 @@ pub enum McpCommand {
         json: bool,
     },
     /// Add a server to <home>/mcp.json: `nyq mcp add NAME -- CMD [ARGS…]`
-    /// (stdio) or `nyq mcp add NAME --url URL` (streamable HTTP; also
-    /// `nyq mcp add --transport http NAME URL`).
+    /// (stdio) or `nyq mcp add NAME URL` (streamable HTTP; also `--url URL`).
     Add {
         name: String,
         /// Streamable HTTP endpoint.
@@ -554,6 +553,11 @@ fn find(home: &Path, cwd: &Path, name: &str) -> Result<mcp::ServerConfig> {
     })
 }
 
+/// Whether `add NAME TARGET` names a remote server rather than a command.
+pub(crate) fn is_http_url(target: &str) -> bool {
+    target.starts_with("http://") || target.starts_with("https://")
+}
+
 pub async fn run(home: &Path, cwd: &Path, command: McpCommand) -> Result<()> {
     match command {
         McpCommand::List { connect, json } => list(home, cwd, connect, json).await?,
@@ -569,7 +573,11 @@ pub async fn run(home: &Path, cwd: &Path, command: McpCommand) -> Result<()> {
             force,
             mut command,
         } => {
-            if transport.as_deref() == Some("http") && url.is_none() {
+            if let Some(flag) = command.first().filter(|c| c.starts_with('-')) {
+                bail!("`{flag}` is not an option of `nyq mcp add`, and a command cannot start with `-`");
+            }
+            let bare_url = transport.is_none() && matches!(&command[..], [one] if is_http_url(one));
+            if (bare_url || transport.as_deref() == Some("http")) && url.is_none() {
                 anyhow::ensure!(
                     command.len() == 1,
                     "--transport http takes one URL: `nyq mcp add --transport http NAME URL`"

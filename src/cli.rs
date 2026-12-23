@@ -772,6 +772,7 @@ impl Ctx<'_> {
             no_additional_dirs: self.cli.no_additional_dirs,
             log_file,
             host_tools: Vec::new(),
+            remember_model: true,
         };
         let result = acp::run(opts).await;
         tools::background::kill_all();
