@@ -188,7 +188,11 @@ const WORKSPACE: &[ArgOption] = &[
     ("clear", "forget saved directories", false),
 ];
 const ALLOWLIST: &[ArgOption] = &[
-    ("view", "show trusted entries [effective|local|user]", false),
+    (
+        "view",
+        "show trusted entries [effective|workspace|global]",
+        false,
+    ),
     (
         "add",
         "trust a command, tool or URL: add KIND PATTERN",
@@ -196,8 +200,12 @@ const ALLOWLIST: &[ArgOption] = &[
     ),
     ("remove", "remove N, or remove KIND PATTERN", true),
     ("reset", "forget entries [commands|tools|urls|all]", false),
-    ("local", "this workspace only: local add|remove|reset", true),
-    ("user", "every workspace: user add|remove|reset", true),
+    (
+        "workspace",
+        "this workspace only: workspace add|remove|reset",
+        true,
+    ),
+    ("global", "every workspace: global add|remove|reset", true),
 ];
 const ALLOWLIST_SCOPED: &[ArgOption] = &[
     (
@@ -212,6 +220,7 @@ const ALLOWLIST_KINDS: &[ArgOption] = &[
     ("command", "a shell command prefix", true),
     ("tool", "a tool name or pattern", true),
     ("url", "a web_fetch URL pattern", true),
+    ("web-fetch-domain", "every page of a site: docs.rs", true),
 ];
 const ALLOWLIST_RESET: &[ArgOption] = &[
     ("commands", "forget trusted commands", false),
@@ -221,8 +230,8 @@ const ALLOWLIST_RESET: &[ArgOption] = &[
 ];
 const ALLOWLIST_VIEW: &[ArgOption] = &[
     ("effective", "everything that applies here", false),
-    ("local", "this workspace's entries", false),
-    ("user", "entries for every workspace", false),
+    ("workspace", "this workspace's entries", false),
+    ("global", "entries for every workspace", false),
 ];
 const SKILLS: &[ArgOption] = &[
     ("list", "list skills", false),
@@ -345,7 +354,15 @@ const USAGE: &[ArgOption] = &[
     ("month", "since the first of this month", false),
     ("30d", "the last 30 days", false),
 ];
-const RESUME: &[ArgOption] = &[("last", "the newest conversation here", false)];
+const RESUME: &[ArgOption] = &[
+    ("last", "the newest conversation here", false),
+    ("all", "choose from every workspace", false),
+];
+const SETTINGS: &[ArgOption] = &[(
+    "startup-scrollback",
+    "keep earlier shell output above nyq: on or off",
+    false,
+)];
 const NYQ_PRO: &[ArgOption] = &[("zalthar", "nyq Pro", false)];
 
 /// Completions for the next argument of `cmd`, given the words already
@@ -363,11 +380,15 @@ pub fn arg_options(cmd: &str, prior: &[&str]) -> &'static [ArgOption] {
         ("/statusline", _) => STATUSLINE,
         ("/workspace", []) => WORKSPACE,
         ("/allowlist", []) => ALLOWLIST,
-        ("/allowlist", ["local" | "user"]) => ALLOWLIST_SCOPED,
+        ("/allowlist", ["workspace" | "global" | "local" | "user"]) => ALLOWLIST_SCOPED,
         ("/allowlist", ["view"]) => ALLOWLIST_VIEW,
-        ("/allowlist", ["add"] | ["local" | "user", "add" | "remove"]) => ALLOWLIST_KINDS,
+        ("/allowlist", ["add"] | ["workspace" | "global" | "local" | "user", "add" | "remove"]) => {
+            ALLOWLIST_KINDS
+        }
         ("/allowlist", ["remove"]) => ALLOWLIST_KINDS,
-        ("/allowlist", ["reset"] | ["local" | "user", "reset"]) => ALLOWLIST_RESET,
+        ("/allowlist", ["reset"] | ["workspace" | "global" | "local" | "user", "reset"]) => {
+            ALLOWLIST_RESET
+        }
         ("/skills", []) => SKILLS,
         ("/tools", []) if crate::config::debug() => TOOLS,
         ("/mcp", []) => MCP,
@@ -383,6 +404,7 @@ pub fn arg_options(cmd: &str, prior: &[&str]) -> &'static [ArgOption] {
         ("/memory", []) => MEMORY,
         ("/usage", []) => USAGE,
         ("/resume", []) => RESUME,
+        ("/settings", []) => SETTINGS,
         ("/login" | "/logout", []) => NYQ_PRO,
         _ => &[],
     }
@@ -483,7 +505,7 @@ mod tests {
         assert_eq!(names("/allowlist", &["local"]), ["add", "remove", "reset"]);
         assert_eq!(
             names("/allowlist", &["user", "add"]),
-            ["command", "tool", "url"]
+            ["command", "tool", "url", "web-fetch-domain"]
         );
         assert_eq!(
             names("/mcp", &["resource"]),

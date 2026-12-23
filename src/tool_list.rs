@@ -19,7 +19,7 @@ pub enum Command {
     Info(String),
     Disable(String),
     Enable(String),
-    /// Always allow the tool (`/allowlist user add tool NAME`).
+    /// Always allow the tool (`/allowlist global add tool NAME`).
     Trust(String),
     /// Take that back (`/allowlist remove tool NAME`).
     Untrust(String),

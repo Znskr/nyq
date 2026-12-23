@@ -27,6 +27,7 @@ mod ui;
 // `crate::agent::X` path. Some are only used by tests or by other
 // workstreams' code, hence the `allow`.
 pub use ask::{AskUserTool, ASK_USER};
+pub(crate) use carry::prompt_text;
 pub(crate) use compact::is_context_overflow;
 pub use compact::{set_auto_compact_percent, start_auto_compact};
 pub(crate) use cutoff::final_answer;
@@ -448,11 +449,22 @@ impl Agent {
             anyhow::bail!("Interrupted.");
         }
         self.bind_conversation();
-        let mut items = self.request_items().into_owned();
-        items.push(Item::user(TITLE_PROMPT));
+        let items = [Item::user(format!(
+            "{}\n\n{TITLE_PROMPT}",
+            title_source(&self.items)
+        ))];
+        // The connection's own model for titles, when it names one.
+        let small = self.provider.connection().and_then(|c| c.title_model);
+        let titles = small.map(|model| {
+            let mut provider = self.provider.fork();
+            provider.set_model(model);
+            provider.set_effort(None);
+            provider
+        });
+        let asked = titles.as_deref().unwrap_or(self.provider.as_ref());
         let specs = [];
         let req = Request {
-            system: &self.system,
+            system: "",
             items: &items,
             tools: &specs,
         };
@@ -461,10 +473,15 @@ impl Agent {
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => anyhow::bail!("Interrupted."),
-            r = crate::provider::stream_with_retry(self.provider.as_ref(), req, &mut ignore) => r?,
+            r = crate::provider::stream_with_retry(asked, req, &mut ignore) => r?,
         };
         self.stats.api_time += started.elapsed();
+        // Usage is recorded under the model that was asked.
+        let own = titles.map(|t| std::mem::replace(&mut self.provider, t));
         self.record_usage(response.usage);
+        if let Some(own) = own {
+            self.provider = own;
+        }
         let raw: String = response
             .items
             .iter()
@@ -539,6 +556,37 @@ impl Agent {
         }
         self.push(item);
     }
+}
+
+/// Messages a title is made from, and the most of them in bytes.
+const TITLE_MESSAGES: usize = 12;
+const TITLE_BYTES: usize = 4096;
+
+/// The newest messages, oldest first; what does not fit is cut from the
+/// older end.
+fn title_source(items: &[Item]) -> String {
+    let mut newest: Vec<String> = Vec::new();
+    let mut room = TITLE_BYTES;
+    let messages = items.iter().rev().filter_map(|item| match item {
+        Item::Assistant { text } if !text.trim().is_empty() => Some(("Assistant", text.trim())),
+        Item::Compaction { summary } => Some(("Summary of earlier messages", summary.trim())),
+        item => carry::prompt_text(item).map(|text| ("User", text)),
+    });
+    for (who, text) in messages.take(TITLE_MESSAGES) {
+        let mut line = format!("{who}: {text}");
+        let mut end = line.len().min(room);
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        line.truncate(end);
+        room -= end;
+        newest.push(line);
+        if room == 0 {
+            break;
+        }
+    }
+    newest.reverse();
+    newest.join("\n\n")
 }
 
 #[cfg(test)]
@@ -694,12 +742,27 @@ mod tests {
         });
         agent.items = vec![Item::user("the parser fails on quotes")];
         let before = agent.items.clone();
+        let source = title_source(&agent.items);
+        assert_eq!(source, "User: the parser fails on quotes");
         let title = agent
             .suggest_title(&CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(title, "Fix the parser bug");
         assert_eq!(agent.items, before);
+    }
+
+    #[test]
+    fn a_title_is_made_from_the_newest_messages() {
+        let items: Vec<Item> = (0..20)
+            .map(|i| Item::user(format!("message {i}")))
+            .collect();
+        let source = title_source(&items);
+        assert!(source.starts_with("User: message 8\n\n"), "{source}");
+        assert!(source.ends_with("User: message 19"));
+        let long = [Item::user("old"), Item::user("é".repeat(5000))];
+        let source = title_source(&long);
+        assert!(source.len() <= TITLE_BYTES && !source.contains("old"));
     }
 
     #[tokio::test]

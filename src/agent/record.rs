@@ -26,10 +26,21 @@ impl Agent {
         }
     }
 
+    /// The transcript's length: what is saved next begins there.
+    fn saved_length(&self) -> u64 {
+        self.session
+            .as_ref()
+            .and_then(|s| std::fs::metadata(&s.path).ok())
+            .map_or(0, |m| m.len())
+    }
+
     /// Append one record; `fields` gets the running turn.
     fn event(&self, kind: &str, mut fields: Value) {
         if let Some(trace) = self.trace() {
             fields["turn"] = json!(self.events.turn);
+            if self.session.is_some() {
+                crate::ui::model_call(kind, &fields);
+            }
             events::record(&trace, kind, fields);
         }
     }
@@ -46,7 +57,7 @@ impl Agent {
         self.events.limit = None;
         self.event(
             "turn_start",
-            json!({"continue": continued, "items": self.items.len()}),
+            json!({"continue": continued, "items": self.items.len(), "at": self.saved_length()}),
         );
     }
 
@@ -91,22 +102,25 @@ impl Agent {
         retries: &[String],
         ms: u64,
     ) {
+        let at = self.saved_length();
         for why in retries {
-            self.step_event("model_retry", json!({"error": why}));
+            self.step_event("model_retry", json!({"at": at, "error": why}));
         }
         let attempts = retries.len() + 1;
         match result {
-            None => self.step_event("model_cancelled", json!({"ms": ms})),
+            None => self.step_event("model_cancelled", json!({"at": at, "ms": ms})),
             Some(Err(e)) => self.step_event(
                 "model_error",
-                json!({"ms": ms, "attempts": attempts, "error": format!("{e:#}")}),
+                json!({"at": at, "ms": ms, "attempts": attempts, "error": format!("{e:#}")}),
             ),
             Some(Ok(r)) => self.step_event(
                 "model_response",
                 json!({
+                    "at": at, "model": self.provider.model(),
                     "ms": ms, "attempts": attempts, "truncated": r.truncated,
                     "calls": r.items.iter().filter(|i| matches!(i, Item::ToolCall { .. })).count(),
                     "input_tokens": r.usage.map(|u| u.input_tokens),
+                    "cached_tokens": r.usage.map(|u| u.cached_tokens),
                     "output_tokens": r.usage.map(|u| u.output_tokens),
                 }),
             ),

@@ -32,6 +32,28 @@
   there. Tool calls show their arguments, reopened sessions their images, and editors can
   add instructions to a session. MCP entries nyq cannot use now fail when the session opens
   instead of being skipped.
+- **Fork where you like.** `/fork` lists your prompts: pick one to go on from before it, with
+  the prompt back in the input. `/fork all` copies everything, as before. A session that is
+  open in another nyq can be forked from the `/resume` list instead of failing.
+- **Nothing you typed is lost.** Messages still waiting when nyq stops are back in the input
+  when you resume. A session resumed in another folder now belongs to that folder.
+- **Several conversations.** `↑↓` in the instance list shows each conversation as you go and
+  `Esc` returns; `/` searches; rows name the model and say finished, failed or stopped.
+  Resuming one conversation of a window brings back the others. `/close` on the last one
+  ends nyq.
+- **`/usage` opens a panel** with periods, a filter and details per model; with a period it
+  prints as before.
+- **`/allowlist add` is for this workspace unless you say `global`** (it was for every
+  workspace). New: `web-fetch-domain`, quoted patterns, and `workspace` and `global` as scopes.
+- **Questions.** `Esc` no longer throws away an answer you typed: twice clears it.
+- **Full transcript.** The full view of `Ctrl+O` shows each model request and how long tools
+  took, and loads earlier parts of a resumed conversation as you scroll up. `/rename`
+  without a title sends only the last messages, and uses the connection's `title_model`.
+- **Keys and pickers.** `@` finds folders too: `Tab` opens one, `Enter` takes it. `Ctrl+J`
+  and `Ctrl+K` move in menus. `↑` on an empty input takes a queued message back, and goes to
+  the start of a draft before the history. New: `Alt+↑`/`Alt+↓` by paragraph, `PgUp`/`PgDn`
+  in a long input, `Ctrl+H`, `Ctrl+Backspace`, `Cmd+R` and `/resume all`. `Ctrl+C` on an
+  approval now answers no and lets the turn go on; `Esc` still stops it.
 - **MCP servers, easier to set up.** `nyq mcp add NAME URL` signs in when the server asks
   (`--no-login` skips it), `login --no-browser` works over SSH, and `show`, `approve` and
   `reject` are new; `add` and `remove` take `--project`. `/mcp` opens a menu, signing in

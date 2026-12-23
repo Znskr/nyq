@@ -2,7 +2,8 @@
 //!
 //! Line 1 is a header (`{"type":"session",...}`). Later metadata lines are
 //! `{"type":"title","title":...}` from `/rename`, `{"type":"prefs",...}` with
-//! the model settings in effect, and `{"type":"permissions","state":...}` with
+//! the model settings in effect (and the folder, once it is resumed in another),
+//! and `{"type":"permissions","state":...}` with
 //! the session's permission grants and, in an optional `taint` field, the
 //! main agent's taint ledger (`crate::taint::Ledger`: tainted inputs and
 //! files written from untrusted content), the latest of each wins. Every other
@@ -28,6 +29,8 @@
 //!   saved, so an open marker followed by a `Compaction` item means the tail
 //!   may be incomplete: loading cuts the transcript back to just before that
 //!   item, restoring the pre-compaction items that are still in the file.
+
+pub mod history;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -400,6 +403,8 @@ pub struct Session {
     pending_prefs: Option<String>,
     /// The latest prefs given to `set_prefs` (or read when loading).
     prefs: Option<Prefs>,
+    /// The folder it moved to since its header was written.
+    moved: Option<PathBuf>,
     file: Option<File>,
     /// Held while the session is open (see `lock_session`).
     lock: Option<File>,
@@ -660,6 +665,7 @@ impl Session {
             queued: Vec::new(),
             pending_prefs: None,
             prefs: None,
+            moved: None,
             file: None,
             lock: None,
             permissions: None,
@@ -695,6 +701,20 @@ impl Session {
 
     pub fn instructions(&self) -> Option<&str> {
         self.prefs.as_ref()?.instructions.as_deref()
+    }
+
+    /// The session goes on in `cwd`: it is listed there from now on. The
+    /// folder travels in a `prefs` line, which older versions know.
+    pub fn set_workspace(&mut self, cwd: &Path) -> Result<()> {
+        self.moved = Some(cwd.to_path_buf());
+        let mut value = match &self.prefs {
+            Some(prefs) => serde_json::to_value(prefs)?,
+            None => serde_json::json!({}),
+        };
+        value["type"] = "prefs".into();
+        value["cwd"] = serde_json::to_value(cwd)?;
+        self.queued.push(serde_json::to_string(&value)?);
+        self.flush_queue()
     }
 
     pub fn append(&mut self, item: &Item) -> Result<()> {
@@ -1112,8 +1132,11 @@ impl Session {
         self.ensure_file()?;
         self.pending_header = None;
         // The settings stay; write them again.
-        match self.prefs.take() {
-            Some(prefs) => self.set_prefs(&prefs),
+        if let Some(prefs) = self.prefs.take() {
+            self.set_prefs(&prefs)?;
+        }
+        match self.moved.take() {
+            Some(cwd) => self.set_workspace(&cwd),
             None => Ok(()),
         }
     }
@@ -1159,7 +1182,14 @@ fn lock_session(path: &Path) -> Result<File> {
     let mut tries = 0u32;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => {
+                // For whoever finds it locked (see `open_by`).
+                let pid = std::process::id().to_string();
+                let _ = file
+                    .set_len(0)
+                    .and_then(|_| (&file).write_all(pid.as_bytes()));
+                return Ok(file);
+            }
             Err(std::fs::TryLockError::Error(e)) => {
                 return Err(e).with_context(|| format!("locking {}", path.display()));
             }
@@ -1178,6 +1208,14 @@ fn lock_session(path: &Path) -> Result<File> {
 pub fn is_open(path: &Path) -> bool {
     crate::tools::safeio::open_read_private(&lock_path(path), false)
         .is_ok_and(|f| matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
+}
+
+/// The process that has this session open, if it says so.
+pub fn open_by(path: &Path) -> Option<u32> {
+    let text = crate::tools::safeio::open_read_private(&lock_path(path), false)
+        .and_then(std::io::read_to_string)
+        .ok()?;
+    text.trim().parse().ok().filter(|_| is_open(path))
 }
 
 /// `<id>.jsonl` → `<id>.jsonl.lock`.
@@ -1309,6 +1347,7 @@ fn read_meta(path: &Path) -> Option<Meta> {
     let mut lines =
         BufReader::new(crate::tools::safeio::open_read_private(path, false).ok()?).lines();
     let header: Header = serde_json::from_str(&lines.next()?.ok()?).ok()?;
+    let mut cwd = header.cwd;
     let mut custom = None;
     let mut first: Option<(String, String)> = None;
     let mut image_only = false;
@@ -1328,7 +1367,12 @@ fn read_meta(path: &Path) -> Option<Meta> {
                     custom = Some(title.to_string());
                 }
             }
-            Some("prefs") => prefs = serde_json::from_value(value).ok().or(prefs),
+            Some("prefs") => {
+                if let Some(to) = value["cwd"].as_str() {
+                    cwd = to.into();
+                }
+                prefs = serde_json::from_value(value).ok().or(prefs);
+            }
             Some("user") => {
                 turns += 1;
                 if first.is_some() {
@@ -1357,7 +1401,7 @@ fn read_meta(path: &Path) -> Option<Meta> {
         id: header.id,
         created: header.created,
         updated: header.created,
-        cwd: header.cwd,
+        cwd,
         model: header.model,
         title: custom.or(derived).unwrap_or_else(|| UNTITLED.into()),
         preview,
@@ -1654,6 +1698,7 @@ pub fn delete(dir: &Path, which: &str, cwd: &Path) -> Result<Meta> {
     let _ = fs::remove_file(calls_path(&meta.path));
     let _ = fs::remove_file(meta_path(&meta.path));
     let _ = fs::remove_file(summary_path(&meta.path));
+    let _ = fs::remove_file(history::queue_path(&meta.path));
     // Its named subagents go with it.
     let _ = fs::remove_dir_all(crate::subagents::store_dir(&meta.path));
     if let Some(home) = dir.parent() {
@@ -1910,6 +1955,9 @@ pub fn load(dir: &Path, which: &str, cwd: &Path) -> Result<(Session, Meta, Vec<I
         queued: Vec::new(),
         pending_prefs: None,
         prefs: meta.prefs.clone(),
+        moved: header_cwd(&data)
+            .filter(|cwd| *cwd != meta.cwd)
+            .map(|_| meta.cwd.clone()),
         file: Some(file),
         lock: Some(lock),
         permissions,
@@ -1953,9 +2001,17 @@ pub fn load(dir: &Path, which: &str, cwd: &Path) -> Result<(Session, Meta, Vec<I
     Ok((session, meta, items))
 }
 
+/// The folder in the first line of a transcript.
+fn header_cwd(data: &[u8]) -> Option<PathBuf> {
+    let line = data.split(|b| *b == b'\n').next()?;
+    Some(serde_json::from_slice::<Header>(line).ok()?.cwd)
+}
+
 /// The items of a session file, read leniently.
 struct Parsed {
     items: Vec<Item>,
+    /// Byte offset of each item's line.
+    offsets: Vec<usize>,
     /// Byte length of the prefix that ends with the last readable record.
     good: usize,
     /// 1-based numbers of unreadable lines that were skipped.
@@ -1988,6 +2044,7 @@ fn read_items(data: &[u8], path: &Path) -> Result<(Vec<Item>, usize)> {
 /// skipped and reported instead of failing the whole file.
 fn parse_items(data: &[u8]) -> Parsed {
     let mut items = Vec::new();
+    let mut offsets = Vec::new();
     let mut skipped = Vec::new();
     let mut last_compaction = None;
     let mut good = 0;
@@ -2010,6 +2067,7 @@ fn parse_items(data: &[u8]) -> Parsed {
                         last_compaction = Some(offset);
                     }
                     items.push(item);
+                    offsets.push(offset);
                 }
                 Err(_) if end == data.len() => break,
                 Err(_) => skipped.push(n + 1),
@@ -2021,6 +2079,7 @@ fn parse_items(data: &[u8]) -> Parsed {
     }
     Parsed {
         items,
+        offsets,
         good,
         skipped,
         last_compaction,
@@ -2218,7 +2277,8 @@ pub fn leftovers(home: &Path, dir: &Path) -> Vec<Vec<PathBuf>> {
         let id = match name.split_once('.') {
             Some((
                 id,
-                "jsonl.lock" | "calls" | "meta" | "summary" | "usage" | "events" | "agents",
+                "jsonl.lock" | "calls" | "meta" | "summary" | "usage" | "events" | "agents"
+                | "queue",
             )) if entry.path().parent() == Some(dir) => id,
             None if entry.path().parent() != Some(dir) => name.as_str(),
             _ => continue,

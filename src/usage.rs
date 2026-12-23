@@ -393,9 +393,19 @@ fn show_to(home: &Path, period: Period, json: bool, cli: bool) -> Result<()> {
     }
     Ok(())
 }
-/// `/usage [session|today|24h|7d|month|30d]` (also `/cost`).
-pub fn slash(home: &Path, args: &[&str], session: Option<&str>) -> Result<()> {
+/// `/usage [session|today|24h|7d|month|30d]` (also `/cost`); without a period
+/// it opens the panel.
+pub fn slash(
+    home: &Path,
+    args: &[&str],
+    session: Option<&str>,
+    tui: &crate::ui::tui::Tui,
+) -> Result<()> {
     match args {
+        [] if crate::ui::menus_available() => {
+            tui.screen().open_usage(home);
+            Ok(())
+        }
         ["session"] => {
             let id = session.context("this conversation has no session yet")?;
             let mut lines = vec![format!(

@@ -398,7 +398,7 @@ The input always accepts text, even while nyq is working:
 |---|---|
 | `Enter` | send; while working, **steer**: nyq stops the reply it is writing, moves a running command to the background, and answers your message next ([steering](#steering-a-running-turn)) |
 | `Alt+Enter` | while working, queue a **follow-up** (runs when the current task is done) |
-| `Alt+↑` | pull the newest queued message back into the input to edit; press again for the next |
+| `↑` on an empty input, `Alt+↑` | pull the newest queued message back into the input to edit; press again for the next |
 | `Esc` twice | interrupt (queued messages return to the input); when idle, clear the input |
 | `Ctrl+P` or `/model` | **model switcher**: every model from nyq Pro (when signed in), local Ollama, the configured OpenAI-compatible endpoint, each hosted provider with a key and each saved compatible provider; `Tab` switches provider tab, type to filter (words, or letters in order: `gpt55`) |
 | `/model ID\|QUERY [effort] [fast\|normal]` | switch directly: an exact id (`gpt-5.5`, `opencode/claude-sonnet-5`) or the only model matching a search; several matches open the switcher filtered by it. The effort and fast mode are checked against what the model offers (`/model gpt-5.5 high fast`). An id no provider lists is set on the current provider |
@@ -408,15 +408,17 @@ The input always accepts text, even while nyq is working:
 | `/model`, `/effort`, `Ctrl+P`, `Ctrl+T` while working | open at once; the choice applies from the next turn |
 | `Shift+Tab` | cycle the permission mode for this session only (ask → auto → full access → ask); `/permissions MODE` also saves it |
 | `Ctrl+L` | redraw the input area |
-| `Ctrl+O` or `/transcript` | **full transcript**: the whole conversation with expanded tool output, full screen; `↑↓`/`PgUp`/`PgDn`/`Home`/`End` or the mouse wheel scroll, `←`/`→` (or `Tab`) switch between the compact and full view, `/` or `Ctrl+F` searches, `n`/`N` jump between matches, `q`/`Esc` closes |
+| `Ctrl+O` or `/transcript` | **full transcript**: the whole conversation with expanded tool output, full screen; `↑↓`/`PgUp`/`PgDn`/`Home`/`End` or the mouse wheel scroll, `←`/`→` (or `Tab`) switch between the compact and full view, `/` or `Ctrl+F` searches, `n`/`N` jump between matches, `q`/`Esc` closes. The full view also lists each model request (model, time, tokens) and how long tools took, and scrolling up past the start of a resumed conversation loads what came before |
 | `Ctrl+V` or `/paste` | attach an image from the clipboard (wl-paste, xclip, pngpaste or PowerShell) |
 | `Shift+Enter` / `Ctrl+J` / trailing `\` | newline |
-| `↑` / `↓`, `Ctrl+N` | move by screen row (keeping the column) in a long input; history on the first/last row, this workspace's prompts first |
+| `↑` / `↓`, `Ctrl+N` | move by screen row (keeping the column) in a long input; on the first/last row go to the start/end, then through the history, this workspace's prompts first |
 | `Ctrl+X`, `↓` on an empty input, or `/instances` | list the open conversations and switch between them (see [several conversations](#several-conversations)) |
 | `/launch`, `/close` | open another conversation in this folder; close this one |
+| `Cmd+R` or `/resume all` | saved sessions of every workspace (the terminal has to pass on `Cmd`; the input has to be empty) |
+| `Ctrl+J` / `Ctrl+K` in a menu | down / up, like the arrow keys |
 | `Ctrl+R` | search history backwards (type to refine, `Ctrl+R` again for older, `Esc` or `Ctrl+G` restores the draft) |
-| `/` | command menu: exact, then prefix, then substring matches (`/ode` finds `/model`), then letters in order (`/mdl`) and aliases, scrolling over every command; after a command and a space it offers its subcommands (`/permissions `, `/mcp `, `/allowlist local `, …). `↑↓` + `Enter` runs, `Tab` completes; skills follow the commands |
-| `@` | **file picker**: fuzzy search over workspace files (ignore files apply); `Tab` or `Enter` inserts `@path`, `Esc` closes |
+| `/` | command menu: exact, then prefix, then substring matches (`/ode` finds `/model`), then letters in order (`/mdl`) and aliases, scrolling over every command; after a command and a space it offers its subcommands (`/permissions `, `/mcp `, `/allowlist workspace `, …). `↑↓` + `Enter` runs, `Tab` completes; skills follow the commands |
+| `@` | **file picker**: search over workspace files and folders (ignore files apply), exact names first, then the start of a name, whole words and scattered letters; `Enter` inserts `@path`, `Tab` does too but opens a folder to search in it, `Esc` closes |
 | `$` | skill picker (`$fixlint` finds `fix-lint`): inserts `$skill-name`, which sends that skill's `SKILL.md` with your message |
 | `/help` | every command by category (General, Session, Account, Model, Appearance, Security, Workspace, Media, Agents, Extensions, Product): `Tab`/`Shift+Tab` picks a category, type to filter, `Enter` runs |
 | `Ctrl+G` | when the status line says `update ready`, reload into the installed upgrade on the same conversation (see [upgrades](#upgrades)) |
@@ -431,9 +433,12 @@ Editing keys in the input:
 |---|---|
 | `Ctrl+A` / `Ctrl+E`, `Home` / `End` | start / end of the line |
 | `Ctrl+Home` / `Ctrl+End`, `Alt+<` / `Alt+>` | start / end of the whole input |
+| `Alt+↑` / `Alt+↓` | previous / next paragraph (`Alt+↑` takes back a queued message first) |
+| `PgUp` / `PgDn` | a page up / down in a long input |
 | `Ctrl+B` / `Ctrl+F`, `Alt+B` / `Alt+F`, `Ctrl+←` / `Ctrl+→` | character / word left and right |
-| `Ctrl+W`, `Alt+Backspace` / `Alt+D`, `Ctrl+Delete` | delete the word before / after the cursor |
-| `Ctrl+U` / `Ctrl+K` | delete to the start / end of the line (at the end, `Ctrl+K` joins the next line) |
+| `Backspace`, `Ctrl+H` | delete the character before the cursor |
+| `Ctrl+W`, `Alt+Backspace`, `Ctrl+Backspace` / `Alt+D`, `Ctrl+Delete` | delete the word before / after the cursor |
+| `Ctrl+U` / `Ctrl+K` | delete to the start / end of the line (at the start, `Ctrl+U` joins the line above; at the end, `Ctrl+K` joins the next) |
 | `Ctrl+Y` | paste back the last text deleted with the keys above (consecutive deletes join) |
 | `Ctrl+_` | undo; `Alt+_` or `Ctrl+Shift+Z` redo |
 | `Shift+←→↑↓`, `Shift+Home/End` | select; typing or `Backspace` replaces it, `Ctrl+C` copies, `Ctrl+X` cuts (system clipboard and OSC 52) |
@@ -481,9 +486,10 @@ three, and `/launch` opens another in the same folder, also while a turn runs. E
 one keeps working when it is not on screen.
 
 `Ctrl+X`, `↓` on an empty input, or `/instances` opens the list. It shows each
-conversation's title and state: working, waits for approval, has a question, or idle.
-`↑↓` and `Enter` (or its number) switch, `n` opens another, `Delete` twice closes one, `Esc` leaves the
-list. A line above the input says what the others are doing. Output of a conversation
+conversation's title, model and state: working, waits for approval, has a question, idle, or how
+its last turn ended while you were elsewhere (finished, failed, stopped). `↑↓` shows the
+selected one above the list; `Enter` (or its number) stays there, `Esc`, or `↑` on the first
+row, returns to where you were. `/` searches, `n` opens another, `Delete` twice closes one. A line above the input says what the others are doing. Output of a conversation
 in the background is held back and shown when you switch to it.
 
 Keys only reach the conversation on screen. An approval or a question in the
@@ -501,10 +507,11 @@ conversation starts with the permission mode nyq was started with, not with one 
 switched to since. They all work on the same files, so two of them editing the same
 file can get in each other's way.
 
-`/close` closes the conversation on screen and leaves the others running; if it is
-busy, it asks for a second `/close`. `/exit`, `Ctrl+D` and `Ctrl+C` twice end all of
+`/close` closes the conversation on screen and leaves the others running (nyq ends with the
+last one); if it is busy, it asks for a second `/close`. `/exit`, `Ctrl+D` and `Ctrl+C` twice end all of
 them, and ask again when another one is still working or waiting. nyq then prints a
-`Resume with` line for each saved conversation. `/launch` takes no profile: a profile
+`Resume with` line for each saved conversation. Resuming one of them, at the start or in a
+window that is still empty, opens the others in the background too. `/launch` takes no profile: a profile
 belongs to the whole process, so start another nyq for that.
 
 ### Print mode
@@ -941,6 +948,7 @@ next start.
 | `expand_tools` | `ctrl+o` | full transcript with every tool call (and the review of a pending approval); the same key closes it |
 | `paste_image` | `ctrl+v` | attach an image from the clipboard |
 | `model_menu` | `ctrl+p` | model switcher |
+| `all_sessions` | `super+r` | saved sessions of every workspace |
 | `cycle_effort` | `ctrl+t` | next reasoning effort |
 | `cycle_permissions` | `shift+tab` | next permission mode, for this session |
 | `redraw` | `ctrl+l` | redraw the input area |
@@ -951,9 +959,11 @@ next start.
 | `interrupt` | `esc` | twice: interrupt, or clear an idle input |
 | `clear` | `ctrl+c` | clear the input; on an empty input interrupt, or twice to quit |
 | `exit` | `ctrl+d` | quit on an empty input; otherwise delete the next character |
-| `dequeue` | `alt+up` | pull the newest queued message back into the input |
+| `dequeue` | `alt+up` | pull the newest queued message back into the input; with none, the previous paragraph |
+| `paragraph_down` | `alt+down` | next paragraph; on the last one, newer prompt |
+| `page_up`, `page_down` | `pageup` / `pagedown` | a page up / down in a long input |
 | `history_search` | `ctrl+r` | reverse history search (again for older matches) |
-| `history_prev`, `history_next` | `up` / `down`, `ctrl+n` | move by row; history on the first/last row |
+| `history_prev`, `history_next` | `up` / `down`, `ctrl+n` | move by row; on the first/last row the start/end, then history |
 | `complete` | `tab` | complete a command |
 | `undo` | `ctrl+_`, `ctrl+7`, `ctrl+-`, `super+z` | undo |
 | `redo` | `alt+_`, `ctrl+shift+z`, `super+shift+z` | redo |
@@ -961,10 +971,10 @@ next start.
 | `word_left`, `word_right` | `ctrl+left`, `alt+left`, `alt+b` / `ctrl+right`, `alt+right`, `alt+f` | word left / right |
 | `line_start`, `line_end` | `home`, `ctrl+a`, `super+left` / `end`, `ctrl+e`, `super+right` | start / end of the line |
 | `input_start`, `input_end` | `ctrl+home`, `super+up`, `super+home`, `alt+<` / `ctrl+end`, `super+down`, `super+end`, `alt+>` | start / end of the input |
-| `delete_word` | `alt+backspace`, `ctrl+w` | delete the word before the cursor |
+| `delete_word` | `alt+backspace`, `ctrl+w`, `ctrl+backspace` | delete the word before the cursor |
 | `delete_word_forward` | `alt+d`, `ctrl+delete`, `alt+delete` | delete the word after the cursor |
-| `delete_to_line_start` | `ctrl+u`, `super+backspace` | delete to the start of the line |
-| `delete_to_line_end` | `ctrl+k` | delete to the end of the line |
+| `delete_to_line_start` | `ctrl+u`, `super+backspace` | delete to the start of the line, or join it to the line above |
+| `delete_to_line_end` | `ctrl+k`, `super+delete` | delete to the end of the line |
 | `yank` | `ctrl+y` | paste back the last deleted text |
 
 Bindings match their modifiers exactly (`ctrl+o` is not `ctrl+alt+o`). The
@@ -975,9 +985,10 @@ in the file replaces its variants too, and a default key you move to another
 action takes its variants with it. `Shift` with an arrow, `Home` or `End` still
 selects while moving like the bound key.
 Some keys stay fixed: approval prompts (`y`/`a`/`s`/`l`/`n`, digits, `Enter`,
-`Tab` for a note, `v` to review, `Esc`/`Ctrl+C`/`Ctrl+D` to deny), questions and
-secret prompts, everything inside menus and pickers (`↑↓`, `Enter`, `Tab`, `Esc`
-in `/`, `@`, `/model`, `/settings`, `/help`, the transcript viewer), `Esc`/`Ctrl+G`/`Ctrl+C`
+arrows, `Tab` for a note, `v` to review, `Ctrl+C` to answer no, `Esc` to deny and stop the turn), questions and
+secret prompts, everything inside menus and pickers (`↑↓`, `Ctrl+J`/`Ctrl+K`, `Enter`, `Tab`, `Esc`
+in `/`, `@`, `/model`, `/settings`, `/help`, the transcript viewer; in the `/` and `@`
+popups a key you set in the file wins), `Esc`/`Ctrl+G`/`Ctrl+C`
 during a history search, `Backspace`/`Delete`, and with a selection `Ctrl+C`/`Ctrl+X`
 (copy/cut) and `Super+A` (select all). Modified keys never answer an approval,
 whatever they are bound to.
@@ -1079,7 +1090,7 @@ allow rule), `allowed (session)`, `asks` (or `asks (rule)`), `classifier` (auto 
 `Tab` switches group, `Enter` or `→` shows the full description and the parameters
 (name, type, required, description). `Ctrl+T` turns a tool off or on for good
 (your settings.toml, applied at once); `Ctrl+A` always allows a tool after you press
-`y` (`/allowlist user add tool NAME`), or takes back an exact entry; deny and ask rules
+`y` (`/allowlist global add tool NAME`), or takes back an exact entry; deny and ask rules
 can't be overridden from here. Without a terminal, `/tools` prints the same list as
 text; `/tools list|info NAME|disable NAME|enable NAME|trust NAME|untrust NAME` do the
 rest.
@@ -1540,12 +1551,14 @@ session grants, `allow` entries for every workspace, and local entries for this
 workspace only. Local entries are kept in `~/.nyq/permissions.json` under
 `workspaces.<path>.allow`, never in the repository. Path patterns
 (`edit_file:src/**`, `read:/tmp/data/**`) in that list match the same way as
-in `allow`. `/allowlist [local|user] add
-command|tool|url PATTERN` trusts one (user scope by default),
-`/allowlist view local|user` shows one scope, `/allowlist remove N` or
-`/allowlist [local|user] remove command|tool|url PATTERN` drops one, and
-`/allowlist [local|user] reset [commands|tools|urls|all]` clears them (without a
-scope: session grants and both scopes). At an approval prompt, `s` saves the rule
+in `allow`. `/allowlist [workspace|global] add
+command|tool|url PATTERN` trusts one (for this workspace, unless you say `global`),
+`add web-fetch-domain docs.rs` every page of a site,
+`/allowlist view workspace|global` shows one scope, `/allowlist remove N` or
+`/allowlist [workspace|global] remove command|tool|url PATTERN` drops one, and
+`/allowlist [workspace|global] reset [commands|tools|urls|all]` clears them (without a
+scope: session grants and both scopes). A pattern may be in quotes; `local` and `user`
+still work as names of the scopes. At an approval prompt, `s` saves the rule
 for every workspace and `l` for this workspace only.
 `nyq permissions` prints the mode and the persistent rules (`--json` for JSON).
 `/yolo` toggles between yolo and ask and saves the choice. `/mcp` shows each
@@ -2322,11 +2335,25 @@ keeps the newest 1000 prompts.
 The resume picker (`/resume`, `nyq -r`) shows each session's title,
 workspace, turn count and last activity; `Tab` switches between **This
 workspace** and **All workspaces**, and typing filters by title, first prompt,
-directory or id.
+directory or id. A session that is open in another nyq, or in another conversation of
+this one, cannot be resumed twice: nyq says which process has it and offers a **fork**, a
+new session with everything up to its last finished turn. A session resumed in another
+folder belongs to that folder from then on.
+
+`/fork` asks where to split. The first row copies the whole conversation; the others are
+your prompts, newest first (type to filter). Choosing one continues in a new session with
+everything before that prompt, and puts the prompt and its images back in the input to
+change and send. Files changed since stay as they are on disk. When subagents had started
+by then and did nothing since, nyq asks whether to bring them; others stay with the
+original. `/fork all` copies everything without asking.
+
+Messages that wait for their turn are saved next to the session (`<id>.queue`). If nyq
+stops before they are sent, they are back in the input when you resume.
 
 `/rename Title` stores a title on the session (a metadata line in the JSONL) so
 `nyq sessions` and the resume picker show it. `/rename` with no title asks the
-model for a 3–6 word name. `/continue` asks the model to resume an interrupted
+model for a 3–6 word name, from the last 12 messages (4 KiB at most) and with the
+connection's `title_model` if it has one. `/continue` asks the model to resume an interrupted
 or cut-off response, without adding a new user message. When nyq was stopped in the
 middle of a turn (a crash, a closed terminal), the next start in that directory says
 `Interrupted turn · /resume to continue`, and opening the session asks whether to
@@ -2548,10 +2575,11 @@ with the session, and `nyq status` shows whether this is on.
 
 Every response that reports tokens (including compaction and subagents) is recorded
 privately in `<NYQ_HOME>/usage.jsonl` (default `~/.nyq/usage.jsonl`). `/usage [today|24h|7d|month|30d]`
-(also `/cost`) and `nyq usage --period 7d` show provider and model totals with each
+(also `/cost`) and `nyq usage --period 7d` print provider and model totals with each
 model's share of tokens; `today` starts at midnight and `month` on the first, in your
-time zone; the default is 30 days, and `/usage session` totals this
-conversation. These are local request totals, not the subscription's live window
+time zone, and `/usage session` totals this conversation. `/usage` alone opens a panel:
+`←→` change the period, typing filters the models, `Enter` shows one in detail (share,
+cache hits, reasoning, cost) and `Ctrl+R` reads the log again. These are local request totals, not the subscription's live window
 counters; use `/credits` or `nyq credits` for those.
 Costs are estimates using local models.dev data in `~/.nyq/models.json` or
 `~/.cache/opencode/models.json`, then a small built-in OpenAI pricing table.

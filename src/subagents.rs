@@ -181,10 +181,11 @@ pub fn load(dir: &Path, name: &str) -> Result<Option<Record>> {
 /// Copy the named subagents of one session to another (`/fork`). Queued tasks
 /// stay with the original, so nothing runs twice.
 pub fn copy_all(from: &Path, to: &Path) -> Result<()> {
-    let (from, to) = (store_dir(from), store_dir(to));
-    let Ok(entries) = std::fs::read_dir(&from) else {
+    let from_dir = store_dir(from);
+    let Ok(entries) = std::fs::read_dir(&from_dir) else {
         return Ok(());
     };
+    let mut names = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path
@@ -194,11 +195,39 @@ pub fn copy_all(from: &Path, to: &Path) -> Result<()> {
         else {
             continue;
         };
+        names.push(name.to_string());
+    }
+    copy(from, to, &names)
+}
+
+/// The same for some of them.
+pub fn copy(from: &Path, to: &Path, names: &[String]) -> Result<()> {
+    let (from, to) = (store_dir(from), store_dir(to));
+    for name in names {
         if let Some(record) = load(&from, name)? {
             save(&to, &record)?;
         }
     }
     Ok(())
+}
+
+/// The named subagents a conversation had started before item `at` and has
+/// not used since: the saved ones are as they were then.
+pub fn as_of(session: &Path, items: &[Item], at: usize) -> Vec<String> {
+    let uses = |items: &[Item], name: &str| {
+        items.iter().any(|item| {
+            let Item::ToolCall { arguments, .. } = item else {
+                return false;
+            };
+            let args: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
+            args["name"] == name || args["id"] == name
+        })
+    };
+    list(&store_dir(session))
+        .into_iter()
+        .map(|r| r.name)
+        .filter(|name| uses(&items[..at], name) && !uses(&items[at..], name))
+        .collect()
 }
 
 pub fn save(dir: &Path, record: &Record) -> Result<()> {
@@ -808,6 +837,31 @@ pub(crate) fn checkpoint(items: &[Item]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fork_takes_subagents_unchanged_since_its_prompt() {
+        let t = tempfile::tempdir().unwrap();
+        let (from, to) = (t.path().join("a.jsonl"), t.path().join("b.jsonl"));
+        for name in ["early", "both", "late"] {
+            save(&store_dir(&from), &Record::new(name, "explore", "")).unwrap();
+        }
+        let call = |name: &str| Item::ToolCall {
+            id: name.into(),
+            name: "subagent".into(),
+            arguments: serde_json::json!({ "name": name }).to_string(),
+        };
+        let items = [
+            call("early"),
+            call("both"),
+            Item::user("x"),
+            call("both"),
+            call("late"),
+        ];
+        let names = as_of(&from, &items, 2);
+        assert_eq!(names, ["early"]);
+        copy(&from, &to, &names).unwrap();
+        assert_eq!(list(&store_dir(&to)).len(), 1);
+    }
 
     #[test]
     fn an_interrupted_turn_names_the_subagents_it_cut_short() {

@@ -1555,7 +1555,7 @@ impl TrustKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "command" | "commands" => Some(TrustKind::Command),
             "tool" | "tools" => Some(TrustKind::Tool),
-            "url" | "urls" => Some(TrustKind::Url),
+            "url" | "urls" | "web-fetch-domain" => Some(TrustKind::Url),
             _ => None,
         }
     }
@@ -1682,7 +1682,7 @@ pub fn allowlist_lines(perms: &Permissions, session: &HashSet<String>) -> Vec<St
         ));
     }
     out.push(
-        "Remove one with /allowlist remove N; add with /allowlist [local|user] add command|tool|url PATTERN."
+        "Remove one with /allowlist remove N; add with /allowlist [workspace|global] add command|tool|url PATTERN."
             .into(),
     );
     out

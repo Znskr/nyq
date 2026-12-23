@@ -159,7 +159,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/allowlist",
-        "trusted commands, tools and URLs: /allowlist [view|add|remove|reset], scoped with local|user",
+        "trusted commands, tools and URLs: /allowlist [view|add|remove|reset], scoped with workspace|global",
     ),
     (
         "/hooks",
@@ -173,7 +173,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "/yolo",
         "toggle yolo mode (never ask; deny rules still block)",
     ),
-    ("/usage", "usage totals (also /cost): /usage [session|24h|7d|30d]"),
+    ("/usage", "usage by period and model (also /cost): /usage [session|today|24h|7d|month|30d]"),
     ("/credits", "nyq Pro plan and live usage windows"),
     (
         "/stats",
@@ -526,11 +526,14 @@ async fn run() -> Result<()> {
     }
     let l = std::sync::Arc::new(l);
     let shared = l.clone();
-    instances::set_launcher(move |tui| start_another(shared.clone(), tui));
+    instances::set_launcher(move |tui, resume| start_another(shared.clone(), tui, resume));
     for _ in 1..l.cli.instances.unwrap_or(1) {
-        if let Err(e) = instances::launch() {
+        if let Err(e) = instances::launch(None) {
             ui::error(&e);
         }
+    }
+    if let Some(meta) = &c.resumed {
+        open_group(&l.home, &l.sessions_dir, &l.cwd, &meta.id);
     }
 
     let failed = finish(converse(&l, &mut c, &mut tui, &catalog, text, pick).await);
@@ -632,14 +635,14 @@ fn finish(ended: Result<End>) -> Option<anyhow::Error> {
 
 /// Run another conversation on a thread and runtime of its own (see
 /// `instance`), until it is closed or nyq quits.
-fn start_another(l: std::sync::Arc<Launch>, mut tui: Tui) {
+fn start_another(l: std::sync::Arc<Launch>, mut tui: Tui, resume: Option<String>) {
     let id = tui.id;
     std::thread::spawn(move || {
         instance::enter(id);
         let ran = instance::runtime(id)
             .context("starting its runtime")
             .and_then(|runtime| {
-                let ran = runtime.block_on(another(&l, &mut tui));
+                let ran = runtime.block_on(another(&l, &mut tui, resume.as_deref()));
                 runtime.shutdown_timeout(std::time::Duration::from_secs(1));
                 ran
             });
@@ -649,8 +652,8 @@ fn start_another(l: std::sync::Arc<Launch>, mut tui: Tui) {
     });
 }
 
-async fn another(l: &Launch, tui: &mut Tui) -> Result<()> {
-    let mut c = Conversation::prepare(l, extensions::Mode::Tui, true, None)?;
+async fn another(l: &Launch, tui: &mut Tui, resume: Option<&str>) -> Result<()> {
+    let mut c = Conversation::prepare(l, extensions::Mode::Tui, true, resume)?;
     c.apply_flags(l)?;
     let catalog = Catalog::read(l, &c.ext);
     {
@@ -662,6 +665,26 @@ async fn another(l: &Launch, tui: &mut Tui) -> Result<()> {
     tui.saved = c.saved();
     c.close().await;
     failed.map_or(Ok(()), Err)
+}
+
+/// Open the conversations that shared a window with session `id`, in the
+/// background, as they were ordered. Those that are gone or open elsewhere
+/// stay out.
+fn open_group(home: &Path, sessions_dir: &Path, cwd: &Path, id: &str) {
+    let mut n = 0;
+    for other in instances::group_of(home, id) {
+        let there = session::find(sessions_dir, &other, cwd)
+            .is_ok_and(|m| m.id == other && !session::is_open(&m.path));
+        if there && instances::launch(Some(other)).is_ok() {
+            n += 1;
+        }
+    }
+    if n > 0 {
+        let s = if n == 1 { "" } else { "s" };
+        ui::info(&format!(
+            "Also opened {n} conversation{s} that shared its window (/instances)"
+        ));
+    }
 }
 
 /// The slash commands and prompt templates of a conversation.
@@ -926,12 +949,16 @@ async fn converse(
     ui::banner(env!("CARGO_PKG_VERSION"));
     tui.screen().upgrader = l.upgrader.get().cloned();
     if let Some(meta) = &*resumed {
-        ui::replay(&agent.items);
+        ui::replay(
+            agent.session.as_ref().map(|s| s.path.as_path()),
+            &agent.items,
+        );
         ui::info(&format!("Resumed {} · {}", meta.id, meta.title));
         if let Some(s) = &agent.session {
             ui::recovery(&s.recovery);
         }
         ui::set_session_title(&meta.title);
+        settle_in(agent, tui, meta);
     }
     // Prompt commands follow servers that connect or change later.
     let screen = tui.screen.clone();
@@ -983,7 +1010,7 @@ async fn converse(
         // A prompt given with `-r` waits in the editor until a session is picked.
         tui.screen().editor.set_text(text.trim());
         text.clear();
-        open_sessions(tui, sessions_dir, agent)?;
+        open_sessions(tui, sessions_dir, agent, false)?;
     }
     let mut pending: std::collections::VecDeque<String> = (!text.trim().is_empty())
         .then_some(text)
@@ -1060,8 +1087,13 @@ async fn converse(
                 continue;
             }
             Some(UiCommand::Resume(id)) => {
-                if let Err(e) = resume_session(agent, sessions_dir, &id).await {
-                    ui::error(&format!("{e:#}"));
+                // A window that is still empty takes the whole group.
+                let fresh = agent.items.is_empty() && instances::rows().len() == 1;
+                match resume_or_fork(agent, tui, sessions_dir, &id).await {
+                    Ok(true) if fresh => open_group(&config::home(), sessions_dir, cwd, &id),
+                    Ok(true) => {}
+                    Ok(false) => open_sessions(tui, sessions_dir, agent, false)?,
+                    Err(e) => ui::error(&format!("{e:#}")),
                 }
                 continue;
             }
@@ -1267,13 +1299,18 @@ async fn converse(
         let leftover = {
             let mut s = tui.screen();
             s.set_busy(None, None);
+            s.turn_ended(match &result {
+                Ok(TurnEnd::Cancelled) => instances::State::Stopped,
+                Ok(_) => instances::State::Finished,
+                Err(_) => instances::State::Failed,
+            });
             if !matches!(result, Ok(TurnEnd::Done)) {
                 // Interrupted or failed: give queued messages back for editing.
                 s.dequeue();
                 s.redraw();
                 Vec::new()
             } else {
-                s.queue.drain(..).map(|(_, t)| t).collect::<Vec<_>>()
+                s.take_queue()
             }
         };
         match result {
@@ -1634,6 +1671,10 @@ fn cycle_effort(home: &std::path::Path, agent: &mut Agent, current: Option<&mode
 fn sync_footer(tui: &Tui, agent: &Agent, current: Option<&models::ModelChoice>) {
     let mut s = tui.screen();
     commands::sync_footer(&mut s.footer, agent, current);
+    s.session = agent.session.as_ref().map(|s| s.path.clone());
+    let saved = agent.session.as_ref().filter(|s| s.is_saved());
+    let id = saved.map(|s| s.id.clone());
+    instances::set_session(&config::home(), tui.id, id);
     s.footer.provider = agent.provider.name().to_string();
     s.footer.model = agent.provider.model().to_string();
     s.footer.effort = agent.provider.effort().map(str::to_string);
@@ -2023,6 +2064,7 @@ pub(crate) fn format_sessions(all: &[session::Meta]) -> Vec<String> {
 /// Switch to a saved session (`id`, id prefix or `last`), replaying it.
 async fn resume_session(
     agent: &mut Agent,
+    tui: &Tui,
     sessions_dir: &std::path::Path,
     which: &str,
 ) -> Result<()> {
@@ -2044,7 +2086,7 @@ async fn resume_session(
     };
     agent.reset(Some(s));
     commands::restore_prefs(&config::home(), agent, meta.prefs.as_ref());
-    ui::replay(&items);
+    ui::replay(agent.session.as_ref().map(|s| s.path.as_path()), &items);
     agent.items = items;
     agent.adopt_transcript();
     grants::restore(agent);
@@ -2053,13 +2095,74 @@ async fn resume_session(
         ui::recovery(&s.recovery);
     }
     ui::set_session_title(&meta.title);
+    settle_in(agent, tui, &meta);
     hooks::session_start(agent, "resume").await;
     Ok(())
 }
 
-/// Open the session picker (this folder's sessions first); without a
-/// terminal, list them.
-fn open_sessions(tui: &Tui, sessions_dir: &std::path::Path, agent: &Agent) -> Result<()> {
+/// A resumed session belongs to the folder it is opened in, and what was
+/// waiting in it when nyq stopped goes back to the input.
+fn settle_in(agent: &mut Agent, tui: &Tui, meta: &session::Meta) {
+    let cwd = agent.cwd.clone();
+    let Some(s) = &mut agent.session else { return };
+    if !session::same_cwd(&meta.cwd, &cwd) {
+        if let Err(e) = s.set_workspace(&cwd) {
+            ui::error(&format!("could not move the session here: {e:#}"));
+        }
+    }
+    let waiting = session::history::saved_queue(&s.path);
+    if waiting.is_empty() {
+        return;
+    }
+    let n = waiting.len();
+    tui.screen().restore(waiting);
+    let _ = session::history::save_queue(&s.path, &[]);
+    ui::info(&if n == 1 {
+        "1 message you sent before nyq stopped was not delivered. It is back in the input.".into()
+    } else {
+        format!("{n} messages you sent before nyq stopped were not delivered. They are back in the input.")
+    });
+}
+
+/// Resume `which`, or offer a copy of it when it is open somewhere else.
+/// False: the user would rather choose another one.
+async fn resume_or_fork(
+    agent: &mut Agent,
+    tui: &Tui,
+    sessions_dir: &Path,
+    which: &str,
+) -> Result<bool> {
+    let meta = session::find(sessions_dir, which, &agent.cwd)?;
+    let own = agent.session.as_ref().is_some_and(|s| s.id == meta.id);
+    if own || !session::is_open(&meta.path) || !ui::menus_available() {
+        resume_session(agent, tui, sessions_dir, &meta.id).await?;
+        return Ok(true);
+    }
+    let title = match session::open_by(&meta.path) {
+        Some(pid) if pid == std::process::id() => {
+            "This session is open in another conversation of this nyq".to_string()
+        }
+        Some(pid) => format!("This session is open in another nyq (pid {pid})"),
+        None => "This session is open in another nyq".to_string(),
+    };
+    let options = ["Fork it and continue here", "Go back"].map(String::from);
+    let question = "A fork has everything up to the last finished turn.";
+    if tui.pick(&title, question, &options).await != Some(0) {
+        return Ok(false);
+    }
+    let copy = session::history::fork(sessions_dir, &meta, &agent.cwd)?;
+    resume_session(agent, tui, sessions_dir, &copy).await?;
+    Ok(true)
+}
+
+/// Open the session picker, on this folder's sessions or `everywhere`;
+/// without a terminal, list them.
+fn open_sessions(
+    tui: &Tui,
+    sessions_dir: &std::path::Path,
+    agent: &Agent,
+    everywhere: bool,
+) -> Result<()> {
     if !ui::menus_available() {
         ui::list(&session_lines(sessions_dir)?);
         ui::info("  Resume one with /resume ID or /resume last.");
@@ -2067,7 +2170,8 @@ fn open_sessions(tui: &Tui, sessions_dir: &std::path::Path, agent: &Agent) -> Re
     }
     let all = session::list(sessions_dir)?;
     let current = agent.session.as_ref().map(|s| s.id.as_str());
-    tui.screen().open_sessions(all, &agent.cwd, current);
+    tui.screen()
+        .open_sessions(all, &agent.cwd, current, everywhere);
     Ok(())
 }
 
@@ -2120,7 +2224,7 @@ async fn slash(
             hooks::session_start(agent, "new").await;
         }
         "/reset" => commands::reset(agent)?,
-        "/fork" => commands::fork(agent, sessions_dir)?,
+        "/fork" => commands::fork(agent, tui, sessions_dir, &arg).await?,
         "/provider" if arg.is_empty() => account::slash("/setup", &arg, agent, tui).await?,
         "/provider" => account::slash(cmd, &arg, agent, tui).await?,
         "/theme" => commands::theme(&arg, tui)?,
@@ -2197,8 +2301,11 @@ async fn slash(
             }
         }
         "/resume" => match arg.first() {
-            Some(which) => resume_session(agent, sessions_dir, which).await?,
-            None => open_sessions(tui, sessions_dir, agent)?,
+            Some(&"all") => open_sessions(tui, sessions_dir, agent, true)?,
+            Some(which) => {
+                resume_or_fork(agent, tui, sessions_dir, which).await?;
+            }
+            None => open_sessions(tui, sessions_dir, agent, false)?,
         },
         "/tools" => tool_list::command(agent, tui, &arg),
         "/mcp" => mcp_slash::command(agent, mcp, servers, tui, &arg).await?,
@@ -2221,6 +2328,7 @@ async fn slash(
             &config::home(),
             &arg,
             agent.session.as_ref().map(|s| s.id.as_str()),
+            tui,
         )?,
         "/credits" | "/balance" => {
             anyhow::ensure!(arg.is_empty(), "usage: /credits");
