@@ -24,9 +24,14 @@ use crate::models::ModelChoice;
 use crate::provider::Provider;
 use crate::session::Session;
 use crate::settings;
+use crate::skills::Skill;
+use crate::templates::Template;
 use crate::tools::{Registry, ToolOutput};
 use crate::types::{Image, Item, StreamEvent, Usage};
-use crate::{config, mcp, models, prompt, sandbox, session, skills};
+use crate::{
+    commands, config, mcp, mcp_features, models, prompt, sandbox, session, skill_invoke, skills,
+    templates,
+};
 
 /// The global flags `nyq acp` honors.
 #[derive(Clone, Debug, Default)]
@@ -49,6 +54,10 @@ pub struct Options {
     pub log_file: Option<PathBuf>,
     /// Functions of the embedding program offered as tools (libnyq).
     pub host_tools: Vec<crate::embed::HostTool>,
+    /// A program, not a person at an editor, is on the other end (libnyq):
+    /// prompts go to the model as sent, `/` included, and a command the
+    /// sandbox blocked is never offered again with fewer restrictions.
+    pub embedded: bool,
 }
 
 /// Report a problem on stderr and in the log file (`--log-file`).
@@ -74,6 +83,41 @@ fn startup_mode(opts: &Options) -> crate::permissions::Mode {
     }
 }
 const MODEL_OPTION: &str = "model";
+const EFFORT_OPTION: &str = "effort";
+const FAST_OPTION: &str = "fast";
+const SANDBOX_OPTION: &str = "sandbox";
+/// "Let the provider choose" in the effort picker.
+const EFFORT_AUTO: &str = "auto";
+/// Sandbox picker values, strictest first: (id, name, mode, network).
+const SANDBOXES: &[(&str, &str, sandbox::Mode, bool)] = &[
+    ("read-only", "Read only", sandbox::Mode::ReadOnly, false),
+    (
+        "workspace-write",
+        "Workspace write",
+        sandbox::Mode::WorkspaceWrite,
+        false,
+    ),
+    (
+        "workspace-network",
+        "Workspace write + network",
+        sandbox::Mode::WorkspaceWrite,
+        true,
+    ),
+    ("off", "Off (no sandbox)", sandbox::Mode::Off, false),
+];
+/// Commands nyq runs itself in the editor (names without the slash).
+const BUILTIN_COMMANDS: &[(&str, &str)] = &[
+    ("compact", "Summarize the conversation to free up context"),
+    (
+        "reset",
+        "Clear this conversation, keeping the session and its settings",
+    ),
+    ("undo", "Revert the last file change nyq made"),
+];
+/// How often a running command's output is sent to the editor.
+const LIVE_OUTPUT_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+/// Lines of a running command's output shown in the editor.
+const LIVE_OUTPUT_LINES: usize = 40;
 /// Tool output shown in the editor is cut to about this many characters.
 const MAX_SHOWN: usize = 8_000;
 /// Files larger than this are not read back to build an edit diff.
@@ -205,6 +249,8 @@ struct State {
     sessions: Mutex<HashMap<String, Arc<Live>>>,
     /// What the editor can show for MCP elicitation (from `initialize`).
     elicitation: Mutex<Option<acp::ElicitationCapabilities>>,
+    /// Whether this machine can confine commands.
+    sandbox_available: bool,
 }
 
 /// One open ACP session.
@@ -216,15 +262,117 @@ struct Live {
     cancels: Mutex<Vec<(u64, CancellationToken)>>,
     /// Session permission mode (`Mode::code`).
     mode: Arc<AtomicU8>,
-    /// The model picked while a turn was running; swapped in before the next turn.
-    next_provider: Mutex<Option<(Box<dyn Provider>, u64)>>,
-    /// `provider:model` as shown in the model picker.
-    model: Mutex<String>,
+    /// Settings changed while a turn was running; applied before the next.
+    pending: Mutex<Vec<Change>>,
+    /// What the editor's pickers show.
+    picker: Mutex<Picker>,
+    /// The `/` menu as last sent.
+    announced: Mutex<Vec<acp::AvailableCommand>>,
 }
 
 struct Inner {
     agent: Agent,
     mcp: McpManager,
+    skills: Vec<Skill>,
+    templates: Vec<Template>,
+    ext: crate::extensions::Extensions,
+}
+
+/// The session settings the editor can change, as last set.
+#[derive(Clone, Debug)]
+struct Picker {
+    provider: String,
+    model: String,
+    effort: Option<String>,
+    /// Efforts the provider itself reports (used when the catalog has none).
+    own_efforts: Vec<String>,
+    fast: bool,
+    sandbox: sandbox::Mode,
+    network: bool,
+}
+
+impl Picker {
+    fn of(agent: &Agent) -> Self {
+        Self {
+            provider: agent.provider.name().to_string(),
+            model: agent.provider.model().to_string(),
+            effort: agent.provider.effort().map(str::to_string),
+            own_efforts: agent.provider.efforts(),
+            fast: agent.provider.fast(),
+            sandbox: agent.sandbox.mode,
+            network: agent.sandbox.network,
+        }
+    }
+
+    /// `provider:model`, the model picker's value.
+    fn current(&self) -> String {
+        format!("{}:{}", self.provider, self.model)
+    }
+
+    /// Reasoning efforts the current model supports, lowest first.
+    fn efforts(&self, catalog: &[ModelChoice]) -> Vec<String> {
+        catalog
+            .iter()
+            .find(|c| c.provider == self.provider && c.model == self.model)
+            .map(|c| c.efforts.clone())
+            .filter(|listed| !listed.is_empty())
+            .unwrap_or_else(|| self.own_efforts.clone())
+    }
+
+    fn fast_supported(&self) -> bool {
+        crate::provider::listed_fast(&self.provider, &self.model)
+    }
+
+    /// The position in [`SANDBOXES`]; a higher one is looser.
+    fn sandbox_rank(&self) -> usize {
+        SANDBOXES
+            .iter()
+            .position(|(_, _, mode, network)| {
+                *mode == self.sandbox
+                    && (*network == self.network || *mode != sandbox::Mode::WorkspaceWrite)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Whether the editor may switch to entry `rank`. Turning the sandbox off
+    /// needs the same opt-in as Yolo, and the CI profile never loosens it.
+    fn may_sandbox(&self, state: &State, rank: usize) -> bool {
+        let current = self.sandbox_rank();
+        let mode = SANDBOXES[rank].2;
+        rank == current
+            || ((state.sandbox_available || mode == sandbox::Mode::Off)
+                && (mode != sandbox::Mode::Off || acp_bypass_allowed())
+                && (rank < current || !crate::profiles::is_ci()))
+    }
+}
+
+/// A setting changed from the editor.
+enum Change {
+    Provider(Box<dyn Provider>, u64),
+    Effort(Option<String>),
+    Fast(bool),
+    Sandbox(sandbox::Mode, bool),
+}
+
+impl Change {
+    fn apply(self, inner: &mut Inner) {
+        let agent = &mut inner.agent;
+        match self {
+            Change::Provider(provider, window) => {
+                agent.provider = provider;
+                agent.set_context_window(window);
+            }
+            Change::Effort(effort) => agent.provider.set_effort(effort),
+            Change::Fast(on) => agent.provider.set_fast(on),
+            Change::Sandbox(mode, network) => {
+                let policy = Arc::make_mut(&mut agent.sandbox);
+                policy.mode = mode;
+                policy.network = network;
+                commands::sync_prompt(agent, &inner.skills);
+            }
+        }
+        agent.sync_prefs();
+    }
 }
 
 impl State {
@@ -244,6 +392,11 @@ impl State {
             catalog: tokio::sync::OnceCell::new(),
             sessions: Mutex::new(HashMap::new()),
             elicitation: Mutex::new(None),
+            sandbox_available: sandbox::check(&sandbox::Policy {
+                mode: sandbox::Mode::WorkspaceWrite,
+                ..Default::default()
+            })
+            .is_ok(),
         })
     }
 
@@ -329,7 +482,9 @@ async fn serve(state: Arc<State>, transport: impl ConnectTo<sdk::Agent>) -> anyh
                 let st = s2.clone();
                 tokio::spawn(async move {
                     let r = new_session(&st, &cx, req).await;
+                    let id = r.as_ref().ok().map(|r| r.session_id.clone());
                     let _ = responder.respond_with_result(r);
+                    announce_commands(&st, &cx, id).await;
                 });
                 Ok(())
             },
@@ -340,9 +495,12 @@ async fn serve(state: Arc<State>, transport: impl ConnectTo<sdk::Agent>) -> anyh
                         responder: Responder<acp::LoadSessionResponse>,
                         cx: ConnectionTo<Client>| {
                 let st = s3.clone();
+                let id = req.session_id.clone();
                 tokio::spawn(async move {
                     let r = load_session(&st, &cx, req).await;
+                    let id = r.is_ok().then_some(id);
                     let _ = responder.respond_with_result(r);
+                    announce_commands(&st, &cx, id).await;
                 });
                 Ok(())
             },
@@ -353,9 +511,12 @@ async fn serve(state: Arc<State>, transport: impl ConnectTo<sdk::Agent>) -> anyh
                         responder: Responder<acp::ResumeSessionResponse>,
                         cx: ConnectionTo<Client>| {
                 let st = s10.clone();
+                let id = req.session_id.clone();
                 tokio::spawn(async move {
                     let r = resume_session(&st, &cx, req).await;
+                    let id = r.is_ok().then_some(id);
                     let _ = responder.respond_with_result(r);
+                    announce_commands(&st, &cx, id).await;
                 });
                 Ok(())
             },
@@ -503,6 +664,7 @@ async fn new_session(
         provider,
         session,
         Vec::new(),
+        None,
         &req.mcp_servers,
     )
     .await;
@@ -598,10 +760,16 @@ async fn reopen(
         old.inner.lock().await.mcp.shutdown().await;
     }
     let provider = (state.make_provider)().map_err(anyhow_error)?;
-    Ok(open(state, cx, cwd, provider, session, items, mcp_servers).await)
+    // The session keeps its model unless one was given on the command line.
+    let prefs = meta
+        .prefs
+        .as_ref()
+        .filter(|_| state.opts.model.is_none() && state.opts.provider.is_none());
+    Ok(open(state, cx, cwd, provider, session, items, prefs, mcp_servers).await)
 }
 
 /// Build the agent for a session, connect MCP servers and register it.
+#[allow(clippy::too_many_arguments)]
 async fn open(
     state: &Arc<State>,
     cx: &ConnectionTo<Client>,
@@ -609,6 +777,7 @@ async fn open(
     provider: Box<dyn Provider>,
     session: Session,
     items: Vec<Item>,
+    prefs: Option<&session::Prefs>,
     client_servers: &[acp::McpServer],
 ) -> Arc<Live> {
     let mut policy = state.policy.clone();
@@ -652,7 +821,6 @@ async fn open(
     } else {
         "resume"
     };
-    let model = format!("{}:{}", provider.name(), provider.model());
     let mut agent = Agent {
         session: Some(session),
         usage_session_id: None,
@@ -683,6 +851,12 @@ async fn open(
     };
     agent.context_window =
         config::context_window_for(agent.provider.name(), agent.provider.context_window());
+    // Fast mode from settings, then the model, effort and fast mode the
+    // session last used, as in the terminal.
+    if settings::current().fast_mode {
+        agent.provider.set_fast(true);
+    }
+    commands::restore_prefs(&state.home, &mut agent, prefs);
     let skills = if crate::profiles::feature("skills") {
         skills::discover(&state.home, &cwd)
     } else {
@@ -692,8 +866,11 @@ async fn open(
         agent
             .system
             .push_str(&format!("\n\n{}", skills::prompt_section(&skills)));
-        skills::register(&mut agent.tools, skills, &state.home, &cwd);
+        skills::register(&mut agent.tools, skills.clone(), &state.home, &cwd);
     }
+    let reserved: Vec<&str> = BUILTIN_COMMANDS.iter().map(|(c, _)| *c).collect();
+    ext.reserve(reserved.iter().map(|c| c.to_string()));
+    let templates = templates::discover(&state.home, &cwd, &reserved);
     if !items.is_empty() {
         agent.items = items;
     }
@@ -780,14 +957,22 @@ async fn open(
     ext.wait_ready(crate::extensions::STARTUP_TIMEOUT).await;
     crate::hooks::session_start(&agent, source).await;
 
+    let picker = Picker::of(&agent);
     let live = Arc::new(Live {
         id: session_id,
         cwd,
-        inner: tokio::sync::Mutex::new(Inner { agent, mcp }),
+        inner: tokio::sync::Mutex::new(Inner {
+            agent,
+            mcp,
+            skills,
+            templates,
+            ext,
+        }),
         cancels: Mutex::new(Vec::new()),
         mode: Arc::new(AtomicU8::new(startup_mode(&state.opts).code())),
-        next_provider: Mutex::new(None),
-        model: Mutex::new(model),
+        pending: Mutex::new(Vec::new()),
+        picker: Mutex::new(picker),
+        announced: Mutex::new(Vec::new()),
     });
     lock(&state.sessions).insert(live.id.0.to_string(), live.clone());
     live
@@ -1167,13 +1352,13 @@ fn describe(
         ],
     );
     let options = match state.catalog.get() {
-        Some(catalog) => model_options(catalog, &lock(&live.model)),
+        Some(catalog) => config_options(state, catalog, &lock(&live.picker)),
         None => {
             if state.list_models {
                 let (st, live, cx) = (state.clone(), live.clone(), cx.clone());
                 tokio::spawn(async move {
                     let catalog = st.catalog().await;
-                    let options = model_options(catalog, &lock(&live.model));
+                    let options = config_options(&st, catalog, &lock(&live.picker));
                     let update = acp::SessionUpdate::ConfigOptionUpdate(
                         acp::ConfigOptionUpdate::new(options),
                     );
@@ -1181,10 +1366,75 @@ fn describe(
                         .send_notification(acp::SessionNotification::new(live.id.clone(), update));
                 });
             }
-            model_options(&[], &lock(&live.model))
+            config_options(state, &[], &lock(&live.picker))
         }
     };
     (modes, options)
+}
+
+/// Every picker the editor shows: model, reasoning effort (when the model
+/// has a choice), fast mode (when offered) and sandbox.
+fn config_options(
+    state: &State,
+    catalog: &[ModelChoice],
+    picker: &Picker,
+) -> Vec<acp::SessionConfigOption> {
+    let mut options = model_options(catalog, &picker.current());
+    let efforts = picker.efforts(catalog);
+    if !efforts.is_empty() {
+        let current = picker
+            .effort
+            .clone()
+            .filter(|e| efforts.contains(e))
+            .unwrap_or_else(|| EFFORT_AUTO.to_string());
+        let default = acp::SessionConfigSelectOption::new(EFFORT_AUTO, "Default");
+        let choices = std::iter::once(default)
+            .chain(
+                efforts
+                    .iter()
+                    .map(|e| acp::SessionConfigSelectOption::new(e.clone(), capitalized(e))),
+            )
+            .collect::<Vec<_>>();
+        options.push(
+            acp::SessionConfigOption::select(EFFORT_OPTION, "Reasoning", current, choices)
+                .description("How much the model thinks before answering".to_string())
+                .category(acp::SessionConfigOptionCategory::ThoughtLevel),
+        );
+    }
+    if picker.fast_supported() || picker.fast {
+        let choices = vec![
+            acp::SessionConfigSelectOption::new("off", "Off"),
+            acp::SessionConfigSelectOption::new("on", "On"),
+        ];
+        let current = if picker.fast { "on" } else { "off" };
+        options.push(
+            acp::SessionConfigOption::select(FAST_OPTION, "Fast mode", current, choices)
+                .description("Faster inference at the model's higher fast-mode price".to_string())
+                .category(acp::SessionConfigOptionCategory::ModelConfig),
+        );
+    }
+    let choices = SANDBOXES
+        .iter()
+        .enumerate()
+        .filter(|(rank, _)| picker.may_sandbox(state, *rank))
+        .map(|(_, (id, name, ..))| acp::SessionConfigSelectOption::new(*id, *name))
+        .collect::<Vec<_>>();
+    let current = SANDBOXES[picker.sandbox_rank()].0;
+    options.push(
+        acp::SessionConfigOption::select(SANDBOX_OPTION, "Sandbox", current, choices).description(
+            "Where shell commands may write, and whether they reach the network".to_string(),
+        ),
+    );
+    options
+}
+
+/// "high" -> "High".
+fn capitalized(value: &str) -> String {
+    let mut chars = value.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 fn model_options(catalog: &[ModelChoice], current: &str) -> Vec<acp::SessionConfigOption> {
@@ -1253,15 +1503,11 @@ async fn set_config_option(
     req: acp::SetSessionConfigOptionRequest,
 ) -> Result<acp::SetSessionConfigOptionResponse, sdk::Error> {
     let live = state.get(&req.session_id)?;
-    if &*req.config_id.0 != MODEL_OPTION {
-        return Err(
-            sdk::Error::invalid_params().data(format!("unknown config option {}", req.config_id.0))
-        );
-    }
+    let invalid = |why: String| sdk::Error::invalid_params().data(why);
     let value = req
         .value
         .as_value_id()
-        .ok_or_else(|| sdk::Error::invalid_params().data("model must be a select value"))?
+        .ok_or_else(|| invalid("expected a select value".into()))?
         .0
         .to_string();
     let catalog = if state.list_models {
@@ -1269,49 +1515,101 @@ async fn set_config_option(
     } else {
         &[]
     };
-    let choice = match catalog
-        .iter()
-        .find(|c| format!("{}:{}", c.provider, c.model) == value)
-    {
-        Some(c) => c.clone(),
-        None => {
-            let (provider, model) = value.split_once(':').ok_or_else(|| {
-                sdk::Error::invalid_params().data(format!("unknown model {value}"))
-            })?;
-            ModelChoice {
-                provider: provider.into(),
-                model: model.into(),
-                ..Default::default()
-            }
-        }
-    };
-    let window = config::context_window_for(&choice.provider, choice.context_window);
-    // Keep the reasoning effort when the new model supports it.
-    match live.inner.try_lock() {
-        Ok(mut inner) => {
-            let effort = inner
-                .agent
-                .provider
-                .effort()
-                .map(str::to_string)
-                .filter(|e| choice.efforts.contains(e));
-            let provider =
+    let picker = lock(&live.picker).clone();
+    let (change, next) = match &*req.config_id.0 {
+        MODEL_OPTION => {
+            let choice = match catalog
+                .iter()
+                .find(|c| format!("{}:{}", c.provider, c.model) == value)
+            {
+                Some(c) => c.clone(),
+                None => {
+                    let (provider, model) = value
+                        .split_once(':')
+                        .ok_or_else(|| invalid(format!("unknown model {value}")))?;
+                    ModelChoice {
+                        provider: provider.into(),
+                        model: model.into(),
+                        ..Default::default()
+                    }
+                }
+            };
+            let window = config::context_window_for(&choice.provider, choice.context_window);
+            // Keep the reasoning effort and fast mode when the new model has them.
+            let effort = picker.effort.clone().filter(|e| choice.efforts.contains(e));
+            let mut provider =
                 models::build(&state.home, &choice, effort.clone()).map_err(anyhow_error)?;
-            inner.agent.provider = provider;
-            inner.agent.set_context_window(window);
+            let mut next = Picker {
+                provider: choice.provider.clone(),
+                model: choice.model.clone(),
+                own_efforts: provider.efforts(),
+                effort: effort.clone(),
+                ..picker
+            };
+            next.fast = next.fast && next.fast_supported();
+            provider.set_fast(next.fast);
             let _ = models::save_last(&state.home, &choice, effort.as_deref());
+            (Change::Provider(provider, window), next)
         }
-        Err(_) => {
-            // A turn is running; switch before the next one.
-            let provider = models::build(&state.home, &choice, None).map_err(anyhow_error)?;
-            *lock(&live.next_provider) = Some((provider, window));
-            let _ = models::save_last(&state.home, &choice, None);
+        EFFORT_OPTION => {
+            let effort = match value.as_str() {
+                EFFORT_AUTO => None,
+                e if picker.efforts(catalog).iter().any(|x| x == e) => Some(value),
+                _ => return Err(invalid(format!("unknown reasoning effort {value}"))),
+            };
+            let choice = ModelChoice {
+                provider: picker.provider.clone(),
+                model: picker.model.clone(),
+                ..Default::default()
+            };
+            let _ = models::save_last(&state.home, &choice, effort.as_deref());
+            let next = Picker {
+                effort: effort.clone(),
+                ..picker
+            };
+            (Change::Effort(effort), next)
         }
+        FAST_OPTION => {
+            let fast = match value.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => return Err(invalid(format!("unknown fast mode {value}"))),
+            };
+            if fast && !picker.fast_supported() {
+                return Err(invalid("this model does not offer fast mode".into()));
+            }
+            (Change::Fast(fast), Picker { fast, ..picker })
+        }
+        SANDBOX_OPTION => {
+            let rank = SANDBOXES
+                .iter()
+                .position(|(id, ..)| *id == value)
+                .ok_or_else(|| invalid(format!("unknown sandbox {value}")))?;
+            let (_, _, mode, network) = SANDBOXES[rank];
+            if !picker.may_sandbox(state, rank) {
+                return Err(invalid(if mode == sandbox::Mode::Off {
+                    "turning the sandbox off is disabled; set acp.allow_bypass_modes = true in your settings.toml (a project file cannot)".into()
+                } else {
+                    format!("sandbox {value} is not available here")
+                }));
+            }
+            let next = Picker {
+                sandbox: mode,
+                network,
+                ..picker
+            };
+            (Change::Sandbox(mode, network), next)
+        }
+        other => return Err(invalid(format!("unknown config option {other}"))),
+    };
+    match live.inner.try_lock() {
+        Ok(mut inner) => change.apply(&mut inner),
+        // A turn is running: apply it before the next one.
+        Err(_) => lock(&live.pending).push(change),
     }
-    *lock(&live.model) = value.clone();
-    Ok(acp::SetSessionConfigOptionResponse::new(model_options(
-        catalog, &value,
-    )))
+    let options = config_options(state, catalog, &next);
+    *lock(&live.picker) = next;
+    Ok(acp::SetSessionConfigOptionResponse::new(options))
 }
 
 fn list_sessions(
@@ -1341,7 +1639,7 @@ async fn prompt(
 ) -> Result<acp::PromptResponse, sdk::Error> {
     log_request("session/prompt", || req.session_id.to_string());
     let live = state.get(&req.session_id)?;
-    let item = user_item(&req.prompt, &live.cwd);
+    let mut item = user_item(&req.prompt, &live.cwd);
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let token = CancellationToken::new();
     let key = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -1356,9 +1654,10 @@ async fn prompt(
     };
     let result = {
         let mut inner = live.inner.lock().await;
-        if let Some((provider, window)) = lock(&live.next_provider).take() {
-            inner.agent.provider = provider;
-            inner.agent.set_context_window(window);
+        let inner = &mut *inner;
+        let pending = std::mem::take(&mut *lock(&live.pending));
+        for change in pending {
+            change.apply(inner);
         }
         inner.agent.permission_mode =
             crate::permissions::Mode::from_code(live.mode.load(Ordering::Relaxed));
@@ -1369,27 +1668,62 @@ async fn prompt(
             mode: live.mode.clone(),
         });
         let mut ui = AcpUi::new(perms, inner.agent.context_window);
-        let blocked = if token.is_cancelled() {
+        ui.embedded = state.opts.embedded;
+        // What the hooks see: the typed text, or what a command made of it.
+        let mut text = prompt_text(&req.prompt);
+        let mut reply = None;
+        if !state.opts.embedded && !token.is_cancelled() {
+            let typed = text.clone();
+            match slash(inner, &typed, &mut ui, &token).await {
+                Some(Slash::Reply(msg)) => reply = Some(msg),
+                Some(Slash::Prompt(expanded)) => {
+                    item = user_item(&with_text(&req.prompt, &expanded), &live.cwd);
+                    text = expanded;
+                }
+                None => {}
+            }
+            // Skills named in the prompt send their instructions with it.
+            let chosen = skill_invoke::named(&inner.skills, &typed);
+            if let (None, false, Item::User { text: full, .. }) =
+                (&reply, chosen.is_empty(), &mut item)
+            {
+                let (with_skills, errors) = skill_invoke::turn_text(&chosen, full);
+                errors.into_iter().for_each(warn);
+                *full = with_skills;
+                text = skill_invoke::turn_text(&chosen, &text).0;
+            }
+        }
+        let blocked = if token.is_cancelled() || reply.is_some() {
             None
         } else {
-            crate::hooks::prompt_submit(&mut inner.agent, &prompt_text(&req.prompt), &token).await
+            crate::hooks::prompt_submit(&mut inner.agent, &text, &token).await
         };
         let result = if token.is_cancelled() {
             Ok(TurnEnd::Cancelled)
-        } else if let Some(msg) = blocked {
-            ui.notify(acp::SessionUpdate::AgentMessageChunk(
-                acp::ContentChunk::new(msg.into()),
-            ));
+        } else if let Some(msg) = reply.or(blocked) {
+            ui.say(&msg);
             Ok(TurnEnd::Done)
         } else {
             inner.agent.turn(item, &mut ui, token.clone()).await
         };
-        let (used, size) = (inner.agent.context_tokens, inner.agent.context_window);
-        if size > 0 {
-            ui.notify(acp::SessionUpdate::UsageUpdate(acp::UsageUpdate::new(
-                used, size,
-            )));
+        ui.stop_live();
+        // The user loosened the sandbox for the rest of the session.
+        if ui.sandbox_changed {
+            commands::sync_prompt(&mut inner.agent, &inner.skills);
+            let mut picker = lock(&live.picker);
+            picker.sandbox = inner.agent.sandbox.mode;
+            picker.network = inner.agent.sandbox.network;
+            let catalog = state.catalog.get().map(Vec::as_slice).unwrap_or(&[]);
+            let options = config_options(state, catalog, &picker);
+            ui.notify(acp::SessionUpdate::ConfigOptionUpdate(
+                acp::ConfigOptionUpdate::new(options),
+            ));
         }
+        if !state.opts.embedded {
+            // MCP prompts and extension commands can change between turns.
+            send_commands(cx, &live, inner);
+        }
+        ui.send_usage(inner.agent.context_tokens, inner.agent.context_window);
         result
     };
     watcher.abort();
@@ -1399,6 +1733,173 @@ async fn prompt(
         Ok(TurnEnd::Cancelled) => Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
         Err(_) if token.is_cancelled() => Ok(acp::PromptResponse::new(acp::StopReason::Cancelled)),
         Err(e) => Err(anyhow_error(e)),
+    }
+}
+
+/// What a leading slash command turned into.
+enum Slash {
+    /// Handled here: show this and end the turn.
+    Reply(String),
+    /// Send this text to the model instead of what was typed.
+    Prompt(String),
+}
+
+/// Run `text` as a slash command when it is one. None: a normal prompt
+/// (including `/skill …`, which goes to the model with the skill, and paths
+/// like `/tmp/x.log why?`).
+async fn slash(
+    inner: &mut Inner,
+    text: &str,
+    ui: &mut AcpUi,
+    cancel: &CancellationToken,
+) -> Option<Slash> {
+    let line = text.trim();
+    let word = line.strip_prefix('/')?.split_whitespace().next()?;
+    let cmd = format!("/{word}");
+    let args = line.strip_prefix(&cmd)?.trim();
+    let agent = &mut inner.agent;
+    let reply = match word {
+        "compact" => Some(match agent.compact(ui, cancel).await {
+            Ok(true) => "Compacted the conversation.".into(),
+            Ok(false) => "Interrupted; the conversation is unchanged.".into(),
+            Err(e) => format!("Compacting failed: {e:#}"),
+        }),
+        // Background processes keep running: they are shared with the
+        // editor's other sessions.
+        "reset" => Some(match agent.clear_context() {
+            Ok(()) => {
+                Arc::make_mut(&mut agent.permissions).session_rules.clear();
+                "Cleared the conversation. Session settings are unchanged.".into()
+            }
+            Err(e) => format!("Could not clear the conversation: {e:#}"),
+        }),
+        "undo" if agent.undo.is_empty() => Some("Nothing to undo.".into()),
+        "undo" => Some(match agent.undo.undo() {
+            Ok(msg) => {
+                // Tell the model, so it doesn't assume its edit is still there.
+                agent.push(Item::user(format!(
+                    "[The user undid your last file change: {msg}]"
+                )));
+                msg
+            }
+            Err(e) => e.to_string(),
+        }),
+        _ => None,
+    };
+    if let Some(reply) = reply {
+        return Some(Slash::Reply(reply));
+    }
+    if let Some(expanded) =
+        templates::invoke(&inner.templates, line).filter(|t| !t.trim().is_empty())
+    {
+        return Some(Slash::Prompt(expanded));
+    }
+    if word.starts_with("mcp:") {
+        return Some(
+            match mcp_features::prompt_input(agent, &inner.mcp, line).await {
+                Ok(text) => Slash::Prompt(text),
+                Err(e) => Slash::Reply(format!("{e:#}")),
+            },
+        );
+    }
+    if inner.ext.has_command(&cmd) {
+        return Some(match inner.ext.run_command(&cmd, args, cancel).await {
+            Ok(r) => match (r.message, r.prompt) {
+                (message, Some(prompt)) => {
+                    if let Some(m) = message {
+                        ui.say(&format!("{m}\n\n"));
+                    }
+                    Slash::Prompt(prompt)
+                }
+                (message, None) => Slash::Reply(message.unwrap_or_default()),
+            },
+            Err(e) => Slash::Reply(format!("{e:#}")),
+        });
+    }
+    let terminal_only = |c: &str| {
+        crate::COMMANDS
+            .iter()
+            .chain(commands::COMMANDS)
+            .any(|(name, _)| *name == c)
+    };
+    if skill_invoke::leading(&inner.skills, line, |_| false).is_some()
+        || crate::slash::is_prompt(line, terminal_only)
+    {
+        return None;
+    }
+    let names = available_commands(inner)
+        .into_iter()
+        .map(|c| format!("/{}", c.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(Slash::Reply(format!(
+        "`{cmd}` is not available in the editor. Commands here: {names}. \
+         Model, reasoning, fast mode, sandbox and permission mode are in the session's settings."
+    )))
+}
+
+/// The prompt's blocks with its text replaced by `text` (attachments kept).
+fn with_text(blocks: &[acp::ContentBlock], text: &str) -> Vec<acp::ContentBlock> {
+    let attached = blocks
+        .iter()
+        .filter(|b| !matches!(b, acp::ContentBlock::Text(_)));
+    std::iter::once(acp::ContentBlock::from(text.to_string()))
+        .chain(attached.cloned())
+        .collect()
+}
+
+/// The `/` menu: built-in commands, skills, prompt templates, MCP prompts and
+/// extension commands.
+fn available_commands(inner: &Inner) -> Vec<acp::AvailableCommand> {
+    let command = |name: &str, description: &str, hint: &str| {
+        let input = acp::UnstructuredCommandInput::new(hint);
+        acp::AvailableCommand::new(name.trim_start_matches('/'), description)
+            .input(acp::AvailableCommandInput::Unstructured(input))
+    };
+    let mut out: Vec<acp::AvailableCommand> = BUILTIN_COMMANDS
+        .iter()
+        .map(|(name, description)| acp::AvailableCommand::new(*name, *description))
+        .collect();
+    let templates = inner.templates.iter();
+    out.extend(templates.map(|t| command(&t.name, &t.description, "arguments")));
+    let more = mcp_features::prompt_commands(&inner.mcp)
+        .into_iter()
+        .chain(inner.ext.commands());
+    out.extend(more.map(|(name, description)| command(&name, &description, "arguments")));
+    let skills = inner.skills.iter().filter(|s| !skills::is_disabled(s));
+    out.extend(skills.map(|s| command(&s.id, &s.description, "what to do")));
+    // The order above is the order in which a name is looked up.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|c| seen.insert(c.name.clone()));
+    out
+}
+
+/// Send the `/` menu if it changed since the last time.
+fn send_commands(cx: &ConnectionTo<Client>, live: &Live, inner: &Inner) {
+    let commands = available_commands(inner);
+    let mut announced = lock(&live.announced);
+    if *announced == commands {
+        return;
+    }
+    announced.clone_from(&commands);
+    let update =
+        acp::SessionUpdate::AvailableCommandsUpdate(acp::AvailableCommandsUpdate::new(commands));
+    let _ = cx.send_notification(acp::SessionNotification::new(live.id.clone(), update));
+}
+
+/// Send the `/` menu once the editor knows the session.
+async fn announce_commands(
+    state: &State,
+    cx: &ConnectionTo<Client>,
+    session: Option<acp::SessionId>,
+) {
+    if state.opts.embedded {
+        return;
+    }
+    if let Some(live) = session.and_then(|id| state.get(&id).ok()) {
+        lock(&live.announced).clear();
+        let inner = live.inner.lock().await;
+        send_commands(cx, &live, &inner);
     }
 }
 
@@ -1761,6 +2262,14 @@ struct AcpUi {
     pending: Option<String>,
     running: Option<Running>,
     context_window: u64,
+    /// Streams a running command's output into its card.
+    live: Option<tokio::task::JoinHandle<()>>,
+    /// The last usage sent, so the end of a turn doesn't repeat it.
+    last_usage: Option<(u64, u64)>,
+    /// The user loosened the sandbox for the rest of the session.
+    sandbox_changed: bool,
+    /// See [`Options::embedded`].
+    embedded: bool,
 }
 
 impl AcpUi {
@@ -1770,11 +2279,69 @@ impl AcpUi {
             pending: None,
             running: None,
             context_window,
+            live: None,
+            last_usage: None,
+            sandbox_changed: false,
+            embedded: false,
         }
     }
 
     fn notify(&self, update: acp::SessionUpdate) {
         self.asker.notify(update);
+    }
+
+    /// A message from nyq itself, as agent text.
+    fn say(&self, msg: &str) {
+        if !msg.is_empty() {
+            self.notify(acp::SessionUpdate::AgentMessageChunk(
+                acp::ContentChunk::new(msg.to_string().into()),
+            ));
+        }
+    }
+
+    fn send_usage(&mut self, used: u64, size: u64) {
+        if size > 0 && self.last_usage != Some((used, size)) {
+            self.last_usage = Some((used, size));
+            self.notify(acp::SessionUpdate::UsageUpdate(acp::UsageUpdate::new(
+                used, size,
+            )));
+        }
+    }
+
+    /// Show a running command's newest output in its card until it ends.
+    fn start_live(&mut self, id: String, summary: String) {
+        self.stop_live();
+        let asker = self.asker.clone();
+        self.live = Some(tokio::spawn(async move {
+            let mut shown = Vec::new();
+            loop {
+                tokio::time::sleep(LIVE_OUTPUT_EVERY).await;
+                let lines =
+                    crate::tools::live_tail_of(&asker.session.0, &summary, LIVE_OUTPUT_LINES);
+                if lines.is_empty() || lines == shown {
+                    continue;
+                }
+                let text = crate::ui::sanitize_text(&lines.join("\n"));
+                let fields = acp::ToolCallUpdateFields::new()
+                    .content(vec![text_content(&fenced(&text, ""))]);
+                asker.notify(acp::SessionUpdate::ToolCallUpdate(
+                    acp::ToolCallUpdate::new(id.clone(), fields),
+                ));
+                shown = lines;
+            }
+        }));
+    }
+
+    fn stop_live(&mut self) {
+        if let Some(task) = self.live.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for AcpUi {
+    fn drop(&mut self) {
+        self.stop_live();
     }
 }
 
@@ -1824,10 +2391,14 @@ impl Ui for AcpUi {
                 id
             }
         };
+        if tool == "bash" {
+            self.start_live(id.clone(), summary.to_string());
+        }
         self.running = Some(Running { id, file });
     }
 
     fn tool_end(&mut self, tool: &str, output: &ToolOutput) {
+        self.stop_live();
         let running = self
             .running
             .take()
@@ -1884,13 +2455,102 @@ impl Ui for AcpUi {
     }
 
     fn usage(&mut self, usage: &Usage) {
-        if self.context_window > 0 {
-            let used = usage.input_tokens + usage.output_tokens;
-            self.notify(acp::SessionUpdate::UsageUpdate(acp::UsageUpdate::new(
-                used,
-                self.context_window,
-            )));
+        let used = usage.input_tokens + usage.output_tokens;
+        self.send_usage(used, self.context_window);
+    }
+
+    /// Offer to run a command the sandbox blocked again, with the network on
+    /// or without the sandbox, once or for the rest of the session.
+    async fn sandbox_retry(
+        &mut self,
+        command: &str,
+        summary: &str,
+        policy: &sandbox::Policy,
+    ) -> Option<(sandbox::Policy, bool)> {
+        if self.embedded || crate::profiles::is_ci() {
+            return None;
         }
+        let id = self.running.as_ref().map(|r| r.id.clone())?;
+        self.stop_live();
+        let option = acp::PermissionOption::new;
+        let (once, always) = (
+            acp::PermissionOptionKind::AllowOnce,
+            acp::PermissionOptionKind::AllowAlways,
+        );
+        let mut options = Vec::new();
+        let networked = policy.mode == sandbox::Mode::WorkspaceWrite && !policy.network;
+        if networked {
+            options.push(option("network_once", "Retry with network access", once));
+            options.push(option(
+                "network_session",
+                "Allow network for this session",
+                always,
+            ));
+        }
+        options.push(option("off_once", "Retry without the sandbox", once));
+        // As in the sandbox picker.
+        let may_disable = acp_bypass_allowed();
+        if may_disable {
+            options.push(option(
+                "off_session",
+                "Turn the sandbox off for this session",
+                always,
+            ));
+        }
+        options.push(option(
+            "keep",
+            "Keep the failure",
+            acp::PermissionOptionKind::RejectOnce,
+        ));
+        let fields = acp::ToolCallUpdateFields::new()
+            .title(format!("The sandbox blocked {}", title("bash", summary)))
+            .kind(acp::ToolKind::Execute)
+            // The title is shortened; this is the whole command.
+            .content(vec![text_content(&fenced(
+                &approval_preview_text(command),
+                "",
+            ))])
+            .raw_input(serde_json::json!({ "command": command }));
+        let request = acp::RequestPermissionRequest::new(
+            self.asker.session.clone(),
+            acp::ToolCallUpdate::new(id.clone(), fields),
+            options,
+        );
+        let choice = match self.asker.cx.send_request(request).block_task().await {
+            Ok(response) => match response.outcome {
+                acp::RequestPermissionOutcome::Selected(s) => s.option_id.0.to_string(),
+                _ => return None,
+            },
+            Err(e) => {
+                warn(format!("sandbox retry request failed: {e}"));
+                return None;
+            }
+        };
+        let mut looser = policy.clone();
+        let keep = match choice.as_str() {
+            "network_once" | "network_session" if networked => {
+                looser.network = true;
+                choice == "network_session"
+            }
+            "off_once" => {
+                looser.mode = sandbox::Mode::Off;
+                false
+            }
+            "off_session" if may_disable => {
+                looser.mode = sandbox::Mode::Off;
+                true
+            }
+            _ => return None,
+        };
+        self.sandbox_changed |= keep;
+        let fields = acp::ToolCallUpdateFields::new()
+            .title(title("bash", summary))
+            .status(acp::ToolCallStatus::InProgress);
+        self.notify(acp::SessionUpdate::ToolCallUpdate(
+            acp::ToolCallUpdate::new(id.clone(), fields),
+        ));
+        self.start_live(id, summary.to_string());
+        Some((looser, keep))
     }
 
     fn notice(&mut self, msg: &str) {
@@ -2054,10 +2714,22 @@ mod tests {
         steps: Arc<Vec<Step>>,
         next: Arc<AtomicUsize>,
         started: Arc<tokio::sync::Notify>,
+        effort: Option<String>,
+        /// The newest user message of each request.
+        asked: Arc<Mutex<Vec<String>>>,
     }
 
     #[async_trait::async_trait]
     impl Provider for Scripted {
+        fn effort(&self) -> Option<&str> {
+            self.effort.as_deref()
+        }
+        fn set_effort(&mut self, effort: Option<String>) {
+            self.effort = effort;
+        }
+        fn efforts(&self) -> Vec<String> {
+            vec!["low".into(), "high".into()]
+        }
         fn name(&self) -> &str {
             "fake"
         }
@@ -2070,9 +2742,14 @@ mod tests {
         }
         async fn stream(
             &self,
-            _req: Request<'_>,
+            req: Request<'_>,
             on_event: crate::provider::EventSink<'_>,
         ) -> anyhow::Result<Response> {
+            let user = req.items.iter().rev().find_map(|i| match i {
+                Item::User { text, .. } => Some(text.clone()),
+                _ => None,
+            });
+            lock(&self.asked).extend(user);
             let i = self.next.fetch_add(1, Ordering::SeqCst);
             self.started.notify_one();
             match self.steps.get(i).cloned() {
@@ -2103,25 +2780,34 @@ mod tests {
         state: Arc<State>,
         client: tokio::io::DuplexStream,
         started: Arc<tokio::sync::Notify>,
+        asked: Arc<Mutex<Vec<String>>>,
         _home: tempfile::TempDir,
     }
 
     fn harness(steps: Vec<Step>) -> Harness {
+        harness_with(steps, sandbox::Mode::Off, false)
+    }
+
+    fn harness_with(steps: Vec<Step>, mode: sandbox::Mode, embedded: bool) -> Harness {
         let home = tempfile::tempdir().unwrap();
         let started = Arc::new(tokio::sync::Notify::new());
         let provider = Scripted {
             steps: Arc::new(steps),
             next: Arc::new(AtomicUsize::new(0)),
             started: started.clone(),
+            effort: None,
+            asked: Default::default(),
         };
+        let asked = provider.asked.clone();
         let factory: ProviderFactory =
             Arc::new(move || Ok(Box::new(provider.clone()) as Box<dyn Provider>));
         let opts = Options {
-            sandbox: Some(sandbox::Mode::Off),
+            sandbox: Some(mode),
+            embedded,
             ..Options::default()
         };
         let policy = sandbox::Policy {
-            mode: sandbox::Mode::Off,
+            mode,
             ..Default::default()
         };
         let state = State::new(home.path().to_path_buf(), opts, policy, factory, false);
@@ -2140,6 +2826,7 @@ mod tests {
             state,
             client,
             started,
+            asked,
             _home: home,
         }
     }
@@ -2592,6 +3279,369 @@ mod tests {
             "{:?}",
             lock(&seen).permissions
         );
+    }
+
+    async fn new_client_session(
+        cx: &ConnectionTo<sdk::Agent>,
+        cwd: PathBuf,
+    ) -> Result<acp::NewSessionResponse, sdk::Error> {
+        cx.send_request(acp::InitializeRequest::new(ProtocolVersion::V1))
+            .block_task()
+            .await?;
+        cx.send_request(acp::NewSessionRequest::new(cwd))
+            .block_task()
+            .await
+    }
+
+    fn option<'a>(options: &'a serde_json::Value, id: &str) -> Option<&'a serde_json::Value> {
+        options.as_array()?.iter().find(|o| o["id"] == id)
+    }
+
+    fn agent_text(seen: &Seen) -> String {
+        seen.updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+            .filter_map(|u| u["content"]["text"].as_str())
+            .collect()
+    }
+
+    /// The editor sees reasoning effort and sandbox pickers, changing them
+    /// reaches the agent, and it cannot turn a sandbox off on its own.
+    #[tokio::test]
+    async fn effort_and_sandbox_options() {
+        let h = harness_with(Vec::new(), sandbox::Mode::ReadOnly, false);
+        if !h.state.sandbox_available {
+            return;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path().to_path_buf();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (session, effort, sandboxed) =
+            as_client(h.client, seen, async move |cx: ConnectionTo<sdk::Agent>| {
+                let session = new_client_session(&cx, cwd).await?;
+                let set = async |option: &'static str, value: &'static str| {
+                    cx.send_request(acp::SetSessionConfigOptionRequest::new(
+                        session.session_id.clone(),
+                        option,
+                        value,
+                    ))
+                    .block_task()
+                    .await
+                };
+                let effort = set(EFFORT_OPTION, "high").await?;
+                let sandboxed = set(SANDBOX_OPTION, "workspace-network").await?;
+                assert!(set(EFFORT_OPTION, "extreme").await.is_err());
+                assert!(set(FAST_OPTION, "on").await.is_err());
+                assert!(set(SANDBOX_OPTION, "off").await.is_err());
+                Ok((session, effort, sandboxed))
+            })
+            .await;
+        let values = |picker: &serde_json::Value| -> Vec<String> {
+            let options = picker["options"].as_array().unwrap();
+            options
+                .iter()
+                .map(|o| o["value"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let options = serde_json::to_value(&session.config_options).unwrap();
+        let picker = option(&options, EFFORT_OPTION).expect("effort picker");
+        assert_eq!(picker["category"], "thought_level");
+        assert_eq!(picker["currentValue"], "auto");
+        assert_eq!(values(picker), ["auto", "low", "high"]);
+        let picker = option(&options, SANDBOX_OPTION).expect("sandbox picker");
+        assert_eq!(picker["currentValue"], "read-only");
+        assert_eq!(
+            values(picker),
+            ["read-only", "workspace-write", "workspace-network"]
+        );
+        assert!(option(&options, FAST_OPTION).is_none());
+
+        let effort = serde_json::to_value(&effort.config_options).unwrap();
+        assert_eq!(
+            option(&effort, EFFORT_OPTION).unwrap()["currentValue"],
+            "high"
+        );
+        let sandboxed = serde_json::to_value(&sandboxed.config_options).unwrap();
+        assert_eq!(
+            option(&sandboxed, SANDBOX_OPTION).unwrap()["currentValue"],
+            "workspace-network"
+        );
+        let live = h.state.get(&session.session_id).unwrap();
+        let inner = live.inner.lock().await;
+        assert_eq!(inner.agent.provider.effort(), Some("high"));
+        assert_eq!(inner.agent.sandbox.mode, sandbox::Mode::WorkspaceWrite);
+        assert!(inner.agent.sandbox.network);
+    }
+
+    /// Built-in commands run in nyq, templates reach the model expanded, the
+    /// `/` menu is announced, and unknown commands do not reach the model.
+    #[tokio::test]
+    async fn slash_commands() {
+        let h = harness(vec![Step::Reply(vec![Item::Assistant {
+            text: "Hello.".into(),
+        }])]);
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path().to_path_buf();
+        let prompts = work.path().join(".nyq/prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(
+            prompts.join("greet.md"),
+            "---\ndescription: say hi\n---\nSay hi to $1",
+        )
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        as_client(
+            h.client,
+            seen.clone(),
+            async move |cx: ConnectionTo<sdk::Agent>| {
+                let session = new_client_session(&cx, cwd).await?;
+                for text in ["/undo", "/frobnicate", "/model big", "/greet Ada", "/reset"] {
+                    let prompt = vec![acp::ContentBlock::from(text)];
+                    let r = cx
+                        .send_request(acp::PromptRequest::new(session.session_id.clone(), prompt))
+                        .block_task()
+                        .await?;
+                    assert_eq!(r.stop_reason, acp::StopReason::EndTurn, "{text}");
+                }
+                Ok(())
+            },
+        )
+        .await;
+        let seen = lock(&seen);
+        let text = agent_text(&seen);
+        for expected in [
+            "Nothing to undo.",
+            "`/frobnicate` is not available",
+            "`/model` is not available",
+            "Hello.",
+            "Cleared the conversation.",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        let asked = lock(&h.asked).clone();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].starts_with("Say hi to Ada"), "{asked:?}");
+        let menus: Vec<_> = seen
+            .updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "available_commands_update")
+            .collect();
+        assert_eq!(menus.len(), 1, "sent once, as nothing changed");
+        let names: Vec<&str> = menus[0]["availableCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            names.contains(&"compact") && names.contains(&"greet"),
+            "{names:?}"
+        );
+    }
+
+    /// A program embedding nyq gets its prompts through unchanged.
+    #[tokio::test]
+    async fn embedded_prompts_are_not_commands() {
+        let h = harness_with(
+            vec![Step::Reply(vec![Item::Assistant { text: "ok".into() }])],
+            sandbox::Mode::Off,
+            true,
+        );
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path().to_path_buf();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        as_client(
+            h.client,
+            seen.clone(),
+            async move |cx: ConnectionTo<sdk::Agent>| {
+                let session = new_client_session(&cx, cwd).await?;
+                let prompt = vec![acp::ContentBlock::from("/reset")];
+                cx.send_request(acp::PromptRequest::new(session.session_id, prompt))
+                    .block_task()
+                    .await?;
+                Ok(())
+            },
+        )
+        .await;
+        assert!(lock(&h.asked)[0].starts_with("/reset"));
+        assert!(!lock(&seen)
+            .updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "available_commands_update"));
+    }
+
+    /// `bash` that fails like a sandboxed command until the network is on.
+    struct Blocked;
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for Blocked {
+        fn spec(&self) -> crate::types::ToolSpec {
+            crate::types::ToolSpec {
+                name: "bash".into(),
+                description: String::new(),
+                parameters: json!({}),
+            }
+        }
+        fn summary(&self, _: &serde_json::Value) -> String {
+            "curl example.com".into()
+        }
+        async fn run(&self, _: serde_json::Value, ctx: &crate::tools::ToolCtx) -> ToolOutput {
+            if ctx.sandbox.network || ctx.sandbox.mode == sandbox::Mode::Off {
+                return ToolOutput::ok("fetched");
+            }
+            let mut out = ToolOutput::err("curl: could not connect");
+            out.sandbox_denied = true;
+            out
+        }
+    }
+
+    /// Run one blocked command, answering every request with `answer`:
+    /// the permission requests, the result, and the session's network access.
+    async fn blocked_command(
+        answer: &'static str,
+        embedded: bool,
+    ) -> (Vec<serde_json::Value>, String, bool, Seen) {
+        let call = Item::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "curl example.com\n./install"}).to_string(),
+        };
+        let done = Item::Assistant {
+            text: "done".into(),
+        };
+        let h = harness_with(
+            vec![Step::Reply(vec![call]), Step::Reply(vec![done])],
+            sandbox::Mode::WorkspaceWrite,
+            embedded,
+        );
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path().to_path_buf();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let state = h.state.clone();
+        let id = as_client_answer(
+            h.client,
+            seen.clone(),
+            answer,
+            async move |cx: ConnectionTo<sdk::Agent>| {
+                let session = new_client_session(&cx, cwd).await?;
+                let live = state.get(&session.session_id).unwrap();
+                live.mode
+                    .store(crate::permissions::Mode::Yolo.code(), Ordering::Relaxed);
+                let mut tools = Registry::default();
+                tools.add(Box::new(Blocked));
+                live.inner.lock().await.agent.tools = tools;
+                let prompt = vec![acp::ContentBlock::from("fetch it")];
+                cx.send_request(acp::PromptRequest::new(session.session_id.clone(), prompt))
+                    .block_task()
+                    .await?;
+                // The agent drops its sessions when the client leaves.
+                let inner = live.inner.lock().await;
+                let result = inner.agent.items.iter().find_map(|i| match i {
+                    Item::ToolResult { output, .. } => Some(output.clone()),
+                    _ => None,
+                });
+                Ok((result.unwrap(), inner.agent.sandbox.network))
+            },
+        )
+        .await;
+        let seen = std::mem::take(&mut *lock(&seen));
+        (seen.permissions.clone(), id.0, id.1, seen)
+    }
+
+    #[tokio::test]
+    async fn a_blocked_command_can_run_again_with_fewer_restrictions() {
+        let (asked, result, network, _) = blocked_command("network_once", false).await;
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(
+            asked[0]["toolCall"].to_string().contains("./install"),
+            "the whole command is shown: {asked:?}"
+        );
+        assert!(
+            !asked[0]["options"].to_string().contains("off_session"),
+            "{asked:?}"
+        );
+        assert!(
+            result.starts_with("fetched") && result.contains("second run"),
+            "{result}"
+        );
+        assert!(!network, "the session keeps its sandbox");
+
+        let (_, result, network, seen) = blocked_command("network_session", false).await;
+        assert!(result.starts_with("fetched"), "{result}");
+        assert!(network);
+        let update = seen
+            .updates
+            .iter()
+            .find(|u| u["sessionUpdate"] == "config_option_update")
+            .expect("the picker follows");
+        assert_eq!(
+            option(&update["configOptions"], SANDBOX_OPTION).unwrap()["currentValue"],
+            "workspace-network"
+        );
+
+        // Declining, and answers that were never offered, change nothing.
+        for answer in ["keep", "off_session"] {
+            let (_, result, network, _) = blocked_command(answer, false).await;
+            assert!(result.contains("could not connect"), "{answer}: {result}");
+            assert!(!network);
+        }
+        // A program that embeds nyq is not asked.
+        let (asked, result, ..) = blocked_command("off_once", true).await;
+        assert!(asked.is_empty() && result.contains("could not connect"));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn running_commands_stream_their_output() {
+        let call = Item::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "echo first; sleep 1.5; echo second"}).to_string(),
+        };
+        let done = Item::Assistant {
+            text: "done".into(),
+        };
+        let h = harness(vec![Step::Reply(vec![call]), Step::Reply(vec![done])]);
+        let work = tempfile::tempdir().unwrap();
+        let cwd = work.path().to_path_buf();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let state = h.state.clone();
+        as_client(
+            h.client,
+            seen.clone(),
+            async move |cx: ConnectionTo<sdk::Agent>| {
+                let session = new_client_session(&cx, cwd).await?;
+                let live = state.get(&session.session_id).unwrap();
+                live.mode
+                    .store(crate::permissions::Mode::Yolo.code(), Ordering::Relaxed);
+                let prompt = vec![acp::ContentBlock::from("run it")];
+                cx.send_request(acp::PromptRequest::new(session.session_id, prompt))
+                    .block_task()
+                    .await?;
+                Ok(())
+            },
+        )
+        .await;
+        let seen = lock(&seen);
+        let cards: Vec<String> = seen
+            .updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "tool_call_update")
+            .map(|u| u["content"].to_string())
+            .collect();
+        assert!(
+            cards
+                .iter()
+                .any(|c| c.contains("first") && !c.contains("second")),
+            "{cards:?}"
+        );
+        assert!(cards.last().unwrap().contains("second"), "{cards:?}");
+        // The last request's usage is sent once, not again at the end.
+        let usage: Vec<_> = seen
+            .updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "usage_update")
+            .collect();
+        assert!(usage.windows(2).all(|w| w[0] != w[1]), "{usage:?}");
     }
 
     #[tokio::test]

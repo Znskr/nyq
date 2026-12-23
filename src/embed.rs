@@ -282,6 +282,7 @@ fn prepare(cfg: Config) -> Result<acp::Options> {
         no_additional_dirs: false,
         log_file: None,
         host_tools: cfg.tools,
+        embedded: true,
     })
 }
 

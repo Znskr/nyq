@@ -34,7 +34,8 @@ use crate::agent::{Approval, ApprovalRequest, Approver, Ui};
 use crate::tools::ToolOutput;
 use crate::types::{Item, StreamEvent};
 pub(crate) use render::one_line;
-use render::{dim, paint, sanitize_text};
+pub(crate) use render::sanitize_text;
+use render::{dim, paint};
 
 /// Whether an interactive menu can open: the TUI runs and stdin and stdout
 /// are terminals. Every menu entry point asks this; elsewhere (piped input,

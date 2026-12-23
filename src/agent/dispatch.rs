@@ -344,6 +344,9 @@ impl Ready {
     }
 }
 
+/// Follows the output of a command that ran a second time.
+const SANDBOX_RETRIED: &str = "\n\n[The sandbox blocked this command at first; the user chose to run it again with fewer restrictions. This is the second run's output.]";
+
 enum Prepared {
     /// Answered without running the tool.
     Done(ToolOutput),
@@ -371,7 +374,12 @@ impl Prepared {
     }
 }
 
-async fn run_ready(tools: &Registry, ready: &Ready, cancel: &CancellationToken) -> ToolOutput {
+async fn run_ready(
+    tools: &Registry,
+    ready: &Ready,
+    ctx: &ToolCtx,
+    cancel: &CancellationToken,
+) -> ToolOutput {
     let Some(tool) = tools.get(&ready.name) else {
         return ToolOutput::err(format!("Unknown tool `{}`.", ready.name));
     };
@@ -379,15 +387,14 @@ async fn run_ready(tools: &Registry, ready: &Ready, cancel: &CancellationToken) 
     // happen in prepare(), before acquiring it. Delegation never holds it.
     if ready.name == "bash"
         && ready.args.get("run_in_background").and_then(Value::as_bool) == Some(true)
-        && ready
-            .ctx
+        && ctx
             .session_id
             .as_ref()
             .is_some_and(|id| crate::orchestration::enabled(id))
     {
         return ToolOutput::err("Background commands are unavailable during child orchestration: run a bounded foreground command so its writer lease covers its lifetime.");
     }
-    let writer = crate::orchestration::writer(&ready.ctx.cwd);
+    let writer = crate::orchestration::writer(&ctx.cwd);
     let _lease = match &ready.footprint.class {
         // W11: coordination tools (subagent, team, scripts) wait on children
         // that need the lease themselves, so they never hold it.
@@ -410,16 +417,12 @@ async fn run_ready(tools: &Registry, ready: &Ready, cancel: &CancellationToken) 
         }
     };
     let mut undo = crate::undo::UndoLog::default();
-    undo.snapshot(
-        &ready.ctx.cwd,
-        ready.ctx.sandbox.mode,
-        &ready.footprint.writes,
-    );
+    undo.snapshot(&ctx.cwd, ctx.sandbox.mode, &ready.footprint.writes);
     let mut out = if cancel.is_cancelled() {
         // A call cancelled before it starts never runs at all.
         ToolOutput::err(super::NOT_DISPATCHED)
     } else if tool.handles_cancel() {
-        tool.run(ready.args.clone(), &ready.ctx).await
+        tool.run(ready.args.clone(), ctx).await
     } else {
         tokio::select! {
             biased;
@@ -428,7 +431,7 @@ async fn run_ready(tools: &Registry, ready: &Ready, cancel: &CancellationToken) 
             } else {
                 super::OUTCOME_LOST
             }),
-            out = tool.run(ready.args.clone(), &ready.ctx) => out,
+            out = tool.run(ready.args.clone(), ctx) => out,
         }
     };
     // The local log holds only this call's snapshots: a failed call that
@@ -446,6 +449,24 @@ async fn run_ready(tools: &Registry, ready: &Ready, cancel: &CancellationToken) 
     undo.append(std::mem::take(&mut out.undo));
     out.undo = undo;
     out
+}
+
+/// Await `work` while the rest of the wave keeps running; what finishes
+/// meanwhile is kept in order in `early`.
+async fn alongside<T>(
+    work: impl std::future::Future<Output = T>,
+    running: &mut futures::stream::FuturesOrdered<impl std::future::Future<Output = ToolOutput>>,
+    early: &mut std::collections::VecDeque<ToolOutput>,
+) -> T {
+    use futures::StreamExt;
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => return done,
+            Some(out) = running.next() => early.push_back(out),
+        }
+    }
 }
 
 impl Agent {
@@ -1044,7 +1065,7 @@ impl Agent {
                 .filter_map(|p| match p {
                     Prepared::Run(ready) => Some(async move {
                         let started = std::time::Instant::now();
-                        let out = run_ready(tools, ready, cancel).await;
+                        let out = run_ready(tools, ready, &ready.ctx, cancel).await;
                         ready.ms.store(
                             started.elapsed().as_millis() as u64,
                             std::sync::atomic::Ordering::Relaxed,
@@ -1054,15 +1075,47 @@ impl Agent {
                     Prepared::Done(_) => None,
                 })
                 .collect();
+            let mut early = std::collections::VecDeque::new();
             for p in prepared {
                 outs.push(match p {
                     Prepared::Done(out) => (out.clone(), Vec::new(), None),
                     Prepared::Run(ready) => {
                         ui.tool_start(&ready.name, &ready.summary);
-                        let out = running
-                            .next()
-                            .await
-                            .unwrap_or_else(|| ToolOutput::err("The call did not run."));
+                        let next = match early.pop_front() {
+                            Some(out) => Some(out),
+                            None => running.next().await,
+                        };
+                        let mut out =
+                            next.unwrap_or_else(|| ToolOutput::err("The call did not run."));
+                        if out.sandbox_denied && !cancel.is_cancelled() {
+                            let command = ready.args["command"].as_str().unwrap_or_default();
+                            let ask = async {
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => None,
+                                    choice = ui.sandbox_retry(
+                                        command, &ready.summary, &ready.ctx.sandbox,
+                                    ) => choice,
+                                }
+                            };
+                            let choice = alongside(ask, &mut running, &mut early).await;
+                            if let Some((policy, keep)) = choice {
+                                let policy = std::sync::Arc::new(policy);
+                                if keep {
+                                    self.sandbox = policy.clone();
+                                }
+                                let mut ctx = ready.ctx.clone();
+                                ctx.sandbox = policy;
+                                let again = run_ready(tools, ready, &ctx, cancel);
+                                let mut second = alongside(again, &mut running, &mut early).await;
+                                // Both runs count: either may have changed files.
+                                out.undo.append(std::mem::take(&mut second.undo));
+                                second.undo = std::mem::take(&mut out.undo);
+                                second.changed |= out.changed;
+                                second.content.push_str(SANDBOX_RETRIED);
+                                out = second;
+                            }
+                        }
                         ui.tool_end(&ready.name, &out);
                         (out, ready.touched(), Some(ready.footprint.clone()))
                     }
