@@ -417,7 +417,7 @@ The input always accepts text, even while nyq is working:
 | `Cmd+R` or `/resume all` | saved sessions of every workspace (the terminal has to pass on `Cmd`; the input has to be empty) |
 | `Ctrl+J` / `Ctrl+K` in a menu | down / up, like the arrow keys |
 | `Ctrl+R` | search history backwards (type to refine, `Ctrl+R` again for older, `Esc` or `Ctrl+G` restores the draft) |
-| `/` | command menu: exact, then prefix, then substring matches (`/ode` finds `/model`), then letters in order (`/mdl`) and aliases, scrolling over every command; after a command and a space it offers its subcommands (`/permissions `, `/mcp `, `/allowlist local `, …). `↑↓` + `Enter` runs, `Tab` completes; skills follow the commands |
+| `/` | command menu: exact, then prefix, then substring matches (`/ode` finds `/model`), then letters in order (`/mdl`) and aliases, scrolling over every command; after a command and a space it offers its subcommands (`/permissions `, `/mcp `, `/allowlist workspace `, …). `↑↓` + `Enter` runs, `Tab` completes; skills follow the commands |
 | `@` | **file picker**: search over workspace files and folders (ignore files apply), exact names first, then the start of a name, whole words and scattered letters; `Enter` inserts `@path`, `Tab` does too but opens a folder to search in it, `Esc` closes |
 | `$` | skill picker: inserts `$skill-name`, which sends that skill's `SKILL.md` with your message |
 | `/help` | every command by category (General, Session, Account, Model, Appearance, Security, Workspace, Media, Agents, Extensions, Product): `Tab`/`Shift+Tab` picks a category, type to filter, `Enter` runs |
@@ -486,9 +486,10 @@ three, and `/launch` opens another in the same folder, also while a turn runs. E
 one keeps working when it is not on screen.
 
 `Ctrl+X`, `↓` on an empty input, or `/instances` opens the list. It shows each
-conversation's title and state: working, waits for approval, has a question, or idle.
-`↑↓` and `Enter` (or its number) switch, `n` opens another, `Delete` twice closes one, `Esc` leaves the
-list. A line above the input says what the others are doing. Output of a conversation
+conversation's title, model and state: working, waits for approval, has a question, idle, or how
+its last turn ended while you were elsewhere (finished, failed, stopped). `↑↓` shows the
+selected one above the list; `Enter` (or its number) stays there, `Esc`, or `↑` on the first
+row, returns to where you were. `/` searches, `n` opens another, `Delete` twice closes one. A line above the input says what the others are doing. Output of a conversation
 in the background is held back and shown when you switch to it.
 
 Keys only reach the conversation on screen. An approval or a question in the
@@ -506,10 +507,11 @@ conversation starts with the permission mode nyq was started with, not with one 
 switched to since. They all work on the same files, so two of them editing the same
 file can get in each other's way.
 
-`/close` closes the conversation on screen and leaves the others running; if it is
-busy, it asks for a second `/close`. `/exit`, `Ctrl+D` and `Ctrl+C` twice end all of
+`/close` closes the conversation on screen and leaves the others running (nyq ends with the
+last one); if it is busy, it asks for a second `/close`. `/exit`, `Ctrl+D` and `Ctrl+C` twice end all of
 them, and ask again when another one is still working or waiting. nyq then prints a
-`Resume with` line for each saved conversation. `/launch` takes no profile: a profile
+`Resume with` line for each saved conversation. Resuming one of them, at the start or in a
+window that is still empty, opens the others in the background too. `/launch` takes no profile: a profile
 belongs to the whole process, so start another nyq for that.
 
 ### Print mode
@@ -1046,7 +1048,7 @@ allow rule), `allowed (session)`, `asks` (or `asks (rule)`), `classifier` (auto 
 `Tab` switches group, `Enter` or `→` shows the full description and the parameters
 (name, type, required, description). `Ctrl+T` turns a tool off or on for good
 (your settings.toml, applied at once); `Ctrl+A` always allows a tool after you press
-`y` (`/allowlist user add tool NAME`), or takes back an exact entry; deny and ask rules
+`y` (`/allowlist global add tool NAME`), or takes back an exact entry; deny and ask rules
 can't be overridden from here. Without a terminal, `/tools` prints the same list as
 text; `/tools list|info NAME|disable NAME|enable NAME|trust NAME|untrust NAME` do the
 rest.
@@ -1452,12 +1454,14 @@ session grants, `allow` entries for every workspace, and local entries for this
 workspace only. Local entries are kept in `~/.nyq/permissions.json` under
 `workspaces.<path>.allow`, never in the repository. Path patterns
 (`edit_file:src/**`, `read:/tmp/data/**`) in that list match the same way as
-in `allow`. `/allowlist [local|user] add
-command|tool|url PATTERN` trusts one (user scope by default),
-`/allowlist view local|user` shows one scope, `/allowlist remove N` or
-`/allowlist [local|user] remove command|tool|url PATTERN` drops one, and
-`/allowlist [local|user] reset [commands|tools|urls|all]` clears them (without a
-scope: session grants and both scopes). At an approval prompt, `s` saves the rule
+in `allow`. `/allowlist [workspace|global] add
+command|tool|url PATTERN` trusts one (for this workspace, unless you say `global`),
+`add web-fetch-domain docs.rs` every page of a site,
+`/allowlist view workspace|global` shows one scope, `/allowlist remove N` or
+`/allowlist [workspace|global] remove command|tool|url PATTERN` drops one, and
+`/allowlist [workspace|global] reset [commands|tools|urls|all]` clears them (without a
+scope: session grants and both scopes). A pattern may be in quotes; `local` and `user`
+still work as names of the scopes. At an approval prompt, `s` saves the rule
 for every workspace and `l` for this workspace only.
 `nyq permissions` prints the mode and the persistent rules (`--json` for JSON).
 `/yolo` toggles between yolo and ask and saves the choice. `/mcp` shows each
@@ -2436,10 +2440,11 @@ with the session, and `nyq status` shows whether this is on.
 
 Every response that reports tokens (including compaction and subagents) is recorded
 privately in `<NYQ_HOME>/usage.jsonl` (default `~/.nyq/usage.jsonl`). `/usage [today|24h|7d|month|30d]`
-(also `/cost`) and `nyq usage --period 7d` show provider and model totals with each
+(also `/cost`) and `nyq usage --period 7d` print provider and model totals with each
 model's share of tokens; `today` starts at midnight and `month` on the first, in your
-time zone; the default is 30 days, and `/usage session` totals this
-conversation. These are local request totals, not the subscription's live window
+time zone, and `/usage session` totals this conversation. `/usage` alone opens a panel:
+`←→` change the period, typing filters the models, `Enter` shows one in detail (share,
+cache hits, reasoning, cost) and `Ctrl+R` reads the log again. These are local request totals, not the subscription's live window
 counters; use `/credits` or `nyq credits` for those.
 Costs are estimates using local models.dev data in `~/.nyq/models.json` or
 `~/.cache/opencode/models.json`, then a small built-in OpenAI pricing table.

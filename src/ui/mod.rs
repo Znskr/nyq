@@ -25,6 +25,7 @@ pub mod theme_menu;
 pub mod tools_menu;
 pub mod transcript;
 pub mod tui;
+mod usage_menu;
 
 use std::path::Path;
 

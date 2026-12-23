@@ -75,18 +75,43 @@ pub enum Command {
 }
 
 /// What the input task does for a screen once it let go of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Request {
     Switch(Id),
+    /// Show a conversation under the list, which stays open.
+    Preview(Id, InstanceMenu),
     Launch,
     Close(Id),
 }
 
 /// The instance list (`/instances`), over whatever the screen shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct InstanceMenu {
     selected: Id,
+    /// The conversation it was opened on; leaving the list returns there.
+    origin: Id,
+    /// What was typed after `/`.
+    filter: Option<String>,
     /// Delete was pressed once on it; again closes it.
     armed: Option<Id>,
+}
+
+impl InstanceMenu {
+    /// The conversations under the filter, with their numbers.
+    fn visible(&self) -> Vec<(usize, instances::Row)> {
+        let words: Vec<String> = self
+            .filter
+            .iter()
+            .flat_map(|f| f.split_whitespace())
+            .map(str::to_lowercase)
+            .collect();
+        let mut rows: Vec<_> = instances::rows().into_iter().enumerate().collect();
+        rows.retain(|(_, r)| {
+            let text = format!("{} {} {} {}", r.id, r.title, r.model, r.status());
+            super::menu::matches(&text, &words)
+        });
+        rows
+    }
 }
 
 /// The terminal, for the screen that is on it. Whatever a screen in the
@@ -371,6 +396,8 @@ pub struct Screen {
     closing: bool,
     request: Option<Request>,
     instances: Option<InstanceMenu>,
+    /// How the last turn ended, when nobody was looking.
+    ended: Option<State>,
     /// When quitting, or closing this conversation, needed a second try.
     quit_armed: Option<Instant>,
     close_armed: Option<Instant>,
@@ -415,6 +442,8 @@ pub struct Screen {
     queued: Arc<tokio::sync::Notify>,
     approval: Option<PendingApproval>,
     question: Option<PendingQuestion>,
+    /// Escape was pressed once on a typed answer; again clears it.
+    clear_armed: bool,
     /// Bumped when an approval or question is drawn, so the input task can
     /// discard keys that were already buffered.
     modal_gen: u64,
@@ -425,6 +454,7 @@ pub struct Screen {
     menu: Option<ModelMenu>,
     sessions: Option<SessionMenu>,
     picker: Option<super::picker::Picker>,
+    usage: Option<super::usage_menu::UsageMenu>,
     settings: Option<super::settings::SettingsMenu>,
     modes: Option<super::mode_menu::ModeMenu>,
     themes: Option<super::theme_menu::ThemeMenu>,
@@ -871,6 +901,7 @@ impl Screen {
             closing: false,
             request: None,
             instances: None,
+            ended: None,
             quit_armed: None,
             close_armed: None,
             width: (w as usize).max(1),
@@ -900,6 +931,7 @@ impl Screen {
             queued: Arc::default(),
             approval: None,
             question: None,
+            clear_armed: false,
             modal_gen: 0,
             interrupt_armed: None,
             secret: None,
@@ -907,6 +939,7 @@ impl Screen {
             menu: None,
             sessions: None,
             picker: None,
+            usage: None,
             settings: None,
             modes: None,
             themes: None,
@@ -968,6 +1001,8 @@ impl Screen {
             self.set_size(w, h);
         }
         self.out.on = true;
+        // What happened here has been seen.
+        self.ended = None;
         self.window_title.clear();
         self.sync_window_title();
         if self.waits() {
@@ -1015,6 +1050,18 @@ impl Screen {
         }
     }
 
+    /// A turn is over; off screen, the list says how until it is shown.
+    pub fn turn_ended(&mut self, how: State) {
+        self.ended = (!self.out.on).then_some(how);
+        self.redraw();
+    }
+
+    /// The `/usage` panel.
+    pub fn open_usage(&mut self, home: &std::path::Path) {
+        self.usage = Some(super::usage_menu::UsageMenu::new(home.to_path_buf()));
+        self.redraw();
+    }
+
     pub fn closing(&self) -> bool {
         self.closing
     }
@@ -1034,7 +1081,7 @@ impl Screen {
         } else if self.busy.is_some() {
             State::Working
         } else {
-            State::Idle
+            self.ended.unwrap_or(State::Idle)
         }
     }
 
@@ -1092,9 +1139,6 @@ impl Screen {
     }
 
     fn close_this(&mut self) {
-        if instances::peers(self.instance).is_empty() {
-            return self.note("This is the only conversation; /exit quits nyq");
-        }
         let again = self
             .close_armed
             .take()
@@ -1123,11 +1167,23 @@ impl Screen {
         self.skills = None;
         self.tools_menu = None;
         self.mcp_menu = None;
+        self.usage = None;
         self.instances = Some(InstanceMenu {
             selected: self.instance,
+            origin: self.instance,
+            filter: None,
             armed: None,
         });
         self.redraw();
+    }
+
+    /// Leave the list for the conversation it was opened on.
+    fn cancel_instances(&mut self) {
+        let origin = self.instances.as_ref().map(|m| m.origin);
+        if let Some(id) = origin.filter(|id| *id != self.instance) {
+            self.request = Some(Request::Switch(id));
+        }
+        self.close_instances();
     }
 
     fn close_instances(&mut self) {
@@ -1140,8 +1196,8 @@ impl Screen {
     }
 
     fn on_instances_key(&mut self, key: KeyEvent) {
-        let rows = instances::rows();
         let Some(m) = &mut self.instances else { return };
+        let rows: Vec<_> = m.visible().into_iter().map(|(_, r)| r).collect();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT);
         let armed = m.armed.take();
@@ -1149,9 +1205,25 @@ impl Screen {
         let n = rows.len().max(1);
         let mut go = None;
         match key.code {
-            KeyCode::Up => m.selected = rows.get((at + n - 1) % n).map_or(m.selected, |r| r.id),
+            // The list opens with Down and closes with Up, at its top.
+            KeyCode::Up if at == 0 => return self.cancel_instances(),
+            KeyCode::Up => m.selected = rows.get(at - 1).map_or(m.selected, |r| r.id),
             KeyCode::Down => m.selected = rows.get((at + 1) % n).map_or(m.selected, |r| r.id),
             KeyCode::Enter => go = rows.get(at).map(|r| r.id),
+            KeyCode::Esc if m.filter.take().is_some() => {}
+            KeyCode::Backspace if m.filter.is_some() => {
+                if m.filter.as_mut().and_then(String::pop).is_none() {
+                    m.filter = None;
+                }
+            }
+            KeyCode::Char(c) if m.filter.is_some() && text_key(key, c) => {
+                m.filter.get_or_insert_default().push(c);
+                let found = m.visible();
+                if !found.iter().any(|(_, r)| r.id == m.selected) {
+                    m.selected = found.first().map_or(m.selected, |(_, r)| r.id);
+                }
+            }
+            KeyCode::Char('/') if key.modifiers.is_empty() => m.filter = Some(String::new()),
             KeyCode::Char(d @ '1'..='9') if key.modifiers.is_empty() => {
                 go = rows.get(d as usize - '1' as usize).map(|r| r.id)
             }
@@ -1159,16 +1231,19 @@ impl Screen {
                 self.request = Some(Request::Launch);
                 return self.close_instances();
             }
-            KeyCode::Delete | KeyCode::Backspace if rows.len() > 1 => {
+            KeyCode::Delete | KeyCode::Backspace if instances::rows().len() > 1 => {
                 if armed == Some(m.selected) {
                     self.request = Some(Request::Close(m.selected));
                 } else {
                     m.armed = Some(m.selected);
                 }
             }
-            KeyCode::Esc => return self.close_instances(),
-            KeyCode::Char('c') if ctrl => return self.close_instances(),
+            KeyCode::Esc => return self.cancel_instances(),
+            KeyCode::Char('c') if ctrl => return self.cancel_instances(),
             _ => {}
+        }
+        if matches!(key.code, KeyCode::Up | KeyCode::Down) && m.selected != self.instance {
+            self.request = Some(Request::Preview(m.selected, m.clone()));
         }
         if let Some(id) = go {
             if id != self.instance {
@@ -1184,6 +1259,7 @@ impl Screen {
         self.menu.is_some()
             || self.sessions.is_some()
             || self.picker.is_some()
+            || self.usage.is_some()
             || self.settings.is_some()
             || self.modes.is_some()
             || self.themes.is_some()
@@ -1681,7 +1757,9 @@ impl Screen {
                 ));
             }
             rows.push(rule(w));
-            rows.push(if q.menu.is_some() {
+            rows.push(if self.clear_armed {
+                hints(&[("Esc", "again clears your answer")])
+            } else if q.menu.is_some() {
                 hints(&[("↑↓", "Navigate"), ("Enter", "Choose"), ("Esc", "Close")])
             } else {
                 hints(&[
@@ -1839,6 +1917,8 @@ impl Screen {
             secret: self.secret.is_some(),
             session_picker: self.sessions.is_some(),
             menu: self.menu.is_some()
+                || self.picker.is_some()
+                || self.usage.is_some()
                 || self.settings.is_some()
                 || self.modes.is_some()
                 || self.themes.is_some()
@@ -1895,10 +1975,9 @@ impl Screen {
         let mut marks: Vec<Vec<usize>> = Vec::new();
         let (header, items, selected, keys): (String, Vec<MenuItem>, usize, Vec<(&str, &str)>) =
             if let Some(m) = &self.instances {
-                let open = instances::rows();
+                let open = m.visible();
                 let items = open
                     .iter()
-                    .enumerate()
                     .map(|(i, r)| MenuItem {
                         label: format!(
                             "{}  {}",
@@ -1909,8 +1988,14 @@ impl Screen {
                         ),
                         detail: if m.armed == Some(r.id) {
                             "Delete again closes it".into()
-                        } else {
+                        } else if r.model.trim().is_empty() {
                             r.status()
+                        } else {
+                            format!(
+                                "{} · {}",
+                                r.status(),
+                                one_line(&sanitize_text(&r.model), 40)
+                            )
                         },
                         tag: if r.id == self.instance {
                             format!("{} · on screen", r.id)
@@ -1919,19 +2004,29 @@ impl Screen {
                         },
                     })
                     .collect();
-                let mut keys = vec![("↑↓", "Navigate"), ("Enter", "Switch"), ("n", "New")];
-                if open.len() > 1 {
+                let mut keys = vec![("↑↓", "Navigate"), ("Enter", "Switch")];
+                if m.filter.is_none() {
+                    keys.extend([("n", "New"), ("/", "Search")]);
+                }
+                if instances::rows().len() > 1 {
                     keys.push(("Del", "Close"));
                 }
                 keys.push(("Esc", "Back"));
+                let prefix = format!(
+                    "{} {}  ",
+                    paint(fg(BRIGHT).bold(), "Instances"),
+                    paint(fg(GRAY), &open.len().to_string())
+                );
+                let filter = match &m.filter {
+                    Some(f) => format!("/{f}"),
+                    None => String::new(),
+                };
                 (
-                    format!(
-                        "{} {}",
-                        paint(fg(BRIGHT).bold(), "Instances"),
-                        paint(fg(GRAY), &open.len().to_string())
-                    ),
+                    fit_header(prefix, &filter, false, w),
                     items,
-                    open.iter().position(|r| r.id == m.selected).unwrap_or(0),
+                    open.iter()
+                        .position(|(_, r)| r.id == m.selected)
+                        .unwrap_or(0),
                     keys,
                 )
             } else if let Some(m) = &self.menu {
@@ -2239,6 +2334,54 @@ impl Screen {
                         ("Esc", "Close"),
                     ],
                 )
+            } else if let Some(m) = &self.usage {
+                shown_rows = 10;
+                let tabs: Vec<String> = m
+                    .tabs()
+                    .map(|(name, on)| {
+                        if on {
+                            paint(fg(BRIGHT), &format!("[{name}]"))
+                        } else {
+                            paint(fg(GRAY), name)
+                        }
+                    })
+                    .collect();
+                let title = one_line(&sanitize_text(&m.title()), 40);
+                let prefix = format!("{}  {}  ", paint(fg(BRIGHT).bold(), &title), tabs.join(" "));
+                let filter = &m.list.filter;
+                let hint = if m.detailed() {
+                    ""
+                } else if filter.is_empty() {
+                    "Type to filter"
+                } else {
+                    filter
+                };
+                let items = m
+                    .rows()
+                    .into_iter()
+                    .map(|c| MenuItem {
+                        label: one_line(&sanitize_text(&c.label), 200),
+                        detail: String::new(),
+                        tag: c.tag,
+                    })
+                    .collect();
+                let (enter, esc) = if m.detailed() {
+                    // Rows of figures: nothing to select.
+                    ("Back", "Back")
+                } else {
+                    ("Details", "Close")
+                };
+                (
+                    fit_header(prefix, hint, filter.is_empty(), w),
+                    items,
+                    if m.detailed() { 0 } else { m.list.selected },
+                    vec![
+                        ("←→", "Period"),
+                        ("Enter", enter),
+                        ("Ctrl+R", "Refresh"),
+                        ("Esc", esc),
+                    ],
+                )
             } else if let Some(p) = &self.picker {
                 let visible = p.visible();
                 let prefix = format!(
@@ -2502,7 +2645,11 @@ impl Screen {
     pub fn redraw(&mut self) {
         self.sync_clock();
         // Its title and state show on the other screens too.
-        instances::publish(self.instance, &self.footer.title, self.state());
+        let model = match &self.footer.effort {
+            Some(effort) => format!("{} {effort}", self.footer.model),
+            None => self.footer.model.clone(),
+        };
+        instances::publish(self.instance, &self.footer.title, &model, self.state());
         if !self.out.on {
             return;
         }
@@ -4001,7 +4148,7 @@ impl Screen {
             && (self.waits() || !self.editor.selecting())
         {
             if self.instances.is_some() {
-                return self.close_instances();
+                return self.cancel_instances();
             }
             return self.open_instances();
         }
@@ -4149,6 +4296,12 @@ impl Screen {
         if self.sessions.is_some() {
             return self.on_sessions_key(list, commands);
         }
+        if let Some(m) = &mut self.usage {
+            if m.on_key(list) {
+                self.usage = None;
+            }
+            return self.redraw();
+        }
         if let Some(p) = &mut self.picker {
             if p.on_key(list) {
                 self.picker = None;
@@ -4160,6 +4313,18 @@ impl Screen {
                 && !key.modifiers.contains(KeyModifiers::ALT);
             let interrupt = key.code == KeyCode::Esc
                 || (ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d')));
+            // A typed answer is not thrown away by one key.
+            let typed =
+                self.question.as_ref().is_some_and(|q| q.menu.is_none()) && !self.editor.is_empty();
+            let armed = std::mem::take(&mut self.clear_armed);
+            if key.code == KeyCode::Esc && typed {
+                if armed {
+                    self.editor.set_text("");
+                } else {
+                    self.clear_armed = true;
+                }
+                return self.redraw();
+            }
             if interrupt {
                 if ctrl && key.code == KeyCode::Char('d') && !self.confirm_quit() {
                     return;
@@ -4812,6 +4977,29 @@ fn still<'a>(front: &'a instances::Front, seen: Seen) -> Option<MutexGuard<'a, S
     (s.out.on && Seen(front.id, s.modal_gen) == seen).then_some(s)
 }
 
+/// Do what a screen asked of the window. A preview returns what is on screen
+/// now: the list still has the keys, so none typed meanwhile are dropped.
+fn serve(request: Request, front: &instances::Front) -> Option<Seen> {
+    match request {
+        Request::Switch(id) => instances::switch(id),
+        Request::Close(id) => instances::close(id),
+        Request::Launch => match instances::launch(None) {
+            Ok(id) => instances::switch(id),
+            Err(e) => lock(&front.screen).print_error(&e),
+        },
+        Request::Preview(id, menu) => {
+            instances::switch(id);
+            let front = instances::front()?;
+            let mut s = lock(&front.screen);
+            s.open_instances();
+            s.instances = Some(menu);
+            s.redraw();
+            return Some(Seen(front.id, s.modal_gen));
+        }
+    }
+    None
+}
+
 /// Read the terminal and hand each key to the conversation on screen.
 async fn input_loop() {
     let mut gate = crate::ui::admit::Gate::new();
@@ -4821,16 +5009,10 @@ async fn input_loop() {
             let mut s = lock(&front.screen);
             (Seen(front.id, s.modal_gen), s.request.take())
         };
-        match request {
-            Some(Request::Switch(id)) => instances::switch(id),
-            Some(Request::Close(id)) => instances::close(id),
-            Some(Request::Launch) => match instances::launch() {
-                Ok(id) => instances::switch(id),
-                Err(e) => lock(&front.screen).print_error(&e),
-            },
-            None => {}
-        }
-        if request.is_some() {
+        if let Some(request) = request {
+            if let Some(previewed) = serve(request, &front) {
+                seen = previewed;
+            }
             continue;
         }
         if now != seen {
@@ -6249,13 +6431,9 @@ mod tests {
             let request = s.request.take();
             let after = s.modal_gen;
             drop(s);
-            match request {
-                Some(Request::Switch(id)) => instances::switch(id),
-                Some(Request::Close(id)) => instances::close(id),
-                Some(Request::Launch) => panic!("no launcher here"),
-                None => {}
-            }
-            if request.is_some() || Seen(front.id, after) != seen {
+            let asked = request.is_some();
+            let previewed = request.and_then(|r| serve(r, &front)).is_some();
+            if (asked && !previewed) || Seen(front.id, after) != seen {
                 self.gate.arm(at);
             }
         }
@@ -6310,9 +6488,12 @@ mod tests {
         w.read(at(100), vec![ctrl('x')]);
         assert!(w.s(0).instances.is_some());
         assert!(w.s(0).approval.is_some());
+        // Down shows the other one under the list, which keeps the keys.
         w.read(at(600), vec![press(KeyCode::Down)]);
+        assert_eq!(w.front(), Id(101));
+        assert!(w.s(0).instances.is_none() && w.s(1).instances.is_some());
+        assert!(w.s(1).approval.is_some());
         // Keys read together with the one that switches are dropped.
-        w.s(0).instances.as_mut().unwrap().selected = Id(101);
         w.read(at(1200), vec![press(KeyCode::Enter)]);
         assert_eq!(w.front(), Id(101));
         assert!(!w.s(0).out.on && w.s(1).out.on);
@@ -6392,6 +6573,69 @@ mod tests {
         let hint = w.s(1).hint.clone();
         assert!(hint.unwrap().contains("Closed nyq 100"));
         second.abort();
+    }
+
+    #[test]
+    fn the_list_previews_searches_and_returns() {
+        let mut w = Window::new(3);
+        for (i, title) in ["parser", "docs", "release"].iter().enumerate() {
+            w.s(i).footer.title = title.to_string();
+            w.s(i).redraw();
+        }
+        w.s(2).turn_ended(State::Failed);
+        assert_eq!(instances::rows()[2].state, State::Failed);
+        let base = Instant::now();
+        let mut ms = 0;
+        let mut key = |w: &mut Window, code| {
+            ms += 500;
+            w.read(base + Duration::from_millis(ms), vec![press(code)]);
+        };
+        key(&mut w, KeyCode::Down);
+        key(&mut w, KeyCode::Down);
+        key(&mut w, KeyCode::Down);
+        assert_eq!(w.front(), Id(102));
+        assert_eq!(instances::rows()[2].state, State::Idle, "it was seen");
+        // Escape goes back to where the list was opened.
+        key(&mut w, KeyCode::Esc);
+        assert_eq!(w.front(), Id(100));
+        assert!(w.s(0).instances.is_none());
+        // `/` searches; digits and `n` are text then.
+        key(&mut w, KeyCode::Down);
+        for c in "/docs".chars() {
+            key(&mut w, KeyCode::Char(c));
+        }
+        assert_eq!(w.s(0).instances.as_ref().unwrap().visible().len(), 1);
+        key(&mut w, KeyCode::Enter);
+        assert_eq!(w.front(), Id(101));
+        // Up on the first row closes the list.
+        key(&mut w, KeyCode::Down);
+        key(&mut w, KeyCode::Up);
+        assert_eq!(w.front(), Id(100), "the row above");
+        key(&mut w, KeyCode::Up);
+        assert_eq!(w.front(), Id(101));
+        assert!(w.s(1).instances.is_none());
+    }
+
+    #[test]
+    fn a_typed_answer_takes_two_escapes_to_clear() {
+        let mut s = screen();
+        let (tx, mut rx) = oneshot::channel();
+        s.question = Some(PendingQuestion {
+            question: "q".into(),
+            options: vec!["a".into()],
+            selected: 0,
+            menu: None,
+            reply: tx,
+        });
+        let (cmd, _rx) = mpsc::unbounded_channel();
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        s.editor.set_text("my answer");
+        s.on_key(esc, &cmd);
+        assert_eq!(s.editor.text(), "my answer");
+        s.on_key(esc, &cmd);
+        assert!(s.editor.is_empty() && s.question.is_some());
+        s.on_key(esc, &cmd);
+        assert!(rx.try_recv().unwrap().is_none());
     }
 
     #[test]

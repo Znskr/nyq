@@ -156,7 +156,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/allowlist",
-        "trusted commands, tools and URLs: /allowlist [view|add|remove|reset], scoped with local|user",
+        "trusted commands, tools and URLs: /allowlist [view|add|remove|reset], scoped with workspace|global",
     ),
     (
         "/hooks",
@@ -170,7 +170,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "/yolo",
         "toggle yolo mode (never ask; deny rules still block)",
     ),
-    ("/usage", "usage totals (also /cost): /usage [session|24h|7d|30d]"),
+    ("/usage", "usage by period and model (also /cost): /usage [session|today|24h|7d|month|30d]"),
     ("/credits", "nyq Pro plan and live usage windows"),
     (
         "/stats",
@@ -566,11 +566,14 @@ async fn run() -> Result<()> {
     }
     let l = std::sync::Arc::new(l);
     let shared = l.clone();
-    instances::set_launcher(move |tui| start_another(shared.clone(), tui));
+    instances::set_launcher(move |tui, resume| start_another(shared.clone(), tui, resume));
     for _ in 1..l.cli.instances.unwrap_or(1) {
-        if let Err(e) = instances::launch() {
+        if let Err(e) = instances::launch(None) {
             ui::error(&e);
         }
+    }
+    if let Some(meta) = &c.resumed {
+        open_group(&l.home, &l.sessions_dir, &l.cwd, &meta.id);
     }
 
     let failed = finish(converse(&l, &mut c, &mut tui, &catalog, text, pick).await);
@@ -672,14 +675,14 @@ fn finish(ended: Result<End>) -> Option<anyhow::Error> {
 
 /// Run another conversation on a thread and runtime of its own (see
 /// `instance`), until it is closed or nyq quits.
-fn start_another(l: std::sync::Arc<Launch>, mut tui: Tui) {
+fn start_another(l: std::sync::Arc<Launch>, mut tui: Tui, resume: Option<String>) {
     let id = tui.id;
     std::thread::spawn(move || {
         instance::enter(id);
         let ran = instance::runtime(id)
             .context("starting its runtime")
             .and_then(|runtime| {
-                let ran = runtime.block_on(another(&l, &mut tui));
+                let ran = runtime.block_on(another(&l, &mut tui, resume.as_deref()));
                 runtime.shutdown_timeout(std::time::Duration::from_secs(1));
                 ran
             });
@@ -689,8 +692,8 @@ fn start_another(l: std::sync::Arc<Launch>, mut tui: Tui) {
     });
 }
 
-async fn another(l: &Launch, tui: &mut Tui) -> Result<()> {
-    let mut c = Conversation::prepare(l, extensions::Mode::Tui, true, None)?;
+async fn another(l: &Launch, tui: &mut Tui, resume: Option<&str>) -> Result<()> {
+    let mut c = Conversation::prepare(l, extensions::Mode::Tui, true, resume)?;
     c.apply_flags(l)?;
     let catalog = Catalog::read(l, &c.ext);
     {
@@ -702,6 +705,26 @@ async fn another(l: &Launch, tui: &mut Tui) -> Result<()> {
     tui.saved = c.saved();
     c.close().await;
     failed.map_or(Ok(()), Err)
+}
+
+/// Open the conversations that shared a window with session `id`, in the
+/// background, as they were ordered. Those that are gone or open elsewhere
+/// stay out.
+fn open_group(home: &Path, sessions_dir: &Path, cwd: &Path, id: &str) {
+    let mut n = 0;
+    for other in instances::group_of(home, id) {
+        let there = session::find(sessions_dir, &other, cwd)
+            .is_ok_and(|m| m.id == other && !session::is_open(&m.path));
+        if there && instances::launch(Some(other)).is_ok() {
+            n += 1;
+        }
+    }
+    if n > 0 {
+        let s = if n == 1 { "" } else { "s" };
+        ui::info(&format!(
+            "Also opened {n} conversation{s} that shared its window (/instances)"
+        ));
+    }
 }
 
 /// The slash commands and prompt templates of a conversation.
@@ -1090,7 +1113,10 @@ async fn converse(
                 continue;
             }
             Some(UiCommand::Resume(id)) => {
+                // A window that is still empty takes the whole group.
+                let fresh = agent.items.is_empty() && instances::rows().len() == 1;
                 match resume_or_fork(agent, tui, sessions_dir, &id).await {
+                    Ok(true) if fresh => open_group(&config::home(), sessions_dir, cwd, &id),
                     Ok(true) => {}
                     Ok(false) => open_sessions(tui, sessions_dir, agent, false)?,
                     Err(e) => ui::error(&format!("{e:#}")),
@@ -1294,6 +1320,11 @@ async fn converse(
         let leftover = {
             let mut s = tui.screen();
             s.set_busy(None, None);
+            s.turn_ended(match &result {
+                Ok(TurnEnd::Cancelled) => instances::State::Stopped,
+                Ok(_) => instances::State::Finished,
+                Err(_) => instances::State::Failed,
+            });
             if !matches!(result, Ok(TurnEnd::Done)) {
                 // Interrupted or failed: give queued messages back for editing.
                 s.dequeue();
@@ -1614,6 +1645,9 @@ fn sync_footer(tui: &Tui, agent: &Agent, current: Option<&models::ModelChoice>) 
     let mut s = tui.screen();
     commands::sync_footer(&mut s.footer, agent, current);
     s.session = agent.session.as_ref().map(|s| s.path.clone());
+    let saved = agent.session.as_ref().filter(|s| s.is_saved());
+    let id = saved.map(|s| s.id.clone());
+    instances::set_session(&config::home(), tui.id, id);
     s.footer.provider = agent.provider.name().to_string();
     s.footer.model = agent.provider.model().to_string();
     s.footer.effort = agent.provider.effort().map(str::to_string);
@@ -2215,6 +2249,7 @@ async fn slash(
             &config::home(),
             &arg,
             agent.session.as_ref().map(|s| s.id.as_str()),
+            tui,
         )?,
         "/credits" | "/balance" => {
             anyhow::ensure!(arg.is_empty(), "usage: /credits");

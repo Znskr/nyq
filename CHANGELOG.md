@@ -7,6 +7,15 @@
   open in another nyq can be forked from the `/resume` list instead of failing.
 - **Nothing you typed is lost.** Messages still waiting when nyq stops are back in the input
   when you resume. A session resumed in another folder now belongs to that folder.
+- **Several conversations.** `↑↓` in the instance list shows each conversation as you go and
+  `Esc` returns; `/` searches; rows name the model and say finished, failed or stopped.
+  Resuming one conversation of a window brings back the others. `/close` on the last one
+  ends nyq.
+- **`/usage` opens a panel** with periods, a filter and details per model; with a period it
+  prints as before.
+- **`/allowlist add` is for this workspace unless you say `global`** (it was for every
+  workspace). New: `web-fetch-domain`, quoted patterns, and `workspace` and `global` as scopes.
+- **Questions.** `Esc` no longer throws away an answer you typed: twice clears it.
 - **Full transcript.** The full view of `Ctrl+O` shows each model request and how long tools
   took, and loads earlier parts of a resumed conversation as you scroll up. `/rename`
   without a title sends only the last messages, and uses the connection's `title_model`.
