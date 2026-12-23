@@ -272,6 +272,36 @@ pub fn stop(dir: &Path, name: &str) -> Result<String> {
     })
 }
 
+/// What stopping the parent's turn did to its named subagents: those
+/// updated since `since` that are now interrupted or stopped, as
+/// `name (status)`. Their transcripts are kept and `resume` continues them.
+fn cut_short_since(dir: &Path, since: DateTime<Utc>) -> Vec<String> {
+    list(dir)
+        .into_iter()
+        .filter(|r| r.updated >= since)
+        .filter_map(|r| match r.effective_status(dir) {
+            s @ (Status::Interrupted | Status::Stopped) => {
+                Some(format!("{} ({})", r.name, s.label()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The notice after an interrupted turn, naming subagents it cut short.
+pub fn interrupted_notice(session: Option<&Path>, since: DateTime<Utc>) -> String {
+    let cut = session
+        .map(|p| cut_short_since(&store_dir(p), since))
+        .unwrap_or_default();
+    if cut.is_empty() {
+        return "Interrupted.".into();
+    }
+    format!(
+        "Interrupted. Subagents stopped with it: {}. Their work so far is kept; ask nyq to resume them, or see /agents.",
+        cut.join(", ")
+    )
+}
+
 // ------------------------------------------------------------ live registry
 
 struct Live {
@@ -578,6 +608,31 @@ pub(crate) fn checkpoint(items: &[Item]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interrupted_turn_names_the_subagents_it_cut_short() {
+        let t = tempfile::tempdir().unwrap();
+        let session = t.path().join("s.jsonl");
+        let dir = store_dir(&session);
+        let since = Utc::now();
+        let mut old = Record::new("old", "general", "earlier");
+        old.status = Status::Interrupted;
+        old.updated = since - chrono::Duration::hours(1);
+        let mut scout = Record::new("scout", "explore", "find it");
+        scout.status = Status::Interrupted;
+        let mut done = Record::new("done", "explore", "finished");
+        done.status = Status::Idle;
+        for r in [&old, &scout, &done] {
+            save(&dir, r).unwrap();
+        }
+        assert_eq!(cut_short_since(&dir, since), ["scout (interrupted)"]);
+        let notice = interrupted_notice(Some(&session), since);
+        assert!(
+            notice.starts_with("Interrupted. Subagents stopped with it: scout (interrupted)."),
+            "{notice}"
+        );
+        assert_eq!(interrupted_notice(None, since), "Interrupted.");
+    }
 
     #[test]
     fn store_round_trip_and_commands() {

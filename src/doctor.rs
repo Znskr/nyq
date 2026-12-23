@@ -79,6 +79,11 @@ pub fn status(
         "project_permissions_file": crate::permissions::project_path(cwd), "context_window": context,
         "max_agent_steps": crate::agent::describe_step_limit(crate::agent::step_limit().0),
         "agent_effort": crate::agent::describe_effort(crate::agent::effort_setting().0), "trace": crate::trace::describe(),
+        "record_requests": if crate::events::recording_requests() {
+            format!("on: full model requests are saved under {}", home.join("requests").display())
+        } else {
+            "off (NYQ_RECORD_REQUESTS=1 saves each model request for diagnosis)".to_string()
+        },
         "system_prompt_files": crate::prompt::prompt_files(cwd, home),
         "disabled_tools": crate::settings::current().disabled_tools,
         "disabled_skills": crate::settings::current().disabled_skills,
@@ -117,6 +122,7 @@ fn show_status_to(value: &Value, as_json: bool, report: bool) -> Result<()> {
             "max_agent_steps",
             "agent_effort",
             "trace",
+            "record_requests",
             "system_prompt_files",
             "disabled_tools",
             "disabled_skills",

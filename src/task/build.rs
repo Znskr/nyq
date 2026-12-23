@@ -117,7 +117,7 @@ impl CommandRunner for ShellRunner {
 /// `exit code N` (or `killed by signal N`) as a last line, and a
 /// `command timed out after Ns` line on timeout.
 fn from_tool_output(content: String, is_error: bool) -> CommandOutput {
-    if content == "Cancelled by user." {
+    if is_error && crate::tools::interrupted_run(&content) {
         return CommandOutput::cancelled();
     }
     let timed_out = content.contains("command timed out after ");
@@ -1681,7 +1681,10 @@ error: aborting due to 3 previous errors\n";
         let o = from_tool_output("x\nexit code 1 (no matches found)".into(), false);
         assert_eq!(o.exit_code, Some(1), "a benign exit is still an exit code");
         assert!(!o.success());
-        let o = from_tool_output("Cancelled by user.".into(), true);
+        let o = from_tool_output(
+            "half\n[Interrupted by the user after 1.0s while this command was running]".into(),
+            true,
+        );
         assert!(o.cancelled);
         let o = from_tool_output(
             "slow\ncommand timed out after 3s (process group terminated)\nkilled by signal 15"

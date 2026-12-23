@@ -283,8 +283,7 @@ fn prepare(cfg: Config) -> Result<acp::Options> {
         no_additional_dirs: false,
         log_file: None,
         host_tools: cfg.tools,
-        // The user's terminal default is not the embedding program's to change.
-        remember_model: false,
+        embedded: true,
     })
 }
 

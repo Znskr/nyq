@@ -2,6 +2,7 @@
 //! feed results back, repeat until the model answers without tools.
 
 mod ask;
+mod carry;
 mod compact;
 mod diligence;
 mod dispatch;
@@ -10,6 +11,7 @@ mod journal;
 mod naming;
 mod note;
 mod permission_rules;
+mod record;
 mod step;
 mod task;
 #[cfg(test)]
@@ -27,8 +29,9 @@ pub(crate) use journal::is_pure_read;
 pub use permission_rules::{
     bash_exact_binding, bash_exact_matches, bash_exact_matches_in, bash_exact_rule,
     bash_exact_rule_in, bash_exact_words, bash_matches, bash_matches_in, bash_prefix,
-    exact_action_matches, exact_action_rule, git_push_matches, git_push_rule, git_push_rule_ok,
-    grant_rule, grant_rule_in, is_allowed, is_allowed_in, rule_label, GIT_PUSH_RULE_PREFIX,
+    exact_action_matches, exact_action_rule, exact_shell_rule, git_push_matches, git_push_rule,
+    git_push_rule_ok, grant_rule, grant_rule_in, is_allowed, is_allowed_in, rule_label,
+    GIT_PUSH_RULE_PREFIX,
 };
 #[allow(unused_imports)]
 pub(crate) use permission_rules::{
@@ -52,6 +55,16 @@ use crate::provider::Provider;
 use crate::session::Session;
 use crate::tools::Registry;
 use crate::types::{Item, Request, StreamEvent, Usage};
+
+/// The result of a call the user interrupted before it was handed to its tool.
+pub(crate) const NOT_DISPATCHED: &str =
+    "Not run: the user interrupted the turn before this call started.";
+/// The results of a call cut off while its tool was running.
+pub(crate) const READ_CUT: &str =
+    "Interrupted by the user before this read finished (no side effects).";
+pub(crate) const OUTCOME_LOST: &str =
+    "Interrupted by the user while this call was running, before it reported a result: \
+     whether it took effect is unknown. Check before repeating it.";
 
 const TITLE_PROMPT: &str = "\
 Write a 3 to 6 word title for this conversation. Reply with the title only: \
@@ -114,6 +127,8 @@ pub struct Agent {
     /// The task engine: the active task, its budget and ladder, the
     /// background verifier (see `task.rs`). Default: plain chat.
     pub task: TaskRuntime,
+    /// Diagnostic records: who this agent is in them (see `crate::events`).
+    pub events: crate::events::Scope,
 }
 
 impl Agent {

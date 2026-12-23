@@ -460,6 +460,19 @@ pub enum SessionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Print a session's diagnostic records: turns, model requests and
+    /// errors, tool calls with their outcome, subagent work.
+    Events {
+        /// Session id, a unique prefix, or `last`.
+        #[arg(default_value = "last")]
+        which: String,
+        /// How many of the newest records to show.
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        /// Print the records as JSON lines.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print a transcript summary.
     Show {
         /// Session id, a unique prefix, or `last`.
@@ -718,6 +731,24 @@ impl Ctx<'_> {
                     );
                 }
             }
+            Some(SessionCommand::Events { which, limit, json }) => {
+                let meta = session::find(self.sessions_dir, &which, self.cwd)?;
+                let records = crate::events::tail(&meta.path, limit);
+                if json {
+                    for r in &records {
+                        println!("{r}");
+                    }
+                } else if records.is_empty() {
+                    println!(
+                        "No diagnostic records for {} (older nyq versions kept none).",
+                        meta.id
+                    );
+                } else {
+                    for line in crate::events::render(&records) {
+                        println!("{line}");
+                    }
+                }
+            }
             Some(SessionCommand::Show { which, json }) => {
                 session::print_summary(self.sessions_dir, &which, self.cwd, json)?
             }
@@ -772,7 +803,7 @@ impl Ctx<'_> {
             no_additional_dirs: self.cli.no_additional_dirs,
             log_file,
             host_tools: Vec::new(),
-            remember_model: true,
+            embedded: false,
         };
         let result = acp::run(opts).await;
         tools::background::kill_all();
