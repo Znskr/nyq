@@ -59,7 +59,9 @@ checks the sign-in's `state` and finishes a PKCE exchange. The sign-in URL is
 always printed; `--no-browser` (or `NYQ_NO_OPEN_BROWSER`) skips launching the
 browser, and the flow gives up after five minutes. `nyq login --api-key`
 pastes a key instead: it is checked against
-`GET {api}/api/cli/whoami` and refused keys are not saved. The sign-in stores a
+`GET {api}/api/cli/whoami` and must be able to run inference (when whoami does not
+list the key's scopes, nyq asks `GET {api}/v1/models`, which is not billed); refused
+keys, such as a read-only one, are not saved. The sign-in stores a
 Zalthar API key plus the org, endpoint and default-model details in
 `~/.nyq/auth.json` (mode 0600); `nyq logout` removes them, and
 `ZALTHAR_API_KEY` stands in when it is set. A successful sign-in also makes nyq

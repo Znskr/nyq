@@ -42,6 +42,9 @@
 - **Concurrent sandboxed commands no longer fail with "File exists"** when nyq
   runs in several containers that share a temp directory. The directory used to
   hide credentials now has a random name.
+- **`nyq login --api-key` refuses a key that cannot run inference**, such as a
+  read-only one, instead of reporting a successful sign-in. An account without a
+  verified email is told to verify it.
 
 ## v0.0.3
 
