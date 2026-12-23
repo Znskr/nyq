@@ -198,6 +198,14 @@ impl BoundedByteStream {
         }
     }
 
+    fn set_idle(&mut self, idle: std::time::Duration) {
+        self.idle = idle;
+        // Only shown in the error, rounded up.
+        self.limits.idle_timeout_secs = idle.as_millis().div_ceil(1000) as u64;
+        self.idle_deadline = Instant::now() + idle;
+        self.reset_timer();
+    }
+
     fn reset_timer(&mut self) {
         let next = self.idle_deadline.min(self.total_deadline);
         self.timer.as_mut().reset(next);
@@ -310,6 +318,11 @@ impl Stream for BoundedByteStream {
     }
 }
 
+/// A connection's own limit on silence within a response, attached to the
+/// response as an extension. Replaces `idle_timeout_secs`.
+#[derive(Clone, Copy, Debug)]
+pub struct StallLimit(pub std::time::Duration);
+
 /// Events from a response body, bounded at the wire layer. Every streaming
 /// provider enters through here so compatible gateways inherit the same caps.
 pub fn events(response: reqwest::Response) -> EventStream<BoundedByteStream> {
@@ -320,16 +333,22 @@ pub fn events_with_limits(
     response: reqwest::Response,
     limits: crate::settings::ProviderStreamLimits,
 ) -> EventStream<BoundedByteStream> {
+    let stall = response.extensions().get::<StallLimit>().copied();
     let bytes = response.bytes_stream().map(|chunk| {
         chunk
             .map(|bytes| bytes.to_vec())
             .map_err(StreamError::Transport)
     });
-    bounded(bytes, limits)
+    let mut bytes = BoundedByteStream::new(Box::pin(bytes), limits);
+    if let Some(StallLimit(limit)) = stall {
+        bytes.set_idle(limit);
+    }
+    EventStream::new(bytes)
 }
 
-/// Wrap an already-decoded byte stream. `events` uses this for a response
-/// body; tests use it for in-memory frames.
+/// Wrap an already-decoded byte stream of in-memory frames, as `events` does
+/// for a response body.
+#[cfg(test)]
 pub fn bounded<S>(
     stream: S,
     limits: crate::settings::ProviderStreamLimits,

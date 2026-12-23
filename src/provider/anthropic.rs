@@ -111,7 +111,7 @@ impl AnthropicProvider {
         }
     }
 
-    fn body(&self, req: Request<'_>) -> Value {
+    pub(super) fn body(&self, req: Request<'_>) -> Value {
         let mut messages = wire_messages(req.items, Reasoning::Signed);
         // Cache the conversation prefix up to the newest message, and up to
         // the previous user message (where the last request's breakpoint

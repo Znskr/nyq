@@ -108,7 +108,7 @@ impl OpenAiProvider {
             .collect())
     }
 
-    fn body(&self, req: Request<'_>) -> Value {
+    pub(super) fn body(&self, req: Request<'_>) -> Value {
         let mut messages = vec![json!({"role":"system", "content":req.system})];
         let mut assistant: Option<Value> = None;
         for item in req.items {
@@ -248,6 +248,16 @@ impl Provider for OpenAiProvider {
             request = request.header(k, v);
         }
         let response = crate::http::send_with_header_timeout(request, header_timeout).await?;
+        Self::read_stream(response, on_event).await
+    }
+}
+
+impl OpenAiProvider {
+    /// Read a Chat Completions event stream into a [`Response`].
+    pub(super) async fn read_stream(
+        response: reqwest::Response,
+        on_event: EventSink<'_>,
+    ) -> Result<Response> {
         let http = sse::checked(response).await?;
         let mut events = sse::events(http);
         let mut budget = sse::Budget::new(sse::stream_limits());
@@ -268,7 +278,7 @@ impl Provider for OpenAiProvider {
                 anyhow::bail!("{}", sse::failure(&data));
             }
             if let Some(usage) = data.get("usage").filter(|v| !v.is_null()) {
-                response.usage = Some(Usage {
+                let mut counted = Usage {
                     input_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
                     output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
                     cached_tokens: usage["prompt_tokens_details"]["cached_tokens"]
@@ -278,7 +288,9 @@ impl Provider for OpenAiProvider {
                         .as_u64()
                         .unwrap_or(0),
                     ..Default::default()
-                });
+                };
+                counted.include_total(usage["total_tokens"].as_u64());
+                response.usage = Some(counted);
             }
             // A request asks for one choice; ignore any unsolicited alternatives.
             let Some(choice) = data["choices"]
