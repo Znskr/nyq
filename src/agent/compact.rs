@@ -8,8 +8,8 @@
 //!    errors and old images are shortened in the *request*, not in the
 //!    stored transcript: [`CompactState`] keeps a frozen overlay of
 //!    replacements that [`project`] applies whenever a request is built.
-//! 2. **Summarize the older span.** The newest ~16% of `W − O` stays
-//!    verbatim; everything before it becomes one [`Item::Compaction`]. The
+//! 2. **Summarize the older span.** Up to [`KEEP_TURNS`] of the newest turns
+//!    stay verbatim, within [`Agent::kept_room`]; everything before it becomes one [`Item::Compaction`]. The
 //!    summary request replays the request prefix and appends the
 //!    instruction, so it is mostly a prompt-cache hit.
 //! 3. **Summarize again with a smaller verbatim tail**, down to none. If
@@ -35,7 +35,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{Agent, Ui};
-use crate::types::{Item, Request, StreamEvent, ToolSpec, Usage};
+use crate::types::{Item, ToolSpec, Usage};
 use crate::usage::tokens::{Estimator, Family};
 
 /// Compact automatically once a request uses this share of the context
@@ -46,8 +46,37 @@ pub fn set_auto_compact_percent(percent: u8) {
     AUTO_COMPACT_PERCENT.store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// `NYQ_AUTO_COMPACT_PERCENT`, which wins over the setting; 0 when unset.
+static ENV_PERCENT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn env_percent(value: Option<&str>) -> Result<u8> {
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(0);
+    };
+    let percent = value.parse().ok().filter(|p| (10..=80).contains(p));
+    percent.ok_or_else(|| {
+        anyhow::anyhow!(
+            "NYQ_AUTO_COMPACT_PERCENT must be a whole number from 10 to 80, not `{value}`"
+        )
+    })
+}
+
+/// Apply the setting at startup, and the environment variable over it.
+pub fn start_auto_compact(percent: u8) -> Result<()> {
+    let value = std::env::var("NYQ_AUTO_COMPACT_PERCENT").ok();
+    ENV_PERCENT.store(
+        env_percent(value.as_deref())?,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    set_auto_compact_percent(percent);
+    Ok(())
+}
+
 fn auto_compact_percent() -> u8 {
-    AUTO_COMPACT_PERCENT.load(std::sync::atomic::Ordering::Relaxed)
+    match ENV_PERCENT.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => AUTO_COMPACT_PERCENT.load(std::sync::atomic::Ordering::Relaxed),
+        percent => percent,
+    }
 }
 
 /// Room kept free beyond the output cap (dsh's `B`).
@@ -67,8 +96,11 @@ pub(super) fn compact_threshold(window: u64, output: u64, percent: u8) -> Option
     }
 }
 
-/// Share of `W − O` a summary keeps verbatim, then the smaller retries.
-const KEEP_STEPS: [f64; 3] = [0.16, 0.04, 0.0];
+/// Turns a summary keeps verbatim at most.
+const KEEP_TURNS: usize = 4;
+/// Automatic compaction keeps this share of [`Agent::kept_room`], then less
+/// when the context is still too large.
+const KEEP_STEPS: [f64; 3] = [1.0, 0.25, 0.0];
 /// Model turns at the end that tier 1 never touches.
 const PRUNE_KEEP_TURNS: usize = 6;
 /// Tier 1's cut-off advances this many turns at a time, so the pruned
@@ -104,10 +136,15 @@ The latest build, test and lint commands with their results, and the exact error
 ## Next step
 The exact next action.
 
-Preserve exact paths, commands, identifiers and error messages. If the conversation starts with \
-an earlier summary, merge it: keep what is still true and drop what is stale. The user's own \
-messages are attached to your summary verbatim, so do not copy them in full. Do not mention \
-this request. Do not call tools.";
+Preserve exact paths, commands, identifiers and error messages, in backticks. If the conversation \
+starts with an earlier summary, its numbered entries are kept without you: write only what is new, \
+and start an entry with \"(replaces D3)\" when it takes the place of one that is no longer true. The \
+last two sections always describe the present. The user's own messages and your final replies are \
+attached to your summary verbatim, so do not copy them in full. Do not mention this request. \
+Do not call tools.";
+
+/// Characters of numbered entries a summary holds at most.
+const ENTRIES_ROOM: usize = 40_000;
 
 /// Intents (the session's intent log, newest last) given to the summary.
 const COMPACT_INTENTS: usize = 32;
@@ -150,6 +187,15 @@ pub(crate) struct CompactState {
     /// Request-time replacements for stored items, by index.
     overlay: BTreeMap<usize, Pruned>,
     estimator: Estimator,
+    /// What each model's requests may carry in images, once a provider
+    /// refused a request for its size; kept until a new conversation.
+    pub(super) image_limits: HashMap<String, super::images::Limit>,
+    /// After a failed compaction: the context size that is worth another
+    /// attempt in the same turn.
+    pub(super) retry_at: u64,
+    /// The last turn ended because its prompt did not fit even after
+    /// compacting, and the prompt was taken out of the conversation again.
+    prompt_returned: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -716,12 +762,78 @@ impl Agent {
             boundaries(&self.items)[self.items.len()],
             "cannot compact with unanswered tool calls"
         );
-        let before = self.items.len();
-        let done = self.summarize_span(self.items.len(), ui, cancel).await?;
-        if done {
-            ui.notice(&format!("Compacted {before} messages into a summary."));
+        if matches!(self.items.as_slice(), [Item::Compaction { .. }]) {
+            ui.notice("Nothing to compact.");
+            return Ok(true);
         }
-        Ok(done)
+        if matches!(self.family(), Family::Anthropic | Family::OpenAi) {
+            ui.notice(
+                "Compacting can drop the model's saved thinking, so its next reply may miss some context. \
+                 Interrupt to keep the conversation as it is.",
+            );
+        }
+        let split = self.manual_split();
+        self.compact_span(split, false, ui, cancel).await
+    }
+
+    /// Tokens the turns a compaction keeps verbatim may use: 40% of the room
+    /// it aims for, which is a fifth of the usable window or half the
+    /// threshold, less what every request carries.
+    fn kept_room(&self) -> u64 {
+        let usable = self.context_window.saturating_sub(self.output_cap());
+        let aim = self
+            .compact_threshold()
+            .map_or(usable / 5, |t| (usable / 5).min(t / 2));
+        let e = self.estimator();
+        let fixed =
+            e.tokens(e.raw_text(&self.request_system(false)) + raw_specs(&e, &self.advertised()));
+        // A small window can have less than that; the newest steps still matter.
+        (aim.saturating_sub(fixed) * 2 / 5).max(usable / 25)
+    }
+
+    /// Where the user's turns start, oldest first.
+    fn turn_starts(&self) -> Vec<usize> {
+        (0..self.items.len())
+            .filter(|&i| super::carry::prompt_text(&self.items[i]).is_some())
+            .collect()
+    }
+
+    /// Where `/compact` cuts: before the newest turns that fit whole, but
+    /// always after the oldest, so there is something to summarize.
+    fn manual_split(&self) -> usize {
+        let e = self.estimator();
+        let ok = boundaries(&self.items);
+        let room = self.kept_room();
+        let mut split = self.items.len();
+        let mut used = 0;
+        for &start in self.turn_starts().iter().skip(1).rev().take(KEEP_TURNS) {
+            used += self.items[start..split]
+                .iter()
+                .map(|i| item_tokens(&e, i))
+                .sum::<u64>();
+            if used > room || !ok[start] {
+                break;
+            }
+            split = start;
+        }
+        split
+    }
+
+    /// [`Self::summarize_span`], shown to the user while it runs.
+    async fn compact_span(
+        &mut self,
+        split: usize,
+        cached: bool,
+        ui: &mut dyn Ui,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        let started = std::time::Instant::now();
+        let result = self.summarize_span(split, cached, ui, cancel).await;
+        match result {
+            Ok(true) => ui.compacted(started.elapsed()),
+            _ => ui.compacting(None),
+        }
+        result
     }
 
     /// Replace the context-window size.
@@ -754,9 +866,11 @@ impl Agent {
         prompt
     }
 
+    /// `cached`: ask with the turn's own request (see `write_summary`).
     async fn summarize_span(
         &mut self,
         split: usize,
+        cached: bool,
         ui: &mut dyn Ui,
         cancel: &CancellationToken,
     ) -> Result<bool> {
@@ -788,57 +902,61 @@ impl Agent {
                 "\n\nAdditional instructions for this summary:\n{extra}"
             ));
         }
-        let mut items = self.projected()[..split].to_vec();
-        items.push(Item::user(prompt));
-        let system = self.request_system(false);
-        let raw = self.raw_request(&system, &items, &[]);
-        let req = Request {
-            system: &system,
-            items: &items,
-            tools: &[],
-        };
-        let mut ignore = |_: StreamEvent| {};
-        let started = std::time::Instant::now();
-        let response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(false),
-            r = crate::provider::stream_with_retry(self.provider.as_ref(), req, &mut ignore) => r?,
-        };
-        self.stats.api_time += started.elapsed();
-        self.account_usage(response.usage, ui);
-        if let Some(u) = response.usage {
-            self.calibrate(raw, u.input_tokens);
+        // What is replaced, whole: unpruned, with the paths of its images.
+        let replaced = self
+            .fit_images(Cow::Borrowed(&self.items[..split]))
+            .into_owned();
+        let records = self.records(&replaced);
+        let ids = records.as_ref().map(|r| r.request()).unwrap_or_default();
+        if !ids.is_empty() {
+            prompt.push_str("\n\n");
+            prompt.push_str(&ids);
         }
-        if cancel.is_cancelled() {
+        let mut items = self.request_items()[..split].to_vec();
+        items.push(Item::user(prompt.as_str()));
+        let Some(written) = self.write_summary(&items, cached, ui, cancel).await? else {
             return Ok(false);
-        }
-        if response.truncated {
-            anyhow::bail!("compaction was cut off at the output limit");
-        }
-        anyhow::ensure!(
-            !response
-                .items
-                .iter()
-                .any(|item| matches!(item, Item::ToolCall { .. })),
-            "compaction returned tool calls instead of a summary"
-        );
-        let summary: String = response
-            .items
-            .iter()
-            .filter_map(|i| match i {
-                Item::Assistant { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        anyhow::ensure!(
-            !summary.trim().is_empty(),
-            "compaction produced an empty summary"
-        );
-        let mut summary = super::carry::neutralize(summary.trim_end());
+        };
+        let earlier = match &replaced[0] {
+            Item::Compaction { summary } => super::carry::model_part(summary),
+            _ => "",
+        };
+        let text = format!("{}\n{prompt}", super::records::searchable(&self.items));
+        let (turns, tools) = records.as_ref().map_or((0, 0), |r| r.highest());
+        let failed = records.as_ref().map(|r| r.failed()).unwrap_or_default();
+        let sources = super::notes::Sources {
+            text: &text,
+            turns,
+            tools,
+            failed: &failed,
+        };
+        let room = match self.context_window {
+            0 => ENTRIES_ROOM,
+            w => ENTRIES_ROOM.min((w / 3) as usize),
+        };
+        let merged = super::notes::merge(earlier, &written, &sources, room);
+        let mut summary = super::carry::neutralize(&merged);
         let subagents = self.subagent_section();
         if !subagents.is_empty() {
             summary.push_str("\n\n");
             summary.push_str(&super::carry::neutralize(&subagents));
+        }
+        if let Some(records) = &records {
+            summary.push_str(&format!(
+                "\n\n{}\n{}",
+                super::records::HEADING,
+                super::carry::neutralize(&records.section())
+            ));
+        }
+        let turn = |item: usize| records.as_ref().and_then(|r| r.turn_of(item));
+        let complete = self
+            .items
+            .get(split)
+            .is_none_or(|next| super::carry::prompt_text(next).is_some());
+        let replies = self.carried_replies(&replaced, complete, &turn);
+        if !replies.is_empty() {
+            summary.push_str("\n\n");
+            summary.push_str(&replies);
         }
 
         // A summary is derived untrusted data whenever any visible context it
@@ -852,6 +970,10 @@ impl Agent {
             .visible_untrusted_labels(&self.cwd, trust)
             .into_iter()
             .collect();
+        // Before anything is replaced: a failure leaves the conversation whole.
+        if let Some(records) = &records {
+            records.save(&replaced, &labels)?;
+        }
         if !labels.is_empty() {
             self.taint.note_input(
                 &format!("[compaction-summary:{}]", uuid::Uuid::new_v4()),
@@ -861,7 +983,7 @@ impl Agent {
         }
         // The user's words come after what was labelled above: they stay the
         // user's, whatever else the summary condenses.
-        let carried = self.carried_messages(&self.items[..split]);
+        let carried = self.carried_messages(&replaced, &turn);
         if !carried.is_empty() {
             summary.push_str("\n\n");
             summary.push_str(&carried);
@@ -876,7 +998,15 @@ impl Agent {
         self.items.clear();
         self.compaction.rebase(split);
         self.push(Item::Compaction { summary });
-        for item in tail {
+        let bound = crate::provider::anthropic::binds_thinking(self.provider.model());
+        for mut item in tail {
+            // Its signature covers what the summary replaced: it is no longer
+            // valid, and the request would be rejected.
+            if bound && crate::provider::anthropic::is_signed_thinking(&item) {
+                if let Item::Reasoning { encrypted, .. } = &mut item {
+                    *encrypted = None;
+                }
+            }
             self.push(item);
         }
         self.compaction_phase(CompactionPhase::End);
@@ -950,10 +1080,13 @@ impl Agent {
         let e = self.estimator();
         let items = self.projected();
         let costs: Vec<u64> = items.iter().map(|i| item_tokens(&e, i)).collect();
+        let starts = self.turn_starts();
+        let oldest = starts[starts.len().saturating_sub(KEEP_TURNS)..].first();
+        let oldest = oldest.map_or(0, |&start| start.min(limit));
         // The smallest cut whose suffix fits in `keep`.
         let mut suffix: u64 = costs[limit..].iter().sum();
         let mut ideal = limit;
-        while ideal > 0 && suffix + costs[ideal - 1] <= keep {
+        while ideal > oldest && suffix + costs[ideal - 1] <= keep {
             ideal -= 1;
             suffix += costs[ideal];
         }
@@ -995,11 +1128,14 @@ impl Agent {
     async fn summarize_fitting(
         &mut self,
         mut split: usize,
+        cached: bool,
         ui: &mut dyn Ui,
         cancel: &CancellationToken,
     ) -> Result<bool> {
         loop {
-            match self.summarize_span(split, ui, cancel).await {
+            let sent = super::images::carried(&self.request_items()[..split]);
+            match self.compact_span(split, cached, ui, cancel).await {
+                Err(e) if super::images::is_size_rejection(&e) && self.fewer_images(sent) => {}
                 Err(e) if is_context_overflow(&e) => match self.smaller_split(split) {
                     Some(smaller) => split = smaller,
                     None => return Err(e),
@@ -1029,17 +1165,28 @@ impl Agent {
                 return Ok(Reduced::Smaller);
             }
         }
-        let span = self.context_window.saturating_sub(self.output_cap());
+        let room = self.kept_room();
         let mut summarized = false;
         for share in KEEP_STEPS {
-            let Some(split) = self.summary_split((span as f64 * share) as u64) else {
+            let Some(split) = self.summary_split((room as f64 * share) as u64) else {
                 continue;
             };
             if !summarized {
                 ui.notice("Context is nearly full; summarizing older messages…");
             }
-            if !self.summarize_fitting(split, ui, cancel).await? {
-                return Ok(Reduced::Cancelled);
+            // After an overflow the turn's own request would not fit again.
+            match self.summarize_fitting(split, !force, ui, cancel).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(Reduced::Cancelled),
+                // The conversation is still what it was: go on with it, and
+                // don't ask again at every step.
+                Err(e) => {
+                    self.compaction.retry_at = self.context_tokens + self.context_window / 20;
+                    ui.notice(&format!(
+                        "Could not compact, so the conversation stays as it was: {e:#}"
+                    ));
+                    break;
+                }
             }
             summarized = true;
             changed = true;
@@ -1072,7 +1219,7 @@ impl Agent {
         let Some(threshold) = self.compact_threshold() else {
             return Ok(true);
         };
-        if self.submitted == 0 || self.context_tokens < threshold {
+        if self.submitted == 0 || self.context_tokens < threshold.max(self.compaction.retry_at) {
             return Ok(true);
         }
         Ok(self.reduce(threshold, false, ui, cancel).await? != Reduced::Cancelled)
@@ -1098,6 +1245,49 @@ impl Agent {
         ui.notice("The request did not fit the model's context window; compacting and retrying.");
         self.reduce(threshold, true, ui, cancel).await
     }
+
+    /// The error for a request that is too long whatever is compacted. A
+    /// prompt no request has carried leaves the conversation again, so that a
+    /// shorter one can take its place.
+    pub(super) fn still_too_long(&mut self, error: anyhow::Error) -> anyhow::Error {
+        if self.compact_threshold().is_none() {
+            return error;
+        }
+        let last = self.items.len().saturating_sub(1);
+        let unsent = self.submitted == last
+            && self
+                .items
+                .last()
+                .is_some_and(|i| super::carry::prompt_text(i).is_some());
+        if !unsent {
+            return error.context("Still too long after compacting");
+        }
+        // Only a transcript that starts with a summary can be saved anew.
+        if matches!(self.items[0], Item::Compaction { .. }) {
+            let mut items = std::mem::take(&mut self.items);
+            items.pop();
+            let (turns, tools) = (self.stats.turns, self.stats.tools.clone());
+            self.compaction_phase(CompactionPhase::Start {
+                summarized: 0,
+                kept: items.len(),
+            });
+            for item in items {
+                self.push(item);
+            }
+            self.compaction_phase(CompactionPhase::End);
+            (self.stats.turns, self.stats.tools) = (turns, tools);
+            self.submitted = self.items.len();
+            self.context_estimated = true;
+            self.sync_estimate();
+            self.compaction.prompt_returned = true;
+        }
+        error.context("Still too long after compacting; shorten your message and send it again")
+    }
+
+    /// Whether the turn that just failed gave its prompt back (once).
+    pub fn take_prompt_returned(&mut self) -> bool {
+        std::mem::take(&mut self.compaction.prompt_returned)
+    }
 }
 
 #[cfg(test)]
@@ -1109,7 +1299,7 @@ mod tests {
     use crate::agent::TurnEnd;
     use crate::provider::{EventSink, Provider};
     use crate::session::Session;
-    use crate::types::Response;
+    use crate::types::{Request, Response};
 
     #[tokio::test]
     async fn compaction_preserves_unsent_tail_on_resume_and_after_manual_compact() {
@@ -1694,6 +1884,17 @@ mod tests {
     }
 
     #[test]
+    fn the_environment_threshold_is_10_to_80() {
+        assert_eq!(env_percent(None).unwrap(), 0);
+        assert_eq!(env_percent(Some(" 10 ")).unwrap(), 10);
+        assert_eq!(env_percent(Some("80")).unwrap(), 80);
+        for bad in ["9", "81", "0", "300", "half", "50%"] {
+            let e = env_percent(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("from 10 to 80") && e.contains(bad), "{e}");
+        }
+    }
+
+    #[test]
     fn prune_cut_moves_in_chunks_and_spares_the_newest_turns() {
         let cut = |n| {
             prune_cut(
@@ -2068,6 +2269,300 @@ mod tests {
             .expect("the overflow error");
         assert!(format!("{err:#}").contains("prompt is too long"));
         assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    fn too_long() -> anyhow::Error {
+        crate::provider::sse::HttpError {
+            status: 400,
+            retry_after: None,
+            plan_quota: false,
+            message: "prompt is too long".into(),
+        }
+        .into()
+    }
+
+    fn says_done(text: &str) -> Item {
+        Item::Assistant { text: text.into() }
+    }
+
+    #[tokio::test]
+    async fn what_a_summary_replaces_is_saved_and_later_summaries_add_to_it() {
+        let written = [
+            "## Decisions\n- Keep the `lexer` (T1)",
+            "## Decisions\n- Drop the parser (T2)",
+        ];
+        let (provider, log) = fake(move |_, n| Ok(says(written[n], 100)));
+        let mut agent = agent_with(provider);
+        let home = tempfile::tempdir().unwrap();
+        Arc::make_mut(&mut agent.permissions).path = home.path().join("permissions.json");
+        agent.session = Some(Session::create(home.path(), &agent.cwd, "fake").unwrap());
+        let live = CancellationToken::new();
+        let web = crate::taint::Label::Web("evil.example".into());
+        let long = format!("Kept the lexer. {}", "z".repeat(5_000));
+
+        agent.push(Item::user("look at the lexer"));
+        agent.push(call(
+            "c",
+            "bash",
+            serde_json::json!({"command": "cat lexer"}),
+        ));
+        agent.push(Item::ToolResult {
+            id: "c".into(),
+            output: "lexer source".into(),
+            is_error: true,
+            labels: vec![web],
+        });
+        agent.push(says_done(&long));
+        agent.submitted = agent.items.len();
+        assert!(agent.compact(&mut QuietUi, &live).await.unwrap());
+        let Item::Compaction { summary } = &agent.items[0] else {
+            panic!("no summary");
+        };
+        assert!(
+            summary.starts_with("## Decisions\n- [D1] Keep the `lexer` (T1)\n"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("\n- T1 bash: cat lexer (failed)"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("<final_reply>\nKept the lexer."),
+            "{summary}"
+        );
+        assert!(summary.contains("[clipped; M1 has all of it]"), "{summary}");
+        let first = summary.clone();
+
+        let id = agent.session.as_ref().unwrap().id.clone();
+        let key = crate::tools::artifacts::session_key(Some(&id));
+        let read = |id: &str| {
+            crate::tools::artifacts::read(home.path(), &key, id, 0, 50_000, None).unwrap()
+        };
+        assert!(read("T1").contains("lexer source") && read("T1").contains("evil.example"));
+        assert!(read("M1").contains("look at the lexer") && read("M1").contains(&long));
+
+        agent.push(Item::user("now the parser"));
+        agent.push(call(
+            "c",
+            "bash",
+            serde_json::json!({"command": "cat parser"}),
+        ));
+        agent.push(result("c", "parser source", false));
+        agent.push(says_done("Dropped it."));
+        agent.submitted = agent.items.len();
+        assert!(agent.compact(&mut QuietUi, &live).await.unwrap());
+        let Item::Compaction { summary } = &agent.items[0] else {
+            panic!("no summary");
+        };
+        // The first entry is untouched although the model didn't repeat it.
+        assert!(
+            summary.starts_with(
+                "## Decisions\n- [D1] Keep the `lexer` (T1)\n- [D2] Drop the parser (T2)\n"
+            ),
+            "{summary}"
+        );
+        assert_eq!(summary.matches(crate::agent::records::HEADING).count(), 1);
+        for reply in [
+            "<final_reply>\nKept the lexer.",
+            "<final_reply>\nDropped it.",
+        ] {
+            assert!(summary.contains(reply), "{summary}");
+        }
+        assert!(read("T2").contains("parser source") && read("M2").contains("Dropped it."));
+        assert!(read("L1").contains(&first[..40]) && read("T1").contains("lexer source"));
+        assert_eq!(log.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn kept_turns_lose_thinking_that_is_bound_to_what_was_replaced() {
+        use crate::provider::anthropic::{is_signed_thinking, wire_messages, Reasoning};
+        struct Named(Box<dyn Provider>, &'static str);
+        #[async_trait::async_trait]
+        impl Provider for Named {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn model(&self) -> &str {
+                self.1
+            }
+            fn set_model(&mut self, _: String) {}
+            fn fork(&self) -> Box<dyn Provider> {
+                Box::new(Named(self.0.fork(), self.1))
+            }
+            async fn stream(&self, req: Request<'_>, sink: EventSink<'_>) -> Result<Response> {
+                // Without the turn's tools the thinking is invalid here too.
+                let signed = req.items.iter().any(is_signed_thinking);
+                assert_eq!(signed, self.1 == "claude-opus-4-8");
+                self.0.stream(req, sink).await
+            }
+        }
+        for (model, kept) in [("claude-opus-5-6", false), ("claude-opus-4-8", true)] {
+            let (provider, _) = fake(|_, _| Ok(says("SUMMARY", 100)));
+            let mut agent = agent_with(Box::new(Named(provider, model)));
+            agent.context_window = 100_000;
+            for n in 0..8 {
+                agent.push(Item::user(format!("prompt {n}")));
+                agent.push(Item::Reasoning {
+                    id: Some("thinking".into()),
+                    summary: "hm".into(),
+                    encrypted: Some("signature".into()),
+                });
+                agent.push(says_done("answer"));
+            }
+            agent.submitted = agent.items.len();
+            let live = CancellationToken::new();
+            assert!(agent.compact(&mut QuietUi, &live).await.unwrap());
+            assert!(agent.items.len() > 1, "no turn was kept");
+            let sent =
+                serde_json::to_string(&wire_messages(&agent.items, Reasoning::Signed)).unwrap();
+            assert_eq!(sent.contains("signature"), kept, "{model}: {sent}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_replaced_when_it_cannot_be_saved() {
+        let (provider, _) = fake(|_, _| Ok(says("SUMMARY", 100)));
+        let mut agent = agent_with(provider);
+        let home = tempfile::tempdir().unwrap();
+        Arc::make_mut(&mut agent.permissions).path = home.path().join("permissions.json");
+        agent.session = Some(Session::create(home.path(), &agent.cwd, "fake").unwrap());
+        std::fs::write(home.path().join("artifacts"), "not a folder").unwrap();
+        agent.push(Item::user("one"));
+        agent.push(says_done("answer"));
+        agent.submitted = agent.items.len();
+        let before = agent.items.clone();
+        let error = agent
+            .compact(&mut QuietUi, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("saving M1"), "{error:#}");
+        assert_eq!(agent.items, before);
+    }
+
+    /// Compact a conversation of these prompts by hand: how many items stay
+    /// after the summary, and how many requests it took.
+    async fn compact_by_hand(window: u64, prompts: Vec<String>) -> (usize, usize) {
+        let (provider, log) = fake(|_, _| Ok(says("SUMMARY", 100)));
+        let mut agent = agent_with(provider);
+        agent.context_window = window;
+        for prompt in prompts {
+            agent.push(Item::user(prompt));
+            agent.push(says_done("answer"));
+        }
+        let before = agent.items.clone();
+        let live = CancellationToken::new();
+        assert!(agent.compact(&mut QuietUi, &live).await.unwrap());
+        let asked = log.lock().unwrap().len();
+        assert!(matches!(agent.items[0], Item::Compaction { .. }));
+        let kept = agent.items.len() - 1;
+        assert_eq!(agent.items[1..], before[before.len() - kept..]);
+        (kept, asked)
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_keeps_the_newest_turns_that_fit() {
+        let short = |n: usize| -> Vec<String> { (0..n).map(|i| format!("question {i}")).collect() };
+        // At most four turns, and never the oldest.
+        assert_eq!(compact_by_hand(100_000, short(6)).await, (8, 1));
+        assert_eq!(compact_by_hand(100_000, short(3)).await, (4, 1));
+        assert_eq!(compact_by_hand(100_000, short(1)).await, (0, 1));
+        // A turn past the room ends the kept part: 40% of a fifth of 10,000.
+        let mut long = short(4);
+        long[2] = "word ".repeat(2_000);
+        assert_eq!(compact_by_hand(10_000, long).await, (2, 1));
+
+        // A lone summary is not summarized again.
+        let (provider, log) = fake(|_, _| anyhow::bail!("unused"));
+        let mut agent = agent_with(provider);
+        agent.push(Item::Compaction {
+            summary: "S".into(),
+        });
+        let mut ui = NoticeCatch(Vec::new());
+        let live = CancellationToken::new();
+        assert!(agent.compact(&mut ui, &live).await.unwrap());
+        assert!(log.lock().unwrap().is_empty() && ui.0[0].contains("Nothing to compact"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_automatic_compaction_keeps_the_conversation_and_the_turn() {
+        let (provider, log) = fake(|seen, _| {
+            if seen.is_summary() {
+                anyhow::bail!("the summary model is down")
+            }
+            let n = seen.items.len();
+            Ok(if n < 6 {
+                reply(vec![call(&n.to_string(), "nothing", serde_json::json!({}))])
+            } else {
+                says("done", 900)
+            })
+        });
+        let mut agent = agent_with(provider);
+        agent.push(Item::user("first"));
+        agent.push(says_done("ok"));
+        agent.submitted = 2;
+        agent.context_tokens = 900;
+        let mut ui = NoticeCatch(Vec::new());
+        let end = agent
+            .turn(Item::user("go on"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(end, TurnEnd::Done));
+        assert_eq!(agent.items[0], Item::user("first"));
+        assert_eq!(agent.items.last(), Some(&says_done("done")));
+        // One attempt for the turn's three requests, and one notice.
+        let summaries = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.is_summary())
+            .count();
+        assert_eq!(summaries, 1);
+        let told = ui.0.iter().filter(|n| n.contains("Could not compact"));
+        assert_eq!(told.count(), 1, "{:?}", ui.0);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_too_long_after_compacting_is_given_back() {
+        let (provider, _) = fake(|seen, _| {
+            if seen.is_summary() {
+                return Ok(says("SUMMARY", 100));
+            }
+            let long = |i: &Item| matches!(i, Item::User { text, .. } if text.starts_with("huge"));
+            if seen.items.iter().any(long) {
+                return Err(too_long());
+            }
+            Ok(says("fine", 100))
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = agent_with(provider);
+        agent.context_window = 10_000;
+        agent.session = Some(Session::create(dir.path(), &agent.cwd, "fake").unwrap());
+        agent.push(Item::user("first"));
+        agent.push(says_done("ok"));
+        agent.submitted = 2;
+        let live = CancellationToken::new();
+        let err = agent
+            .turn(Item::user("huge paste"), &mut QuietUi, live.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains("shorten your message"),
+            "{err:#}"
+        );
+        assert!(agent.take_prompt_returned() && !agent.take_prompt_returned());
+        assert!(!agent.items.contains(&Item::user("huge paste")));
+        assert!(matches!(agent.items[0], Item::Compaction { .. }));
+        // The conversation goes on, now and after a resume.
+        agent
+            .turn(Item::user("short"), &mut QuietUi, live)
+            .await
+            .unwrap();
+        let id = agent.session.as_ref().unwrap().id.clone();
+        drop(agent.session.take());
+        let (_, _, loaded) = crate::session::load(dir.path(), &id, &agent.cwd).unwrap();
+        assert_eq!(loaded, agent.items);
+        assert!(loaded.ends_with(&[Item::user("short"), says_done("fine")]));
     }
 
     /// The summary request carries what the trailing note shows but the

@@ -32,6 +32,7 @@ mod instance;
 mod limits;
 mod login;
 mod mcp;
+mod mcp_call;
 mod mcp_cli;
 mod mcp_client;
 mod mcp_features;
@@ -143,7 +144,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/provider", "choose the default provider for new sessions: /provider [NAME]"),
     ("/theme", "pick a color theme; /theme NAME sets it"),
     ("/fork", "continue in a copy of this conversation, leaving the original as it is"),
-    ("/mcp", "MCP servers and tools: /mcp [list|add|remove|reload|path|connect|disconnect|login|logout|trust|resource|prompt]"),
+    ("/mcp", "MCP servers: a menu, or /mcp [list|show|add|remove|login|logout|approve|reject|connect|disconnect|reload|path|trust|resource|prompt]"),
     ("/memory", "saved memories; /memory remove N forgets one"),
     (
         "/background",
@@ -287,7 +288,24 @@ fn env_permission_mode() -> Option<String> {
 async fn run() -> Result<()> {
     // Kept for relaunching after an auto-upgrade (Ctrl+G).
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let mut cli = Cli::parse();
+    let mut cli = Cli::try_parse().unwrap_or_else(|e| {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(json) = mcp_cli::usage_json(&args, &e) {
+            println!("{json}");
+            std::process::exit(2);
+        }
+        e.exit()
+    });
+    // Runs inside a sandboxed command: before anything reads or writes files.
+    if let Some(Command::Mcp {
+        action: mcp_cli::McpCommand::Call { words },
+    }) = &cli.command
+    {
+        return match mcp_call::main(words) {
+            0 => Ok(()),
+            status => Err(Exit(status).into()),
+        };
+    }
     if let Some((word, name)) = cli.misspelled_command() {
         eprintln!(
             "nyq: unknown command `{word}`; did you mean `{name}`? (`nyq ask {word}` sends it as a prompt)"
@@ -314,6 +332,7 @@ async fn run() -> Result<()> {
         color_warnings.push(format!("theme: {e:#}; using nyq's own colors"));
     }
     let trust_repo = cli.trust_repo || user_settings.ci_trust_repo;
+    agent::start_auto_compact(user_settings.auto_compact)?;
     settings::install(user_settings);
     prompt::configure_ci_instructions(profiles::is_ci(), trust_repo);
     if profiles::is_ci() && crate::git_repo::local_extraheader_present(&cwd) {
@@ -929,11 +948,12 @@ async fn converse(
     let screen = tui.screen.clone();
     mcp.on_change(move |mcp| {
         let commands = mcp_features::prompt_commands(mcp);
-        screen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .editor
-            .set_mcp_commands(commands);
+        let attention = mcp.attention();
+        let mut s = screen.lock().unwrap_or_else(|e| e.into_inner());
+        s.editor.set_mcp_commands(commands);
+        s.footer.mcp = attention;
+        s.update_mcp(|entry| mcp_slash::update_entry(mcp, entry));
+        s.redraw();
     });
     // Extensions start in the background; their commands and status
     // segments appear as they come up.
@@ -957,6 +977,9 @@ async fn converse(
     tui.screen()
         .editor
         .set_mcp_commands(mcp_features::prompt_commands(mcp));
+    tui.screen()
+        .editor
+        .set_mcp_servers(servers.iter().map(|s| s.name.clone()).collect());
     hooks::session_start(
         agent,
         if resumed.is_some() {
@@ -1096,6 +1119,9 @@ async fn converse(
             && skill_invoke::leading(skills, &line, is_known).is_none()
             && !slash::is_prompt(&line, is_known);
         let first = line.split_whitespace().next().unwrap_or("");
+        if !is_command {
+            mcp_slash::refresh_config(mcp, agent, servers).await;
+        }
         // An MCP prompt's messages become the turn's text.
         let mut turn_text = line.clone();
         if is_command && !known.contains(first) && ext.has_command(first) {
@@ -1252,7 +1278,15 @@ async fn converse(
                 agent.session.as_ref().map(|s| s.path.as_path()),
                 started_at,
             )),
-            Err(e) => ui::error(&format!("{e:#}")),
+            Err(e) => {
+                ui::error(&format!("{e:#}"));
+                if agent.take_prompt_returned() {
+                    let mut s = tui.screen();
+                    let queued = s.editor.text();
+                    s.editor.set_text(format!("{line}\n\n{queued}").trim_end());
+                    s.redraw();
+                }
+            }
         }
         // Keep queue order: a slash command is a barrier, so a later message
         // does not run before it, and an earlier message is not held behind it.
@@ -1666,6 +1700,9 @@ async fn print_mode(
         }
         if profiles::feature("extensions") {
             ext.start();
+        }
+        if !plain.quiet && mcp_client::ConsoleElicitor::available() {
+            mcp.set_elicitor(std::sync::Arc::new(mcp_client::ConsoleElicitor));
         }
         mcp_slash::connect_profile_servers(mcp, agent, servers, true).await?;
         mcp_features::sync(agent, mcp);

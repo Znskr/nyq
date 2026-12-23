@@ -402,6 +402,7 @@ fn segment(kind: Kind, text: &str) -> String {
             None => paint(fg(GRAY), &text),
         },
         Kind::Title => paint(fg(GRAY), &text),
+        Kind::Mcp => paint(fg(YELLOW), &text),
         Kind::Provider | Kind::Tokens | Kind::Folder | Kind::Extension => paint(fg(FAINT), &text),
     }
 }
@@ -413,6 +414,7 @@ fn drop_rank(kind: Kind) -> u8 {
         Kind::Tokens => 1,
         Kind::Provider => 2,
         Kind::Extension => 3,
+        Kind::Mcp => 9,
         Kind::Folder => 4,
         Kind::Branch => 5,
         Kind::Sandbox => 6,

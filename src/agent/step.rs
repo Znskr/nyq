@@ -352,6 +352,8 @@ impl Agent {
         self.task.turn_deadline = max_seconds
             .and_then(|secs| turn_started.checked_add(std::time::Duration::from_secs(secs)));
         self.task.time_final = false;
+        self.compaction.retry_at = 0;
+        self.take_prompt_returned();
         // A Stop hook may keep the turn going once.
         let mut stop_continued = false;
         // Failing calls by (tool, arguments), to stop the model looping on one.
@@ -425,9 +427,12 @@ impl Agent {
             // W9: `submit` for a typed task; the `intent` field.
             self.task_specs(&mut specs);
             let system = self.request_system(continue_note);
-            // Older items as pruned by compaction (tier 1), then the note.
+            // Older items as pruned by compaction (tier 1), with the images
+            // that fit, then the note.
             let projected = super::compact::project(&self.items, &self.compaction);
+            let projected = self.fit_images(projected);
             let items = with_trailing_note(&projected, &self.trailing_note());
+            let sent_images = super::images::carried(&items);
             if let Some(notice) = self.provider.take_notice() {
                 ui.notice(&notice);
             }
@@ -527,14 +532,24 @@ impl Agent {
             self.record_failed_attempt(&result, &partial);
             let response = match result {
                 Ok(response) => response,
+                // Refused for its size: leave out images before compacting.
+                Err(e)
+                    if super::images::is_size_rejection(&e) && self.fewer_images(sent_images) =>
+                {
+                    ui.notice("The provider refused the request as too large; retrying with fewer images.");
+                    continue;
+                }
                 // Too long for the context window: compact, then retry once.
                 Err(e) if !overflow_retried && super::compact::is_context_overflow(&e) => {
                     overflow_retried = true;
                     match self.recover_overflow(raw, ui, &cancel).await? {
                         Reduced::Cancelled => return Ok(TurnEnd::Cancelled),
                         Reduced::Smaller => continue,
-                        Reduced::Unchanged => return Err(e),
+                        Reduced::Unchanged => return Err(self.still_too_long(e)),
                     }
+                }
+                Err(e) if super::compact::is_context_overflow(&e) => {
+                    return Err(self.still_too_long(e))
                 }
                 // The server does not take the raised limit: nothing ran, so
                 // go back to its own default.
@@ -1133,6 +1148,18 @@ mod tests {
         agent.tools.add(Box::new(tool));
         agent.task.step_cap = Some(None);
         agent.task.time_cap = Some(Some(2));
+        // The first turn of the process loads what later ones reuse; that must
+        // not count against the two seconds here.
+        scripted(vec![reply(vec![Item::Assistant {
+            text: "ready".into(),
+        }])])
+        .turn(
+            Item::user("warm up"),
+            &mut NoticeCatch(Vec::new()),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         let mut ui = NoticeCatch(Vec::new());
         let end = agent
             .turn(Item::user("go"), &mut ui, CancellationToken::new())

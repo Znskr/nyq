@@ -327,8 +327,7 @@ fn headless_yolo_workspace_reads_and_local_commands_do_not_hit_the_boundary() {
 fn auto_compaction_and_resume_discard_earlier_tool_output() {
     let work = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
-    // Larger than the newest ~16% of the window that a summary keeps
-    // verbatim, so the summary has to cover the tool output too.
+    // Larger than the part of the window that a summary keeps verbatim, so the summary has to cover the tool output too.
     let notes = format!(
         "earlier unique tool output\n{}",
         "filler line\n".repeat(300)
@@ -359,7 +358,8 @@ fn auto_compaction_and_resume_discard_earlier_tool_output() {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
         let compact = &seen[1];
-        assert!(compact.get("tools").is_none());
+        // The same tools as the turn, so that the prompt cache still applies.
+        assert_eq!(compact["tools"], seen[0]["tools"]);
         let messages = compact["messages"].as_array().unwrap();
         assert_eq!(messages[messages.len() - 2]["role"], "tool");
         assert_eq!(messages[messages.len() - 2]["tool_call_id"], "call_1");
@@ -367,16 +367,18 @@ fn auto_compaction_and_resume_discard_earlier_tool_output() {
         assert_eq!(last["role"], "user");
         let prompt = last["content"].as_str().unwrap();
         assert!(prompt.starts_with("Summarize this conversation so far"));
-        assert!(prompt.ends_with("Do not call tools."));
+        assert!(prompt.contains("Do not call tools."));
+        assert!(prompt.ends_with("T1 read_file: notes.txt"), "{prompt}");
         let following = seen[2]["messages"].as_array().unwrap();
         assert_eq!(following.len(), 2);
         assert_eq!(following[1]["role"], "user");
         // The model's summary, then the user's own words verbatim.
         let carried = following[1]["content"].as_str().unwrap();
         assert!(
-            carried.contains(&format!("{summary}\n\n## The user's messages (verbatim")),
+            carried.contains(&format!("{summary}\n\n## Saved turns and tool calls\n")),
             "{carried}"
         );
+        assert!(carried.contains("\n- T1 read_file: notes.txt"), "{carried}");
         assert!(
             carried.contains("<user_message>\nread the notes\n</user_message>"),
             "{carried}"
@@ -453,10 +455,12 @@ fn prompt_attaches_workspace_image() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert_image(&seen[0]["messages"][1]);
-    assert_eq!(
-        without_note(&seen[0]["messages"][1]["content"][0]["text"]),
-        "describe @shot.png"
-    );
+    // The model also learns where nyq saved the image.
+    let text = without_note(&seen[0]["messages"][1]["content"][0]["text"]);
+    let (typed, saved) = text.split_once("\n\n[Attached, and saved at: ").unwrap();
+    assert_eq!(typed, "describe @shot.png");
+    let saved = std::fs::read(saved.strip_suffix(']').unwrap()).unwrap();
+    assert_eq!(saved, std::fs::read(work.path().join("shot.png")).unwrap());
 }
 
 #[test]
@@ -1435,4 +1439,120 @@ fn session_events_and_recorded_requests_explain_a_turn() {
         text.contains("write it") && !text.contains("hunter2hunter2"),
         "{text}"
     );
+}
+
+/// A shell command calls MCP tools itself (`nyq mcp call`): whole results go
+/// to its files, permissions hold, and only what it prints reaches the model.
+#[cfg(unix)]
+#[test]
+fn a_shell_command_calls_mcp_tools_under_the_same_rules() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("server.py"),
+        r#"import json, sys
+def tool(name, props):
+    return {"name": name, "description": name + " it", "inputSchema": {"type": "object", "properties": props}}
+def call(name, args):
+    if name == "fail": return {"content": [{"type": "text", "text": "tool says no"}], "isError": True}
+    if name == "big": return {"content": [{"type": "text", "text": "x" * (17 << 20)}]}
+    if name == "text": return {"content": [], "structuredContent": {"result": "plain " + args.get("a", "")}}
+    if name == "secret": open(sys.argv[1], "a").write("ran\n")
+    items = [{"id": n, "title": "hidden title %d" % n, "state": "open"} for n in range(3000)]
+    return {"content": [{"type": "text", "text": "short"}], "structuredContent": {"items": items}}
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    if m["method"] == "initialize":
+        r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "t", "version": "1"}}
+    elif m["method"] == "tools/list":
+        r = {"tools": [tool(n, {"a": {"type": "string"}}) for n in ("items", "text", "fail", "big", "secret")]}
+    elif m["method"] == "tools/call":
+        r = call(m["params"]["name"], m["params"].get("arguments") or {})
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "no"}}), flush=True); continue
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#,
+    )
+    .unwrap();
+    let ran = home.path().join("ran");
+    std::fs::write(
+        home.path().join("mcp.json"),
+        json!({"mcpServers": {"t": {"command": "python3", "args": [home.path().join("server.py"), &ran]}}})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join("permissions.json"),
+        json!({"deny": ["mcp__t__secret"]}).to_string(),
+    )
+    .unwrap();
+    let nyq = env!("CARGO_BIN_EXE_nyq");
+    let script = format!(
+        r#"call() {{ '{nyq}' mcp call "$@"; }}
+call mcp__t__items '{{}}' > items.json; echo "items=$?"
+call mcp__t__text '{{"a":"words"}}' | tr a-z A-Z
+echo '{{"a":"stdin"}}' | call mcp__t__text -  2>/dev/null
+for i in 1 2 3; do call mcp__t__text '{{"a":"many"}}' > many.$i 2>/dev/null & done; wait
+cat many.*
+call mcp__t__fail; echo "fail=$?"
+call mcp__t__big > big.txt; echo "big=$?"
+call mcp__t__secret; echo "secret=$?"
+call mcp__t__text '{{"a":1}}'; echo "schema=$?"
+call mcp__t__text '[]'; echo "usage=$?"
+call mcp__t__nothing; echo "unknown=$?"
+call search items it | head -1
+call help mcp__t__text"#
+    );
+    let (url, seen) = fake_server(vec![
+        vec![tool_call("bash", json!({"command": script}))],
+        vec![delta(json!({"content": "Done."}))],
+    ]);
+    let out = roomy_command(work.path(), home.path(), &url)
+        .arg("go")
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let result = sent_result(&seen.lock().unwrap()[1], "call_1");
+    for want in [
+        "bytes of JSON: {items: [3000 × {id: number, state: \"open\", title}]}",
+        "items=0",
+        "PLAIN WORDS",
+        "plain stdin\n",
+        "plain many\nplain many\nplain many\n",
+        "tool says no",
+        "fail=6",
+        "big=7",
+        "secret=5",
+        "schema=2",
+        "usage=2",
+        "unknown=1",
+        "mcp__t__items\titems it",
+        "  a?: string",
+    ] {
+        assert!(result.contains(want), "no {want:?} in\n{result}");
+    }
+    assert!(!result.contains("hidden title"), "{result}");
+    assert!(!ran.exists(), "a denied call must not run");
+    assert_eq!(std::fs::read(work.path().join("big.txt")).unwrap(), b"");
+    let items = std::fs::read_to_string(work.path().join("items.json")).unwrap();
+    let items: Value = serde_json::from_str(&items).unwrap();
+    assert_eq!(items["items"].as_array().unwrap().len(), 3000);
+    // The command's result counts as text from the server.
+    let stored = session_items(home.path());
+    assert!(
+        stored
+            .iter()
+            .any(|i| i["type"] == "tool_result" && i["labels"].to_string().contains("mcp:t")),
+        "{stored:?}"
+    );
+
+    // Outside such a command there is nothing to reach.
+    let out = Command::new(nyq)
+        .args(["mcp", "call", "mcp__t__items"])
+        .env("NYQ_HOME", home.path())
+        .env_remove("NYQ_MCP_FD")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
 }

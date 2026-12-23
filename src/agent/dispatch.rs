@@ -12,7 +12,7 @@ use super::ask::{ask_user, questions};
 use super::permission_rules::{grant_rule_in, inside, inside_any, rule_label};
 use super::{Agent, Approval, ApprovalRequest, Ui, ASK_USER};
 use crate::permissions::Decision;
-use crate::tools::{Registry, ToolCtx, ToolOutput};
+use crate::tools::{ToolCtx, ToolOutput};
 use crate::types::Item;
 
 /// A failing call repeated this many times gets told to change approach.
@@ -375,12 +375,12 @@ impl Prepared {
 }
 
 async fn run_ready(
-    tools: &Registry,
+    tool: Option<&dyn crate::tools::Tool>,
     ready: &Ready,
     ctx: &ToolCtx,
     cancel: &CancellationToken,
 ) -> ToolOutput {
-    let Some(tool) = tools.get(&ready.name) else {
+    let Some(tool) = tool else {
         return ToolOutput::err(format!("Unknown tool `{}`.", ready.name));
     };
     // All nyq-managed workspace mutations share a writer lease. Approvals
@@ -451,6 +451,21 @@ async fn run_ready(
     out
 }
 
+/// The result of a command that ran again under another sandbox policy.
+fn second_run(mut first: ToolOutput, mut second: ToolOutput) -> ToolOutput {
+    // Both runs count: either may have changed files or read untrusted text.
+    first.undo.append(std::mem::take(&mut second.undo));
+    second.undo = first.undo;
+    second.changed |= first.changed;
+    if let Some(earlier) = first.provenance {
+        let p = second.provenance.get_or_insert_with(Default::default);
+        p.labels.extend(earlier.labels);
+        p.writes.extend(earlier.writes);
+    }
+    second.content.push_str(SANDBOX_RETRIED);
+    second
+}
+
 /// Await `work` while the rest of the wave keeps running; what finishes
 /// meanwhile is kept in order in `early`.
 async fn alongside<T>(
@@ -468,6 +483,9 @@ async fn alongside<T>(
         }
     }
 }
+
+#[path = "command_calls.rs"]
+mod command_calls;
 
 impl Agent {
     /// The call's tentative wave footprint from its raw arguments. Calls
@@ -1080,14 +1098,51 @@ impl Agent {
             }
         }
         let mut outs = Vec::new();
-        {
+        // A shell command runs alone, so it can use the agent meanwhile.
+        let alone = match prepared {
+            [Prepared::Run(ready)] if self.takes_calls(ready) => Some(ready),
+            _ => None,
+        };
+        if let Some(ready) = alone {
+            let started = std::time::Instant::now();
+            ui.tool_start(&ready.name, &ready.summary);
+            let mut n = 0;
+            let mut out = self
+                .run_taking_calls(ready, &ready.ctx, &mut n, ui, cancel)
+                .await;
+            ready.ms.store(
+                started.elapsed().as_millis() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            if out.sandbox_denied && !cancel.is_cancelled() {
+                let command = ready.args["command"].as_str().unwrap_or_default();
+                let choice = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    choice = ui.sandbox_retry(command, &ready.summary, &ready.ctx.sandbox) => choice,
+                };
+                if let Some((policy, keep)) = choice {
+                    let policy = std::sync::Arc::new(policy);
+                    if keep {
+                        self.sandbox = policy.clone();
+                    }
+                    let mut ctx = ready.ctx.clone();
+                    ctx.sandbox = policy;
+                    let second = self.run_taking_calls(ready, &ctx, &mut n, ui, cancel).await;
+                    out = second_run(out, second);
+                }
+            }
+            ui.tool_end(&ready.name, &out);
+            outs.push((out, ready.touched(), Some(ready.footprint.clone())));
+        } else {
             let tools = &self.tools;
             let mut running: futures::stream::FuturesOrdered<_> = prepared
                 .iter()
                 .filter_map(|p| match p {
                     Prepared::Run(ready) => Some(async move {
                         let started = std::time::Instant::now();
-                        let out = run_ready(tools, ready, &ready.ctx, cancel).await;
+                        let out =
+                            run_ready(tools.get(&ready.name), ready, &ready.ctx, cancel).await;
                         ready.ms.store(
                             started.elapsed().as_millis() as u64,
                             std::sync::atomic::Ordering::Relaxed,
@@ -1128,14 +1183,9 @@ impl Agent {
                                 }
                                 let mut ctx = ready.ctx.clone();
                                 ctx.sandbox = policy;
-                                let again = run_ready(tools, ready, &ctx, cancel);
-                                let mut second = alongside(again, &mut running, &mut early).await;
-                                // Both runs count: either may have changed files.
-                                out.undo.append(std::mem::take(&mut second.undo));
-                                second.undo = std::mem::take(&mut out.undo);
-                                second.changed |= out.changed;
-                                second.content.push_str(SANDBOX_RETRIED);
-                                out = second;
+                                let again = run_ready(tools.get(&ready.name), ready, &ctx, cancel);
+                                let second = alongside(again, &mut running, &mut early).await;
+                                out = second_run(out, second);
                             }
                         }
                         ui.tool_end(&ready.name, &out);
@@ -1220,11 +1270,16 @@ impl Agent {
                 out.content = format!("{banner}\n{}", out.content);
             }
         }
+        let mut taint = ready.taint.clone();
+        if ready.name == "bash" {
+            // What its MCP calls returned may be in the files it wrote.
+            taint.extend(provenance.labels.iter().cloned());
+        }
         self.taint.note_writes(
             &ready.name,
             &ready.args,
             &out.content,
-            &ready.taint,
+            &taint,
             &ready.footprint.writes,
             &self.cwd,
             self.permissions.taint.trust(),
@@ -1435,6 +1490,7 @@ impl Agent {
                     .as_ref()
                     .is_some_and(|s| crate::orchestration::enabled(&s.id))
             }),
+            line: None,
         };
         let summary_of = |args: &Value| {
             if meta {
@@ -1537,6 +1593,12 @@ impl Agent {
             {
                 needs_approval = false;
             }
+        }
+        // `vision` sends the images to another model.
+        if name == crate::tools::image::VISION
+            && self.permission_mode == crate::permissions::Mode::Ask
+        {
+            needs_approval = true;
         }
         // Shell commands: read-only pipelines run without asking (and run as
         // the rebuilt, hardened command); auto mode skips the classifier for
@@ -2122,6 +2184,7 @@ parameters: {}",
 mod tests {
     use super::*;
     use crate::agent::test_support::*;
+    use crate::tools::Registry;
     use crate::types::{Response, StreamEvent, Usage};
 
     #[test]

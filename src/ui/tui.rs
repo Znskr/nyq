@@ -160,6 +160,8 @@ pub struct Footer {
     pub title: String,
     /// Status texts set by extensions (`status/set`).
     pub extensions: Vec<String>,
+    /// MCP servers that need the user (`linear needs login`).
+    pub mcp: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -395,6 +397,9 @@ pub struct Screen {
     /// stops), and when the current wait began.
     paused: Duration,
     pause_start: Option<Instant>,
+    /// The running compaction: the share written and when it began. The turn
+    /// clock stops meanwhile.
+    compacting: Option<(u8, Instant)>,
     /// This turn's tool calls by kind, and its tokens (in, out).
     tally: Vec<(&'static str, usize)>,
     turn_tokens: (u64, u64),
@@ -425,6 +430,7 @@ pub struct Screen {
     skills: Option<super::skills_menu::SkillsMenu>,
     /// The `/tools` menu (with `--debug`).
     tools_menu: Option<super::tools_menu::ToolsMenu>,
+    mcp_menu: Option<super::mcp_menu::McpMenu>,
     /// Everything shown so far, for the transcript viewer.
     pub log: super::transcript::Log,
     viewer: Option<super::transcript::Viewer>,
@@ -855,6 +861,7 @@ impl Screen {
             busy: None,
             paused: Duration::ZERO,
             pause_start: None,
+            compacting: None,
             tally: Vec::new(),
             turn_tokens: (0, 0),
             thinking_since: None,
@@ -878,6 +885,7 @@ impl Screen {
             keys: super::keys::current(),
             skills: None,
             tools_menu: None,
+            mcp_menu: None,
             log: Default::default(),
             viewer: None,
             review: None,
@@ -1081,6 +1089,7 @@ impl Screen {
         self.close_themes();
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.instances = Some(InstanceMenu {
             selected: self.instance,
             armed: None,
@@ -1148,6 +1157,7 @@ impl Screen {
             || self.help.is_some()
             || self.skills.is_some()
             || self.tools_menu.is_some()
+            || self.mcp_menu.is_some()
             || self.viewer.is_some()
     }
 
@@ -1388,14 +1398,21 @@ impl Screen {
             rows.push(self.classic_working_line(label, *start));
         } else if let Some((label, start)) = &self.busy {
             let mut facts = vec![chrome::clock(self.working_time(*start).as_secs())];
-            if self.turn_tokens != (0, 0) {
+            let progress = self.compaction_progress();
+            if let Some((_, took)) = &progress {
+                facts = vec![took.clone()];
+            }
+            let label = progress.as_ref().map_or(label, |(label, _)| label);
+            if progress.is_some() {
+                // The turn's own numbers stand still.
+            } else if self.turn_tokens != (0, 0) {
                 facts.push(format!(
                     "↑{} ↓{}",
                     tokens(self.turn_tokens.0),
                     tokens(self.turn_tokens.1)
                 ));
             }
-            if !self.tally.is_empty() {
+            if progress.is_none() && !self.tally.is_empty() {
                 facts.push(tally_text(&self.tally));
             }
             let detail = if self.live_block == Block::Reasoning {
@@ -1664,14 +1681,21 @@ impl Screen {
     fn classic_working_line(&self, label: &str, start: Instant) -> String {
         let w = self.width;
         let mut parts = vec![format!("{}s", self.working_time(start).as_secs())];
-        if self.turn_tokens != (0, 0) {
+        let progress = self.compaction_progress();
+        if let Some((_, took)) = &progress {
+            parts = vec![took.clone()];
+        }
+        let label = progress.as_ref().map_or(label, |(label, _)| label);
+        if progress.is_some() {
+            // The turn's own numbers stand still.
+        } else if self.turn_tokens != (0, 0) {
             parts.push(format!(
                 "↑{} ↓{}",
                 tokens(self.turn_tokens.0),
                 tokens(self.turn_tokens.1)
             ));
         }
-        if !self.tally.is_empty() {
+        if progress.is_none() && !self.tally.is_empty() {
             parts.push(tally_text(&self.tally));
         }
         if let Some(key) = self.keys.hint(KeyAction::Interrupt) {
@@ -1787,6 +1811,7 @@ impl Screen {
                 || self.efforts.is_some()
                 || self.skills.is_some()
                 || self.tools_menu.is_some()
+                || self.mcp_menu.is_some()
                 || self.instances.is_some(),
             instances: !instances::peers(self.instance).is_empty(),
             transcript: self.viewer.is_some(),
@@ -1824,6 +1849,10 @@ impl Screen {
             return true;
         }
         if let Some(m) = &self.tools_menu {
+            rows.extend(m.render(w, self.height));
+            return true;
+        }
+        if let Some(m) = &self.mcp_menu {
             rows.extend(m.render(w, self.height));
             return true;
         }
@@ -2343,7 +2372,8 @@ impl Screen {
 
     /// Stop the turn clock while an approval or question waits for the user.
     fn sync_clock(&mut self) {
-        let waiting = self.busy.is_some() && (self.approval.is_some() || self.question.is_some());
+        let waiting = self.busy.is_some()
+            && (self.approval.is_some() || self.question.is_some() || self.compacting.is_some());
         match (waiting, self.pause_start) {
             (true, None) => self.pause_start = Some(Instant::now()),
             (false, Some(t)) => {
@@ -2800,6 +2830,28 @@ impl Screen {
         self.redraw();
     }
 
+    /// "Compacting 66%" and its own time, unless the user is stopping it.
+    fn compaction_progress(&self) -> Option<(String, String)> {
+        let (percent, since) = self.compacting?;
+        let stopping = self.cancel.as_ref().is_some_and(|c| c.is_cancelled());
+        (!stopping).then(|| {
+            (
+                format!("Compacting {percent}%"),
+                crate::agent::short_time(since.elapsed()),
+            )
+        })
+    }
+
+    fn set_compacting(&mut self, percent: Option<u8>) {
+        self.compacting = percent.map(|percent| {
+            let since = self
+                .compacting
+                .map_or_else(Instant::now, |(_, since)| since);
+            (percent, since)
+        });
+        self.redraw();
+    }
+
     fn set_label(&mut self, label: &str) {
         // Once the user asked to stop, progress updates don't hide that the
         // turn is winding down rather than working.
@@ -2832,6 +2884,7 @@ impl Screen {
         self.busy = label.map(|l| (l.to_string(), Instant::now()));
         self.paused = Duration::ZERO;
         self.pause_start = None;
+        self.compacting = None;
         self.tally.clear();
         self.turn_tokens = (0, 0);
         if self.closing {
@@ -2915,6 +2968,7 @@ impl Screen {
         self.close_themes();
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.menu = Some(ModelMenu {
             choices: Vec::new(),
             tabs: vec!["All".into()],
@@ -2967,6 +3021,7 @@ impl Screen {
         self.close_themes();
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.sessions = Some(SessionMenu::new(all, cwd, current));
         self.redraw();
     }
@@ -3047,6 +3102,7 @@ impl Screen {
         self.close_themes();
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.settings = Some(super::settings::SettingsMenu::new(category));
         self.redraw();
     }
@@ -3061,6 +3117,7 @@ impl Screen {
         self.close_themes();
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.efforts = Some(super::effort_menu::EffortMenu::new(
             &self.footer.efforts,
             self.footer.effort.as_deref(),
@@ -3077,6 +3134,7 @@ impl Screen {
         self.close_themes();
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.efforts = None;
         self.modes = Some(super::mode_menu::ModeMenu::new());
         self.redraw();
@@ -3092,6 +3150,7 @@ impl Screen {
         self.close_themes();
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.help = Some(super::help_menu::HelpMenu::new(self.editor.commands()));
         self.redraw();
     }
@@ -3110,6 +3169,7 @@ impl Screen {
         self.help = None;
         self.close_themes();
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.skills = Some(super::skills_menu::SkillsMenu::new(entries, targets));
         self.redraw();
     }
@@ -3128,6 +3188,41 @@ impl Screen {
         self.redraw();
     }
 
+    /// Open the `/mcp` menu over `entries`.
+    pub fn open_mcp(&mut self, entries: Vec<super::mcp_menu::Entry>) {
+        self.menu = None;
+        self.sessions = None;
+        self.settings = None;
+        self.modes = None;
+        self.efforts = None;
+        self.help = None;
+        self.close_themes();
+        self.skills = None;
+        self.tools_menu = None;
+        self.mcp_menu = Some(super::mcp_menu::McpMenu::new(entries));
+        self.redraw();
+    }
+
+    /// Whether the `/mcp` menu is open (to refresh it after a change).
+    pub fn mcp_open(&self) -> bool {
+        self.mcp_menu.is_some()
+    }
+
+    /// New entries for the open `/mcp` menu.
+    pub fn refresh_mcp(&mut self, entries: Vec<super::mcp_menu::Entry>) {
+        if let Some(m) = &mut self.mcp_menu {
+            m.set_entries(entries);
+            self.redraw();
+        }
+    }
+
+    /// Update the entries of the open `/mcp` menu in place.
+    pub fn update_mcp(&mut self, update: impl FnMut(&mut super::mcp_menu::Entry)) {
+        if let Some(m) = &mut self.mcp_menu {
+            m.update(update);
+        }
+    }
+
     /// Open the theme picker; moving through it previews each theme.
     pub fn open_themes(&mut self) {
         self.menu = None;
@@ -3138,6 +3233,7 @@ impl Screen {
         self.help = None;
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.themes = Some(super::theme_menu::ThemeMenu::new(
             crate::themes::names(&self.home),
             &crate::settings::current().theme,
@@ -3186,6 +3282,8 @@ impl Screen {
             m.busy = None;
             m.notice = notice;
         } else if let Some(m) = &mut self.tools_menu {
+            m.notice = notice;
+        } else if let Some(m) = &mut self.mcp_menu {
             m.notice = notice;
         } else {
             return false;
@@ -3256,6 +3354,17 @@ impl Screen {
                 // The menu stays open under the viewer.
                 return self.open_review(&format!("Tool {name}"), &text);
             }
+            Action::Run(cmd) => self.submit_from_menu(cmd, commands),
+        }
+        self.redraw();
+    }
+
+    fn on_mcp_key(&mut self, key: KeyEvent, commands: &mpsc::UnboundedSender<Command>) {
+        use super::mcp_menu::Action;
+        let Some(m) = &mut self.mcp_menu else { return };
+        match m.on_key(key) {
+            Action::None => {}
+            Action::Close => self.mcp_menu = None,
             Action::Run(cmd) => self.submit_from_menu(cmd, commands),
         }
         self.redraw();
@@ -3418,6 +3527,23 @@ impl Screen {
         ));
         self.attachments.push(a);
         self.redraw();
+    }
+
+    /// Insert pasted text, or attach the image files it names when a terminal
+    /// pasted dragged files. A shell or slash command gets the path itself.
+    fn paste(&mut self, text: &str) {
+        let command = self.editor.text().trim_start().starts_with(['!', '/']);
+        match crate::tools::image::dropped(text).filter(|_| !command) {
+            Some(images) => {
+                for (image, label) in images {
+                    self.attach(image, &label);
+                }
+            }
+            None => {
+                self.editor.paste(text);
+                self.redraw();
+            }
+        }
     }
 
     /// Files matching the `@word` at the cursor while the picker is open.
@@ -3824,6 +3950,9 @@ impl Screen {
         }
         if self.tools_menu.is_some() {
             return self.on_tools_key(key, commands);
+        }
+        if self.mcp_menu.is_some() {
+            return self.on_mcp_key(key, commands);
         }
         if self.sessions.is_some() {
             return self.on_sessions_key(key, commands);
@@ -4383,8 +4512,7 @@ fn apply_terminal_input(
                     secret.text.push_str(text.trim());
                     s.redraw();
                 } else if !modal_blocks_editor(s) {
-                    s.editor.paste(text);
-                    s.redraw();
+                    s.paste(text);
                 }
             }
             Event::Mouse(m) => {
@@ -5179,6 +5307,19 @@ impl Ui for TuiUi {
 
     fn notice(&mut self, msg: &str) {
         self.s().print_info(&format!("  {msg}"), fg(GRAY));
+    }
+
+    fn compacting(&mut self, percent: Option<u8>) {
+        self.s().set_compacting(percent);
+    }
+
+    fn compacted(&mut self, took: Duration) {
+        let mut s = self.s();
+        s.set_compacting(None);
+        s.print_info(
+            &format!("  {}", crate::agent::compacted_line(took)),
+            fg(GRAY),
+        );
     }
 
     async fn ask(&mut self, question: &str, options: &[String]) -> Option<String> {
@@ -7106,6 +7247,22 @@ mod tests {
         s.approval = None;
         s.redraw();
         assert!(s.pause_start.is_none() && s.paused >= Duration::from_secs(4));
+
+        // A compaction shows its own progress and time; the turn's stand still.
+        s.set_compacting(Some(0));
+        s.compacting.as_mut().unwrap().1 -= Duration::from_secs(75);
+        s.set_compacting(Some(66));
+        assert!(s.pause_start.is_some());
+        let text = super::super::render::strip_ansi(&s.pane().0.join("\n"));
+        assert!(text.contains("⠋ Compacting 66% · 1m15s "), "{text}");
+        chrome::test_style(false);
+        let text = super::super::render::strip_ansi(&s.pane().0.join("\n"));
+        assert!(text.contains("• Compacting 66% (1m15s · "), "{text}");
+        chrome::test_style(true);
+        s.set_compacting(None);
+        assert!(s.pause_start.is_none());
+        let text = super::super::render::strip_ansi(&s.pane().0.join("\n"));
+        assert!(text.contains("⠋ Running bash"), "{text}");
         assert_eq!(tally_text(&[("edit", 2), ("tool", 1)]), "2 edited, 1 tool");
     }
 
@@ -7403,6 +7560,22 @@ mod tests {
         assert_eq!(s.editor.text(), "[Image #2]");
         s.on_key(key(KeyCode::Enter), &tx);
         assert_eq!(s.attachments.len(), 1, "sent with the message");
+
+        // A dragged image file is attached; in a command its path is text.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("my shot.png");
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\n\0\0").unwrap();
+        let dragged = format!("'{}' ", file.display());
+        s.attachments.clear();
+        s.editor.set_text("");
+        s.paste(&dragged);
+        assert_eq!(s.editor.text(), "[Image #1] ");
+        assert_eq!(s.attachments[0].label, "my shot.png");
+        s.attachments.clear();
+        s.editor.set_text("!file ");
+        s.paste(&dragged);
+        assert!(s.attachments.is_empty() && s.editor.text().contains("my shot.png"));
+        s.editor.set_text("");
 
         // Alt+Up takes queued messages back one at a time, newest first.
         s.queue = vec![

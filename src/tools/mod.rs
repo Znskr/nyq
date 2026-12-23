@@ -74,6 +74,9 @@ impl SecretRoots {
 
     /// `Some` when `user_path` or `resolved` lands in a credential location.
     pub(crate) fn reject(&self, user_path: &str, resolved: &Path) -> Option<&'static str> {
+        if image::is_saved(resolved) {
+            return None;
+        }
         let hit = self.blocks_path(resolved)
             || expand_tilde(user_path).is_some_and(|p| self.blocks_path(&p));
         hit.then_some("refusing to read credential files")
@@ -255,7 +258,9 @@ pub(crate) fn outside_workspace(cwd: &Path, user_path: &str) -> bool {
 /// installed skills (`~/.nyq/skills`) can be read without asking.
 pub(crate) fn outside_path_arg(cwd: &Path, args: &Value) -> bool {
     let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    outside_workspace(cwd, path) && !in_installed_skills(path)
+    outside_workspace(cwd, path)
+        && !in_installed_skills(path)
+        && !(Path::new(path).is_absolute() && image::is_saved(Path::new(path)))
 }
 
 fn in_installed_skills(path: &str) -> bool {
@@ -345,6 +350,8 @@ pub struct ToolCtx {
     /// Tells when the user sent a message, for which a running command moves
     /// to the background. None where commands always run to their end.
     pub steering: Option<std::sync::Arc<dyn crate::agent::Steering>>,
+    /// Lets a shell command call MCP tools (`nyq mcp call`) while it runs.
+    pub line: Option<std::sync::Arc<crate::mcp_call::Line>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -371,6 +378,15 @@ pub struct ToolOutput {
     /// The command still runs: it moved to the background for a message from
     /// the user, so this is not its outcome.
     pub moved: bool,
+}
+
+/// What an MCP server answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Text only: the output's content.
+    Text,
+    /// Structured content; a string when it only wraps a text.
+    Json(Box<serde_json::Value>),
 }
 
 impl ToolOutput {
@@ -743,6 +759,9 @@ pub struct Registry {
     /// MCP tools picked with `mcp_select_tool` while MCP tools are deferred,
     /// keyed by structured `(server, raw tool, schema digest)` identity.
     selected: HashSet<(String, String, String)>,
+    /// The tool a shell command calls right now: callable without selecting
+    /// it, and without its schema entering the context.
+    unselected: Option<String>,
     /// Deferred built-in tools loaded with `load_tools` (or by a direct call).
     loaded: HashSet<String>,
     live: Option<LiveTools>,
@@ -1142,7 +1161,22 @@ impl Registry {
             .collect()
     }
 
-    fn mcp_specs(&self) -> Vec<ToolSpec> {
+    pub(crate) fn allow_unselected(&mut self, name: Option<&str>) {
+        self.unselected = name.map(str::to_string);
+    }
+
+    /// Like [`Self::get`], for a call that must not borrow the registry.
+    pub(crate) fn get_shared(&self, name: &str) -> Option<std::sync::Arc<dyn Tool>> {
+        if self.hidden(name) {
+            return None;
+        }
+        self.tools
+            .iter()
+            .find(|e| e.spec.name == name)
+            .map(|e| e.tool.clone())
+    }
+
+    pub(crate) fn mcp_specs(&self) -> Vec<ToolSpec> {
         self.specs()
             .into_iter()
             .filter(|s| mcp_search::is_mcp(&s.name))
@@ -1178,7 +1212,11 @@ impl Registry {
             .filter(|s| !defer_mcp || !mcp_search::is_mcp(&s.name) || self.mcp_selected(&s.name))
             .collect();
         if defer_mcp {
-            out.extend(mcp_search::meta_specs(&mcp, &self.mcp_origins));
+            let mut meta = mcp_search::meta_specs(&mcp, &self.mcp_origins);
+            if cfg!(unix) && self.get("bash").is_some() {
+                meta[0].description.push_str(mcp_search::FROM_SHELL);
+            }
+            out.extend(meta);
         }
         if !held.is_empty() {
             out.push(deferred::load_spec(&held));
@@ -1209,7 +1247,10 @@ impl Registry {
             return None;
         }
         let mcp = self.mcp_specs();
-        if !mcp_search::should_defer(&mcp) || self.mcp_selected(name) {
+        if !mcp_search::should_defer(&mcp)
+            || self.mcp_selected(name)
+            || self.unselected.as_deref() == Some(name)
+        {
             return None;
         }
         Some(format!(
@@ -1264,6 +1305,7 @@ impl Registry {
                         out.provenance = Some(Box::new(crate::taint::Provenance {
                             labels,
                             writes: Vec::new(),
+                            ..Default::default()
                         }));
                     }
                     out

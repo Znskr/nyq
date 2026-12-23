@@ -8,12 +8,16 @@ mod cutoff;
 mod diligence;
 mod dispatch;
 mod drift;
+mod images;
 mod journal;
 mod naming;
 mod note;
+mod notes;
 mod permission_rules;
 mod record;
+mod records;
 mod step;
+mod summary;
 mod task;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -23,7 +27,7 @@ mod ui;
 // `crate::agent::X` path. Some are only used by tests or by other
 // workstreams' code, hence the `allow`.
 pub use ask::{AskUserTool, ASK_USER};
-pub use compact::set_auto_compact_percent;
+pub use compact::{set_auto_compact_percent, start_auto_compact};
 pub(crate) use cutoff::final_answer;
 pub use cutoff::OutputLimit;
 pub use diligence::{describe_effort, effort_setting};
@@ -46,6 +50,7 @@ pub use step::{describe_step_limit, describe_time_limit, step_limit, time_limit}
 pub use task::TaskRuntime;
 #[cfg(test)]
 pub(crate) use test_support::test_agent;
+pub(crate) use ui::{compacted_line, short_time};
 pub use ui::{Approval, ApprovalRequest, Approver, Steering, Ui};
 
 use std::collections::{HashMap, HashSet};
@@ -289,10 +294,7 @@ impl Agent {
 
     /// Whether the session model cannot read images (see `tools::image::VISION`).
     fn text_only(&self) -> bool {
-        if let Some(reads) = self.provider.connection().and_then(|c| c.image_input) {
-            return !reads;
-        }
-        crate::tools::image::text_only(self.provider.pricing_provider(), self.provider.model())
+        !crate::tools::image::reads_images(self.provider.as_ref())
     }
 
     /// The tools offered on the next request: `vision` replaces `view_image`
@@ -336,6 +338,7 @@ impl Agent {
         self.context_tokens = 0;
         self.context_estimated = false;
         self.compaction.clear();
+        self.compaction.image_limits.clear();
         self.submitted = 0;
         self.undo = Default::default();
         crate::tools::workset::lock(&self.workset).clear();
@@ -365,6 +368,7 @@ impl Agent {
         self.context_tokens = 0;
         self.context_estimated = false;
         self.compaction.clear();
+        self.compaction.image_limits.clear();
         self.submitted = 0;
         self.undo = Default::default();
         self.tools.file_ledger().clear();
@@ -380,7 +384,7 @@ impl Agent {
             anyhow::bail!("Interrupted.");
         }
         self.bind_conversation();
-        let mut items = self.items.clone();
+        let mut items = self.request_items().into_owned();
         items.push(Item::user(TITLE_PROMPT));
         let specs = [];
         let req = Request {

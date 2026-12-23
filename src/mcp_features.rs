@@ -43,14 +43,16 @@ pub fn sync_tools(tools: &mut Registry, mcp: &McpManager) {
         GET_PROMPT.to_string(),
     ]);
     // A server tool with one of these names keeps it; the feature is skipped.
-    let servers = mcp.resource_servers();
-    if !servers.is_empty() {
-        let names: Vec<String> = servers.iter().map(|(n, _)| n.clone()).collect();
+    let names = mcp.resource_servers();
+    if !names.is_empty() {
         let _ = tools.try_insert(Box::new(ListResources {
-            servers: servers.clone(),
+            mcp: mcp.clone(),
             names: names.clone(),
         }));
-        let _ = tools.try_insert(Box::new(ReadResource { servers, names }));
+        let _ = tools.try_insert(Box::new(ReadResource {
+            mcp: mcp.clone(),
+            names,
+        }));
     }
     if !mcp.prompts().is_empty() {
         let _ = tools.try_insert(Box::new(ListPrompts { mcp: mcp.clone() }));
@@ -179,9 +181,7 @@ async fn render_prompt(
     name: &str,
     args: Map<String, Value>,
 ) -> Result<String> {
-    let peer = mcp
-        .peer(server)
-        .ok_or_else(|| anyhow!("MCP server '{server}' is not connected"))?;
+    let peer = mcp.ready_peer(server).await?;
     let mut params = GetPromptRequestParams::new(name.to_string());
     if !args.is_empty() {
         params = params.with_arguments(args);
@@ -216,9 +216,10 @@ async fn render_prompt(
     Ok(cap_parts(parts))
 }
 
-fn connected_peer(mcp: &McpManager, server: &str) -> Result<Peer<RoleClient>> {
-    mcp.peer(server)
-        .ok_or_else(|| anyhow!("MCP server '{server}' is not connected (see /mcp)"))
+async fn connected_peer(mcp: &McpManager, server: &str) -> Result<Peer<RoleClient>> {
+    mcp.ready_peer(server)
+        .await
+        .map_err(|e| anyhow!("{e:#} (see /mcp)"))
 }
 
 async fn timed<T, E: std::fmt::Display>(
@@ -239,7 +240,7 @@ pub async fn resource_command(mcp: &McpManager, args: &[&str]) -> Result<Vec<Str
         ["list", server] => {
             let list = timed(
                 "listing resources",
-                connected_peer(mcp, server)?.list_all_resources(),
+                connected_peer(mcp, server).await?.list_all_resources(),
             )
             .await?;
             let mut lines = vec![format!("{server}: {} resource(s)", list.len())];
@@ -258,7 +259,9 @@ pub async fn resource_command(mcp: &McpManager, args: &[&str]) -> Result<Vec<Str
         ["templates", server] => {
             let list = timed(
                 "listing resource templates",
-                connected_peer(mcp, server)?.list_all_resource_templates(),
+                connected_peer(mcp, server)
+                    .await?
+                    .list_all_resource_templates(),
             )
             .await?;
             let mut lines = vec![format!("{server}: {} resource template(s)", list.len())];
@@ -273,7 +276,7 @@ pub async fn resource_command(mcp: &McpManager, args: &[&str]) -> Result<Vec<Str
             Ok(lines)
         }
         ["read", server, uri] => {
-            let peer = connected_peer(mcp, server)?;
+            let peer = connected_peer(mcp, server).await?;
             let result = timed(
                 &format!("reading {uri}"),
                 peer.read_resource(ReadResourceRequestParams::new(*uri)),
@@ -306,7 +309,7 @@ pub async fn resource_command(mcp: &McpManager, args: &[&str]) -> Result<Vec<Str
             Ok(cap_parts(parts).lines().map(str::to_string).collect())
         }
         ["complete", server, template, var, value @ ..] if value.len() <= 1 => {
-            let peer = connected_peer(mcp, server)?;
+            let peer = connected_peer(mcp, server).await?;
             let value = value.first().copied().unwrap_or("");
             let values = timed(
                 "completion",
@@ -325,7 +328,7 @@ pub async fn prompt_command(mcp: &McpManager, args: &[&str]) -> Result<Vec<Strin
     const USAGE: &str = "usage: /mcp prompt list SERVER | get SERVER NAME [ARGS-JSON] | complete SERVER NAME ARG [VALUE]";
     match args {
         ["list", server] => {
-            connected_peer(mcp, server)?;
+            connected_peer(mcp, server).await?;
             let prompts: Vec<_> = mcp
                 .prompts()
                 .into_iter()
@@ -364,7 +367,7 @@ pub async fn prompt_command(mcp: &McpManager, args: &[&str]) -> Result<Vec<Strin
             Ok(lines)
         }
         ["get", server, name, json @ ..] => {
-            let peer = connected_peer(mcp, server)?;
+            let peer = connected_peer(mcp, server).await?;
             let mut params = GetPromptRequestParams::new(*name);
             if !json.is_empty() {
                 let raw = json.join(" ");
@@ -401,7 +404,7 @@ pub async fn prompt_command(mcp: &McpManager, args: &[&str]) -> Result<Vec<Strin
             Ok(cap_parts(parts).lines().map(str::to_string).collect())
         }
         ["complete", server, name, arg, value @ ..] if value.len() <= 1 => {
-            let peer = connected_peer(mcp, server)?;
+            let peer = connected_peer(mcp, server).await?;
             let value = value.first().copied().unwrap_or("");
             let values = timed(
                 "completion",
@@ -669,25 +672,19 @@ fn block_text(c: &ContentBlock) -> String {
     }
 }
 
-fn pick<'a>(
-    servers: &'a [(String, Peer<RoleClient>)],
-    name: &str,
-) -> Result<&'a Peer<RoleClient>, ToolOutput> {
-    servers
-        .iter()
-        .find(|(n, _)| n == name)
-        .map(|(_, p)| p)
-        .ok_or_else(|| {
-            let names: Vec<&str> = servers.iter().map(|(n, _)| n.as_str()).collect();
-            ToolOutput::err(format!(
-                "no connected MCP server named '{name}' offers resources (available: {})",
-                names.join(", ")
-            ))
-        })
+/// `name`, when it is one of the servers with resources.
+fn pick(names: &[String], name: &str) -> Result<(), ToolOutput> {
+    if names.iter().any(|n| n == name) {
+        return Ok(());
+    }
+    Err(ToolOutput::err(format!(
+        "no connected MCP server named '{name}' offers resources (available: {})",
+        names.join(", ")
+    )))
 }
 
 struct ListResources {
-    servers: Vec<(String, Peer<RoleClient>)>,
+    mcp: McpManager,
     names: Vec<String>,
 }
 
@@ -734,15 +731,22 @@ impl Tool for ListResources {
             .get("server")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
-        let servers: Vec<&(String, Peer<RoleClient>)> = match only {
-            Some(name) => match pick(&self.servers, name) {
-                Ok(_) => self.servers.iter().filter(|(n, _)| n == name).collect(),
+        let servers: Vec<&String> = match only {
+            Some(name) => match pick(&self.names, name) {
+                Ok(()) => self.names.iter().filter(|n| *n == name).collect(),
                 Err(e) => return e,
             },
-            None => self.servers.iter().collect(),
+            None => self.names.iter().collect(),
         };
         let mut lines = Vec::new();
-        for (name, peer) in servers {
+        for name in servers {
+            let peer = match self.mcp.ready_peer(name).await {
+                Ok(peer) => peer,
+                Err(e) => {
+                    lines.push(format!("{name}: {e:#}"));
+                    continue;
+                }
+            };
             match tokio::time::timeout(TIMEOUT, peer.list_all_resources()).await {
                 Ok(Ok(list)) => {
                     lines.push(format!("{name}: {} resource(s)", list.len()));
@@ -780,7 +784,7 @@ impl Tool for ListResources {
 }
 
 struct ReadResource {
-    servers: Vec<(String, Peer<RoleClient>)>,
+    mcp: McpManager,
     names: Vec<String>,
 }
 
@@ -834,9 +838,12 @@ impl Tool for ReadResource {
         ) else {
             return ToolOutput::err(format!("{READ}: `server` and `uri` are required"));
         };
-        let peer = match pick(&self.servers, server) {
+        if let Err(e) = pick(&self.names, server) {
+            return e;
+        }
+        let peer = match self.mcp.ready_peer(server).await {
             Ok(p) => p,
-            Err(e) => return e,
+            Err(e) => return ToolOutput::err(format!("{e:#}")),
         };
         let result = match tokio::time::timeout(
             TIMEOUT,
@@ -938,6 +945,7 @@ for line in sys.stdin:
             },
             scope: Scope::Profile,
             options: Default::default(),
+            project: None,
         };
         let mcp = McpManager::new(dir.path().into());
         mcp.connect(&cfg).await.unwrap();
@@ -949,11 +957,10 @@ for line in sys.stdin:
             )]
         );
 
-        let servers = mcp.resource_servers();
-        let names = vec!["docs".to_string()];
+        let names = mcp.resource_servers();
         let ctx = ToolCtx::default();
         let list = ListResources {
-            servers: servers.clone(),
+            mcp: mcp.clone(),
             names: names.clone(),
         };
         let out = list.run(json!({}), &ctx).await;
@@ -965,7 +972,10 @@ for line in sys.stdin:
             out.content
         );
         assert!(list.run(json!({"server": "nope"}), &ctx).await.is_error);
-        let read = ReadResource { servers, names };
+        let read = ReadResource {
+            mcp: mcp.clone(),
+            names,
+        };
         assert!(read.needs_approval(&json!({})));
         let out = read
             .run(json!({"server": "docs", "uri": "mem://notes"}), &ctx)

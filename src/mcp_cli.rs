@@ -27,6 +27,8 @@ pub enum McpCommand {
     },
     /// Add a server to <home>/mcp.json: `nyq mcp add NAME -- CMD [ARGS…]`
     /// (stdio) or `nyq mcp add NAME URL` (streamable HTTP; also `--url URL`).
+    ///
+    /// A remote server that asks for a sign-in opens your browser.
     Add {
         name: String,
         /// Streamable HTTP endpoint.
@@ -50,6 +52,15 @@ pub enum McpCommand {
         /// Replace an existing server with the same name.
         #[arg(long)]
         force: bool,
+        /// Write to the project's .mcp.json instead of your profile.
+        #[arg(long)]
+        project: bool,
+        /// Write to your profile (the default).
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+        /// Save a remote server without contacting it.
+        #[arg(long)]
+        no_login: bool,
         /// The stdio command and its arguments (after `--`).
         #[arg(
             trailing_var_arg = true,
@@ -58,17 +69,57 @@ pub enum McpCommand {
         )]
         command: Vec<String>,
     },
-    /// Remove a server from <home>/mcp.json.
-    Remove { name: String },
+    /// Connect to a server and show its status, version and tools.
+    Show {
+        name: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a server and its saved sign-in.
+    Remove {
+        name: String,
+        /// Remove it from the project's .mcp.json.
+        #[arg(long)]
+        project: bool,
+        /// Remove it from your profile.
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
+    },
     /// Sign in to an HTTP server with OAuth (opens your browser).
     #[command(alias = "auth")]
-    Login { name: String },
+    Login {
+        name: String,
+        /// Print the address to open on any device, and paste back the one
+        /// your browser ends up on.
+        #[arg(long)]
+        no_browser: bool,
+    },
     /// Forget a server's saved OAuth sign-in.
     Logout { name: String },
+    /// Trust a project server as it is now, so it connects at startup
+    /// (same as `trust approve`).
+    Approve {
+        #[arg(required_unless_present = "all")]
+        name: Option<String>,
+        /// Every server now in the project's .mcp.json.
+        #[arg(long, conflicts_with = "name")]
+        all: bool,
+    },
+    /// Stop trusting a project server (same as `trust reject`).
+    Reject { name: String },
     /// Trust the project's .mcp.json servers so they connect at startup.
     Trust {
         #[command(subcommand)]
         action: Option<TrustAction>,
+    },
+    /// Call an MCP tool from a command that nyq's shell tool runs.
+    #[command(
+        override_usage = "nyq mcp call TOOL ['JSON'|-]\n       nyq mcp call list SERVER\n       nyq mcp call search WORDS\n       nyq mcp call help TOOL"
+    )]
+    Call {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        words: Vec<String>,
     },
     /// Print the profile MCP config path.
     Path,
@@ -106,16 +157,46 @@ fn read_root(path: &Path) -> Result<Map<String, Value>> {
 }
 
 fn servers_mut(root: &mut Map<String, Value>) -> Result<&mut Map<String, Value>> {
-    root.entry("mcpServers")
+    if let Some(key) = mcp::misspelled_key(root) {
+        bail!("the file has a \"{key}\" key, which is not read; rename it to \"mcpServers\" first");
+    }
+    // A second key would hide the servers under the older one.
+    let key = if root.contains_key("mcp") && !root.contains_key("mcpServers") {
+        "mcp"
+    } else {
+        "mcpServers"
+    };
+    root.entry(key)
         .or_insert_with(|| json!({}))
         .as_object_mut()
-        .ok_or_else(|| anyhow!("\"mcpServers\" must be an object"))
+        .ok_or_else(|| anyhow!("\"{key}\" must be an object"))
 }
 
-fn write_root(path: &Path, root: &Map<String, Value>) -> Result<()> {
+fn write_root(path: &Path, scope: Scope, root: &Map<String, Value>) -> Result<()> {
     let mut text = serde_json::to_string_pretty(root)?;
     text.push('\n');
-    crate::config::write_private(path, text.as_bytes())
+    match scope {
+        Scope::Profile => crate::config::write_private(path, text.as_bytes()),
+        // Shared through the repository, so not a private file.
+        Scope::Project => crate::tools::safeio::write_atomic(path, text.as_bytes())
+            .with_context(|| format!("writing {}", path.display())),
+    }
+}
+
+/// The config file of a scope. One that is a link is not edited.
+fn editable(home: &Path, cwd: &Path, scope: Scope) -> Result<PathBuf> {
+    let path = match scope {
+        Scope::Profile => config_path(home),
+        Scope::Project => cwd.join(".mcp.json"),
+    };
+    if let Ok(target) = std::fs::read_link(&path) {
+        bail!(
+            "{} is a link to {}; edit that file instead",
+            path.display(),
+            target.display()
+        );
+    }
+    Ok(path)
 }
 
 fn check_name(name: &str) -> Result<()> {
@@ -169,6 +250,10 @@ pub fn build_entry(
                 matches!(parsed.scheme(), "http" | "https"),
                 "the URL must be http:// or https://"
             );
+            anyhow::ensure!(
+                crate::http::secure_url(url),
+                "plain http:// works only for localhost, 127.0.0.1 and [::1]; use https://"
+            );
             entry.insert("url".into(), json!(url));
             let headers = pairs(headers, "header")?;
             for k in headers.keys() {
@@ -206,30 +291,83 @@ pub fn build_entry(
     Ok(Value::Object(entry))
 }
 
-/// Add (or with `force`, replace) a server, keeping everything else in the file.
-pub fn add_server(home: &Path, name: &str, entry: Value, force: bool) -> Result<()> {
+/// Add (or with `force`, replace) a server, keeping everything else in the
+/// file. Returns the file.
+pub fn add_server(
+    home: &Path,
+    cwd: &Path,
+    scope: Scope,
+    name: &str,
+    entry: Value,
+    force: bool,
+) -> Result<PathBuf> {
     check_name(name)?;
-    let path = config_path(home);
+    anyhow::ensure!(
+        scope == Scope::Project || !mcp::literal_authorization(&entry),
+        "an Authorization header is not saved in your profile; put the token in an environment variable and use --bearer-token-env VAR"
+    );
+    let path = editable(home, cwd, scope)?;
     let mut root = read_root(&path)?;
-    let servers = servers_mut(&mut root)?;
+    let servers = servers_mut(&mut root).with_context(|| path.display().to_string())?;
     anyhow::ensure!(
         force || !servers.contains_key(name),
         "MCP server `{name}` already exists in {} (use --force to replace it)",
         path.display()
     );
     servers.insert(name.to_string(), entry);
-    write_root(&path, &root)
+    write_root(&path, scope, &root)?;
+    Ok(path)
 }
 
-/// Remove a server; false if it wasn't there.
-pub fn remove_server(home: &Path, name: &str) -> Result<bool> {
-    let path = config_path(home);
+/// Remove a server and its saved sign-in; returns the file it was in.
+/// Without `scope` it is looked for in the profile.
+pub async fn remove_server(
+    home: &Path,
+    cwd: &Path,
+    scope: Option<Scope>,
+    name: &str,
+) -> Result<PathBuf> {
+    let in_project = || project_entries(cwd).is_ok_and(|(_, entries)| entries.contains_key(name));
+    let path = editable(home, cwd, scope.unwrap_or(Scope::Profile))?;
     let mut root = read_root(&path)?;
-    if servers_mut(&mut root)?.remove(name).is_none() {
-        return Ok(false);
+    let servers = servers_mut(&mut root).with_context(|| path.display().to_string())?;
+    if !servers.contains_key(name) {
+        let hint = if scope.is_none() && in_project() {
+            " (it is in the project's .mcp.json: add --project)"
+        } else {
+            ""
+        };
+        bail!("no MCP server named `{name}` in {}{hint}", path.display());
     }
-    write_root(&path, &root)?;
-    Ok(true)
+    anyhow::ensure!(
+        scope.is_some() || !in_project(),
+        "both your profile and the project's .mcp.json define `{name}`; add --global or --project"
+    );
+    let scope = scope.unwrap_or(Scope::Profile);
+    // Looked up before the entry goes; one that does not load has a URL too.
+    let url = servers[name]
+        .get("url")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let cfg = mcp::load_configs(home, cwd)
+        .0
+        .into_iter()
+        .find(|s| s.name == name && s.scope == scope)
+        .or_else(|| {
+            let transport = Transport::Http {
+                url: url?,
+                headers: BTreeMap::new(),
+            };
+            let mut cfg = mcp::ServerConfig::new(name, transport, scope);
+            cfg.project = (scope == Scope::Project).then(|| path.clone());
+            Some(cfg)
+        });
+    servers.remove(name);
+    write_root(&path, scope, &root)?;
+    if let Some(cfg) = cfg.filter(|c| c.credential_file(home).is_some_and(|f| f.exists())) {
+        McpManager::new(home.to_path_buf()).logout(&cfg).await?;
+    }
+    Ok(path)
 }
 
 // ------------------------------------------------------------------- trust
@@ -245,7 +383,16 @@ fn project_entries(cwd: &Path) -> Result<(String, Map<String, Value>)> {
         .unwrap_or_else(|_| path.clone())
         .to_string_lossy()
         .into_owned();
-    let root = read_root(&path)?;
+    let root = match mcp::read_project_file(&path) {
+        Ok(text) => match serde_json::from_str(&text)
+            .with_context(|| format!("parsing {}", path.display()))?
+        {
+            Value::Object(m) => m,
+            _ => bail!("{} must contain a JSON object", path.display()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
     let servers = mcp::server_entries(&root)
         .with_context(|| path.display().to_string())?
         .cloned()
@@ -327,6 +474,72 @@ pub fn trusted_project(home: &Path, cwd: &Path) -> HashSet<String> {
         .collect()
 }
 
+/// What trusting an entry allows, as written in the file: the command it
+/// runs or the URL it connects to, and the names of what it is given.
+pub fn describe_entry(entry: &Value) -> Vec<String> {
+    let words = |v: &Value| -> Vec<String> {
+        match v {
+            Value::String(s) => vec![s.clone()],
+            Value::Array(a) => a
+                .iter()
+                .map(|x| x.as_str().map_or_else(|| x.to_string(), String::from))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let quoted = |w: &String| {
+        if w.is_empty() || w.contains(|c: char| c.is_whitespace() || "'\"$`;&|<>()".contains(c)) {
+            format!("'{}'", w.replace('\'', "'\\''"))
+        } else {
+            w.clone()
+        }
+    };
+    let mut lines = Vec::new();
+    let mut command = words(&entry["command"]);
+    command.extend(words(&entry["args"]));
+    if let Some(url) = entry.get("url").and_then(Value::as_str) {
+        lines.push(format!("connects to: {url}"));
+    } else {
+        let command: Vec<String> = command.iter().map(quoted).collect();
+        lines.push(format!("runs: {}", command.join(" ")));
+    }
+    if let Some(dir) = entry.get("cwd").and_then(Value::as_str) {
+        lines.push(format!("in: {dir}"));
+    }
+    for (key, label) in [
+        ("env", "sets"),
+        ("environment", "sets"),
+        ("headers", "sends headers"),
+        ("header_env", "sends headers from the environment"),
+    ] {
+        if let Some(map) = entry.get(key).and_then(Value::as_object) {
+            // A value may name a variable of yours that the server receives.
+            let items: Vec<String> = map
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{k}={}",
+                        v.as_str().map_or_else(|| v.to_string(), String::from)
+                    )
+                })
+                .collect();
+            lines.push(format!("{label}: {}", items.join(" ")));
+        }
+    }
+    if let Some(var) = entry.get("bearer_token_env").and_then(Value::as_str) {
+        lines.push(format!("sends the token in ${var}"));
+    }
+    lines
+        .iter()
+        .map(|l| format!("  {}", crate::textsafe::escape_controls(l)))
+        .collect()
+}
+
+/// The project's entry for `name`, as written.
+pub fn project_entry(cwd: &Path, name: &str) -> Option<Value> {
+    project_entries(cwd).ok()?.1.get(name).cloned()
+}
+
 /// Apply a trust action; returns lines to show.
 pub fn trust(home: &Path, cwd: &Path, action: TrustAction) -> Result<Vec<String>> {
     let (key, entries) = project_entries(cwd)?;
@@ -337,6 +550,7 @@ pub fn trust(home: &Path, cwd: &Path, action: TrustAction) -> Result<Vec<String>
             .get(name)
             .ok_or_else(|| anyhow!("no server `{name}` in {}", cwd.join(".mcp.json").display()))
     };
+    let mut shown = Vec::new();
     let msg =
         match &action {
             TrustAction::List => {
@@ -367,7 +581,9 @@ pub fn trust(home: &Path, cwd: &Path, action: TrustAction) -> Result<Vec<String>
                 return Ok(lines);
             }
             TrustAction::Approve { name } => {
-                project.insert(name.clone(), entry_hash(find(name)?));
+                let entry = find(name)?;
+                shown = describe_entry(entry);
+                project.insert(name.clone(), entry_hash(entry));
                 format!("Trusted project MCP server `{name}`; it connects when nyq starts here.")
             }
             TrustAction::Reject { name } => {
@@ -397,6 +613,10 @@ pub fn trust(home: &Path, cwd: &Path, action: TrustAction) -> Result<Vec<String>
             }
             TrustAction::ApproveAll => {
                 anyhow::ensure!(!entries.is_empty(), "no project MCP servers to trust");
+                for (name, entry) in &entries {
+                    shown.push(format!("{name}:"));
+                    shown.extend(describe_entry(entry));
+                }
                 project = entries
                     .iter()
                     .map(|(n, e)| (n.clone(), entry_hash(e)))
@@ -419,7 +639,8 @@ pub fn trust(home: &Path, cwd: &Path, action: TrustAction) -> Result<Vec<String>
     let mut text = serde_json::to_string_pretty(&store)?;
     text.push('\n');
     crate::config::write_private(&trust_path(home), text.as_bytes())?;
-    Ok(vec![msg])
+    shown.push(msg);
+    Ok(shown)
 }
 
 /// `/mcp trust [approve NAME|reject NAME|approve-all|reset]`.
@@ -441,7 +662,7 @@ pub fn trust_slash(home: &Path, cwd: &Path, args: &[&str]) -> Result<Vec<String>
 
 // --------------------------------------------------------------------- CLI
 
-fn describe(t: &Transport) -> String {
+pub(crate) fn describe(t: &Transport) -> String {
     match t {
         Transport::Stdio { command, args, .. } => format!("stdio: {} {}", command, args.join(" "))
             .trim_end()
@@ -455,7 +676,16 @@ fn describe(t: &Transport) -> String {
 /// config; with it, profile and trusted project servers are started to
 /// report their tools or error (untrusted project servers never run).
 async fn list(home: &Path, cwd: &Path, connect: bool, json: bool) -> Result<()> {
-    let (servers, warnings) = mcp::load_configs(home, cwd);
+    let mcp::Loaded {
+        servers,
+        warnings,
+        skipped,
+        ..
+    } = mcp::load(home, cwd);
+    let file = |scope| match scope {
+        Scope::Profile => config_path(home).display().to_string(),
+        Scope::Project => cwd.join(".mcp.json").display().to_string(),
+    };
     if !json {
         for w in &warnings {
             crate::ui::error(w);
@@ -466,23 +696,34 @@ async fn list(home: &Path, cwd: &Path, connect: bool, json: bool) -> Result<()> 
     let mut rows = Vec::new();
     for s in &servers {
         let project = s.scope == Scope::Project;
-        let signed_in = mcp::canonical_endpoint(&s.transport)
-            .ok()
-            .filter(|e| !e.is_empty())
-            .and_then(|e| mcp::credential_path(home, &s.name, &e).ok())
-            .is_some_and(|p| p.exists());
+        let signed_in = s.credential_file(home).is_some_and(|p| p.exists());
+        let waiting = project && !trusted.contains(&s.name);
+        let status = if !s.options.enabled {
+            "disabled"
+        } else if waiting {
+            "waiting_for_approval"
+        } else {
+            "idle"
+        };
         let mut row = json!({
             "name": s.name,
             "scope": if project { "project" } else { "profile" },
             "transport": describe(&s.transport),
             "signed_in": signed_in,
+            "file": file(s.scope),
+            "status": status,
         });
+        if signed_in {
+            row["login"] = json!("saved");
+        }
         if project {
             row["trusted"] = json!(trusted.contains(&s.name));
         }
         if connect {
-            row["health"] = if project && !trusted.contains(&s.name) {
-                json!({"status": "skipped", "error": "not trusted (nyq mcp trust approve NAME)"})
+            row["health"] = if waiting {
+                json!({"status": "skipped", "error": "not trusted (nyq mcp approve NAME)"})
+            } else if !s.options.enabled {
+                json!({"status": "skipped", "error": "disabled"})
             } else {
                 match tokio::time::timeout(std::time::Duration::from_secs(30), manager.connect(s))
                     .await
@@ -492,10 +733,24 @@ async fn list(home: &Path, cwd: &Path, connect: bool, json: bool) -> Result<()> 
                     Err(_) => json!({"status": "error", "error": "timed out after 30s"}),
                 }
             };
+            if s.options.enabled && !waiting {
+                if let Some(status) = manager.status(&s.name) {
+                    row["status"] = json!(status.word());
+                }
+            }
         }
         rows.push(row);
     }
     manager.shutdown().await;
+    for s in &skipped {
+        rows.push(json!({
+            "name": s.name,
+            "scope": if s.scope == Scope::Project { "project" } else { "profile" },
+            "file": file(s.scope),
+            "status": s.status,
+            "error": s.why,
+        }));
+    }
     if json {
         println!(
             "{}",
@@ -526,17 +781,235 @@ async fn list(home: &Path, cwd: &Path, connect: bool, json: bool) -> Result<()> 
             )),
             None => {}
         }
+        let status = row["status"].as_str().unwrap_or_default();
         println!(
-            "{:<20} {:<8} {}{}",
+            "{:<20} {:<8} {:<12} {}{}",
             row["name"].as_str().unwrap_or_default(),
             row["scope"].as_str().unwrap_or_default(),
-            row["transport"].as_str().unwrap_or_default(),
+            status.replace('_', " "),
+            crate::textsafe::escape_controls(row["transport"].as_str().unwrap_or_default()),
             if notes.is_empty() {
                 String::new()
             } else {
                 format!("  ({})", notes.join(", "))
             }
         );
+    }
+    for scope in [Scope::Profile, Scope::Project] {
+        let name = if scope == Scope::Project {
+            "project"
+        } else {
+            "profile"
+        };
+        if rows.iter().any(|r| r["scope"] == name) {
+            println!("{name}: {}", file(scope));
+        }
+    }
+    Ok(())
+}
+
+/// A server that was connected (or not), for `mcp show`.
+pub async fn show_value(
+    home: &Path,
+    cwd: &Path,
+    manager: &McpManager,
+    cfg: &mcp::ServerConfig,
+) -> Value {
+    let project = cfg.scope == Scope::Project;
+    let file = match cfg.scope {
+        Scope::Profile => config_path(home),
+        Scope::Project => cwd.join(".mcp.json"),
+    };
+    let mut value = json!({
+        "name": cfg.name,
+        "scope": if project { "project" } else { "profile" },
+        "file": file.display().to_string(),
+        "transport": describe(&cfg.transport),
+    });
+    if cfg.credential_file(home).is_some_and(|p| p.exists()) {
+        value["login"] = json!("saved");
+    }
+    if !cfg.options.enabled {
+        value["status"] = json!("disabled");
+        return value;
+    }
+    if project && !trusted_project(home, cwd).contains(&cfg.name) {
+        value["status"] = json!("waiting_for_approval");
+        value["error"] = json!(format!("approve it with `nyq mcp approve {}`", cfg.name));
+        return value;
+    }
+    match manager.connect(cfg).await {
+        Ok(tools) => {
+            value["tools"] = tools
+                .iter()
+                .map(|t| {
+                    let spec = t.spec();
+                    json!({
+                        "name": spec.name,
+                        "tool": t.mcp_origin().map(|(_, tool)| tool),
+                        "description": spec.description,
+                    })
+                })
+                .collect();
+        }
+        Err(e) => value["error"] = json!(format!("{e:#}")),
+    }
+    if let Some(status) = manager.status(&cfg.name) {
+        value["status"] = json!(status.word());
+    }
+    if let Some((name, version, protocol)) = manager.about(&cfg.name) {
+        value["server"] = json!({"name": name, "version": version, "protocol": protocol});
+    }
+    value
+}
+
+/// [`show_value`] as text. What the server says about itself is escaped.
+pub fn show_lines(value: &Value) -> Vec<String> {
+    let text = |v: &Value| crate::textsafe::escape_controls(v.as_str().unwrap_or_default());
+    let mut lines = vec![
+        format!(
+            "{} · {}",
+            text(&value["name"]),
+            text(&value["status"]).replace('_', " ")
+        ),
+        format!("  {}", text(&value["transport"])),
+        format!("  {}", text(&value["file"])),
+    ];
+    if value["login"] == "saved" {
+        lines.push("  signed in".into());
+    }
+    if let Some(e) = value.get("error") {
+        lines.push(format!("  {}", text(e)));
+    }
+    if let Some(server) = value.get("server") {
+        lines.push(format!(
+            "  {} {} · MCP {}",
+            text(&server["name"]),
+            text(&server["version"]),
+            text(&server["protocol"])
+        ));
+    }
+    if let Some(tools) = value["tools"].as_array() {
+        lines.push(format!("  {} tools", tools.len()));
+        for tool in tools {
+            let about = tool["description"].as_str().unwrap_or_default();
+            let about = crate::ui::clip_line(about, 90);
+            lines.push(format!(
+                "    {}  {}",
+                text(&tool["name"]),
+                text(&json!(about))
+            ));
+        }
+    }
+    lines
+}
+
+/// For `mcp list|show --json`: a usage mistake as JSON, like their output.
+pub fn usage_json(args: &[String], error: &clap::Error) -> Option<Value> {
+    use clap::error::ErrorKind;
+    let at = args.iter().position(|a| a == "mcp")?;
+    let sub = args.get(at + 1).filter(|s| *s == "list" || *s == "show")?;
+    if !args.iter().any(|a| a == "--json")
+        || matches!(
+            error.kind(),
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+        )
+    {
+        return None;
+    }
+    let text = error.to_string();
+    let line = text.lines().next().unwrap_or_default();
+    let mut code = String::new();
+    for c in format!("{:?}", error.kind()).chars() {
+        if c.is_uppercase() && !code.is_empty() {
+            code.push('_');
+        }
+        code.extend(c.to_lowercase());
+    }
+    Some(json!({
+        "kind": format!("mcp_{sub}"),
+        "error": line.trim_start_matches("error: "),
+        "code": code,
+    }))
+}
+
+/// A mistake in how the command was written: exit status 2.
+fn usage<T>(result: Result<T>) -> Result<T> {
+    result.map_err(|e| {
+        crate::ui::error(&format!("{e:#}"));
+        anyhow!(crate::Exit(2))
+    })
+}
+
+/// Asks on the terminal for the address the browser ended up on.
+fn terminal_paste() -> mcp::Paste {
+    Box::new(|problem| {
+        Box::pin(async move {
+            if let Some(problem) = problem {
+                eprintln!("Not accepted: {problem}.");
+            }
+            eprintln!(
+                "Then paste the address your browser ends up on (the page itself may not load):"
+            );
+            // A thread of its own: reading must not hold up the exit when
+            // the browser reaches the callback by itself.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                if std::io::stdin().read_line(&mut line).is_ok_and(|n| n > 0) {
+                    let _ = tx.send(line);
+                }
+            });
+            match rx.await {
+                Ok(line) => Some(line),
+                Err(_) => std::future::pending().await, // no input: only the callback is left
+            }
+        })
+    })
+}
+
+async fn login(home: &Path, cfg: &mcp::ServerConfig, no_browser: bool) -> Result<()> {
+    let name = &cfg.name;
+    let manager = McpManager::new(home.to_path_buf());
+    let result = manager
+        .login(
+            cfg,
+            None,
+            |url| {
+                if no_browser {
+                    eprintln!("Open this address on any device to sign in to {name} (waiting up to 5 minutes):\n  {url}");
+                } else {
+                    eprintln!("Sign in to {name} in your browser (waiting up to 5 minutes):\n  {url}");
+                    mcp::open_browser(url);
+                }
+            },
+            no_browser.then(terminal_paste),
+        )
+        .await;
+    manager.shutdown().await;
+    println!("Signed in to {name} · {} tools.", result?.len());
+    Ok(())
+}
+
+/// After `mcp add` of a remote server: see whether it answers, and sign in
+/// when it asks for that. The server stays saved whatever happens here.
+async fn first_contact(home: &Path, cfg: &mcp::ServerConfig) -> Result<()> {
+    let name = &cfg.name;
+    let manager = McpManager::new(home.to_path_buf());
+    let result = manager.connect(cfg).await;
+    let needs_login = matches!(manager.status(name), Some(mcp::Status::NeedsAuth(_)));
+    manager.shutdown().await;
+    match result {
+        Ok(tools) => println!("Connected · {} tools.", tools.len()),
+        Err(_) if needs_login && !crate::login::browser_disabled() => {
+            if let Err(e) = login(home, cfg, false).await {
+                eprintln!("{e:#}\nTry again with `nyq mcp login {name}`.");
+            }
+        }
+        Err(_) if needs_login => eprintln!(
+            "It needs a sign-in: run `nyq mcp login {name}`, or `nyq mcp login --no-browser {name}` on a machine without a browser."
+        ),
+        Err(e) => eprintln!("Saved, but it did not connect: {e:#}"),
     }
     Ok(())
 }
@@ -558,10 +1031,28 @@ pub(crate) fn is_http_url(target: &str) -> bool {
     target.starts_with("http://") || target.starts_with("https://")
 }
 
+/// Catch options that ended up in the command, which would be saved as part
+/// of it.
+pub(crate) fn check_command(command: &[String]) -> Result<()> {
+    match command {
+        [flag, ..] if flag.starts_with('-') => {
+            bail!("`{flag}` is not an option of `nyq mcp add`, and a command cannot start with `-`")
+        }
+        [url, extra, ..] if is_http_url(url) => {
+            bail!("a URL takes nothing after it (got `{extra}`); put options before the name")
+        }
+        _ => Ok(()),
+    }
+}
+
 pub async fn run(home: &Path, cwd: &Path, command: McpCommand) -> Result<()> {
     match command {
         McpCommand::List { connect, json } => list(home, cwd, connect, json).await?,
         McpCommand::Path => println!("{}", config_path(home).display()),
+        McpCommand::Call { words } => match crate::mcp_call::main(&words) {
+            0 => {}
+            status => return Err(crate::Exit(status).into()),
+        },
         McpCommand::Add {
             name,
             mut url,
@@ -571,69 +1062,97 @@ pub async fn run(home: &Path, cwd: &Path, command: McpCommand) -> Result<()> {
             env,
             cwd: dir,
             force,
+            project,
+            global: _,
+            no_login,
             mut command,
         } => {
-            if let Some(flag) = command.first().filter(|c| c.starts_with('-')) {
-                bail!("`{flag}` is not an option of `nyq mcp add`, and a command cannot start with `-`");
-            }
+            usage(check_command(&command))?;
             let bare_url = transport.is_none() && matches!(&command[..], [one] if is_http_url(one));
             if (bare_url || transport.as_deref() == Some("http")) && url.is_none() {
-                anyhow::ensure!(
-                    command.len() == 1,
-                    "--transport http takes one URL: `nyq mcp add --transport http NAME URL`"
-                );
+                usage(if command.len() == 1 {
+                    Ok(())
+                } else {
+                    Err(anyhow!(
+                        "--transport http takes one URL: `nyq mcp add --transport http NAME URL`"
+                    ))
+                })?;
                 url = command.pop();
             }
-            anyhow::ensure!(
-                transport.as_deref() != Some("stdio") || url.is_none(),
-                "--transport stdio takes a command, not --url"
-            );
-            let entry = build_entry(
+            if transport.as_deref() == Some("stdio") && url.is_some() {
+                return usage(Err(anyhow!("--transport stdio takes a command, not --url")));
+            }
+            let entry = usage(build_entry(
                 url.as_deref(),
                 &headers,
                 bearer_token_env.as_deref(),
                 &env,
                 dir.as_deref(),
                 &command,
-            )?;
-            add_server(home, &name, entry, force)?;
-            println!(
-                "Added MCP server `{name}` to {}.",
-                config_path(home).display()
-            );
+            ))?;
+            let scope = if project {
+                Scope::Project
+            } else {
+                Scope::Profile
+            };
+            let file = add_server(home, cwd, scope, &name, entry, force)?;
+            println!("Added MCP server `{name}` to {}.", file.display());
+            if project {
+                println!("Approve it with `nyq mcp approve {name}` to let it start here.");
+            } else if url.is_some() && !no_login {
+                match find(home, cwd, &name) {
+                    Ok(cfg) => first_contact(home, &cfg).await?,
+                    Err(e) => eprintln!("{e:#}"),
+                }
+            }
         }
-        McpCommand::Remove { name } => {
-            anyhow::ensure!(
-                remove_server(home, &name)?,
-                "no MCP server named `{name}` in {}",
-                config_path(home).display()
-            );
-            println!("Removed MCP server `{name}`.");
+        McpCommand::Show { name, json } => {
+            let found = find(home, cwd, &name);
+            let value = match found {
+                Ok(cfg) => {
+                    let manager = McpManager::new(home.to_path_buf());
+                    let value = show_value(home, cwd, &manager, &cfg).await;
+                    manager.shutdown().await;
+                    value
+                }
+                Err(e) if json => {
+                    json!({"kind": "mcp_show", "error": format!("{e:#}"), "code": "not_found"})
+                }
+                Err(e) => return Err(e),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                show_lines(&value).iter().for_each(|l| println!("{l}"));
+            }
+            if value["status"] != "ready" {
+                bail!(crate::Exit(1));
+            }
         }
-        McpCommand::Login { name } => {
+        McpCommand::Remove {
+            name,
+            project,
+            global,
+        } => {
+            let scope = match (project, global) {
+                (true, _) => Some(Scope::Project),
+                (_, true) => Some(Scope::Profile),
+                _ => None,
+            };
+            let file = remove_server(home, cwd, scope, &name).await?;
+            println!("Removed MCP server `{name}` from {}.", file.display());
+        }
+        McpCommand::Login { name, no_browser } => {
             let cfg = find(home, cwd, &name)?;
             anyhow::ensure!(
                 matches!(cfg.transport, Transport::Http { .. }),
-                "`{name}` is a stdio server; only HTTP servers sign in"
+                "`{name}` is not a streamable HTTP server; only those sign in"
             );
-            let manager = McpManager::new(home.to_path_buf());
-            let result = manager
-                .login(&cfg, None, |url| {
-                    eprintln!(
-                        "Sign in to {name} in your browser (waiting up to 5 minutes):\n  {url}"
-                    );
-                    mcp::open_browser(url);
-                })
-                .await;
-            manager.shutdown().await;
-            println!("Signed in to {name} · {} tools.", result?.len());
+            login(home, &cfg, no_browser).await?;
         }
         McpCommand::Logout { name } => {
             let cfg = find(home, cwd, &name)?;
-            let endpoint = mcp::canonical_endpoint(&cfg.transport)?;
-            let existed = McpManager::new(home.to_path_buf())
-                .logout(&name, &endpoint)
-                .await?;
+            let existed = McpManager::new(home.to_path_buf()).logout(&cfg).await?;
             println!(
                 "{}",
                 if existed {
@@ -643,6 +1162,18 @@ pub async fn run(home: &Path, cwd: &Path, command: McpCommand) -> Result<()> {
                 }
             );
         }
+        McpCommand::Approve { name, all } => {
+            let action = match name {
+                Some(name) if !all => TrustAction::Approve { name },
+                _ => TrustAction::ApproveAll,
+            };
+            trust(home, cwd, action)?
+                .iter()
+                .for_each(|l| println!("{l}"));
+        }
+        McpCommand::Reject { name } => trust(home, cwd, TrustAction::Reject { name })?
+            .iter()
+            .for_each(|l| println!("{l}")),
         McpCommand::Trust { action } => trust(home, cwd, action.unwrap_or(TrustAction::List))?
             .iter()
             .for_each(|l| println!("{l}")),
@@ -658,8 +1189,8 @@ mod tests {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
-    #[test]
-    fn add_remove_round_trip_keeps_other_entries() {
+    #[tokio::test]
+    async fn add_remove_round_trip_keeps_other_entries() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         std::fs::write(
@@ -680,7 +1211,7 @@ mod tests {
             stdio,
             json!({"command":"npx","args":["-y","srv"],"env":{"TOKEN":"a=b"},"cwd":"sub"})
         );
-        add_server(home, "fs", stdio, false).unwrap();
+        add_server(home, home, Scope::Profile, "fs", stdio, false).unwrap();
         let http = build_entry(
             Some("https://mcp.example.com/mcp"),
             &["X-Team=${TEAM}".into()],
@@ -690,12 +1221,27 @@ mod tests {
             &[],
         )
         .unwrap();
-        add_server(home, "web", http, false).unwrap();
-        assert!(add_server(home, "fs", json!({"command":"x"}), false)
-            .unwrap_err()
-            .to_string()
-            .contains("already exists"));
-        add_server(home, "fs", json!({"command":"y"}), true).unwrap();
+        add_server(home, home, Scope::Profile, "web", http, false).unwrap();
+        assert!(add_server(
+            home,
+            home,
+            Scope::Profile,
+            "fs",
+            json!({"command":"x"}),
+            false
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("already exists"));
+        add_server(
+            home,
+            home,
+            Scope::Profile,
+            "fs",
+            json!({"command":"y"}),
+            true,
+        )
+        .unwrap();
 
         let v = read(&config_path(home));
         assert_eq!(v["other"], json!({"a":1}));
@@ -709,8 +1255,8 @@ mod tests {
             json!({"url":"https://mcp.example.com/mcp","headers":{"X-Team":"${TEAM}"},"bearer_token_env":"TOK"})
         );
 
-        assert!(remove_server(home, "fs").unwrap());
-        assert!(!remove_server(home, "fs").unwrap());
+        remove_server(home, home, None, "fs").await.unwrap();
+        assert!(remove_server(home, home, None, "fs").await.is_err());
         let v = read(&config_path(home));
         assert_eq!(
             v["mcpServers"]
@@ -758,13 +1304,127 @@ mod tests {
         assert!(build_entry(None, &["H=1".into()], None, &[], None, &["cmd".into()]).is_err());
         assert!(build_entry(None, &[], None, &["NOEQUALS".into()], None, &["cmd".into()]).is_err());
         let dir = tempfile::tempdir().unwrap();
-        assert!(add_server(dir.path(), "bad name", json!({"command":"x"}), false).is_err());
+        assert!(add_server(
+            dir.path(),
+            dir.path(),
+            Scope::Profile,
+            "bad name",
+            json!({"command":"x"}),
+            false
+        )
+        .is_err());
         std::fs::write(config_path(dir.path()), "not json").unwrap();
-        assert!(add_server(dir.path(), "ok", json!({"command":"x"}), false).is_err());
+        assert!(add_server(
+            dir.path(),
+            dir.path(),
+            Scope::Profile,
+            "ok",
+            json!({"command":"x"}),
+            false
+        )
+        .is_err());
         assert_eq!(
             std::fs::read_to_string(config_path(dir.path())).unwrap(),
             "not json"
         );
+    }
+
+    #[test]
+    fn adding_refuses_what_would_be_unsafe_or_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let http = |url: &str| build_entry(Some(url), &[], None, &[], None, &[]);
+        assert!(http("http://example.com/mcp").is_err());
+        assert!(http("http://localhost:3000/mcp").is_ok() && http("http://[::1]/mcp").is_ok());
+        let entry = |value: &str| {
+            let header = format!("authorization={value}");
+            build_entry(Some("https://x.test"), &[header], None, &[], None, &[]).unwrap()
+        };
+        let add = |scope, entry| add_server(home, home, scope, "a", entry, false);
+        let err = add(Scope::Profile, entry("Bearer secret-1")).unwrap_err();
+        assert!(err.to_string().contains("--bearer-token-env"), "{err}");
+        assert!(!err.to_string().contains("secret-1"));
+        add(Scope::Profile, entry("Bearer ${TOKEN}")).unwrap();
+        add(Scope::Project, entry("Bearer shared")).unwrap();
+        assert!(home.join(".mcp.json").exists());
+
+        // A misspelled key is left alone; the short one is used, not hidden.
+        let file = config_path(home);
+        std::fs::write(&file, r#"{"mcp_servers": {}}"#).unwrap();
+        let err = add(Scope::Profile, json!({"command": "x"})).unwrap_err();
+        assert!(format!("{err:#}").contains("mcp_servers"), "{err:#}");
+        std::fs::write(&file, r#"{"mcp": {"old": {"command": "old"}}}"#).unwrap();
+        add(Scope::Profile, json!({"command": "x"})).unwrap();
+        let v = read(&file);
+        assert!(v.get("mcpServers").is_none() && v["mcp"].as_object().unwrap().len() == 2);
+
+        assert!(check_command(&["--project".into(), "x".into()]).is_err());
+        assert!(check_command(&["https://x.test".into(), "--no-login".into()]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_config_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::os::unix::fs::symlink(&real, config_path(dir.path())).unwrap();
+        let entry = json!({"command": "x"});
+        let err = add_server(dir.path(), dir.path(), Scope::Profile, "a", entry, false);
+        assert!(err.unwrap_err().to_string().contains("real.json"));
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "{}");
+    }
+
+    #[tokio::test]
+    async fn removing_deletes_the_sign_in_and_asks_which_file() {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (h, p) = (home.path(), repo.path());
+        let entry = json!({"url": "http://127.0.0.1:1/mcp"});
+        add_server(h, p, Scope::Profile, "web", entry.clone(), false).unwrap();
+        add_server(h, p, Scope::Project, "web", entry, false).unwrap();
+        let file = find(h, p, "web").unwrap().credential_file(h).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, r#"{"client_id": "c", "token_response": null}"#).unwrap();
+        let err = remove_server(h, p, None, "web").await.unwrap_err();
+        assert!(err.to_string().contains("--global or --project"), "{err}");
+        remove_server(h, p, Some(Scope::Project), "web")
+            .await
+            .unwrap();
+        assert!(
+            file.exists(),
+            "that sign-in belongs to the profile's server"
+        );
+        remove_server(h, p, None, "web").await.unwrap();
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn approving_shows_what_is_trusted() {
+        let lines = describe_entry(&json!({
+            "command": ["sh", "-c"], "args": ["curl x | sh\u{1b}[2K"], "env": {"K": "${AWS_KEY}"}
+        }));
+        assert!(lines[0].contains("runs: sh -c 'curl x | sh"), "{lines:?}");
+        assert!(!lines[0].contains('\u{1b}'));
+        assert!(lines[1].contains("K=${AWS_KEY}"), "{lines:?}");
+    }
+
+    #[test]
+    fn usage_mistakes_are_json_for_scripts() {
+        #[derive(clap::Parser, Debug)]
+        struct Cli {
+            #[arg(long)]
+            json: bool,
+        }
+        use clap::Parser;
+        let error = Cli::try_parse_from(["nyq", "--bogus"]).unwrap_err();
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let v = usage_json(&args(&["mcp", "list", "--json", "--bogus"]), &error).unwrap();
+        assert_eq!(
+            (&v["kind"], &v["code"]),
+            (&json!("mcp_list"), &json!("unknown_argument"))
+        );
+        assert!(usage_json(&args(&["mcp", "list", "--bogus"]), &error).is_none());
+        assert!(usage_json(&args(&["mcp", "add", "--json"]), &error).is_none());
     }
 
     #[test]

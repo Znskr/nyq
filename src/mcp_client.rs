@@ -71,6 +71,71 @@ impl Elicitor for TerminalElicitor {
     }
 }
 
+/// Asks on the plain terminal of `nyq -p`, when all of it is one.
+pub struct ConsoleElicitor;
+
+impl ConsoleElicitor {
+    pub fn available() -> bool {
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+            && std::io::stderr().is_terminal()
+    }
+
+    /// An option by number or text, or free text; an empty line skips.
+    fn pick(line: &str, options: &[String]) -> Option<String> {
+        let line = line.trim();
+        let chosen = line
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| options.get(n.checked_sub(1)?));
+        (!line.is_empty()).then(|| chosen.map_or_else(|| line.to_string(), String::clone))
+    }
+
+    async fn ask(question: String, options: Vec<String>) -> Option<String> {
+        // The server's words: nothing in them may drive the terminal.
+        for line in question.lines() {
+            eprintln!("{}", crate::textsafe::escape_controls(line));
+        }
+        for (i, option) in options.iter().enumerate() {
+            eprintln!("  {}. {}", i + 1, crate::textsafe::escape_controls(option));
+        }
+        eprint!("> ");
+        // Not a runtime thread: a read cannot be cancelled, and the exit
+        // must not wait for it.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            if std::io::stdin().read_line(&mut line).is_ok_and(|n| n > 0) {
+                let _ = tx.send(line);
+            }
+        });
+        Self::pick(&rx.await.ok()?, &options)
+    }
+}
+
+#[async_trait::async_trait]
+impl Elicitor for ConsoleElicitor {
+    async fn form(&self, server: &str, message: &str, schema: &Value) -> Elicited {
+        fill_form(server, message, schema, Self::ask).await
+    }
+
+    async fn url(&self, server: &str, message: &str, url: &str, _id: &str) -> Elicited {
+        let question = format!(
+            "MCP server {server} asks you to open a page in your browser:\n{message}\n\n{url}"
+        );
+        let options = vec!["Open in browser".to_string(), "Decline".to_string()];
+        match Self::ask(question, options.clone()).await {
+            Some(a) if a == options[0] => {
+                crate::mcp::open_browser(url);
+                Elicited::Accept(Value::Object(Map::new()))
+            }
+            Some(_) => Elicited::Decline,
+            None => Elicited::Cancel,
+        }
+    }
+}
+
 /// One form field: its question and, for choices, label → value pairs.
 fn choices(prop: &Value) -> Vec<(String, Value)> {
     let values = |v: &Value| v.as_array().cloned().unwrap_or_default();
@@ -274,6 +339,56 @@ impl Client {
     }
 }
 
+impl Client {
+    /// Put an elicitation to the user. With `wait`, a URL one is answered only
+    /// once the server says that what happens in the browser is done.
+    pub async fn elicit(&self, request: ElicitRequestParams, wait: bool) -> ElicitResult {
+        let Some(mcp) = self.mcp.upgrade() else {
+            return Self::result(Elicited::Cancel);
+        };
+        let _asking = mcp.begin_question(&self.server);
+        let elicitor = mcp.elicitor();
+        Self::result(match request {
+            ElicitRequestParams::FormElicitationParams {
+                message,
+                requested_schema,
+                ..
+            } => {
+                let schema = serde_json::to_value(&requested_schema).unwrap_or_default();
+                elicitor.form(&self.server, &message, &schema).await
+            }
+            ElicitRequestParams::UrlElicitationParams {
+                message,
+                url,
+                elicitation_id,
+                ..
+            } => {
+                let waiter = mcp.expect_elicitation(&elicitation_id);
+                match elicitor
+                    .url(&self.server, &message, &url, &elicitation_id)
+                    .await
+                {
+                    Elicited::Accept(v) if wait => {
+                        match tokio::time::timeout(URL_TIMEOUT, waiter).await {
+                            Ok(_) => Elicited::Accept(v),
+                            Err(_) => {
+                                mcp.complete_elicitation(&elicitation_id);
+                                Elicited::Cancel
+                            }
+                        }
+                    }
+                    other => {
+                        mcp.complete_elicitation(&elicitation_id);
+                        other
+                    }
+                }
+            }
+            #[allow(unreachable_patterns)]
+            _ => Elicited::Decline,
+        })
+    }
+}
+
 pub fn client_info() -> ClientConfig {
     let mut caps = ClientCapabilities::default();
     caps.elicitation = Some(
@@ -294,46 +409,7 @@ impl ClientHandler for Client {
         request: ElicitRequestParams,
         _context: RequestContext<RoleClient>,
     ) -> Result<ElicitResult, ErrorData> {
-        let Some(mcp) = self.mcp.upgrade() else {
-            return Ok(Self::result(Elicited::Cancel));
-        };
-        let elicitor = mcp.elicitor();
-        Ok(Self::result(match request {
-            ElicitRequestParams::FormElicitationParams {
-                message,
-                requested_schema,
-                ..
-            } => {
-                let schema = serde_json::to_value(&requested_schema).unwrap_or_default();
-                elicitor.form(&self.server, &message, &schema).await
-            }
-            ElicitRequestParams::UrlElicitationParams {
-                message,
-                url,
-                elicitation_id,
-                ..
-            } => {
-                let waiter = mcp.expect_elicitation(&elicitation_id);
-                match elicitor
-                    .url(&self.server, &message, &url, &elicitation_id)
-                    .await
-                {
-                    Elicited::Accept(v) => match tokio::time::timeout(URL_TIMEOUT, waiter).await {
-                        Ok(_) => Elicited::Accept(v),
-                        Err(_) => {
-                            mcp.complete_elicitation(&elicitation_id);
-                            Elicited::Cancel
-                        }
-                    },
-                    other => {
-                        mcp.complete_elicitation(&elicitation_id);
-                        other
-                    }
-                }
-            }
-            #[allow(unreachable_patterns)]
-            _ => Elicited::Decline,
-        }))
+        Ok(self.elicit(request, true).await)
     }
 
     async fn on_progress(
@@ -479,6 +555,16 @@ mod tests {
             run(json!({"type": "object"}), &[Some("Decline")]).await.0,
             Elicited::Decline
         );
+    }
+
+    #[test]
+    fn a_console_answer_is_a_number_or_text() {
+        let options = ["Red".to_string(), "Green".to_string()];
+        let pick = |line| ConsoleElicitor::pick(line, &options);
+        assert_eq!(pick("2\n").as_deref(), Some("Green"));
+        assert_eq!(pick("7\n").as_deref(), Some("7"));
+        assert_eq!(pick("0").as_deref(), Some("0"));
+        assert_eq!(pick("\n"), None);
     }
 
     #[test]

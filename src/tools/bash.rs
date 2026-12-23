@@ -204,6 +204,7 @@ impl Tool for Bash {
             store,
             Some(&ctx.file_ledger),
             ctx.steering.as_deref(),
+            ctx.line.as_deref(),
         )
         .await;
         if capped_by_turn && out.content.contains("command timed out after") {
@@ -330,7 +331,10 @@ pub(crate) async fn run_shell(
     cancel: &tokio_util::sync::CancellationToken,
     timeout: Option<Duration>,
 ) -> ToolOutput {
-    run_command(command, cwd, sandbox, cancel, timeout, None, None, None).await
+    run_command(
+        command, cwd, sandbox, cancel, timeout, None, None, None, None,
+    )
+    .await
 }
 
 /// `steering` leaves the command running in the background once a message
@@ -345,6 +349,7 @@ async fn run_command(
     store: Option<(std::path::PathBuf, String)>,
     file_ledger: Option<&std::sync::Arc<super::fs::FileLedger>>,
     steering: Option<&dyn crate::agent::Steering>,
+    line: Option<&crate::mcp_call::Line>,
 ) -> ToolOutput {
     if let Some(error) = ci_network_git_block(command) {
         return ToolOutput::err(error);
@@ -363,7 +368,7 @@ async fn run_command(
     // Records the .git symlinks a sandboxed command could swap; finish()
     // after the wait (Drop on the early-return paths) reverts a swap.
     let mut git_guard = crate::sandbox::GitLinkGuard::watch(sandbox, cwd);
-    let child = match spawn(command, cwd, sandbox, false) {
+    let child = match spawn(command, cwd, sandbox, false, line) {
         Ok((child, job)) => (child, job),
         Err(e) => return ToolOutput::err(format!("bash: {e}")),
     };
@@ -797,6 +802,7 @@ pub(super) fn spawn(
     cwd: &std::path::Path,
     sandbox: &crate::sandbox::Policy,
     stdin: bool,
+    line: Option<&crate::mcp_call::Line>,
 ) -> io::Result<(Child, Option<WinJob>)> {
     let mut cmd = crate::sandbox::shell_command(sandbox, cwd, command).map_err(io::Error::other)?;
     let input = if stdin { Stdio::piped() } else { Stdio::null() };
@@ -804,8 +810,13 @@ pub(super) fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(not(unix))]
+    let _ = line;
     #[cfg(unix)]
     {
+        if let Some(line) = line {
+            line.attach(&mut cmd);
+        }
         // Start a new session rather than only a new process group: setsid
         // also drops the controlling terminal, so a command cannot write to
         // or inject input into the user's tty through /dev/tty. The new
@@ -1283,6 +1294,7 @@ mod tests {
             None,
             Some(&ctx.file_ledger),
             None,
+            ctx.line.as_deref(),
         )
         .await;
         assert!(!out.is_error, "{}", out.content);
@@ -1301,6 +1313,7 @@ mod tests {
             None,
             Some(&ctx.file_ledger),
             None,
+            ctx.line.as_deref(),
         )
         .await;
         assert!(!out.is_error, "{}", out.content);
@@ -1482,6 +1495,7 @@ mod tests {
             store,
             None,
             None,
+            None,
         )
         .await;
         assert!(!out.is_error);
@@ -1525,6 +1539,7 @@ mod tests {
             &ctx.cancel,
             None,
             store,
+            None,
             None,
             None,
         )

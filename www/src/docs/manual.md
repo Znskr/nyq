@@ -754,7 +754,7 @@ shows both lists.
 | Permission mode | ask/auto/yolo | ask prompts, auto lets a classifier decide, yolo never asks. Also `--permission-mode` and `/permissions`. Shown on the status line. A saved `yolo` applies only to interactive sessions; print/piped runs and ACP need an explicit flag or `NYQ_PERMISSION_MODE=yolo` |
 | Classifier model (`classifier_model`) | auto, or a listed model | the model that reviews calls in auto mode; `auto` uses the session model. Any id can be set in `settings.toml` |
 | Default sandbox | workspace-write/read-only/off | used when `--sandbox` isn't given, from the next start |
-| Auto-compact at | off, 50–90% | share of the context window that triggers compaction |
+| Auto-compact at (`auto_compact`) | off, 10–90% | share of the context window that triggers compaction. `NYQ_AUTO_COMPACT_PERCENT` (10 to 80) wins over it; nyq does not start with any other value there |
 | Sound level (`/sound [on\|off\|max]`) | off/on/max | a system chime (macOS sounds, or the freedesktop theme via `paplay` in a local desktop session; otherwise the terminal bell) when a long turn ends or nyq waits for an approval or answer, which also always rings the bell; `max` sounds after every turn |
 | Desktop notifications (`/notifications [on\|off\|after N]`) | on/off | `notify-send`/`osascript` in a local desktop session, otherwise the terminal's OSC 9 / OSC 777 notification (passed through tmux) |
 | Long turn after | seconds | threshold for the bell and notifications |
@@ -1797,9 +1797,10 @@ Editing a trusted file makes it untrusted again until you re-run `/hooks trust`.
 
 Servers in `~/.nyq/mcp.json` connect at startup, all at once and in the
 background (the prompt is usable meanwhile; their tools appear as they come up,
-and `/status` shows connecting / ready / needs sign-in / failed). Servers in a
-project's `.mcp.json` are only started with `/mcp connect NAME` or once trusted
-(below). Stdio, streamable HTTP and legacy HTTP+SSE (`"type": "sse"`) servers are
+and `/status` shows connecting / ready / idle / retrying / needs sign-in / failed).
+The status line names a server that needs you, such as `linear needs login · /mcp`.
+Servers in a project's `.mcp.json` are only started with `/mcp connect NAME` or once
+trusted (below); that file must be a regular file of at most 1 MiB, not a link. Stdio, streamable HTTP and legacy HTTP+SSE (`"type": "sse"`) servers are
 supported:
 
 ```json
@@ -1839,11 +1840,15 @@ general `file://` allowlist.
 
 Per-server keys: `"enabled": false` keeps a server configured but not started;
 `"required": true` makes startup fail with a clear error when it cannot connect;
-`startup_timeout_ms` (default 30000) and `operation_timeout_ms` (tool calls,
-default 600000); `restart_limit` (default 1) restarts a server that exited on the
-next call; `header_env` (`{"X-Api-Key": "VAR"}`) sends headers from environment
+`startup_timeout_ms` (default 30000); `operation_timeout_ms` (default 300000), how
+long a tool call may go without an answer or progress, with 10 minutes (or this
+setting, when longer) as the limit for the whole call; `restart_limit` (default 8),
+how often in a row a server that stops is started again; `header_env` (`{"X-Api-Key": "VAR"}`) sends headers from environment
 variables; `"oauth": {"client_id": …, "client_secret_env": …, "scopes": [...]}`
-uses a pre-registered OAuth client and scopes. `${VAR}` and `${VAR:-default}` are
+uses a pre-registered OAuth client and scopes, `oauth.callback_port` fixes the port of
+the sign-in callback (`http://127.0.0.1:PORT/callback`), and
+`oauth.client_metadata_url` names an https client metadata document for authorization
+servers that accept one. `${VAR}` and `${VAR:-default}` are
 expanded in commands, arguments, env values, URLs and headers. Streamable HTTP and
 SSE transports do not follow redirects; a redirect is an error, so configured
 credential headers cannot be replayed to another origin. Response bodies are
@@ -1855,21 +1860,38 @@ body at 64 KiB. For compatibility,
 keys such as `servers` are reported. `docker run` servers get a `--cidfile`, and
 their container is removed (`docker rm -f`) when the server is closed.
 
+nyq asks each server for MCP `2026-07-28` first and falls back to `initialize` for older
+ones. A server that stops is started again by itself, 1 to 30 seconds apart; the count
+starts over once it has been up for a minute. A local server without a call for 10
+minutes is stopped (`idle`) and started again by the next call; its tools stay listed,
+but anything it kept in memory is gone. On Linux and macOS each local server has its own
+process group, so what it started stops with it.
+
 Manage them without opening nyq:
 
 ```sh
-nyq mcp list                                   # profile and project servers (no connecting)
+nyq mcp list                                   # servers, their files and states (no connecting)
 nyq mcp list --connect                         # start trusted servers; show tools or errors (--json)
+nyq mcp show fs                                # connect to one: status, version, tools (--json)
+nyq mcp add deepwiki https://mcp.deepwiki.com/mcp   # opens your browser if it asks for a sign-in
+nyq mcp add --no-login --header 'X-Team=${TEAM}' docs https://example.com/mcp
 nyq mcp add fs --env ROOT=. -- npx -y @modelcontextprotocol/server-filesystem .
-nyq mcp add deepwiki --url https://mcp.deepwiki.com/mcp --header 'X-Team=${TEAM}'
-nyq mcp add --transport http docs https://example.com/mcp   # same as --url
-nyq mcp remove fs                              # other entries and keys in mcp.json are kept
+nyq mcp add --project fs -- npx -y some-server # into the project's .mcp.json
+nyq mcp remove fs                              # and its saved sign-in (--project, --global)
 nyq mcp login deepwiki / nyq mcp logout deepwiki  # `mcp auth` is an alias of login
+nyq mcp login --no-browser deepwiki            # over SSH: open the address anywhere, paste the result
+nyq mcp approve NAME|--all / nyq mcp reject NAME  # project servers; shows what each one runs
 nyq mcp trust [list|approve NAME|reject NAME|approve-all|reset]
 ```
 
 `add` refuses an existing name unless `--force`; `--bearer-token-env VAR` and `--cwd DIR`
-are available too. A project's `.mcp.json` server that you trust (`nyq mcp trust
+are available too. It also refuses plain `http://` except to this computer, a written-out
+`Authorization` header in your profile, and a file with a misspelled servers key or that
+is a link. In `list --json` each server has a `status`: `ready`, `idle`, `connecting`,
+`retrying`, `failed`, `needs_login`, `disabled`, `waiting_for_approval`,
+`not_supported`, `missing_env` or `invalid_env`. A usage mistake with `--json` prints
+`{"kind": "mcp_list", "error": …, "code": …}` and exits 2; `show` exits 1 unless the
+server is ready. A project's `.mcp.json` server that you trust (`nyq mcp trust
 approve NAME`, or `/mcp trust …`) connects at startup like a profile server; its
 configuration hash is recorded in `~/.nyq/trusted-mcp.json`, so editing the entry
 makes it untrusted again. `nyq mcp trust reset` also forgets editor-supplied
@@ -1885,13 +1907,17 @@ from the inherited environment; ordinary variables such as `PATH` and `HOME`
 remain, and a server's explicit `"env"` entries are still passed exactly as
 configured.
 
-HTTP servers that require OAuth: run `/mcp login NAME` to sign in through your
-browser (dynamic client registration + PKCE); tokens are stored under
-`~/.nyq/mcp-auth/` (mode 0600) and refreshed automatically. `/mcp logout NAME`
-forgets them and revokes the tokens when the authorization server supports it.
+HTTP servers that require OAuth: adding one starts the sign-in in your browser (dynamic
+client registration + PKCE), and `/mcp login NAME` does so later, while you keep
+working. With `--no-browser` nyq shows the address to open on any device and takes the
+address your browser ends up on. Tokens are stored under `~/.nyq/mcp-auth/` (mode 0600)
+once the server has accepted them, and refreshed automatically; a project server's are
+kept for that project only. When a sign-in stops working nyq says so once. `/mcp logout
+NAME` forgets the tokens and revokes them when the authorization server supports it, or
+tells you that it does not.
 When a server answers that a call needs more access (`insufficient_scope`), the
 next `/mcp login` asks for the extra scopes too. Tools appear as
-`mcp__<server>__<tool>`; their arguments are checked against the tool's input
+`mcp__<server>__<tool>` (names that would be equal get `_2`, `_3`, …); their arguments are checked against the tool's input
 schema before the call, and progress the server reports shows on the tool's
 status line. Servers that change their tools, prompts or resources
 (`list_changed`) are re-listed live. A server's `instructions` are added to the
@@ -1899,7 +1925,8 @@ system prompt and to tool-search results.
 
 Servers may ask you for input (elicitation): in the terminal nyq asks each form
 field in the question pane, and opens URL requests in your browser after you
-agree, then waits up to 10 minutes for the server to finish. Print mode declines;
+agree, then waits up to 10 minutes for the server to finish. Print mode asks on the terminal when stdin, stdout and
+stderr all are one (not with `--json` or `--quiet`) and declines otherwise;
 over ACP the request is forwarded to the editor when it supports elicitation.
 
 Connected MCP tools are deferred by default rather than all sent with every
@@ -1911,12 +1938,45 @@ to make one callable for the rest of the session. Servers that offer resources a
 prompt and sends its messages as your turn; `/help` lists them. A missing
 argument is reported with the server's suggestions (`completion/complete`).
 
-Inside a session, `/mcp` (or `/mcp list`) shows each server's state, permission
-default and tool names. `/mcp add NAME COMMAND [ARGS…]` and
-`/mcp add [--transport http] NAME URL` add a profile server and connect it at once
-(`--force` replaces one; other options are on `nyq mcp add`), `/mcp remove NAME`
-removes and disconnects it, `/mcp reload` re-reads both config files (new servers
-connect, removed ones disconnect, changed ones reconnect, the rest keep running),
+**Large results in shell commands.** A command that nyq's `bash` tool runs can call an
+MCP tool itself and keep the result out of the conversation; the model is told so:
+
+```sh
+nyq mcp call mcp__linear__list_issues '{"team":"ENG"}' > issues.json   # `-` reads the arguments from stdin
+jq '[.issues[] | select(.state == "open")] | length' issues.json
+nyq mcp call list linear              # also: search WORDS, help TOOL
+```
+
+It prints the tool's structured content as JSON, or else its text. When that goes to a
+file or a pipe, one line on standard error gives the size and shape: field names, list
+lengths and short values that repeat (`state: "open"|"done"`), never titles or ids.
+Each call meets the same mode, rules, hooks and approval prompt as a direct call, at that
+moment, and time spent on the prompt counts toward the command's timeout. `list`, `search`
+and `help` need no permission. What the command prints, and files it writes with `>`, count
+as text from that server for the prompt-injection boundary. It works on macOS and Linux,
+only while a foreground command runs, and also in the sandbox (no path or port is opened);
+a program that closes inherited files before it starts nyq, such as Python's `subprocess`
+without `close_fds=False`, can't use it. 16 calls run at once in one nyq process.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | the tool ran; its data is on standard output |
+| 1 | the call failed, there is no such tool, or the connection was lost |
+| 2 | wrong usage, or arguments the tool does not take |
+| 3 | not in a command nyq runs, the command ended, or another nyq version |
+| 4 | no room within 2 minutes; nothing ran |
+| 5 | permission was not granted; nothing ran |
+| 6 | the tool returned an error, shown on standard error |
+| 7 | the result is over 16 MiB; none of it came |
+
+Inside a session, `/mcp` opens a menu: servers that need you first, type to filter,
+Enter opens a server's state, tools and actions (log in or out, connect, approve,
+reject, remove). `/mcp list` prints states, permission defaults and tool names, and
+`/mcp show NAME` one server. `/mcp add`, `remove`, `login`, `logout`, `approve` and
+`reject` take the same options as `nyq mcp` and apply at once. Changes made elsewhere,
+such as your own edit or `nyq mcp add` in another terminal, load with your next prompt
+or `/mcp` command and touch only the servers they change; a project server whose entry
+changed waits for approval again. `/mcp reload` also retries servers that failed,
 and `/mcp path` prints the config path. To look at what a server offers yourself:
 `/mcp resource list|templates SERVER`, `/mcp resource read SERVER URI`,
 `/mcp resource complete SERVER URI-TEMPLATE VAR [VALUE]`, `/mcp prompt list SERVER`
@@ -2105,12 +2165,40 @@ names them (and sessions over 64 MB) with a recovery hint.
 When a request uses 80% of the context window (the "Auto-compact at" setting), nyq
 compacts, cheapest step first: it prunes old tool output from the request (long
 results, superseded file reads, old errors and images; no model call), and only if
-that isn't enough asks the model to summarize the oldest messages while the newest
-stay verbatim. The summary keeps the intent log, the task's goal and schema, and the
+that isn't enough asks the model to summarize the oldest messages while up to four of
+the newest turns stay verbatim, as far as they fit in 40% of the room compaction aims
+for (a fifth of the window, or half the threshold if that is less, without the system
+prompt and tools). The summary keeps the intent log, the task's goal and schema, and the
 latest build state. nyq adds your own messages word for word (the first and as many of
 the newest as fit in 12,000 characters), so your instructions don't depend on the
-model's paraphrase. A request the provider rejects as too long compacts and retries
-once, and compaction never switches itself off. `/compact` summarizes on demand. The
+model's paraphrase, and the newest final replies in the same way (8,000 characters).
+
+Goals, decisions, intents, open questions and files are numbered entries (`[D3]`). A
+later summary adds entries or replaces one by its number; it never rewrites the others.
+nyq marks an entry `[check: …]` when it quotes something that is not in the
+conversation, names a tool call that does not exist, or calls a failed one a success.
+
+What a summary replaces is saved word for word with the session's stored results, with
+secrets removed: turns (`M1`), tool calls (`T1`) and earlier summaries (`L1`). The model
+opens or searches them with `read_tool_result`, and text from the web or other untrusted
+sources stays marked as such. If they can't be saved, nyq does not compact.
+
+`/compact` summarizes on demand and keeps the newest turns in the same way. While a
+summary is written, the working line shows how much of it is there, such as
+`Compacting 66% (15s)`, and the turn's own clock stands still; `✓ Context compacted
+(2m10s)` stays in the transcript. With OpenAI and Anthropic models `/compact` first warns
+that the model's saved thinking may be lost.
+
+Automatic compaction asks for the summary with the turn's own request (same tools and
+effort), so the provider can use its prompt cache. `/compact`, a retry, and compaction
+after a rejected request send a separate request without tools and with the model's
+lowest effort. If that fails too, nyq asks one model of another family, when the
+same connection lists one that costs no more. Summaries never use fast mode. After a
+failure that may already have been billed nyq sends nothing more. A compaction that fails
+leaves the conversation as it was and the turn goes on.
+
+A request the provider rejects as too long compacts and retries once. If it is still too
+long, the turn ends and your message returns to the input to be shortened. The
 window defaults to the model's listed context window, else 128k (32k for Ollama); set
 `NYQ_CONTEXT_WINDOW` to match your model (0 disables automatic compaction).
 Resumed sessions start from the latest summary, with the working set and intents
@@ -2118,14 +2206,29 @@ restored.
 
 ## Images
 
-Mention an image as `@path/to/shot.png` (or paste/drag a path to an existing
-image) to attach it to your message. The model can also look at workspace images
-with `view_image`. PNG, JPEG, GIF and WebP up to 20 MB. When the models.dev catalog
-says the current model can't read images, attached images are saved under
-`~/.nyq/artifacts/<session>/images/` and the model gets a `vision` tool instead of
+Mention an image as `@path/to/shot.png` (put a path with spaces in quotes:
+`@"My shot.png"`), or drag image files into the terminal, to attach them to your
+message. The model can also look at workspace images with `read_file` or `view_image`.
+Attachments can be PNG, JPEG, GIF or WebP files up to 20 MB.
+
+An image is sent when it is at most 3.75 MiB and 8,000 pixels per side, or 2,000 pixels
+per side in a request with more than 20 images. For a larger one the model gets a note
+instead and can make a smaller copy. nyq saves every attached image under
+`~/.nyq/artifacts/<session>/images/` and tells the model the path. The model's file
+tools can open those copies; sandboxed commands can't read them, so a command
+that shrinks one needs your approval to run outside the sandbox.
+
+One request carries at most 30 MiB of images and 100 of them. Beyond that the oldest are
+left out, a block of up to 25 images or 7.5 MiB at a time, each replaced by a note with
+its path. The saved conversation keeps them. If a provider still refuses a request as too
+large, nyq retries with fewer images and stays at the lower limit for that model until you
+start a new conversation or restart.
+
+When the models.dev catalog
+says the current model can't read images, the model gets a `vision` tool instead of
 `view_image`: it sends the images and a question to a vision-capable model of the same
 provider (the connection's `vision_model`, `NYQ_VISION_MODEL`, or the catalog model with
-the most similar name) and returns its description.
+the most similar name) and returns its description. In `ask` mode nyq asks you first.
 
 `/image PATH` attaches an image to your next message (as do `@path`, `/paste`
 and `Ctrl+V`). An attached image shows as an `[Image #N]` token in the input;

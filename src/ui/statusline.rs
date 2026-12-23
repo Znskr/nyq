@@ -69,6 +69,8 @@ pub enum Kind {
     Folder,
     Branch,
     Extension,
+    /// An MCP server that needs the user.
+    Mcp,
 }
 
 /// The right-hand segments, in order, with their kinds.
@@ -118,6 +120,13 @@ pub fn segments(f: &Footer, width: usize) -> Vec<(Kind, String)> {
             };
             out.push((Kind::Branch, format!("{mark}{}", one_line(b, 60))));
         }
+    }
+    if let Some(first) = f.mcp.first() {
+        let more = match f.mcp.len() - 1 {
+            0 => String::new(),
+            n => format!(" +{n}"),
+        };
+        out.push((Kind::Mcp, one_line(&format!("{first}{more} · /mcp"), 60)));
     }
     out.extend(
         f.extensions
@@ -216,6 +225,12 @@ mod tests {
             f.segments.set(seg, false);
         }
         assert_eq!(right(&f, 80), ["10% of 272k", "/work/nyq"]);
+        f.mcp = vec!["linear needs login".into(), "db failed".into()];
+        assert_eq!(
+            right(&f, 80).last().unwrap(),
+            "linear needs login +1 · /mcp"
+        );
+        f.mcp.clear();
         f.title = "Fix the flaky login test in the auth module".into();
         assert_eq!(right(&f, 80)[0], "Fix the flaky login test in the …");
         f.segments.set(Segment::Session, false);

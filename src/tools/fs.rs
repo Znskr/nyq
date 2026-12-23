@@ -573,7 +573,8 @@ impl Tool for ReadFile {
         ToolSpec {
             name: "read_file".into(),
             description: "Read a text file as numbered lines (\"N\\tline\"), from line `offset` (1-based), up to \
-                `limit` lines or about 12 KB; a longer file ends with the offset to continue from."
+                `limit` lines or about 12 KB; a longer file ends with the offset to continue from. \
+                A PNG, JPEG, GIF or WebP file is shown as an image."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -649,6 +650,13 @@ impl Tool for ReadFile {
             e
         };
         let mut reader = std::io::BufReader::new(file);
+        // Text can start with a GIF's letters; an image also has a NUL early on.
+        let is_image = std::io::BufRead::fill_buf(&mut reader)
+            .is_ok_and(|b| super::image::media_type(b).is_some() && b.contains(&0));
+        if is_image {
+            ctx.file_ledger.note(&path);
+            return super::image::read_file(reader, p, ctx);
+        }
         let mut out = String::new();
         let mut line_no: u64 = 0;
         let mut emitted: u64 = 0;
@@ -720,6 +728,7 @@ impl Tool for ReadFile {
                     real.to_string_lossy().into_owned(),
                 )],
                 writes: Vec::new(),
+                ..Default::default()
             }));
         }
         output
