@@ -524,6 +524,7 @@ async fn stored_updates_replay_from_a_cursor() {
     let first = host.ask("_nyq/stream", json!({})).await.unwrap();
     let events = first["events"].as_array().unwrap();
     assert_eq!(events[0]["turn"]["state"], "started");
+    assert_eq!(events[0]["turn"]["text"], "a");
     assert_eq!(events.last().unwrap()["turn"]["state"], "ended");
     assert_eq!(first["running"], false);
     let next = first["next"].as_u64().unwrap();

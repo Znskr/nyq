@@ -659,7 +659,11 @@ async fn turn(
             log.write("turn", fields);
         }
     };
-    mark(json!({"state": "started", "messageId": message}));
+    let mut started = json!({"state": "started", "messageId": message});
+    if let Work::Prompt(_, text) = &work {
+        started["text"] = text.chars().take(STREAM_PROMPT).collect::<String>().into();
+    }
+    mark(started);
     // A command answered without a turn must not report the last one's.
     inner.agent.events.limit = None;
     let mut ui = AcpUi::new(asker, inner.agent.context_window);
@@ -1023,6 +1027,9 @@ impl Restored {
 }
 
 // ----------------------------------------------------------- stored updates
+
+/// The characters of a prompt that are kept with the start of its turn.
+const STREAM_PROMPT: usize = 16 * 1024;
 
 /// A session's updates on disk, numbered from 1: `<id>.stream`, JSON lines.
 pub(super) struct StreamLog {
