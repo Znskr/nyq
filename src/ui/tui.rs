@@ -433,7 +433,7 @@ pub struct Screen {
     thinking_since: Option<Instant>,
     frame: usize,
     pub editor: Editor,
-    pub queue: Vec<(Queued, String)>,
+    queue: Vec<(Queued, String)>,
     /// The transcript next to which waiting messages are saved.
     pub session: Option<PathBuf>,
     /// How many are saved there now.

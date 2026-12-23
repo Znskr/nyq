@@ -1299,11 +1299,7 @@ async fn converse(
         let leftover = {
             let mut s = tui.screen();
             s.set_busy(None, None);
-            s.turn_ended(match &result {
-                Ok(TurnEnd::Cancelled) => instances::State::Stopped,
-                Ok(_) => instances::State::Finished,
-                Err(_) => instances::State::Failed,
-            });
+            s.turn_ended(ended_as(&result));
             if !matches!(result, Ok(TurnEnd::Done)) {
                 // Interrupted or failed: give queued messages back for editing.
                 s.dequeue();
@@ -1335,6 +1331,15 @@ async fn converse(
     }
 }
 
+/// How a turn ended, as the list of conversations shows it.
+fn ended_as(result: &Result<TurnEnd>) -> instances::State {
+    match result {
+        Ok(TurnEnd::Cancelled) => instances::State::Stopped,
+        Ok(_) => instances::State::Finished,
+        Err(_) => instances::State::Failed,
+    }
+}
+
 /// Stop what subagents do in a conversation that is left, and say so.
 fn leave_subagents(session: &std::path::Path) {
     match subagents::leave(session) {
@@ -1363,13 +1368,15 @@ async fn report_turn(agent: &mut Agent, tui: &mut Tui) -> Vec<String> {
             failed: result.is_err(),
         });
     }
-    if matches!(result, Ok(TurnEnd::Done)) {
+    {
         let mut s = tui.screen();
         s.set_busy(None, None);
-        let queued = s.queue.drain(..).map(|(_, t)| t).collect();
-        return queue_leftovers(queued).into_iter().collect();
+        s.turn_ended(ended_as(&result));
+        if matches!(result, Ok(TurnEnd::Done)) {
+            return queue_leftovers(s.take_queue()).into_iter().collect();
+        }
+        s.idle();
     }
-    tui.screen().idle();
     match result {
         Err(e) => ui::error(&format!("{e:#}")),
         Ok(_) => ui::info(&subagents::interrupted_notice(
