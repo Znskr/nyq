@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>nyq</title>
+  <link rel="stylesheet" href="/xterm.css" />
+  <style>
+    html, body { height: 100%; margin: 0; background: #000; }
+    #terminal { height: 100%; }
+  </style>
+  <div id="terminal"></div>
+  <script src="/xterm.js"></script>
+  <script src="/fit.js"></script>
+  <script type="module">
+    const terminal = new Terminal({ fontSize: 14, scrollback: 10000 })
+    const fit = new FitAddon.FitAddon()
+    terminal.loadAddon(fit)
+    terminal.open(document.querySelector('#terminal'))
+
+    const socket = new WebSocket(`ws://${location.host}/?token=${location.hash.slice(1)}`)
+    const send = (message) => socket.readyState === WebSocket.OPEN && socket.send(JSON.stringify(message))
+    const resize = () => {
+      fit.fit()
+      send({ cols: terminal.cols, rows: terminal.rows })
+    }
+    socket.onopen = () => {
+      resize()
+      terminal.focus()
+    }
+    socket.onmessage = ({ data }) => terminal.write(data)
+    socket.onclose = () => terminal.write('\r\n\x1b[2mClosed. Reload for a new one.\x1b[0m\r\n')
+    terminal.onData((input) => send({ input }))
+    addEventListener('resize', resize)
+  </script>
+</html>
