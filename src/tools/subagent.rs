@@ -2250,7 +2250,11 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].0, "subagent: Touch a file");
         assert_eq!(asked[0].1, "touch ran.txt");
-        assert_eq!(asked[0].2.as_deref(), Some("bash:touch ran.txt"));
+        let shown = asked[0].2.as_deref().unwrap_or_default();
+        let (argv, _, workspace) =
+            crate::agent::bash_exact_binding(shown).unwrap_or_else(|| panic!("{shown}"));
+        assert_eq!(argv, ["touch", "ran.txt"]);
+        assert_eq!(workspace, crate::grants::workspace_key(dir.path()));
         assert!(granted.is_empty());
 
         let (dir, out, approver, fake, _) = run_touch(Approval::No, Default::default()).await;

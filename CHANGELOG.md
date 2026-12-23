@@ -36,6 +36,23 @@
 - **Calmer transcript.** Tool rows read "Reading a.rs" while running and "Read
   a.rs" after; groups read "Read 2 files, ran a command". The status line starts
   with the permission mode and the model. `/mdl` finds `/model`.
+- **"Save this exact action" saves only that action.** For a shell command it
+  used to save the broader session rule, such as every `npm run` command. It now
+  saves the exact command for this workspace, and is not offered for calls
+  without an exact rule, such as file edits. Rules saved earlier are unchanged.
+- **Unix sockets stay closed in the Linux sandbox** with `--allow-network` too, so
+  a command cannot use your SSH agent, keyring or Docker. Set
+  `NYQ_SANDBOX_UNIX=1` if you need them. The sandbox also hides the credentials
+  of `git`, `gh`, `glab`, `tea` and `hub` in more locations.
+- **Secret environment variables no longer reach sandboxed commands.** Names such
+  as `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY` and `SSH_AUTH_SOCK` are dropped. List the
+  ones your commands need in `sandbox_env_passthrough` in `~/.nyq/settings.toml`.
+- **Concurrent sandboxed commands no longer fail with "File exists"** when nyq
+  runs in several containers that share a temp directory. The directory used to
+  hide credentials now has a random name.
+- **`nyq login --api-key` refuses a key that cannot run inference**, such as a
+  read-only one, instead of reporting a successful sign-in. An account without a
+  verified email is told to verify it.
 
 ## v0.0.3
 

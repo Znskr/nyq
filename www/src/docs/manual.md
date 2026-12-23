@@ -59,7 +59,9 @@ checks the sign-in's `state` and finishes a PKCE exchange. The sign-in URL is
 always printed; `--no-browser` (or `NYQ_NO_OPEN_BROWSER`) skips launching the
 browser, and the flow gives up after five minutes. `nyq login --api-key`
 pastes a key instead: it is checked against
-`GET {api}/api/cli/whoami` and refused keys are not saved. The sign-in stores a
+`GET {api}/api/cli/whoami` and must be able to run inference (when whoami does not
+list the key's scopes, nyq asks `GET {api}/v1/models`, which is not billed); refused
+keys, such as a read-only one, are not saved. The sign-in stores a
 Zalthar API key plus the org, endpoint and default-model details in
 `~/.nyq/auth.json` (mode 0600); `nyq logout` removes them, and
 `ZALTHAR_API_KEY` stands in when it is set. A successful sign-in also makes nyq
@@ -1182,7 +1184,7 @@ really lands outside the workspace and its extra writable roots, does not read
 the existing target before approval: the prompt and the classifier see only the
 proposed new content plus metadata such as the existing file's size, not its old
 bytes: **y** once, **a** always (this command; for a path outside the
-workspace, that directory tree; for `web_fetch`, that site; for `web_search`, that search tool in this session), **s** save the exact action to `permissions.json` (see below; for MCP tools, `web_search` and subagents this means the same structured tool identity and the same arguments only), **l** save that exact action for this workspace only, **n** deny. Number keys pick a choice too, and `↑↓`
+workspace, that directory tree; for `web_fetch`, that site; for `web_search`, that search tool in this session), **s** save the exact action to `permissions.json` (see below; for shell commands this means the same words in the same workspace, for MCP tools, `web_search` and subagents the same structured tool identity and the same arguments only; it is not offered when nyq has no exact rule for the call, as for file edits and `web_fetch`: write a broader rule yourself), **l** save that exact action for this workspace only, **n** deny. Number keys pick a choice too, and `↑↓`
 select one for `Enter` to confirm. `PgUp`/`PgDn` scroll the preview and **v**
 (or `Ctrl+O`) shows a long one full screen. **Tab** types a
 note that goes to the model with your answer ("yes, but only for the staging
@@ -1373,6 +1375,7 @@ changes ask again). Plain-terminal boundary prompts accept session-wide trust
 only when you type the full phrase `trust session`; `a`, `always`, `t` and
 `trust` are rejected there with a corrective message. Saving that rule is a person-approved
 user-level grant and continues to apply while untrusted context is present.
+Saving never falls back to a broader prefix, site or directory rule.
 Choosing `Always` remains the separate, visibly labelled broad decision to
 trust all untrusted context for the rest of the session. In the CI profile boundary side effects still fail closed even though the
 profile uses headless yolo: there is no person present and the checkout is
@@ -1452,9 +1455,12 @@ inject input into your tty through `/dev/tty` or `/dev/pts`.
 Credential stores are hidden as well: the standard stores under both the
 process-home and passwd-account home (`~/.ssh`, `~/.aws`, `~/.gnupg`,
 `~/.config/gcloud`, `~/.kube`, `~/.docker/config.json`, `~/.netrc`,
-`~/.git-credentials`, `~/.config/gh`, `~/.codex`), override locations selected
+`~/.git-credentials`, `~/.config/git/credentials`, `~/.codex`, and the `gh`, `glab`,
+`tea` and `hub` directories in `~/.config`), SSH agent, GnuPG, keyring and D-Bus session
+sockets, override locations selected
 through `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE`, `KUBECONFIG`,
-`DOCKER_CONFIG`, `GNUPGHOME`, `CLOUDSDK_CONFIG`, `GH_CONFIG_DIR`,
+`DOCKER_CONFIG`, `GNUPGHOME`, `CLOUDSDK_CONFIG`, `GH_CONFIG_DIR`, `GLAB_CONFIG_DIR`,
+`TEA_CONFIG_DIR`, `HUB_CONFIG`,
 `XDG_CONFIG_HOME`, `NETRC`, `GIT_CONFIG_GLOBAL` and `SSH_AUTH_SOCK`, and nyq's
 profile directory (`$NYQ_HOME`, normally `~/.nyq`) cannot be read by sandboxed
 commands. Symlinked credential paths are protected both under their link
@@ -1462,13 +1468,34 @@ spelling and at their canonical target. Linux masks them with private mounts
 and refuses the command when that protection cannot be established; macOS
 denies the reads in the Seatbelt profile.
 `NYQ_SANDBOX_ALLOW_CREDENTIALS=1` is the explicit override.
+
+Secret environment variables do not reach sandboxed commands either. nyq drops
+names that contain a word such as `TOKEN`, `SECRET`, `PASSWORD`, `KEY`, `PAT` or
+`CREDENTIALS` (`GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `OPENAI_API_KEY`), the
+`SSH_AUTH_SOCK` agent, and Git's `GIT_CONFIG*`, `GIT_SSH*` and askpass variables. A
+secret in a variable with an ordinary name, such as a password inside
+`DATABASE_URL`, still passes. If a command needs one of them, for example `gh` or a
+`git push` with `--allow-network`, name it in your own `~/.nyq/settings.toml` (a
+project settings file cannot set this):
+
+```toml
+sandbox_env_passthrough = ["GITHUB_TOKEN"]
+```
+
+Every sandboxed command can then read that variable, so prefer a token with few
+rights. `--profile ci` uses only `ci_env_passthrough`. In other profiles hooks, `!cmd` and
+`--sandbox off` keep your full environment.
+
 `--allow-network` lifts the network block, `--sandbox read-only` also protects the
 workspace, and `--sandbox off` runs commands with your full permissions. Linux uses
 Landlock (kernel 5.13+, TCP rules need 6.7+) plus a seccomp filter that fails
 `socket()` with EACCES for IPv4 and IPv6 of any type — UDP included — and for
 Unix-domain sockets, and fails the `io_uring` syscalls with EPERM so the
 socket filter cannot be bypassed through `IORING_OP_SOCKET`.
-`NYQ_SANDBOX_UNIX=1` re-allows Unix-domain sockets only.
+`--allow-network` does not open Unix-domain sockets, because they reach daemons
+outside the sandbox such as an SSH agent or Docker; `NYQ_SANDBOX_UNIX=1` does, and
+opens nothing else. On macOS `--allow-network` leaves Unix sockets open except
+the agent sockets listed above.
 macOS uses `sandbox-exec`. The profile denies process execution by default and
 allows it only under the system toolchain (`/bin`, `/usr/bin`, `/usr/local/bin`,
 `/opt/homebrew/bin`, Cargo, rustup and npm bin directories) and the workspace.
@@ -1490,10 +1517,10 @@ variables, `YARN_CACHE_FOLDER`, `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `GOCACHE`,
 `GOMODCACHE`, `GRADLE_USER_HOME`, `SCCACHE_DIR`, `CCACHE_DIR`,
 `PRE_COMMIT_HOME`, `HOMEBREW_CACHE`, `HOMEBREW_LOGS` and `HOMEBREW_TEMP`.
 `MAVEN_ARGS` also gains `-Dmaven.repo.local=` for Maven 3.9 and newer. Because
-sccache's client/daemon protocol uses loopback TCP, a `RUSTC_WRAPPER` naming
-sccache is removed for networkless sandboxed commands with a one-line note;
-`SCCACHE_DIR` is still redirected, and `--allow-network` keeps the wrapper
-when loopback daemon IPC is acceptable. The root honors `XDG_STATE_HOME` when
+sccache's client/daemon protocol uses loopback TCP and a Unix socket, a
+`RUSTC_WRAPPER` naming sccache is removed for sandboxed commands with a one-line
+note; `SCCACHE_DIR` is still redirected, and `--allow-network` (on Linux with
+`NYQ_SANDBOX_UNIX=1`) keeps the wrapper when daemon IPC is acceptable. The root honors `XDG_STATE_HOME` when
 set; otherwise it is `~/.local/state/nyq/sandbox-cache/<workspace-hash>` on
 Linux and `~/Library/Caches/nyq/sandbox-cache/<workspace-hash>` on macOS. It
 is mode 0700 and keyed by the canonical workspace path; it is not project
@@ -1582,7 +1609,7 @@ impossible, especially in unattended CI use; scans of attacker-controlled files
 such as `.gitattributes`, `.gitmodules` and repo-local git config can race their
 later use even when the last validation is immediately before command construction
 (the final construction-to-`exec` window remains); and user-level escape hatches
-collapse otherwise careful boundaries. Treat `ci_env_passthrough`,
+collapse otherwise careful boundaries. Treat `ci_env_passthrough`, `sandbox_env_passthrough`,
 `ci_allow_network_git`, `macos_allow_pasteboard`, `sandbox_shared_caches`,
 `NYQ_SANDBOX_ALLOW_CREDENTIALS=1` and `--sandbox off` as high-impact overrides:
 never paste them from untrusted instructions, and review active settings before

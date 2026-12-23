@@ -108,6 +108,7 @@ fn fake_whoami(status: &str) -> String {
         "org_id": "org_1",
         "org_name": "Acme",
         "key_id": "key_1",
+        "scopes": ["inference", "read"],
         "plan": {
             "code": "nyq-pro",
             "name": "nyq Pro",

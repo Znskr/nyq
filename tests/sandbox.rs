@@ -251,6 +251,75 @@ exit 0
 }
 
 #[test]
+fn secret_environment_variables_need_an_opt_in() {
+    if !landlock_available() {
+        return;
+    }
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let nyq_home = home.path().join(".nyq");
+    std::fs::create_dir_all(&nyq_home).unwrap();
+    // The variable is dropped, but the store it names must stay masked.
+    let aws = home.path().join("aws-store");
+    std::fs::write(&aws, "aws-secret\n").unwrap();
+    let run = |settings: &str, sandbox: &str| {
+        std::fs::write(nyq_home.join("settings.toml"), settings).unwrap();
+        let probe = r#"echo "env: ${GITHUB_TOKEN:-none} ${MY_PAT:-none} $PLAIN ${AWS_SHARED_CREDENTIALS_FILE:-none}."
+cat "$HOME/aws-store" 2>/dev/null || echo masked"#;
+        let args = json!({"command": probe}).to_string();
+        let call = delta(
+            json!({"tool_calls": [{"index": 0, "id": "env", "type": "function",
+            "function": {"name": "bash", "arguments": args}}]}),
+        );
+        let (url, seen) =
+            fake_model_server(vec![vec![call], vec![delta(json!({"content": "done"}))]]);
+        let out = Command::new(env!("CARGO_BIN_EXE_nyq"))
+            .args(["--print", "--yolo", "--sandbox", sandbox, "show it"])
+            .current_dir(work.path())
+            .env("HOME", home.path())
+            .env("NYQ_HOME", &nyq_home)
+            .env("NYQ_BASE_URL", &url)
+            .env("NYQ_MODEL", "fake-model")
+            .env("GITHUB_TOKEN", "tok")
+            .env("MY_PAT", "pat")
+            .env("PLAIN", "yes")
+            .env("AWS_SHARED_CREDENTIALS_FILE", &aws)
+            .env_remove("NYQ_API_KEY")
+            .env_remove("NYQ_PROVIDER")
+            .env_remove("NYQ_SANDBOX_ALLOW_CREDENTIALS")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let messages = seen.lock().unwrap()[1]["messages"].clone();
+        let result = messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap();
+        result["content"].as_str().unwrap().to_string()
+    };
+    let default = run("", "workspace-write");
+    assert!(default.contains("env: none none yes none."), "{default}");
+    assert!(default.contains("masked"), "{default}");
+    let opted = run(
+        "sandbox_env_passthrough = [\"GITHUB_TOKEN\"]\n",
+        "workspace-write",
+    );
+    assert!(opted.contains("env: tok none yes none."), "{opted}");
+    // Without a sandbox the command has the user's full environment.
+    let open = run("", "off");
+    assert!(open.contains("env: tok pat yes /"), "{open}");
+    assert!(open.contains("aws-secret"), "{open}");
+}
+
+#[test]
 fn writes_only_inside_allowed_roots() {
     if !landlock_available() {
         return;
@@ -402,6 +471,7 @@ edition = "2021"
     let mut c = Command::new(env!("CARGO_BIN_EXE_nyq"));
     c.arg("__sandbox")
         .arg("--net")
+        .arg("--unix")
         .arg("--write")
         .arg("/tmp")
         .arg("--write")
@@ -484,6 +554,49 @@ fn credential_stores_are_masked_and_override_restores_them() {
     );
 }
 
+/// The staging directory was named after the helper's pid. In a PID namespace
+/// that pid repeats, and anyone could create the directory first; either way
+/// the command was refused.
+#[test]
+fn a_taken_staging_name_does_not_stop_the_sandbox() {
+    if !landlock_available() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
+    std::fs::write(home.path().join(".ssh/id_rsa"), "dummy-ssh").unwrap();
+    // `exec` keeps the pid, so the shell can take the helper's old name.
+    let out = Command::new("bash")
+        .args([
+            "-c",
+            r#"mkdir "$TMPDIR/nyq-credential-mask-$$" && exec "$@""#,
+            "bash",
+            env!("CARGO_BIN_EXE_nyq"),
+            "__sandbox",
+            "--write",
+            "/dev/null",
+            "--",
+            "bash",
+            "-c",
+            r#"cat "$HOME/.ssh/id_rsa" 2>/dev/null; echo ssh:$?"#,
+        ])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("NYQ_HOME", home.path().join(".nyq"))
+        .env("TMPDIR", tmp.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "ssh:1\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Only the planted directory is left behind.
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn read_only_mode_blocks_workspace_writes() {
     if !landlock_available() {
@@ -547,10 +660,10 @@ fn udp_socket_is_blocked_unless_network_allowed() {
 }
 
 /// io_uring does IORING_OP_SOCKET in the kernel without calling socket(),
-/// which bypassed the seccomp family check. The filter now fails all three
-/// io_uring syscalls with EPERM when the network is off.
+/// which bypassed the seccomp family check. The filter fails all three
+/// io_uring syscalls with EPERM.
 #[test]
-fn io_uring_is_denied_when_network_is_off() {
+fn io_uring_is_denied_while_any_socket_family_is() {
     if !landlock_available() || !socket_filter_supported() || !on_path("python3") {
         return;
     }
@@ -571,13 +684,16 @@ print(ctypes.get_errno() if r == -1 else 0)";
         "io_uring_setup should fail with EPERM: {}",
         String::from_utf8_lossy(&blocked.stderr)
     );
-    // With the network on, no filter is installed and the call behaves the
+    // It could still make Unix sockets when only the network is on.
+    let net = sandboxed_args(&[], true, &[], &probe, dir.path());
+    assert_eq!(String::from_utf8_lossy(&net.stdout).trim(), "1");
+    // With both allowed, no filter is installed and the call behaves the
     // same as it does unsandboxed (success, ENOSYS or a sysctl EPERM).
-    let allowed = sandboxed_args(&[], true, &[], &probe, dir.path());
+    let allowed = sandboxed_args(&[], true, &["--unix"], &probe, dir.path());
     assert_eq!(
         String::from_utf8_lossy(&allowed.stdout).trim(),
         String::from_utf8_lossy(&baseline.stdout).trim(),
-        "with --net the kernel answer should reach the command"
+        "with --net --unix the kernel answer should reach the command"
     );
 }
 
@@ -600,6 +716,15 @@ fn unix_socket_is_blocked_unless_explicitly_allowed() {
         allowed.status.success(),
         "{}",
         String::from_utf8_lossy(&allowed.stderr)
+    );
+    // Network access does not include host daemons such as an SSH agent.
+    let net = sandboxed_args(&[], true, &[], &probe, dir.path());
+    assert!(!net.status.success(), "AF_UNIX should stay denied");
+    let both = sandboxed_args(&[], true, &["--unix"], &probe, dir.path());
+    assert!(
+        both.status.success(),
+        "{}",
+        String::from_utf8_lossy(&both.stderr)
     );
 }
 

@@ -1801,10 +1801,7 @@ parameters: {}",
                     policy_args
                         .get("command")
                         .and_then(serde_json::Value::as_str)
-                        .and_then(|cmd| {
-                            crate::agent::git_push_rule(cmd, &self.cwd)
-                                .or_else(|| crate::agent::bash_exact_rule_in(cmd, &self.cwd))
-                        })
+                        .and_then(|cmd| crate::agent::exact_shell_rule(cmd, &self.cwd))
                 } else {
                     grant_rule_in(name, &policy_args, &self.cwd, &self.sandbox.writable)
                 }
@@ -1813,8 +1810,15 @@ parameters: {}",
             } else {
                 grant_rule_in(name, &policy_args, &self.cwd, &self.sandbox.writable)
             };
+            // "Save this exact action" never falls back to the broader session
+            // rule (a `bash:` prefix, a site or a directory tree). A tool
+            // without an exact rule does not offer to save.
+            let exact_shell = (name == "bash")
+                .then(|| policy_args.get("command").and_then(Value::as_str))
+                .flatten()
+                .and_then(|cmd| crate::agent::exact_shell_rule(cmd, &self.cwd));
             let save_rule = crate::agent::exact_action_rule(name, &policy_args, mcp_exact.as_ref())
-                .or_else(|| rule.clone())
+                .or(exact_shell)
                 .filter(|_| {
                     crate::permissions::saveable_in(
                         name,
@@ -2852,6 +2856,86 @@ mod tests {
         assert_eq!(
             Some(rule.to_string()),
             crate::agent::bash_exact_rule_in(command, &agent.cwd)
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_save_outside_the_boundary_is_not_a_broad_prefix() {
+        use crate::permissions::Mode;
+        let command = "touch exact-save-marker";
+        let (mut agent, ran, _dir) = shell_agent(&[command], Mode::Ask);
+        let home = tempfile::tempdir().unwrap();
+        agent.permissions =
+            std::sync::Arc::new(crate::permissions::Permissions::load(home.path(), home.path()).0);
+        let mut ui = ScriptUi {
+            answer: Approval::AlwaysSave,
+            asked: Vec::new(),
+        };
+        agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(ran.lock().unwrap().as_slice(), [command]);
+        assert_eq!(ui.asked.len(), 1);
+        let saved = ui.asked[0].1.clone().expect("a durable rule");
+        let (argv, _, workspace) =
+            crate::agent::bash_exact_binding(&saved).unwrap_or_else(|| panic!("{saved}"));
+        assert_eq!(argv, ["touch", "exact-save-marker"]);
+        assert_eq!(workspace, crate::grants::workspace_key(&agent.cwd));
+        assert_eq!(agent.permissions.allow, [saved]);
+        assert!(agent.allowed.is_empty(), "{:?}", agent.allowed);
+    }
+
+    /// A `write_file` stand-in.
+    struct WriteStub;
+    #[async_trait::async_trait]
+    impl crate::tools::Tool for WriteStub {
+        fn spec(&self) -> crate::types::ToolSpec {
+            crate::types::ToolSpec {
+                name: "write_file".into(),
+                description: String::new(),
+                parameters: serde_json::json!({}),
+            }
+        }
+        fn needs_approval(&self, _: &Value) -> bool {
+            true
+        }
+        fn summary(&self, _: &Value) -> String {
+            String::new()
+        }
+        async fn run(&self, _: Value, _: &ToolCtx) -> ToolOutput {
+            ToolOutput::ok("written")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_without_an_exact_rule_offers_no_save() {
+        let (mut agent, _ran, _dir) = shell_agent(&[], crate::permissions::Mode::Ask);
+        agent.tools.add(Box::new(WriteStub));
+        agent.provider = Box::new(ScriptedTurns {
+            left: std::sync::Arc::new(std::sync::Mutex::new(vec![
+                reply(vec![call(
+                    "w",
+                    "write_file",
+                    serde_json::json!({"path": "a.txt", "content": "x"}),
+                )]),
+                reply(vec![Item::Assistant {
+                    text: "done".into(),
+                }]),
+            ])),
+        });
+        let mut ui = ScriptUi {
+            answer: Approval::Yes,
+            asked: Vec::new(),
+        };
+        agent
+            .turn(Item::user("go"), &mut ui, CancellationToken::new())
+            .await
+            .unwrap();
+        // "Always" still covers the tool for the session.
+        assert_eq!(
+            ui.asked,
+            [(Some("write file in this workspace".into()), None)]
         );
     }
 
