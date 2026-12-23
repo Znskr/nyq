@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Fixes.** One wrong value in `settings.toml` no longer discards the whole file.
+  `nyq mcp add NAME https://…` adds a remote server instead of a command, and
+  `/mcp add NAME -- COMMAND` works. Trusted project MCP servers start in editors
+  too. `/fast` takes `on` and `off`. `Ctrl+D` no longer ends nyq while a turn
+  runs. An unusable `SSL_CERT_FILE` gives an error instead of a crash, and
+  `nyq session ID` shows control characters in saved text instead of sending
+  them to the terminal. In libnyq, `provider`, `models` and `effort` in
+  `settings` take effect, and choosing a model leaves the terminal's default alone.
 - **libnyq: nyq as a library.** A small C interface with packages for Python,
   TypeScript, Swift and Kotlin: streaming turns, saved sessions, permission
   callbacks and tools written in the host language. See `libnyq/README.md`.

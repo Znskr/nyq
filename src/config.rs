@@ -176,6 +176,13 @@ fn ollama_url_from(host: &str) -> String {
 /// The provider keys of the user's settings file.
 fn user_settings(home: &Path) -> Result<Settings> {
     let map = crate::settings::file::read_user(home).map_err(anyhow::Error::msg)?;
+    // Wrong values were reported when the settings were loaded.
+    let (mut map, _) = crate::settings::drop_invalid(map);
+    for key in ["provider", "models", "effort"] {
+        if let Some(value) = crate::settings::cli_override(key) {
+            map.insert(key.into(), value);
+        }
+    }
     serde_json::from_value(serde_json::Value::Object(map)).with_context(|| {
         format!(
             "parsing {}",
@@ -364,11 +371,17 @@ fn resolve(
         || model_flag.is_some()
         || ["NYQ_PROVIDER", "NYQ_BASE_URL", "NYQ_MODEL"]
             .iter()
-            .any(|k| env(k).is_some());
+            .any(|k| env(k).is_some())
+        || ["provider", "models"]
+            .iter()
+            .any(|k| crate::settings::cli_override(k).is_some());
     if !explicit {
         let path = home.join("last-model.json");
         if path.exists() {
-            let last: LastModel = read_json(&path)?;
+            let mut last: LastModel = read_json(&path)?;
+            if crate::settings::cli_override("effort").is_some() {
+                last.effort = settings.effort.clone().filter(|e| e != "auto");
+            }
             // A remembered ChatGPT or Grok choice from before those sign-ins
             // were removed: skip it (and its model) and detect a provider as
             // if nothing were saved. Explicit choices (flag, environment,

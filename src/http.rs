@@ -24,6 +24,29 @@ pub fn init() {
 #[cfg(not(feature = "tls-rustls"))]
 pub fn init() {}
 
+/// Report an `SSL_CERT_FILE` that cannot be used, which otherwise surfaces as
+/// a panic or an unexplained TLS failure when the first client is built.
+pub fn check_ca_file() -> anyhow::Result<()> {
+    if cfg!(all(feature = "tls-rustls", unix, not(target_os = "macos"))) {
+        if let Some(path) = std::env::var_os("SSL_CERT_FILE") {
+            check_ca(std::path::Path::new(&path))?;
+        }
+    }
+    Ok(())
+}
+
+fn check_ca(path: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let text = std::fs::read(path)
+        .with_context(|| format!("SSL_CERT_FILE: cannot read {}", path.display()))?;
+    anyhow::ensure!(
+        text.windows(17).any(|w| w == b"BEGIN CERTIFICATE"),
+        "SSL_CERT_FILE: {} has no PEM certificates",
+        path.display()
+    );
+    Ok(())
+}
+
 pub fn builder() -> reqwest::ClientBuilder {
     init();
     reqwest::Client::builder()
@@ -449,5 +472,22 @@ mod tests {
         std::env::set_var(VAR, " http://localhost:3000 ");
         assert_eq!(secure_env(VAR).as_deref(), Some("http://localhost:3000"));
         std::env::remove_var(VAR);
+    }
+
+    #[test]
+    fn an_unusable_ca_file_is_an_error_that_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.pem");
+        let err = format!("{:#}", check_ca(&missing).unwrap_err());
+        assert!(
+            err.contains("SSL_CERT_FILE") && err.contains("missing.pem"),
+            "{err}"
+        );
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "nothing here").unwrap();
+        assert!(check_ca(&empty).is_err());
+        let pem = dir.path().join("ca.pem");
+        std::fs::write(&pem, "-----BEGIN CERTIFICATE-----\nAA==\n").unwrap();
+        check_ca(&pem).unwrap();
     }
 }

@@ -904,6 +904,8 @@ fn load_layered_parts(
         warnings.push(format!("{e} (ignored)"));
         Map::new()
     });
+    let (user, problems) = drop_invalid(user);
+    warnings.extend(problems.into_iter().map(|p| format!("{}: {p}", file::FILE)));
     let mut profile_map = profile.map(|p| p.settings.clone()).unwrap_or_default();
     let profile_name = profile.map(|p| p.name.clone());
     let profile_source = profile.map(|p| p.source.clone());
@@ -1051,6 +1053,34 @@ pub fn note_cli_overrides(applied: Map<String, Value>) {
     if let Some(layers) = OVERRIDES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         merge(&mut layers.cli, &applied);
     }
+}
+
+/// The value `--set` (or an embedding program) gave a top-level key.
+pub(crate) fn cli_override(key: &str) -> Option<Value> {
+    OVERRIDES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|layers| layers.cli.get(key).cloned())
+}
+
+/// `map` without the keys whose value has the wrong type, and one problem
+/// per key left out: a typo in one setting must not discard the others.
+pub(crate) fn drop_invalid(mut map: Map<String, Value>) -> (Map<String, Value>, Vec<String>) {
+    let mut problems = Vec::new();
+    if serde_json::from_value::<Settings>(Value::Object(map.clone())).is_err() {
+        map.retain(|key, value| {
+            let one = Map::from_iter([(key.clone(), value.clone())]);
+            match serde_json::from_value::<Settings>(Value::Object(one)) {
+                Ok(_) => true,
+                Err(e) => {
+                    problems.push(format!("{key}: {e} (setting ignored)"));
+                    false
+                }
+            }
+        });
+    }
+    (map, problems)
 }
 
 /// `--dump-config`: every resolved key with the layer that set it
@@ -2389,5 +2419,15 @@ mod tests {
         assert_eq!(layers.source_of(&["theme".into()]), "cli");
         assert!(apply_set(&mut s, &["badpair".to_string()]).is_err());
         assert!(apply_set(&mut s, &["a..b=1".to_string()]).is_err());
+    }
+
+    #[test]
+    fn one_bad_value_keeps_the_other_settings() {
+        let map =
+            serde_json::json!({"provider": "anthropic", "auto_compact": "lots", "sound": "on"});
+        let (map, problems) = drop_invalid(map.as_object().unwrap().clone());
+        assert_eq!(map.keys().collect::<Vec<_>>(), ["provider", "sound"]);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].starts_with("auto_compact:"), "{problems:?}");
     }
 }

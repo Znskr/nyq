@@ -49,6 +49,8 @@ pub struct Options {
     pub log_file: Option<PathBuf>,
     /// Functions of the embedding program offered as tools (libnyq).
     pub host_tools: Vec<crate::embed::HostTool>,
+    /// Whether a model picked in a session becomes the default for new ones.
+    pub remember_model: bool,
 }
 
 /// Report a problem on stderr and in the log file (`--log-file`).
@@ -741,9 +743,11 @@ async fn open(
     for w in warnings {
         warn(w);
     }
+    let trusted = crate::mcp_cli::trusted_project(&state.home, &cwd);
     let mut wanted: Vec<ServerConfig> = servers
-        .into_iter()
-        .filter(|s| s.scope == Scope::Profile && s.options.enabled)
+        .iter()
+        .filter(|s| crate::mcp_slash::starts(&servers, &trusted, s) && s.options.enabled)
+        .cloned()
         .collect();
     if crate::profiles::feature("mcp") {
         for server in client_servers {
@@ -1298,13 +1302,17 @@ async fn set_config_option(
                 models::build(&state.home, &choice, effort.clone()).map_err(anyhow_error)?;
             inner.agent.provider = provider;
             inner.agent.set_context_window(window);
-            let _ = models::save_last(&state.home, &choice, effort.as_deref());
+            if state.opts.remember_model {
+                let _ = models::save_last(&state.home, &choice, effort.as_deref());
+            }
         }
         Err(_) => {
             // A turn is running; switch before the next one.
             let provider = models::build(&state.home, &choice, None).map_err(anyhow_error)?;
             *lock(&live.next_provider) = Some((provider, window));
-            let _ = models::save_last(&state.home, &choice, None);
+            if state.opts.remember_model {
+                let _ = models::save_last(&state.home, &choice, None);
+            }
         }
     }
     *lock(&live.model) = value.clone();
