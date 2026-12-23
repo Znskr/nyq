@@ -24,6 +24,13 @@ fn engines() -> std::sync::MutexGuard<'static, HashMap<u32, Arc<Engine>>> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Engines being closed: a second `nyq_close` waits for the first.
+static CLOSING: Mutex<BTreeMap<u32, Arc<Engine>>> = Mutex::new(BTreeMap::new());
+
+fn closing() -> std::sync::MutexGuard<'static, BTreeMap<u32, Arc<Engine>>> {
+    CLOSING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn engine(handle: u32) -> Option<Arc<Engine>> {
     engines().get(&handle).cloned()
 }
@@ -158,14 +165,25 @@ pub extern "C" fn nyq_is_open(handle: u32) -> c_int {
     guard(0, || engine(handle).is_some().into())
 }
 
-/// Stop the engine: cancels turns and stops its commands. Unknown handles
-/// are ignored.
+/// Stop the engine: cancels turns and stops its commands. While another
+/// thread closes it, wait for that. Unknown handles are ignored.
 #[no_mangle]
 pub extern "C" fn nyq_close(handle: u32) {
     guard((), || {
-        let engine = engines().remove(&handle);
+        let engine = {
+            let mut closing = closing();
+            match engines().remove(&handle) {
+                Some(engine) => {
+                    closing.insert(handle, engine.clone());
+                    Some(engine)
+                }
+                None => closing.get(&handle).cloned(),
+            }
+        };
         if let Some(engine) = engine {
+            // Returns once nothing runs any more, whoever closed it first.
             engine.close();
+            closing().remove(&handle);
         }
     })
 }

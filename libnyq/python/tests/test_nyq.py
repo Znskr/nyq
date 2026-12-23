@@ -154,6 +154,18 @@ class NyqTest(unittest.TestCase):
         with self.assertRaises(nyq.NyqError):
             agent.session()
 
+    def test_closing_twice_waits_for_the_first(self):
+        agent = self.agent()
+        turn = agent.session().prompt("slow")
+        self.assertTrue(turn.accepted(30))
+        first = threading.Thread(target=agent.close)
+        first.start()
+        with self.assertRaises(nyq.NyqError):
+            turn.result()
+        agent.close()
+        self.assertTrue(nyq.check()["ok"] is not None and not nyq.check()["running"])
+        first.join(10)
+
     def test_resume(self):
         agent = self.agent()
         first = agent.session()

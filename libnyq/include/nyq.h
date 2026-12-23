@@ -37,7 +37,8 @@ char *nyq_recv(nyq_engine engine, uint32_t timeout_ms);
 int nyq_is_open(nyq_engine engine);
 
 /* Cancel running turns, stop the engine's commands and free it. A nyq_recv
- * waiting on another thread returns NULL. Closing twice is harmless. */
+ * waiting on another thread returns NULL. Closing twice is harmless:
+ * every call returns once the engine has stopped. */
 void nyq_close(nyq_engine engine);
 
 /* Why the last call on this thread failed, or NULL. Reading clears it.
