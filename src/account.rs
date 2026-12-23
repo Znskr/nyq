@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::Agent;
 use crate::config;
 use crate::models::ModelChoice;
-use crate::provider::custom::{self, Definition, Protocol};
+use crate::provider::custom::{self, Definition, KeySource, Protocol};
 use crate::provider::hosted::{self, Service};
 use crate::ui::{self, tui::Tui};
 
@@ -127,10 +127,15 @@ pub fn connection(home: &Path, id: &str) -> Connection {
     let Some(id) = canonical(id) else {
         return match custom::get(home, id) {
             Ok(Some(d)) => Connection {
-                status: if d.api_key.is_some() {
-                    "endpoint configured · API key (providers.json)".into()
-                } else {
-                    "endpoint configured · no API key".into()
+                status: match d.key_source() {
+                    KeySource::Stored => "endpoint configured · API key (providers.json)".into(),
+                    KeySource::None => "endpoint configured · no API key".into(),
+                    KeySource::Env { name, set: true } => {
+                        format!("endpoint configured · API key (${name})")
+                    }
+                    KeySource::Env { name, set: false } => {
+                        format!("endpoint configured · ${name} is not set")
+                    }
                 },
                 connected: true,
             },
@@ -201,13 +206,17 @@ fn read_settings(home: &Path) -> Value {
     crate::settings::file::read_user(home).map_or(Value::Null, Value::Object)
 }
 
-/// The model a provider starts with: `settings.toml` `models.<id>`, else its default.
+/// The model a provider starts with: `settings.toml` `models.<id>`, else the
+/// one last picked for it, else its default.
 fn default_model(home: &Path, id: &str) -> Option<String> {
     if let Some(m) = read_settings(home)["models"][id]
         .as_str()
         .filter(|m| !m.trim().is_empty())
     {
         return Some(m.to_string());
+    }
+    if let Some(m) = config::last_model_for(home, id) {
+        return Some(m);
     }
     match id {
         "zalthar" => Some(crate::provider::zalthar::default_model(home)),
@@ -521,6 +530,7 @@ fn discovery_result(result: Result<Vec<ModelChoice>>) -> Result<Option<Vec<Model
         Ok(models) if !models.is_empty() => Ok(Some(models)),
         Err(e) if custom::is_auth_error(&e) => Err(e)
             .context("Access rejected; nothing saved (any existing provider/key is unchanged)"),
+        Err(e) if custom::is_insecure(&e) => Err(e).context("Nothing saved"),
         _ => Ok(None),
     }
 }
@@ -581,6 +591,7 @@ async fn add_custom(home: &Path, prompt: &ConnectionPrompt<'_>) -> Result<String
         base_url,
         api_key,
         model: String::new(),
+        ..Default::default()
     };
     let models = prompt.discover(&definition).await?;
     if let Some(models) = models {
@@ -604,6 +615,8 @@ async fn add_custom(home: &Path, prompt: &ConnectionPrompt<'_>) -> Result<String
         definition.model = model;
     }
     custom::save(home, &definition)?;
+    // A model picked for an earlier provider of this name no longer counts.
+    crate::models::replace_last(home, &definition.id, Some(&definition.model))?;
     Ok(custom_saved(&definition.id))
 }
 
@@ -625,6 +638,7 @@ fn remove_custom(home: &Path, id: &str) -> Result<String> {
     {
         std::fs::remove_file(last).context("removing the removed provider's last model")?;
     }
+    crate::models::replace_last(home, id, None)?;
     Ok(format!("Removed compatible provider `{id}` and its key. If it is active in this session, switch with /model."))
 }
 
@@ -646,6 +660,8 @@ async fn store_custom_key(
     key: Option<String>,
 ) -> Result<String> {
     definition.api_key = key;
+    // The answer replaces a key read from the environment too.
+    definition.auth = None;
     if prompt.discover(&definition).await?.is_none() {
         prompt.info("Could not verify the endpoint/key (offline or discovery unsupported); keeping its configured model.");
     }
@@ -775,12 +791,29 @@ pub async fn cli_setup(home: &Path) -> Result<()> {
 
 // --------------------------------------------------------------------- TUI
 
-/// `/login`, `/logout`, `/setup`.
+/// `/login`, `/logout`, `/setup` and `/provider NAME`.
 pub async fn slash(cmd: &str, args: &[&str], agent: &mut Agent, tui: &Tui) -> Result<()> {
     let home = config::home();
     match cmd {
         "/login" => tui_login(&home, agent, tui, args.first().copied()).await,
-        "/logout" => tui_logout(&home, args.first().copied()).await,
+        "/logout" => {
+            tui_logout(&home, args.first().copied()).await?;
+            move_on(&home, agent);
+            Ok(())
+        }
+        "/provider" => {
+            let (msg, choice) = set_default_provider(&home, args[0])?;
+            ui::info(&msg);
+            // Without credentials the conversation stays where it works.
+            if let Some(choice) = choice.filter(|c| connection(&home, &c.provider).connected) {
+                if choice.provider != agent.provider.name()
+                    || choice.model != agent.provider.model()
+                {
+                    crate::switch_model(&home, agent, &choice);
+                }
+            }
+            Ok(())
+        }
         _ => tui_setup(&home, agent, tui).await,
     }
 }
@@ -827,6 +860,81 @@ async fn tui_logout(home: &Path, name: Option<&str>) -> Result<()> {
     };
     ui::info(&msg);
     Ok(())
+}
+
+/// After signing out of the provider in use: switch to another connected one.
+fn move_on(home: &Path, agent: &mut Agent) {
+    let current = agent.provider.name();
+    if connection(home, current).connected {
+        return;
+    }
+    match next_connected(home, current) {
+        Some(choice) => {
+            crate::switch_model(home, agent, &choice);
+        }
+        None => ui::info("No other provider is connected: use /login or /setup."),
+    }
+}
+
+fn next_connected(home: &Path, current: &str) -> Option<ModelChoice> {
+    provider_ids(home)
+        .ok()?
+        .into_iter()
+        // A local server may not be running, so it is not a safe guess.
+        .filter(|id| id != current && id != "ollama" && connection(home, id).connected)
+        .find_map(|id| {
+            let model = default_model(home, &id)?;
+            Some(ModelChoice {
+                provider: id,
+                model,
+                ..Default::default()
+            })
+        })
+}
+
+/// The first interactive start without any model: choose how to connect
+/// instead of failing. False when the user left without connecting.
+pub async fn first_start(home: &Path) -> Result<bool> {
+    println!("Welcome to nyq. Connect a model to start.");
+    loop {
+        let options = [
+            "Sign in to nyq Pro in the browser",
+            "Add an OpenAI- or Anthropic-compatible provider (URL and key)",
+            "Use an API key from an environment variable",
+            "Quit",
+        ]
+        .map(String::from);
+        let result = match choose("How would you like to connect?", &options)? {
+            Some(0) => cli_login(home, None, &LoginOpts::default()).await,
+            Some(1) => add_first(home).await,
+            Some(2) => Ok(format!("{}", config::NoModel).replacen(
+                "no model configured.",
+                "Set one of these, then start nyq again:",
+                1,
+            )),
+            _ => return Ok(false),
+        };
+        match result {
+            Ok(msg) => println!("{msg}"),
+            Err(e) => ui::error(&format!("{e:#}")),
+        }
+        if config::provider_with_notice(home, None, None).1.is_ok() {
+            return Ok(true);
+        }
+    }
+}
+
+/// Add a compatible provider and make it the default.
+async fn add_first(home: &Path) -> Result<String> {
+    let before = custom::load(home)?;
+    let msg = add_custom(home, &ConnectionPrompt(None)).await?;
+    let added = custom::load(home)?
+        .into_iter()
+        .find(|d| before.iter().all(|b| b.id != d.id));
+    match added {
+        Some(d) => Ok(set_default_provider(home, &d.id)?.0),
+        None => Ok(msg),
+    }
 }
 
 async fn tui_setup(home: &Path, agent: &mut Agent, tui: &Tui) -> Result<()> {
@@ -936,7 +1044,11 @@ async fn tui_connections(home: &Path, agent: &mut Agent, tui: &Tui) -> Result<()
         .await
     {
         Some(0) => tui_login(home, agent, tui, None).await,
-        Some(_) => tui_logout(home, Some(id)).await,
+        Some(_) => {
+            tui_logout(home, Some(id)).await?;
+            move_on(home, agent);
+            Ok(())
+        }
         None => Ok(()),
     }
 }
@@ -977,6 +1089,34 @@ async fn tui_provider(home: &Path, agent: &mut Agent, tui: &Tui) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signing_out_moves_to_a_connected_provider() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let work = |id: &str| Definition {
+            id: id.into(),
+            protocol: Protocol::Openai,
+            base_url: "https://work.test/v1".into(),
+            api_key: Some("k".into()),
+            model: "m1".into(),
+            ..Default::default()
+        };
+        custom::save(home, &work("work-a")).unwrap();
+        custom::save(home, &work("work-b")).unwrap();
+        // Keys in this environment would be connected too, and come first.
+        let connected = |id: &str| connection(home, id).connected;
+        if PROVIDERS.iter().any(|id| *id != "ollama" && connected(id)) {
+            return;
+        }
+        let next = next_connected(home, "work-a").unwrap();
+        assert_eq!(
+            (next.provider.as_str(), next.model.as_str()),
+            ("work-b", "m1")
+        );
+        custom::remove(home, "work-b").unwrap();
+        assert!(next_connected(home, "work-a").is_none());
+    }
 
     #[test]
     fn provider_names() {
@@ -1098,6 +1238,7 @@ mod tests {
             base_url: "http://127.0.0.1:1/v1".into(),
             api_key: key.map(String::from),
             model: "gateway-model".into(),
+            ..Default::default()
         }
     }
 
@@ -1231,6 +1372,43 @@ mod tests {
             .unwrap()
             .contains("No key stored"));
         assert!(sign_out(home, "missing").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn key_replacement_keeps_what_a_connection_declares() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut definition = compatible("work-gateway", None);
+        definition.auth = Some(crate::provider::connection::Auth::Bearer {
+            env: "NYQ_TEST_UNSET_GATEWAY_KEY".into(),
+        });
+        definition.title_model = Some("small".into());
+        custom::save(home, &definition).unwrap();
+        assert_eq!(
+            connection(home, "work-gateway").status,
+            "endpoint configured · $NYQ_TEST_UNSET_GATEWAY_KEY is not set"
+        );
+        store_custom_key(
+            home,
+            &ConnectionPrompt(None),
+            definition,
+            Some("new-key".into()),
+        )
+        .await
+        .unwrap();
+        let saved = custom::get(home, "work-gateway").unwrap().unwrap();
+        assert_eq!(saved.api_key.as_deref(), Some("new-key"));
+        assert!(saved.auth.is_none());
+        assert_eq!(saved.title_model.as_deref(), Some("small"));
+        // A key for a public host over plain HTTP is not saved.
+        let before = std::fs::read(home.join("providers.json")).unwrap();
+        let mut public = saved;
+        public.base_url = "http://203.0.113.9/v1".into();
+        let error = store_custom_key(home, &ConnectionPrompt(None), public, Some("k-3".into()))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("plain HTTP"), "{error:#}");
+        assert_eq!(std::fs::read(home.join("providers.json")).unwrap(), before);
     }
 
     #[test]

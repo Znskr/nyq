@@ -97,6 +97,8 @@ public struct Options {
 public enum Event {
     case textDelta(String)
     case thinkingDelta(String)
+    /// A status message from nyq, not from the model.
+    case notice(String)
     case toolCall(JSON)
     case toolUpdate(JSON)
     /// Any other ACP session update; its "sessionUpdate" names it.
@@ -106,6 +108,8 @@ public enum Event {
 
 public struct TurnResult {
     public let text: String
+    /// "end_turn", "cancelled", "max_tokens" (the reply kept reaching the output
+    /// limit), "max_turn_requests" (a step, time or cost limit) or "refusal".
     public let stopReason: String
 }
 
@@ -334,7 +338,10 @@ public struct Session: Sendable {
                 case "agent_message_chunk":
                     answer.text += chunk
                     continuation.yield(.textDelta(chunk))
-                case "agent_thought_chunk": continuation.yield(.thinkingDelta(chunk))
+                case "agent_thought_chunk":
+                    let nyq = (update["_meta"] as? JSON)?["nyq"] as? JSON
+                    let notice = nyq?["notice"] as? Bool ?? false
+                    continuation.yield(notice ? .notice(chunk) : .thinkingDelta(chunk))
                 case "tool_call": continuation.yield(.toolCall(update))
                 case "tool_call_update": continuation.yield(.toolUpdate(update))
                 default: continuation.yield(.update(update))

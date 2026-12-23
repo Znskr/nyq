@@ -61,6 +61,8 @@ export interface AgentOptions {
 export type AgentEvent =
   | { type: 'text_delta'; delta: string; data: JsonObject }
   | { type: 'thinking_delta'; delta: string; data: JsonObject }
+  /** A status message from nyq, not from the model. */
+  | { type: 'notice'; text: string; data: JsonObject }
   | { type: 'tool_call'; data: JsonObject }
   | { type: 'tool_update'; data: JsonObject }
   | { type: 'done'; text: string; stopReason: string; data: JsonObject }
@@ -69,6 +71,10 @@ export type AgentEvent =
 
 export interface TurnResult {
   text: string
+  /**
+   * `end_turn`, `cancelled`, `max_tokens` (the reply kept reaching the output
+   * limit), `max_turn_requests` (a step, time or cost limit) or `refusal`.
+   */
   stopReason: string
 }
 
@@ -297,6 +303,7 @@ export class Turn implements AsyncIterable<AgentEvent> {
         this.#text += delta
         return this.#emit({ type: 'text_delta', delta, data })
       case 'agent_thought_chunk':
+        if (data._meta?.nyq?.notice) return this.#emit({ type: 'notice', text: delta, data })
         return this.#emit({ type: 'thinking_delta', delta, data })
       case 'tool_call':
         return this.#emit({ type: 'tool_call', data })

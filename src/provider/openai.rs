@@ -89,7 +89,7 @@ impl OpenAiProvider {
             request = request.header(k, v);
         }
         let catalog: Catalog = crate::http::json_body(
-            sse::checked(request.send().await?).await?,
+            sse::checked(request.send().await.map_err(crate::http::explain)?).await?,
             crate::http::JSON_BODY_CAP,
         )
         .await?;
@@ -108,7 +108,7 @@ impl OpenAiProvider {
             .collect())
     }
 
-    fn body(&self, req: Request<'_>) -> Value {
+    pub(super) fn body(&self, req: Request<'_>) -> Value {
         let mut messages = vec![json!({"role":"system", "content":req.system})];
         let mut assistant: Option<Value> = None;
         for item in req.items {
@@ -248,6 +248,16 @@ impl Provider for OpenAiProvider {
             request = request.header(k, v);
         }
         let response = crate::http::send_with_header_timeout(request, header_timeout).await?;
+        Self::read_stream(response, on_event).await
+    }
+}
+
+impl OpenAiProvider {
+    /// Read a Chat Completions event stream into a [`Response`].
+    pub(super) async fn read_stream(
+        response: reqwest::Response,
+        on_event: EventSink<'_>,
+    ) -> Result<Response> {
         let http = sse::checked(response).await?;
         let mut events = sse::events(http);
         let mut budget = sse::Budget::new(sse::stream_limits());
@@ -257,6 +267,7 @@ impl Provider for OpenAiProvider {
         // Content after a finish_reason is a protocol violation. The chunk
         // that carries the reason is still applied; later chunks are not.
         let mut terminal = false;
+        let mut filtered = false;
         while let Some(event) = events.next().await {
             let event = event.map_err(sse::event_error)?;
             if event.data.trim() == "[DONE]" {
@@ -268,7 +279,7 @@ impl Provider for OpenAiProvider {
                 anyhow::bail!("{}", sse::failure(&data));
             }
             if let Some(usage) = data.get("usage").filter(|v| !v.is_null()) {
-                response.usage = Some(Usage {
+                let mut counted = Usage {
                     input_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0),
                     output_tokens: usage["completion_tokens"].as_u64().unwrap_or(0),
                     cached_tokens: usage["prompt_tokens_details"]["cached_tokens"]
@@ -278,7 +289,9 @@ impl Provider for OpenAiProvider {
                         .as_u64()
                         .unwrap_or(0),
                     ..Default::default()
-                });
+                };
+                counted.include_total(usage["total_tokens"].as_u64());
+                response.usage = Some(counted);
             }
             // A request asks for one choice; ignore any unsolicited alternatives.
             let Some(choice) = data["choices"]
@@ -293,6 +306,11 @@ impl Provider for OpenAiProvider {
                     Some("stop" | "tool_calls" | "function_call") => Some(false),
                     // `length` means the output cap was hit; keep the text already streamed.
                     Some("length") => Some(true),
+                    // Read on: the usage comes in a later chunk.
+                    Some("content_filter") => {
+                        filtered = true;
+                        Some(false)
+                    }
                     Some(other) => {
                         anyhow::bail!("OpenAI stream stopped early: finish_reason {other}")
                     }
@@ -435,6 +453,14 @@ impl Provider for OpenAiProvider {
                 }
                 terminal = true;
             }
+        }
+        if filtered {
+            return Err(sse::Refused {
+                message: "the content filter blocked the reply (finish_reason content_filter)"
+                    .into(),
+                usage: response.usage,
+            }
+            .into());
         }
         for call in calls.into_values() {
             response.items[call.position] = Item::ToolCall {
@@ -733,8 +759,9 @@ mod tests {
             } else if reason == "tool_calls" || reason == "function_call" {
                 assert!(result.is_ok(), "{reason}: {result:?}");
             } else {
-                let err = result.unwrap_err().to_string();
-                assert!(err.contains(reason), "{err}");
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains(reason), "{err}");
+                assert!(err.is::<sse::Refused>());
             }
         }
     }

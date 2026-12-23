@@ -176,8 +176,14 @@ pub fn context_window(
 /// on DeepSeek's own API and a conservative [`FALLBACK_MAX_TOKENS`] elsewhere.
 pub fn max_tokens(listed: Option<&ListedModel>, meta: Option<&ModelMeta>, official: bool) -> u64 {
     configured_max_output()
-        .or_else(|| listed.and_then(|l| l.max_output))
-        .or_else(|| meta.and_then(|m| m.output))
+        .or_else(|| {
+            let l = listed?;
+            Some(super::usable_output_limit(l.max_output?, l.context))
+        })
+        .or_else(|| {
+            let m = meta?;
+            Some(super::usable_output_limit(m.output?, m.context))
+        })
         .unwrap_or(if official {
             DEFAULT_MAX_TOKENS
         } else {

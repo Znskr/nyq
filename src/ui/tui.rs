@@ -29,7 +29,7 @@ use super::render::{
 };
 use super::statusline::{tilde, tokens};
 use super::theme::{fg, BLUE, BRIGHT, FAINT, GRAY, GREEN, MID, RED, YELLOW};
-use crate::agent::{Approval, ApprovalRequest, Approver, Ui};
+use crate::agent::{Approval, ApprovalRequest, Approver, Steering, Ui};
 use crate::instance::Id;
 use crate::models::ModelChoice;
 use crate::session::Meta;
@@ -38,6 +38,8 @@ use crate::tools::ToolOutput;
 use crate::types::{Item, StreamEvent, Usage};
 
 const MAX_PREVIEW: usize = 14;
+/// The working-line label between an interrupt and the end of the turn.
+const STOPPING: &str = "Stopping";
 const MENU_ROWS: usize = 8;
 /// Rows of a running command's output shown live.
 const LIVE_OUTPUT_ROWS: usize = 5;
@@ -128,6 +130,8 @@ impl Attachment {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Queued {
     Steer,
+    /// Brings an image or a skill: ends the running turn and starts the next.
+    NextTurn,
     FollowUp,
 }
 
@@ -156,6 +160,8 @@ pub struct Footer {
     pub title: String,
     /// Status texts set by extensions (`status/set`).
     pub extensions: Vec<String>,
+    /// MCP servers that need the user (`linear needs login`).
+    pub mcp: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -391,6 +397,9 @@ pub struct Screen {
     /// stops), and when the current wait began.
     paused: Duration,
     pause_start: Option<Instant>,
+    /// The running compaction: the share written and when it began. The turn
+    /// clock stops meanwhile.
+    compacting: Option<(u8, Instant)>,
     /// This turn's tool calls by kind, and its tokens (in, out).
     tally: Vec<(&'static str, usize)>,
     turn_tokens: (u64, u64),
@@ -398,6 +407,8 @@ pub struct Screen {
     frame: usize,
     pub editor: Editor,
     pub queue: Vec<(Queued, String)>,
+    /// Woken when a message is queued (see [`TuiSteering`]).
+    queued: Arc<tokio::sync::Notify>,
     approval: Option<PendingApproval>,
     question: Option<PendingQuestion>,
     /// Bumped when an approval or question is drawn, so the input task can
@@ -419,6 +430,7 @@ pub struct Screen {
     skills: Option<super::skills_menu::SkillsMenu>,
     /// The `/tools` menu (with `--debug`).
     tools_menu: Option<super::tools_menu::ToolsMenu>,
+    mcp_menu: Option<super::mcp_menu::McpMenu>,
     /// Everything shown so far, for the transcript viewer.
     pub log: super::transcript::Log,
     viewer: Option<super::transcript::Viewer>,
@@ -430,6 +442,8 @@ pub struct Screen {
     pub attachments: Vec<Attachment>,
     /// Ctrl+V asked for a clipboard image (read by the input task).
     clipboard_request: bool,
+    /// Open the model switcher during a turn; the input task does it.
+    models_request: bool,
     /// Workspace files for the `@` picker, indexed on first use.
     files: Option<Vec<String>>,
     file_selected: usize,
@@ -457,6 +471,28 @@ pub fn active() -> Option<Arc<Mutex<Screen>>> {
 
 pub(super) fn lock(s: &Arc<Mutex<Screen>>) -> MutexGuard<'_, Screen> {
     s.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starts or ends a synchronized update; nothing with `SYNC_UPDATES=off`,
+/// for terminals and multiplexers that handle them badly.
+struct Sync(bool);
+impl crossterm::Command for Sync {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| sync_wanted(std::env::var("SYNC_UPDATES").ok().as_deref()));
+        match (*ON, self.0) {
+            (false, _) => Ok(()),
+            (true, true) => terminal::BeginSynchronizedUpdate.write_ansi(f),
+            (true, false) => terminal::EndSynchronizedUpdate.write_ansi(f),
+        }
+    }
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn sync_wanted(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("off" | "0" | "false" | "no"))
 }
 
 fn paint(style: Style, s: &str) -> String {
@@ -526,11 +562,28 @@ fn is_slash_command(text: &str) -> bool {
     text.trim_start().starts_with('/')
 }
 
-fn take_steer_texts(queue: &mut Vec<(Queued, String)>) -> Vec<String> {
-    let end = queue
+/// How many queued messages come before one that must wait for the app loop.
+fn steerable(queue: &[(Queued, String)]) -> usize {
+    queue
         .iter()
-        .position(|(_, t)| is_slash_command(t))
-        .unwrap_or(queue.len());
+        .position(|(k, t)| *k == Queued::NextTurn || is_slash_command(t))
+        .unwrap_or(queue.len())
+}
+
+/// Whether the running turn should stop what it does for a queued message.
+fn steers(queue: &[(Queued, String)]) -> bool {
+    next_turn_waits(queue)
+        || queue[..steerable(queue)]
+            .iter()
+            .any(|(k, _)| *k == Queued::Steer)
+}
+
+fn next_turn_waits(queue: &[(Queued, String)]) -> bool {
+    queue.iter().any(|(k, _)| *k == Queued::NextTurn)
+}
+
+fn take_steer_texts(queue: &mut Vec<(Queued, String)>) -> Vec<String> {
+    let end = steerable(queue);
     let (steer, rest): (Vec<_>, Vec<_>) =
         queue.drain(..end).partition(|(k, _)| *k == Queued::Steer);
     queue.splice(..0, rest);
@@ -830,12 +883,14 @@ impl Screen {
             busy: None,
             paused: Duration::ZERO,
             pause_start: None,
+            compacting: None,
             tally: Vec::new(),
             turn_tokens: (0, 0),
             thinking_since: None,
             frame: 0,
             editor,
             queue: Vec::new(),
+            queued: Arc::default(),
             approval: None,
             question: None,
             modal_gen: 0,
@@ -852,12 +907,14 @@ impl Screen {
             keys: super::keys::current(),
             skills: None,
             tools_menu: None,
+            mcp_menu: None,
             log: Default::default(),
             viewer: None,
             review: None,
             deferred: Vec::new(),
             attachments: Vec::new(),
             clipboard_request: false,
+            models_request: false,
             files: None,
             file_selected: 0,
             files_closed: false,
@@ -1054,6 +1111,7 @@ impl Screen {
         self.close_themes();
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.instances = Some(InstanceMenu {
             selected: self.instance,
             armed: None,
@@ -1121,6 +1179,7 @@ impl Screen {
             || self.help.is_some()
             || self.skills.is_some()
             || self.tools_menu.is_some()
+            || self.mcp_menu.is_some()
             || self.viewer.is_some()
     }
 
@@ -1361,14 +1420,21 @@ impl Screen {
             rows.push(self.classic_working_line(label, *start));
         } else if let Some((label, start)) = &self.busy {
             let mut facts = vec![chrome::clock(self.working_time(*start).as_secs())];
-            if self.turn_tokens != (0, 0) {
+            let progress = self.compaction_progress();
+            if let Some((_, took)) = &progress {
+                facts = vec![took.clone()];
+            }
+            let label = progress.as_ref().map_or(label, |(label, _)| label);
+            if progress.is_some() {
+                // The turn's own numbers stand still.
+            } else if self.turn_tokens != (0, 0) {
                 facts.push(format!(
                     "↑{} ↓{}",
                     tokens(self.turn_tokens.0),
                     tokens(self.turn_tokens.1)
                 ));
             }
-            if !self.tally.is_empty() {
+            if progress.is_none() && !self.tally.is_empty() {
                 facts.push(tally_text(&self.tally));
             }
             let detail = if self.live_block == Block::Reasoning {
@@ -1411,6 +1477,7 @@ impl Screen {
         for (kind, text) in &self.queue {
             let tag = match kind {
                 Queued::Steer => " (steer)",
+                Queued::NextTurn => " (next)",
                 Queued::FollowUp => " (follow-up)",
             };
             let text = truncate(&one_line(text, w), w.saturating_sub(tag.len() + 3));
@@ -1636,14 +1703,21 @@ impl Screen {
     fn classic_working_line(&self, label: &str, start: Instant) -> String {
         let w = self.width;
         let mut parts = vec![format!("{}s", self.working_time(start).as_secs())];
-        if self.turn_tokens != (0, 0) {
+        let progress = self.compaction_progress();
+        if let Some((_, took)) = &progress {
+            parts = vec![took.clone()];
+        }
+        let label = progress.as_ref().map_or(label, |(label, _)| label);
+        if progress.is_some() {
+            // The turn's own numbers stand still.
+        } else if self.turn_tokens != (0, 0) {
             parts.push(format!(
                 "↑{} ↓{}",
                 tokens(self.turn_tokens.0),
                 tokens(self.turn_tokens.1)
             ));
         }
-        if !self.tally.is_empty() {
+        if progress.is_none() && !self.tally.is_empty() {
             parts.push(tally_text(&self.tally));
         }
         if let Some(key) = self.keys.hint(KeyAction::Interrupt) {
@@ -1759,6 +1833,7 @@ impl Screen {
                 || self.efforts.is_some()
                 || self.skills.is_some()
                 || self.tools_menu.is_some()
+                || self.mcp_menu.is_some()
                 || self.instances.is_some(),
             instances: !instances::peers(self.instance).is_empty(),
             transcript: self.viewer.is_some(),
@@ -1796,6 +1871,10 @@ impl Screen {
             return true;
         }
         if let Some(m) = &self.tools_menu {
+            rows.extend(m.render(w, self.height));
+            return true;
+        }
+        if let Some(m) = &self.mcp_menu {
             rows.extend(m.render(w, self.height));
             return true;
         }
@@ -2286,7 +2365,7 @@ impl Screen {
             return;
         }
         let (rows, row, col) = self.pane();
-        let _ = queue!(self.out, terminal::BeginSynchronizedUpdate);
+        let _ = queue!(self.out, Sync(true));
         for (i, r) in rows.iter().enumerate() {
             if i > 0 {
                 let _ = self.out.write_all(b"\r\n");
@@ -2297,11 +2376,7 @@ impl Screen {
         if up > 0 {
             let _ = queue!(self.out, cursor::MoveUp(up as u16));
         }
-        let _ = queue!(
-            self.out,
-            cursor::MoveToColumn(col as u16),
-            terminal::EndSynchronizedUpdate
-        );
+        let _ = queue!(self.out, cursor::MoveToColumn(col as u16), Sync(false));
         let _ = self.out.flush();
         self.pane_rows = rows.len();
         self.cursor_row = row;
@@ -2315,7 +2390,8 @@ impl Screen {
 
     /// Stop the turn clock while an approval or question waits for the user.
     fn sync_clock(&mut self) {
-        let waiting = self.busy.is_some() && (self.approval.is_some() || self.question.is_some());
+        let waiting = self.busy.is_some()
+            && (self.approval.is_some() || self.question.is_some() || self.compacting.is_some());
         match (waiting, self.pause_start) {
             (true, None) => self.pause_start = Some(Instant::now()),
             (false, Some(t)) => {
@@ -2425,7 +2501,7 @@ impl Screen {
         rows.drain(..excess);
         let _ = queue!(
             self.out,
-            terminal::BeginSynchronizedUpdate,
+            Sync(true),
             cursor::MoveTo(0, 0),
             terminal::Clear(terminal::ClearType::FromCursorDown)
         );
@@ -2772,9 +2848,46 @@ impl Screen {
         self.redraw();
     }
 
+    /// "Compacting 66%" and its own time, unless the user is stopping it.
+    fn compaction_progress(&self) -> Option<(String, String)> {
+        let (percent, since) = self.compacting?;
+        let stopping = self.cancel.as_ref().is_some_and(|c| c.is_cancelled());
+        (!stopping).then(|| {
+            (
+                format!("Compacting {percent}%"),
+                crate::agent::short_time(since.elapsed()),
+            )
+        })
+    }
+
+    fn set_compacting(&mut self, percent: Option<u8>) {
+        self.compacting = percent.map(|percent| {
+            let since = self
+                .compacting
+                .map_or_else(Instant::now, |(_, since)| since);
+            (percent, since)
+        });
+        self.redraw();
+    }
+
     fn set_label(&mut self, label: &str) {
+        // Once the user asked to stop, progress updates don't hide that the
+        // turn is winding down rather than working.
+        let stopping = self
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled);
         if let Some((l, _)) = &mut self.busy {
-            *l = one_line(label, 120);
+            *l = one_line(if stopping { STOPPING } else { label }, 120);
+        }
+    }
+
+    /// Ask the running work to stop. The working line says "Stopping" until
+    /// the turn has actually ended (commands killed, results saved).
+    fn interrupt(&mut self) {
+        if let Some(c) = &self.cancel {
+            c.cancel();
+            self.set_label(STOPPING);
         }
     }
 
@@ -2789,6 +2902,7 @@ impl Screen {
         self.busy = label.map(|l| (l.to_string(), Instant::now()));
         self.paused = Duration::ZERO;
         self.pause_start = None;
+        self.compacting = None;
         self.tally.clear();
         self.turn_tokens = (0, 0);
         if self.closing {
@@ -2872,6 +2986,7 @@ impl Screen {
         self.close_themes();
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.menu = Some(ModelMenu {
             choices: Vec::new(),
             tabs: vec!["All".into()],
@@ -2924,6 +3039,7 @@ impl Screen {
         self.close_themes();
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.sessions = Some(SessionMenu::new(all, cwd, current));
         self.redraw();
     }
@@ -3004,6 +3120,7 @@ impl Screen {
         self.close_themes();
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.settings = Some(super::settings::SettingsMenu::new(category));
         self.redraw();
     }
@@ -3018,6 +3135,7 @@ impl Screen {
         self.close_themes();
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.efforts = Some(super::effort_menu::EffortMenu::new(
             &self.footer.efforts,
             self.footer.effort.as_deref(),
@@ -3034,6 +3152,7 @@ impl Screen {
         self.close_themes();
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.efforts = None;
         self.modes = Some(super::mode_menu::ModeMenu::new());
         self.redraw();
@@ -3049,6 +3168,7 @@ impl Screen {
         self.close_themes();
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.help = Some(super::help_menu::HelpMenu::new(self.editor.commands()));
         self.redraw();
     }
@@ -3067,6 +3187,7 @@ impl Screen {
         self.help = None;
         self.close_themes();
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.skills = Some(super::skills_menu::SkillsMenu::new(entries, targets));
         self.redraw();
     }
@@ -3085,6 +3206,41 @@ impl Screen {
         self.redraw();
     }
 
+    /// Open the `/mcp` menu over `entries`.
+    pub fn open_mcp(&mut self, entries: Vec<super::mcp_menu::Entry>) {
+        self.menu = None;
+        self.sessions = None;
+        self.settings = None;
+        self.modes = None;
+        self.efforts = None;
+        self.help = None;
+        self.close_themes();
+        self.skills = None;
+        self.tools_menu = None;
+        self.mcp_menu = Some(super::mcp_menu::McpMenu::new(entries));
+        self.redraw();
+    }
+
+    /// Whether the `/mcp` menu is open (to refresh it after a change).
+    pub fn mcp_open(&self) -> bool {
+        self.mcp_menu.is_some()
+    }
+
+    /// New entries for the open `/mcp` menu.
+    pub fn refresh_mcp(&mut self, entries: Vec<super::mcp_menu::Entry>) {
+        if let Some(m) = &mut self.mcp_menu {
+            m.set_entries(entries);
+            self.redraw();
+        }
+    }
+
+    /// Update the entries of the open `/mcp` menu in place.
+    pub fn update_mcp(&mut self, update: impl FnMut(&mut super::mcp_menu::Entry)) {
+        if let Some(m) = &mut self.mcp_menu {
+            m.update(update);
+        }
+    }
+
     /// Open the theme picker; moving through it previews each theme.
     pub fn open_themes(&mut self) {
         self.menu = None;
@@ -3095,6 +3251,7 @@ impl Screen {
         self.help = None;
         self.skills = None;
         self.tools_menu = None;
+        self.mcp_menu = None;
         self.themes = Some(super::theme_menu::ThemeMenu::new(
             crate::themes::names(&self.home),
             &crate::settings::current().theme,
@@ -3143,6 +3300,8 @@ impl Screen {
             m.busy = None;
             m.notice = notice;
         } else if let Some(m) = &mut self.tools_menu {
+            m.notice = notice;
+        } else if let Some(m) = &mut self.mcp_menu {
             m.notice = notice;
         } else {
             return false;
@@ -3213,6 +3372,17 @@ impl Screen {
                 // The menu stays open under the viewer.
                 return self.open_review(&format!("Tool {name}"), &text);
             }
+            Action::Run(cmd) => self.submit_from_menu(cmd, commands),
+        }
+        self.redraw();
+    }
+
+    fn on_mcp_key(&mut self, key: KeyEvent, commands: &mpsc::UnboundedSender<Command>) {
+        use super::mcp_menu::Action;
+        let Some(m) = &mut self.mcp_menu else { return };
+        match m.on_key(key) {
+            Action::None => {}
+            Action::Close => self.mcp_menu = None,
             Action::Run(cmd) => self.submit_from_menu(cmd, commands),
         }
         self.redraw();
@@ -3377,6 +3547,23 @@ impl Screen {
         self.redraw();
     }
 
+    /// Insert pasted text, or attach the image files it names when a terminal
+    /// pasted dragged files. A shell or slash command gets the path itself.
+    fn paste(&mut self, text: &str) {
+        let command = self.editor.text().trim_start().starts_with(['!', '/']);
+        match crate::tools::image::dropped(text).filter(|_| !command) {
+            Some(images) => {
+                for (image, label) in images {
+                    self.attach(image, &label);
+                }
+            }
+            None => {
+                self.editor.paste(text);
+                self.redraw();
+            }
+        }
+    }
+
     /// Files matching the `@word` at the cursor while the picker is open.
     fn file_matches(&self) -> Option<Vec<String>> {
         let query = self.editor.at_query().filter(|_| !self.files_closed)?;
@@ -3385,8 +3572,40 @@ impl Screen {
     }
 
     /// Drop images whose token is no longer in `text`.
+    /// `/model` and `/effort` open their menus at once during a turn; what is
+    /// chosen applies from the next one.
+    fn open_during_turn(&mut self, command: &str) -> bool {
+        if !self.is_busy() {
+            return false;
+        }
+        match crate::slash::canonical(command.trim()) {
+            "/model" => self.models_request = true,
+            "/effort" => self.open_efforts(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Images stay while the input or a queued message has their token.
     fn prune_attachments(&mut self, text: &str) {
-        self.attachments.retain(|a| text.contains(&a.token()));
+        let queue = &self.queue;
+        self.attachments.retain(|a| {
+            let token = a.token();
+            text.contains(&token) || queue.iter().any(|(_, t)| t.contains(&token))
+        });
+    }
+
+    /// Whether a message sent during a turn brings an image or a skill, which
+    /// only the start of a turn can deliver.
+    fn needs_own_turn(&self, text: &str) -> bool {
+        let image = || {
+            self.attachments.iter().any(|a| text.contains(&a.token()))
+                || crate::tools::image::names_image(
+                    text,
+                    &std::env::current_dir().unwrap_or_default(),
+                )
+        };
+        (!is_slash_command(text) && image()) || self.editor.names_skill(text)
     }
 
     /// Remove an attachment and its token from the input.
@@ -3471,11 +3690,7 @@ impl Screen {
             return;
         }
         let frame = v.frame();
-        let _ = queue!(
-            self.out,
-            terminal::BeginSynchronizedUpdate,
-            cursor::MoveTo(0, 0)
-        );
+        let _ = queue!(self.out, Sync(true), cursor::MoveTo(0, 0));
         for (i, row) in frame.iter().enumerate() {
             let _ = queue!(
                 self.out,
@@ -3484,7 +3699,7 @@ impl Screen {
             );
             let _ = self.out.write_all(chrome::fold(row).as_bytes());
         }
-        let _ = queue!(self.out, terminal::EndSynchronizedUpdate);
+        let _ = queue!(self.out, Sync(false));
         let _ = self.out.flush();
     }
 
@@ -3578,6 +3793,9 @@ impl Screen {
             }
             KeyCode::Enter => {
                 if let Some(c) = m.visible().get(m.selected).map(|c| (*c).clone()) {
+                    if self.is_busy() {
+                        self.hint = Some(format!("{} from the next turn", c.model));
+                    }
                     let _ = commands.send(Command::SetModel(c));
                     self.menu = None;
                 }
@@ -3658,9 +3876,7 @@ impl Screen {
                     return self.redraw();
                 }
                 let _ = a.reply.send((Approval::No, None));
-                if let Some(c) = &self.cancel {
-                    c.cancel();
-                }
+                self.interrupt();
                 if ctrl && key.code == KeyCode::Char('d') {
                     let _ = commands.send(Command::Exit);
                 }
@@ -3749,6 +3965,9 @@ impl Screen {
         if self.tools_menu.is_some() {
             return self.on_tools_key(key, commands);
         }
+        if self.mcp_menu.is_some() {
+            return self.on_mcp_key(key, commands);
+        }
         if self.sessions.is_some() {
             return self.on_sessions_key(key, commands);
         }
@@ -3764,9 +3983,7 @@ impl Screen {
                 if let Some(q) = self.question.take() {
                     let _ = q.reply.send(None);
                 }
-                if let Some(c) = &self.cancel {
-                    c.cancel();
-                }
+                self.interrupt();
                 if ctrl && key.code == KeyCode::Char('d') {
                     let _ = commands.send(Command::Exit);
                 }
@@ -3816,10 +4033,29 @@ impl Screen {
                 return self.redraw();
             }
             Some(KeyAction::ModelMenu) => {
+                if self.open_during_turn("/model") {
+                    return self.redraw();
+                }
                 let _ = commands.send(Command::Submit("/model".into()));
                 return;
             }
             Some(KeyAction::CycleEffort) => {
+                if self.is_busy() && !self.footer.efforts.is_empty() {
+                    // The app loop repeats this step once the turn ends.
+                    let efforts = &self.footer.efforts;
+                    let next = match &self.footer.effort {
+                        None => efforts.first(),
+                        Some(e) => efforts
+                            .iter()
+                            .position(|x| x == e)
+                            .and_then(|i| efforts.get(i + 1)),
+                    }
+                    .cloned();
+                    let shown = next.as_deref().unwrap_or("auto");
+                    self.hint = Some(format!("Effort {shown} from the next turn"));
+                    self.footer.effort = next;
+                    self.redraw();
+                }
                 let _ = commands.send(Command::CycleEffort);
                 return;
             }
@@ -3906,7 +4142,7 @@ impl Screen {
                     }
                     self.editor.set_text("");
                     self.remember(&fill);
-                    if self.instance_command(&fill) {
+                    if self.instance_command(&fill) || self.open_during_turn(&fill) {
                         return self.redraw();
                     }
                     if self.is_busy() {
@@ -3974,10 +4210,16 @@ impl Screen {
                     return self.redraw();
                 }
                 self.remember(&text);
-                if self.instance_command(&text) {
+                if self.instance_command(&text) || self.open_during_turn(&text) {
                     // Done, or asked for in `request`.
                 } else if busy {
-                    self.queue.push((Queued::Steer, text));
+                    let kind = if self.needs_own_turn(&text) {
+                        Queued::NextTurn
+                    } else {
+                        Queued::Steer
+                    };
+                    self.queue.push((kind, text));
+                    self.queued.notify_waiters();
                 } else {
                     let _ = commands.send(Command::Submit(text));
                 }
@@ -4003,9 +4245,7 @@ impl Screen {
                 }
             }
             Action::Interrupt => {
-                if let Some(c) = &self.cancel {
-                    c.cancel();
-                }
+                self.interrupt();
                 if !busy && !self.editor.is_empty() {
                     if let Some(key) = self.keys.hint(KeyAction::Interrupt) {
                         self.hint = Some(format!("{key} again to clear"));
@@ -4019,9 +4259,7 @@ impl Screen {
             }
             Action::CtrlC { exit } => {
                 if busy && was_empty {
-                    if let Some(c) = &self.cancel {
-                        c.cancel();
-                    }
+                    self.interrupt();
                 } else if exit && !busy {
                     let _ = commands.send(Command::Exit);
                 } else if was_empty && !busy {
@@ -4036,9 +4274,7 @@ impl Screen {
             }
             Action::Exit if !self.confirm_quit() => {}
             Action::Exit => {
-                if let Some(c) = &self.cancel {
-                    c.cancel();
-                }
+                self.interrupt();
                 let _ = commands.send(Command::Exit);
             }
             Action::Dequeue => {
@@ -4290,8 +4526,7 @@ fn apply_terminal_input(
                     secret.text.push_str(text.trim());
                     s.redraw();
                 } else if !modal_blocks_editor(s) {
-                    s.editor.paste(text);
-                    s.redraw();
+                    s.paste(text);
                 }
             }
             Event::Mouse(m) => {
@@ -4315,11 +4550,18 @@ fn apply_terminal_input(
     }
 }
 
-fn note_clipboard(screen: &Arc<Mutex<Screen>>) {
-    let take = {
+/// Start what a key asked for that needs the shared screen.
+fn note_requests(screen: &Arc<Mutex<Screen>>) {
+    let (take, models) = {
         let mut s = lock(screen);
-        std::mem::take(&mut s.clipboard_request)
+        (
+            std::mem::take(&mut s.clipboard_request),
+            std::mem::take(&mut s.models_request),
+        )
     };
+    if models {
+        open_models_on(screen);
+    }
     if !take {
         return;
     }
@@ -4335,6 +4577,19 @@ fn note_clipboard(screen: &Arc<Mutex<Screen>>) {
             Err(e) => s.hint = Some(e),
         }
         s.redraw();
+    });
+}
+
+fn open_models_on(screen: &Arc<Mutex<Screen>>) {
+    let home = {
+        let mut s = lock(screen);
+        s.open_models();
+        s.home.clone()
+    };
+    let screen = screen.clone();
+    tokio::spawn(async move {
+        let (choices, warnings) = crate::models::list(&home).await;
+        lock(&screen).set_models(choices, warnings);
     });
 }
 
@@ -4403,7 +4658,7 @@ async fn input_loop() {
                         s.on_key(key, &front.commands);
                     }
                 }
-                note_clipboard(&front.screen);
+                note_requests(&front.screen);
             }
             continue;
         };
@@ -4418,7 +4673,7 @@ async fn input_loop() {
                 instances::resized(front.id, *w, *h);
             }
         }
-        note_clipboard(&front.screen);
+        note_requests(&front.screen);
     }
     // The terminal is gone: nobody is left to answer anything.
     instances::quit();
@@ -4561,21 +4816,11 @@ impl Tui {
 
     /// Open the model switcher and fill it in the background.
     pub fn open_models(&self) {
-        if !super::menu_or_hint(
+        if super::menu_or_hint(
             "  Pick a model with /model ID|QUERY [effort] [fast|normal]; `nyq models` lists them.",
         ) {
-            return;
+            open_models_on(&self.screen);
         }
-        let home = {
-            let mut s = self.screen();
-            s.open_models();
-            s.home.clone()
-        };
-        let screen = self.screen.clone();
-        tokio::spawn(async move {
-            let (choices, warnings) = crate::models::list(&home).await;
-            lock(&screen).set_models(choices, warnings);
-        });
     }
 
     /// Show a menu titled `title` in the input area; the chosen option's
@@ -4958,6 +5203,25 @@ impl Drop for ClearApproval {
     }
 }
 
+struct TuiSteering(Arc<Mutex<Screen>>);
+
+#[async_trait::async_trait]
+impl Steering for TuiSteering {
+    async fn waiting(&self) {
+        let queued = Arc::clone(&lock(&self.0).queued);
+        loop {
+            // Listen before looking, so a message sent in between counts.
+            let woken = queued.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            if steers(&lock(&self.0).queue) {
+                return;
+            }
+            woken.await;
+        }
+    }
+}
+
 pub struct TuiUi {
     screen: Arc<Mutex<Screen>>,
     cwd: PathBuf,
@@ -4995,7 +5259,7 @@ impl Ui for TuiUi {
                 s.redraw();
             }
             // Shown until output arrives (which starts a new block and label).
-            StreamEvent::Retrying(status) => {
+            StreamEvent::Retrying(status) | StreamEvent::RetryStatus(status) => {
                 s.flush_live();
                 s.set_label(status);
                 s.redraw();
@@ -5059,8 +5323,34 @@ impl Ui for TuiUi {
         self.s().print_info(&format!("  {msg}"), fg(GRAY));
     }
 
+    fn compacting(&mut self, percent: Option<u8>) {
+        self.s().set_compacting(percent);
+    }
+
+    fn compacted(&mut self, took: Duration) {
+        let mut s = self.s();
+        s.set_compacting(None);
+        s.print_info(
+            &format!("  {}", crate::agent::compacted_line(took)),
+            fg(GRAY),
+        );
+    }
+
     async fn ask(&mut self, question: &str, options: &[String]) -> Option<String> {
         ask_on(&self.screen, question, options).await
+    }
+
+    /// The user watches, and can interrupt.
+    fn patience(&self) -> crate::provider::Patience {
+        crate::provider::Patience::Forever
+    }
+
+    fn steering(&self) -> Option<Arc<dyn Steering>> {
+        Some(Arc::new(TuiSteering(Arc::clone(&self.screen))))
+    }
+
+    fn next_turn_waits(&self) -> bool {
+        next_turn_waits(&self.s().queue)
     }
 
     fn take_steering(&mut self) -> Vec<Item> {
@@ -5160,6 +5450,12 @@ fn take_follow_up_text(queue: &mut Vec<(Queued, String)>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synchronized_updates_can_be_turned_off() {
+        assert!(sync_wanted(None) && sync_wanted(Some("on")));
+        assert!(!sync_wanted(Some("off")) && !sync_wanted(Some("0")));
+    }
     use std::future::Future;
 
     #[test]
@@ -6074,6 +6370,65 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_queued_message_wakes_the_turn_unless_a_command_comes_first() {
+        let mut s = screen();
+        s.editor.set_skills(vec![("pdf".into(), String::new())]);
+        s.set_busy(Some("Working"), Some(CancellationToken::new()));
+        let shared = Arc::new(Mutex::new(s));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let send = |text: &str| {
+            let mut s = lock(&shared);
+            s.editor.set_text(text);
+            s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        };
+        let waiting = || {
+            let steering = TuiSteering(shared.clone());
+            tokio::spawn(async move { steering.waiting().await })
+        };
+        let first = waiting();
+        tokio::task::yield_now().await;
+        assert!(!first.is_finished());
+        send("use tabs");
+        first.await.unwrap();
+        assert!(!next_turn_waits(&lock(&shared).queue));
+
+        lock(&shared).queue = vec![
+            (Queued::FollowUp, "later".into()),
+            (Queued::Steer, "/compact".into()),
+            (Queued::Steer, "after".into()),
+        ];
+        assert!(!steers(&lock(&shared).queue));
+        send("use the pdf skill on it");
+        let s = lock(&shared);
+        assert_eq!(s.queue.last().unwrap().0, Queued::NextTurn);
+        assert!(steers(&s.queue) && next_turn_waits(&s.queue));
+    }
+
+    #[test]
+    fn model_and_effort_menus_open_during_a_turn() {
+        let mut s = screen();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        s.footer.efforts = vec!["low".into(), "high".into()];
+        s.set_busy(Some("Working"), Some(CancellationToken::new()));
+        s.on_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(std::mem::take(&mut s.models_request) && rx.try_recv().is_err());
+        for effort in [Some("low"), Some("high"), None] {
+            s.on_key(
+                KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                &tx,
+            );
+            assert_eq!(s.footer.effort.as_deref(), effort);
+            assert!(matches!(rx.try_recv(), Ok(Command::CycleEffort)));
+        }
+        s.editor.set_text("/effort");
+        s.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(s.efforts.is_some() && s.queue.is_empty());
+    }
+
     #[test]
     fn follow_up_stops_at_a_slash_command() {
         let mut queue = vec![
@@ -6912,6 +7267,22 @@ mod tests {
         s.approval = None;
         s.redraw();
         assert!(s.pause_start.is_none() && s.paused >= Duration::from_secs(4));
+
+        // A compaction shows its own progress and time; the turn's stand still.
+        s.set_compacting(Some(0));
+        s.compacting.as_mut().unwrap().1 -= Duration::from_secs(75);
+        s.set_compacting(Some(66));
+        assert!(s.pause_start.is_some());
+        let text = super::super::render::strip_ansi(&s.pane().0.join("\n"));
+        assert!(text.contains("⠋ Compacting 66% · 1m15s "), "{text}");
+        chrome::test_style(false);
+        let text = super::super::render::strip_ansi(&s.pane().0.join("\n"));
+        assert!(text.contains("• Compacting 66% (1m15s · "), "{text}");
+        chrome::test_style(true);
+        s.set_compacting(None);
+        assert!(s.pause_start.is_none());
+        let text = super::super::render::strip_ansi(&s.pane().0.join("\n"));
+        assert!(text.contains("⠋ Running bash"), "{text}");
         assert_eq!(tally_text(&[("edit", 2), ("tool", 1)]), "2 edited, 1 tool");
     }
 
@@ -7020,6 +7391,28 @@ mod tests {
         assert!(lock(&screen).question.is_some());
         drop(fut);
         assert!(lock(&screen).question.is_none());
+    }
+
+    #[test]
+    fn interrupting_shows_stopping_until_the_turn_ends() {
+        let mut s = screen();
+        let cancel = CancellationToken::new();
+        s.set_busy(Some("Working"), Some(cancel.clone()));
+        s.set_label("Running bash");
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        for _ in 0..2 {
+            s.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &cmd_tx);
+        }
+        assert!(cancel.is_cancelled());
+        assert_eq!(s.busy.as_ref().unwrap().0, STOPPING);
+        // Progress from work that is still winding down keeps the label.
+        s.set_label("Running edit file");
+        assert_eq!(s.busy.as_ref().unwrap().0, STOPPING);
+        // The turn ended: the next one starts fresh.
+        s.set_busy(None, None);
+        s.set_busy(Some("Working"), Some(CancellationToken::new()));
+        s.set_label("Thinking");
+        assert_eq!(s.busy.as_ref().unwrap().0, "Thinking");
     }
 
     #[test]
@@ -7187,6 +7580,22 @@ mod tests {
         assert_eq!(s.editor.text(), "[Image #2]");
         s.on_key(key(KeyCode::Enter), &tx);
         assert_eq!(s.attachments.len(), 1, "sent with the message");
+
+        // A dragged image file is attached; in a command its path is text.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("my shot.png");
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\n\0\0").unwrap();
+        let dragged = format!("'{}' ", file.display());
+        s.attachments.clear();
+        s.editor.set_text("");
+        s.paste(&dragged);
+        assert_eq!(s.editor.text(), "[Image #1] ");
+        assert_eq!(s.attachments[0].label, "my shot.png");
+        s.attachments.clear();
+        s.editor.set_text("!file ");
+        s.paste(&dragged);
+        assert!(s.attachments.is_empty() && s.editor.text().contains("my shot.png"));
+        s.editor.set_text("");
 
         // Alt+Up takes queued messages back one at a time, newest first.
         s.queue = vec![

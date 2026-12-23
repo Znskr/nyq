@@ -66,6 +66,39 @@ impl std::fmt::Display for IncompleteStream {
 
 impl std::error::Error for IncompleteStream {}
 
+/// Marks an [`HttpError`] that arrived inside an accepted reply rather than
+/// as the HTTP status: the request may have been processed.
+#[derive(Clone, Copy, Debug)]
+pub struct InReply;
+
+impl std::fmt::Display for InReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the reply ended with an error")
+    }
+}
+
+/// The provider refused to answer: its content filter stopped the reply, or
+/// the model declined. The request was processed (and billed), so it is never
+/// sent again by itself.
+#[derive(Debug)]
+pub struct Refused {
+    pub message: String,
+    /// What the refused request used, when the provider said.
+    pub usage: Option<crate::types::Usage>,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}; rephrase your message, or switch to another model",
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// The configured provider stream limits, with zeroes treated as their
 /// defaults so a partly populated settings table cannot disable a bound.
 pub fn stream_limits() -> crate::settings::ProviderStreamLimits {
@@ -198,6 +231,14 @@ impl BoundedByteStream {
         }
     }
 
+    fn set_idle(&mut self, idle: std::time::Duration) {
+        self.idle = idle;
+        // Only shown in the error, rounded up.
+        self.limits.idle_timeout_secs = idle.as_millis().div_ceil(1000) as u64;
+        self.idle_deadline = Instant::now() + idle;
+        self.reset_timer();
+    }
+
     fn reset_timer(&mut self) {
         let next = self.idle_deadline.min(self.total_deadline);
         self.timer.as_mut().reset(next);
@@ -310,6 +351,11 @@ impl Stream for BoundedByteStream {
     }
 }
 
+/// A connection's own limit on silence within a response, attached to the
+/// response as an extension. Replaces `idle_timeout_secs`.
+#[derive(Clone, Copy, Debug)]
+pub struct StallLimit(pub std::time::Duration);
+
 /// Events from a response body, bounded at the wire layer. Every streaming
 /// provider enters through here so compatible gateways inherit the same caps.
 pub fn events(response: reqwest::Response) -> EventStream<BoundedByteStream> {
@@ -320,16 +366,22 @@ pub fn events_with_limits(
     response: reqwest::Response,
     limits: crate::settings::ProviderStreamLimits,
 ) -> EventStream<BoundedByteStream> {
+    let stall = response.extensions().get::<StallLimit>().copied();
     let bytes = response.bytes_stream().map(|chunk| {
         chunk
             .map(|bytes| bytes.to_vec())
             .map_err(StreamError::Transport)
     });
-    bounded(bytes, limits)
+    let mut bytes = BoundedByteStream::new(Box::pin(bytes), limits);
+    if let Some(StallLimit(limit)) = stall {
+        bytes.set_idle(limit);
+    }
+    EventStream::new(bytes)
 }
 
-/// Wrap an already-decoded byte stream. `events` uses this for a response
-/// body; tests use it for in-memory frames.
+/// Wrap an already-decoded byte stream of in-memory frames, as `events` does
+/// for a response body.
+#[cfg(test)]
 pub fn bounded<S>(
     stream: S,
     limits: crate::settings::ProviderStreamLimits,
@@ -569,10 +621,27 @@ fn quota_message(
     })
 }
 
+/// The platform's verified-email gate (whoami, token exchange, and the
+/// gateway) answers 403 with one of these phrases. nyq Pro should say where
+/// to fix it instead of a generic "API access denied".
+pub(crate) const VERIFY_EMAIL_MESSAGE: &str = "verify your email at app.zalthar.com";
+
+pub(crate) fn email_verification_denied(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("verify your email first")
+        || lower.contains("verify your email before using")
+        || lower.contains("verified organization owner or admin")
+}
+
 /// "API access denied · HTTP 403 · Provider: X · code: message" from a JSON
 /// error body; other bodies are shown as an excerpt after the status.
+/// A 403 from the platform's verified-email gate is
+/// [`VERIFY_EMAIL_MESSAGE`].
 pub fn http_error(status: reqwest::StatusCode, body: &str) -> String {
     let code = status.as_u16();
+    if code == 403 && email_verification_denied(body) {
+        return VERIFY_EMAIL_MESSAGE.to_string();
+    }
     let parsed = serde_json::from_str::<Value>(body).ok();
     let Some(error) = parsed
         .as_ref()
@@ -680,6 +749,11 @@ pub mod tests {
         .await
     }
 
+    /// An address that refuses connections. A port that was just freed could
+    /// be taken by another test's server, and macOS lets connections to a
+    /// bound port that nobody listens on time out. Only root can listen here.
+    pub const REFUSING: &str = "http://127.0.0.1:1";
+
     /// Like [`server`], with extra raw header lines (`"Name: value\r\n"`) per reply.
     pub async fn server_with_headers(
         replies: Vec<(u16, String, String)>,
@@ -745,6 +819,34 @@ mod parsing_tests {
         assert_eq!(
             e(403, r#"{"error":{"code":"model_not_allowed","message":"this key may not use the model","provider":"anthropic"}}"#),
             "API access denied · HTTP 403 · Provider: anthropic · model_not_allowed: this key may not use the model"
+        );
+        assert_eq!(
+            e(
+                403,
+                r#"{"error":{"message":"A verified organization owner or admin is required to use this API key.","type":"permission_error","code":"permission_denied"}}"#
+            ),
+            super::VERIFY_EMAIL_MESSAGE
+        );
+        assert_eq!(
+            e(
+                403,
+                r#"{"_tag":"Forbidden","message":"Verify your email first."}"#
+            ),
+            super::VERIFY_EMAIL_MESSAGE
+        );
+        assert_eq!(
+            e(
+                403,
+                r#"{"error":{"message":"Verify your email before using the playground.","code":"permission_denied"}}"#
+            ),
+            super::VERIFY_EMAIL_MESSAGE
+        );
+        assert_eq!(
+            e(
+                403,
+                r#"{"error":{"message":"This API key does not have the inference scope.","type":"permission_error","code":"permission_denied"}}"#
+            ),
+            "API access denied · HTTP 403 · permission_denied: This API key does not have the inference scope."
         );
         assert_eq!(
             e(401, r#"{"error":{"code":"api_key_required","message":"Set OPENCODE_API_KEY\n to use this endpoint."}}"#),

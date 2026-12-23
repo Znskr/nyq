@@ -142,7 +142,10 @@ pub async fn read_stream(
                 }
             }
             "response.output_item.done" => {
-                if let Some(item) = output_item(&data["item"]) {
+                // A tool call the output limit cut off cannot be run.
+                let cut_call = data["item"]["type"] == "function_call"
+                    && data["item"]["status"] == "incomplete";
+                if let Some(item) = output_item(&data["item"]).filter(|_| !cut_call) {
                     let index = data["output_index"]
                         .as_u64()
                         .context("output item missing output_index")?;
@@ -151,23 +154,20 @@ pub async fn read_stream(
                     items.insert(index, item);
                 }
             }
-            "response.completed" => {
-                let usage = &data["response"]["usage"];
-                if !usage.is_null() {
-                    response.usage = Some(Usage {
-                        input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
-                        output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
-                        cached_tokens: usage["input_tokens_details"]["cached_tokens"]
-                            .as_u64()
-                            .unwrap_or(0),
-                        reasoning_tokens: usage["output_tokens_details"]["reasoning_tokens"]
-                            .as_u64()
-                            .unwrap_or(0),
-                        ..Default::default()
-                    });
-                }
+            "response.completed" | "response.incomplete"
+                if kind == "response.completed" || hit_output_limit(&data) =>
+            {
+                response.usage = usage_of(&data);
+                response.truncated = kind == "response.incomplete";
                 completed = true;
                 break;
+            }
+            "response.incomplete" if incomplete_reason(&data) == "content_filter" => {
+                return Err(sse::Refused {
+                    message: format!("{label}: the content filter blocked the reply"),
+                    usage: usage_of(&data),
+                }
+                .into());
             }
             "response.failed" | "error" | "response.incomplete" => {
                 anyhow::bail!("{}", sse::failure(&data))
@@ -183,6 +183,39 @@ pub async fn read_stream(
     }
     response.items = items.into_values().collect();
     Ok(response)
+}
+
+/// Whether an incomplete response only ran into its output limit: a finished,
+/// cut-off reply rather than a failure.
+fn hit_output_limit(data: &Value) -> bool {
+    incomplete_reason(data) == "max_output_tokens"
+}
+
+fn incomplete_reason(data: &Value) -> &str {
+    data["response"]["incomplete_details"]["reason"]
+        .as_str()
+        .unwrap_or_default()
+}
+
+/// The usage a finished response reports.
+fn usage_of(data: &Value) -> Option<Usage> {
+    let usage = &data["response"]["usage"];
+    if usage.is_null() {
+        return None;
+    }
+    let mut counted = Usage {
+        input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
+        output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
+        cached_tokens: usage["input_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0),
+        reasoning_tokens: usage["output_tokens_details"]["reasoning_tokens"]
+            .as_u64()
+            .unwrap_or(0),
+        ..Default::default()
+    };
+    counted.include_total(usage["total_tokens"].as_u64());
+    Some(counted)
 }
 
 /// Count a new output index, or one item when the event has no index.

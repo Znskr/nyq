@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **MCP servers, easier to set up.** `nyq mcp add NAME URL` signs in when the server asks
+  (`--no-login` skips it), `login --no-browser` works over SSH, and `show`, `approve` and
+  `reject` are new; `add` and `remove` take `--project`. `/mcp` opens a menu, signing in
+  no longer blocks the session, and edits to the config files load with your next prompt.
+- **MCP servers, steadier.** nyq speaks MCP `2026-07-28` with servers that do. A server that
+  stops is restarted by itself, and a local one unused for 10 minutes rests until its next
+  call. A tool call may now go 5 minutes without an answer or progress (was 10 in all);
+  `operation_timeout_ms` raises it. `restart_limit` defaults to 8.
+- **MCP tools in shell commands.** A command the `bash` tool runs can call
+  `nyq mcp call TOOL 'JSON' > file`, so a large result goes to a file or a filter instead of
+  to the model. Permissions and approvals are those of a direct call.
+- **MCP sign-ins.** A project server's sign-in is kept for that project only, so sign in to
+  such servers once more. Nothing is saved when the server refuses a new sign-in.
+- **Newer Claude models in turns with several steps.** Claude 5.1 and later refuse
+  saved thinking once anything before it has changed, which could end a turn after
+  its first tool call. nyq no longer sends earlier thinking back to them.
 - **Fixes.** One wrong value in `settings.toml` no longer discards the whole file.
   `nyq mcp add NAME https://…` adds a remote server instead of a command, and
   `/mcp add NAME -- COMMAND` works. Trusted project MCP servers start in editors
@@ -10,6 +26,73 @@
   `nyq session ID` shows control characters in saved text instead of sending
   them to the terminal. In libnyq, `provider`, `models` and `effort` in
   `settings` take effect, and choosing a model leaves the terminal's default alone.
+- **The first sandboxed command in a workspace starts at once.** nyq no longer copies
+  the package caches first: they are linked, and prepared for writing in the
+  background. Unpacked packages stay links, so a private cache takes far less space,
+  and those of workspaces unused for 30 days are removed.
+- **More ways to look at sessions.** `nyq sessions --live` lists the open ones with
+  their subagents, `--cursor` pages through long lists, `nyq session ID --tail N`
+  prints the last turns in full and `nyq session ID/NAME` a subagent's conversation.
+  `nyq usage` and `/usage` take `today` and `month`. A flag given twice takes its last
+  value, so `--fast --no-fast` and `--ask --auto` no longer fail; `--config` is
+  another name for `--set`, and `nyq pr` and `nyq issue` follow `--effort` and `--fast`.
+- **`nyq doctor` looks deeper.** `mcp` connects to every approved server and lists its
+  tools, `auth` checks the key and model against the provider's list, `config` finds
+  unknown settings, misspelled `NYQ_` variables and unusable proxies and suggests the
+  right name, and `git` checks that `gh` is signed in. `sessions` reads the newest 64;
+  `--deep` reads all and `--fix` removes files that deleted sessions left behind. The
+  report has a `fix:` line per problem and totals; `--json` adds `status` and `fix`.
+- **`nyq config` shows and checks more.** Values set by `NYQ_` variables, `--global`,
+  `--workspace` and `--project` to look at one source, `--workspace` to save for this
+  folder only, `on` and `off` for switches, and `nyq config schema` for editors. An
+  optional setting that is not set prints `not set` instead of an error. Shell completion
+  offers setting keys and fixed values.
+- **Starting is easier.** Without any model, `nyq` in a terminal asks how to connect
+  instead of failing. The installer adds its folder to PATH in your shell's startup file
+  and takes a version: `… | sh -s -- 0.0.1`. `nyq upgrade` links to what changed.
+- **Providers.** nyq remembers the model you last picked for each provider.
+  `/provider NAME` switches the running conversation too, and `/logout` of the provider in
+  use moves to another connected one. `/status` starts with the session's id.
+- **Themes.** `off` uses the terminal's own colors. `nyq theme check` takes a name too and
+  lists every problem with suggestions, `nyq theme show` says what chose the theme and
+  for which background, and `nyq theme schema` helps editors. `/theme` completes your own
+  themes, `NAME_dark.json` and `NAME_light.json` are a pair, a color's alpha is mixed with
+  the theme's background, and an unusable `NYQ_THEME` is reported instead of ignored.
+- New settings `context` (leave out project instruction files) and
+  `max_tool_result_bytes`, and variables `NYQ_AUTO_COMPACT`, `NYQ_CLASSIFIER_MODEL` and
+  `SYNC_UPDATES=off`. Context limits take `0`, stop at 64 MiB and cut text after a whole
+  line. With `TERM=dumb` nyq says to use `nyq ask` instead of drawing garbage.
+- An error caused by an HTTP proxy names the proxy, and a proxy that asks for a
+  password is not tried again.
+- **Compatible providers can say more about themselves.** In `providers.json` a
+  connection can use the OpenAI Responses API, read its key and extra headers from
+  environment variables, set its own timeouts, declare its models (context window,
+  output limit, tools, vision, named effort levels, extra request fields), and name
+  models for titles, images and reviews. Existing files work as they are. See
+  "Tell nyq more about a connection" in the manual.
+- **Safer connections.** nyq no longer sends a key over plain HTTP to a public host;
+  change that connection's `base_url` to `https://`. Private networks and this
+  computer are not affected. A session stops with an explanation, instead of going
+  elsewhere, when its connection was removed or its URL, protocol or auth changed.
+- `nyq status --json` has `provider_endpoint`. Reasoning tokens that a server counts
+  only in its total are now included in output and reasoning usage.
+- **Cut-off replies are continued.** A reply that hits the output limit no longer
+  passes for a finished answer: nyq keeps the text, runs only complete tool calls and
+  asks the model to go on. After three in a row the turn ends with an error.
+- **How a turn ended is reported truthfully.** `nyq ask --json` has `stop_reason`.
+  Editors and libnyq get `max_tokens`, `max_turn_requests` or `refusal` instead of
+  `end_turn`, and libnyq has a `notice` event for nyq's own messages. A reply
+  withheld by a content filter is reported as refused.
+- **Steering takes effect at once.** A message sent while nyq works stops the reply
+  being written, and moves a running command to the background, instead of waiting for
+  the step to end. A message with an image or a skill gets its own turn right after.
+  `/model`, `/effort`, `Ctrl+P` and `Ctrl+T` work during a turn and apply to the next.
+- **Longer waits for a provider.** While a provider cannot be reached or turns requests
+  away (429, 503, 529), the terminal keeps retrying with a countdown, and print mode,
+  editors and libnyq do for five minutes. Out of credits, over a usage limit or with a
+  refused login, the terminal asks whether to try again.
+- **Interrupted turns are pointed out.** After a crash nyq says that a turn was
+  interrupted, and asks whether to continue it when you open the session.
 - **libnyq: nyq as a library.** A small C interface with packages for Python,
   TypeScript, Swift and Kotlin: streaming turns, saved sessions, permission
   callbacks and tools written in the host language. See `libnyq/README.md`.
@@ -36,6 +119,60 @@
 - **Calmer transcript.** Tool rows read "Reading a.rs" while running and "Read
   a.rs" after; groups read "Read 2 files, ran a command". The status line starts
   with the permission mode and the model. `/mdl` finds `/model`.
+- **Interrupting says what happened.** The status reads "Stopping" until processes
+  have ended and results are saved. An interrupted command keeps its output and is
+  marked as possibly half done, calls that had not started are marked as not run, and
+  the notice names subagents that stopped too.
+- **Your messages survive compaction word for word.** nyq adds them to the summary
+  itself instead of relying on the model's paraphrase.
+- **Compaction loses less.** Summaries keep numbered entries that later ones add to
+  instead of rewriting, carry the newest final replies word for word, and mark claims
+  the conversation doesn't support. The replaced turns, tool calls and summaries are
+  saved with the session, and the model can open or search them.
+- **Calmer compaction.** The working line shows `Compacting 66%` with its own time.
+  Up to four of the newest turns stay word for word, also with `/compact`. Automatic
+  summaries reuse the prompt cache; others run without reasoning, and fall back once to a
+  model of another family on the same connection. A failed compaction no longer ends the
+  turn, and a message that is too long even afterwards returns to the input.
+  With Claude 5.1 and later, kept turns are sent without their saved thinking, which
+  those models reject once a summary has replaced what came before it.
+  `NYQ_AUTO_COMPACT_PERCENT` (10 to 80) sets the threshold for one run.
+- **Images that don't break requests.** nyq sends an image only when it is at most
+  3.75 MiB and 8,000 pixels per side, keeps a request within 30 MiB and 100 images, and
+  retries with fewer when a provider still refuses the size. What it leaves out becomes a
+  note with the path of a saved copy. Dragging image files into the terminal attaches
+  them, paths with spaces work, `read_file` shows images, and `ask` mode asks before
+  images go to another model for a description.
+- **Diagnostic records.** `nyq session events` shows a session's turns, model requests,
+  retries and tool outcomes; `/trace` includes the newest. `NYQ_RECORD_REQUESTS=1`
+  also saves each full model request.
+- **More control from editors.** `nyq acp` offers reasoning effort, fast mode and the
+  sandbox as session settings, a `/` menu, live command output, and a prompt to run a
+  command the sandbox blocked again with fewer restrictions. Reopened sessions keep
+  their model, effort and fast mode.
+- **Stricter project extensions.** One whose manifest names a path outside its
+  directory can no longer be trusted, and trust is checked again right before the
+  start. Extensions can declare the `protocol` they need and are sent
+  `$/cancelRequest` when you interrupt a call.
+- **Rewritten calls are visible.** When a hook or extension changes a call's input, the
+  model is told what ran.
+- **"Save this exact action" saves only that action.** For a shell command it
+  used to save the broader session rule, such as every `npm run` command. It now
+  saves the exact command for this workspace, and is not offered for calls
+  without an exact rule, such as file edits. Rules saved earlier are unchanged.
+- **Unix sockets stay closed in the Linux sandbox** with `--allow-network` too, so
+  a command cannot use your SSH agent, keyring or Docker. Set
+  `NYQ_SANDBOX_UNIX=1` if you need them. The sandbox also hides the credentials
+  of `git`, `gh`, `glab`, `tea` and `hub` in more locations.
+- **Secret environment variables no longer reach sandboxed commands.** Names such
+  as `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY` and `SSH_AUTH_SOCK` are dropped. List the
+  ones your commands need in `sandbox_env_passthrough` in `~/.nyq/settings.toml`.
+- **Concurrent sandboxed commands no longer fail with "File exists"** when nyq
+  runs in several containers that share a temp directory. The directory used to
+  hide credentials now has a random name.
+- **`nyq login --api-key` refuses a key that cannot run inference**, such as a
+  read-only one, instead of reporting a successful sign-in. An account without a
+  verified email is told to verify it.
 
 ## v0.0.3
 

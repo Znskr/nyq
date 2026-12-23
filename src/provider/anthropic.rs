@@ -63,6 +63,19 @@ fn claude_version(id: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// Whether a model rejects signed thinking once anything before it has
+/// changed (<https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks>):
+/// Claude 5.1 and later.
+pub(crate) fn binds_thinking(model: &str) -> bool {
+    let id = model.to_ascii_lowercase();
+    id.contains("claude") && claude_version(&id).is_some_and(|v| v >= (5, 1))
+}
+
+/// Whether an item is thinking signed by a Claude model.
+pub(crate) fn is_signed_thinking(item: &Item) -> bool {
+    matches!(item, Item::Reasoning { id: Some(id), encrypted: Some(_), .. } if id == THINKING || id == REDACTED)
+}
+
 /// Efforts a model takes when the Models API has not said: the adaptive
 /// ladder for current Claude models, three budgets otherwise.
 pub fn default_efforts(model: &str) -> Vec<String> {
@@ -111,8 +124,23 @@ impl AnthropicProvider {
         }
     }
 
-    fn body(&self, req: Request<'_>) -> Value {
-        let mut messages = wire_messages(req.items, Reasoning::Signed);
+    pub(super) fn body(&self, req: Request<'_>) -> Value {
+        // Every request ends with a note the next one no longer has, so these
+        // models would refuse the thinking that followed it with a 400. They
+        // accept a conversation without any of it.
+        let unbound: Vec<Item>;
+        let items = if binds_thinking(&self.model) {
+            unbound = req
+                .items
+                .iter()
+                .filter(|item| !is_signed_thinking(item))
+                .cloned()
+                .collect();
+            unbound.as_slice()
+        } else {
+            req.items
+        };
+        let mut messages = wire_messages(items, Reasoning::Signed);
         // Cache the conversation prefix up to the newest message, and up to
         // the previous user message (where the last request's breakpoint
         // was), so long tool rounds still find it. With the system prompt
@@ -463,8 +491,17 @@ pub async fn read_stream_opts(
                 }
                 match data["delta"]["stop_reason"].as_str() {
                     None => {}
-                    Some("end_turn" | "tool_use" | "stop_sequence" | "pause_turn" | "refusal") => {
+                    Some("end_turn" | "tool_use" | "stop_sequence" | "pause_turn") => {
                         terminal = true;
+                    }
+                    Some("refusal") => {
+                        return Err(sse::Refused {
+                            message: format!(
+                                "{label} refused to answer this request (stop_reason refusal)"
+                            ),
+                            usage: saw_usage.then_some(usage),
+                        }
+                        .into())
                     }
                     // The output cap is a finished reply, not a protocol failure.
                     Some("max_tokens") => {
@@ -489,13 +526,13 @@ pub async fn read_stream_opts(
                     Some("api_error") => 500,
                     _ => anyhow::bail!("{}", sse::failure(&data)),
                 };
-                return Err(sse::HttpError {
+                return Err(anyhow::Error::from(sse::HttpError {
                     status,
                     retry_after: None,
                     plan_quota: false,
                     message: format!("{label}: {}", sse::failure(&data)),
-                }
-                .into());
+                })
+                .context(sse::InReply));
             }
             _ => {}
         }
@@ -530,7 +567,8 @@ pub async fn read_stream_opts(
             Block::Tool { id, name, json } => Some(Item::ToolCall {
                 id,
                 name,
-                arguments: if json.trim().is_empty() {
+                // Cut off before its arguments: left empty, so it never runs.
+                arguments: if json.trim().is_empty() && !truncated {
                     "{}".into()
                 } else {
                     json
@@ -819,6 +857,26 @@ mod tests {
     }
 
     #[test]
+    fn newer_claude_models_bind_thinking_to_the_conversation() {
+        for yes in [
+            "claude-opus-5-6",
+            "anthropic/claude-haiku-5.5",
+            "claude-fable-5-1",
+        ] {
+            assert!(binds_thinking(yes), "{yes}");
+        }
+        for no in [
+            "claude-opus-5",
+            "claude-sonnet-4-20250514",
+            "claude-3-7-sonnet",
+            "gpt-6",
+            "glm-5.2",
+        ] {
+            assert!(!binds_thinking(no), "{no}");
+        }
+    }
+
+    #[test]
     fn request_body() {
         let mut p = provider("unused".into());
         let items = vec![
@@ -941,6 +999,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn models_that_bind_thinking_are_not_sent_earlier_thinking() {
+        let thinking = |id: &str| Item::Reasoning {
+            id: Some(id.into()),
+            summary: "hm".into(),
+            encrypted: Some("sig".into()),
+        };
+        let items = [
+            Item::user("go"),
+            thinking(THINKING),
+            thinking(REDACTED),
+            Item::ToolCall {
+                id: "t1".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            },
+            Item::user("more"),
+        ];
+        let mut p = provider("https://a.test/v1".into());
+        let mut blocks = |model: &str| {
+            p.model = model.into();
+            let body = p.body(Request {
+                system: "",
+                items: &items,
+                tools: &[],
+            });
+            body["messages"][1]["content"].as_array().unwrap().len()
+        };
+        assert_eq!(blocks("claude-opus-5-6"), 1);
+        assert_eq!(blocks("claude-opus-4-6"), 3);
+    }
+
     #[tokio::test]
     async fn streaming() {
         let body = events(&[
@@ -1034,6 +1124,26 @@ mod tests {
             assert!(request.contains(header), "{header}");
         }
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_an_error_with_its_usage() {
+        let body = events(&[
+            json!({"type":"message_start","message":{"usage":{"input_tokens":7}}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ]);
+        let (url, _requests, task) = server(vec![(200, body)]).await;
+        let req = Request {
+            system: "",
+            items: &[],
+            tools: &[],
+        };
+        let error = provider(url).stream(req, &mut |_| {}).await.unwrap_err();
+        task.await.unwrap();
+        let refused = error.downcast_ref::<sse::Refused>().unwrap();
+        let usage = refused.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 2));
     }
 
     #[tokio::test]

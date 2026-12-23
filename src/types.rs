@@ -116,6 +116,8 @@ pub enum StreamEvent {
     },
     /// A request failed before any output and will be retried (status text).
     Retrying(String),
+    /// An update to the last `Retrying` text while it waits (status text).
+    RetryStatus(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -138,6 +140,16 @@ fn is_zero(n: &u64) -> bool {
 }
 
 impl Usage {
+    /// Count tokens a server reports only in its total: reasoning left out of
+    /// the output count, and billed as output.
+    pub fn include_total(&mut self, total: Option<u64>) {
+        let counted = self.input_tokens.saturating_add(self.output_tokens);
+        let hidden = total.unwrap_or(0).saturating_sub(counted);
+        self.output_tokens += hidden;
+        // Some servers do give the reasoning count, just not in the output.
+        self.reasoning_tokens = self.reasoning_tokens.max(hidden);
+    }
+
     /// Add another response's usage to this running total.
     pub fn add(&mut self, u: &Usage) {
         self.input_tokens += u.input_tokens;
@@ -164,4 +176,30 @@ pub struct Response {
     pub usage: Option<Usage>,
     /// The model hit its output limit. `items` is the partial reply and is kept.
     pub truncated: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_only_in_the_total_are_output_and_reasoning() {
+        let count = |output, reasoning, total| {
+            let mut u = Usage {
+                input_tokens: 10,
+                output_tokens: output,
+                reasoning_tokens: reasoning,
+                ..Default::default()
+            };
+            u.include_total(total);
+            (u.output_tokens, u.reasoning_tokens)
+        };
+        assert_eq!(count(5, 0, Some(40)), (30, 25));
+        // Reported, but left out of the output count.
+        assert_eq!(count(5, 25, Some(40)), (30, 25));
+        // Nothing hidden, no total, or a total that is too small.
+        assert_eq!(count(5, 2, Some(15)), (5, 2));
+        assert_eq!(count(5, 2, None), (5, 2));
+        assert_eq!(count(5, 2, Some(3)), (5, 2));
+    }
 }

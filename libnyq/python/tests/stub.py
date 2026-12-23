@@ -2,7 +2,9 @@
 
 Run directly it prints its port and serves until stdin closes. It answers
 "use the tool" by calling `add`, "write" with a file write, "touch PATH" with
-that command, "slow" with a
+that command, "cut" (and
+the request to go on) with text that reaches the output limit, "filtered" with
+a content-filter stop, "slow" with a
 stream that never ends, and anything else with "Hello from the stub.".
 """
 
@@ -57,6 +59,11 @@ class Handler(BaseHTTPRequestHandler):
         elif "touch " in asked:
             path = asked.split("touch ", 1)[1].split()[0]
             self.call("bash", {"command": f"touch {path}"})
+        elif "cut" in asked:
+            self.chunk({"content": "half"})
+            self.end("length")
+        elif "filtered" in asked:
+            self.end("content_filter")
         elif "slow" in asked:
             for _ in range(600):
                 self.chunk({"content": "."})

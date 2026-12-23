@@ -719,7 +719,7 @@ impl Hooks {
         }
         // A hook that was cut short by a cancel never vetted the call.
         if cancel.is_cancelled() {
-            return Err("Cancelled by user.".to_string());
+            return Err(crate::agent::NOT_DISPATCHED.to_string());
         }
         if let Some(ext) = &self.ext {
             if let Some(input) = ext
@@ -1063,7 +1063,11 @@ impl Hooks {
             out.extend(review.text.lines().map(|line| format!("  {line}")));
             out.push("  ----------------------------".into());
         }
-        out.push("Hooks run unsandboxed via the shell with the event as JSON on stdin; their stderr is shown.".into());
+        out.push(
+            "Privileged: hooks run unsandboxed via the shell, with your permissions, outside nyq's permission rules; \
+             they get the event as JSON on stdin and their stderr is shown."
+                .into(),
+        );
         out
     }
 }
@@ -1091,15 +1095,9 @@ pub async fn session_start(agent: &crate::agent::Agent, source: &str) {
 /// Stop hooks after an agent's turn, with its final answer. Returns the
 /// reason a hook gave for continuing the turn.
 pub async fn stop(agent: &crate::agent::Agent, cancel: &CancellationToken) -> Option<String> {
-    let last = agent.items.iter().rev().find_map(|i| match i {
-        crate::types::Item::Assistant { text } => Some(text.as_str()),
-        _ => None,
-    });
+    let last = crate::agent::final_answer(&agent.items);
     let session = agent.session.as_ref().map(|s| s.id.as_str());
-    agent
-        .hooks
-        .stop(last.unwrap_or(""), &agent.cwd, session, cancel)
-        .await
+    agent.hooks.stop(&last, &agent.cwd, session, cancel).await
 }
 
 /// UserPromptSubmit hooks for a prompt; any context they add is placed in
@@ -2102,7 +2100,7 @@ mod tests {
         let msg = h
             .pre_tool_use("bash", &json!({}), dir.path(), None, &cancel)
             .await;
-        assert_eq!(msg.err().as_deref(), Some("Cancelled by user."));
+        assert_eq!(msg.err().as_deref(), Some(crate::agent::NOT_DISPATCHED));
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 

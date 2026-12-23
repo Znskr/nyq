@@ -2,14 +2,22 @@
 //! feed results back, repeat until the model answers without tools.
 
 mod ask;
+mod carry;
 mod compact;
+mod cutoff;
 mod diligence;
 mod dispatch;
 mod drift;
+mod images;
 mod journal;
+mod naming;
 mod note;
+mod notes;
 mod permission_rules;
+mod record;
+mod records;
 mod step;
+mod summary;
 mod task;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -19,15 +27,18 @@ mod ui;
 // `crate::agent::X` path. Some are only used by tests or by other
 // workstreams' code, hence the `allow`.
 pub use ask::{AskUserTool, ASK_USER};
-pub use compact::set_auto_compact_percent;
+pub use compact::{set_auto_compact_percent, start_auto_compact};
+pub(crate) use cutoff::final_answer;
+pub use cutoff::OutputLimit;
 pub use diligence::{describe_effort, effort_setting};
 pub(crate) use journal::is_pure_read;
 #[allow(unused_imports)]
 pub use permission_rules::{
     bash_exact_binding, bash_exact_matches, bash_exact_matches_in, bash_exact_rule,
     bash_exact_rule_in, bash_exact_words, bash_matches, bash_matches_in, bash_prefix,
-    exact_action_matches, exact_action_rule, git_push_matches, git_push_rule, git_push_rule_ok,
-    grant_rule, grant_rule_in, is_allowed, is_allowed_in, rule_label, GIT_PUSH_RULE_PREFIX,
+    exact_action_matches, exact_action_rule, exact_shell_rule, git_push_matches, git_push_rule,
+    git_push_rule_ok, grant_rule, grant_rule_in, is_allowed, is_allowed_in, rule_label,
+    GIT_PUSH_RULE_PREFIX,
 };
 #[allow(unused_imports)]
 pub(crate) use permission_rules::{
@@ -39,7 +50,8 @@ pub use step::{describe_step_limit, describe_time_limit, step_limit, time_limit}
 pub use task::TaskRuntime;
 #[cfg(test)]
 pub(crate) use test_support::test_agent;
-pub use ui::{Approval, ApprovalRequest, Approver, Ui};
+pub(crate) use ui::{compacted_line, short_time};
+pub use ui::{Approval, ApprovalRequest, Approver, Steering, Ui};
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -51,6 +63,22 @@ use crate::provider::Provider;
 use crate::session::Session;
 use crate::tools::Registry;
 use crate::types::{Item, Request, StreamEvent, Usage};
+
+/// The result of a call the user interrupted before it was handed to its tool.
+pub(crate) const NOT_DISPATCHED: &str =
+    "Not run: the user interrupted the turn before this call started.";
+/// The results of a call cut off while its tool was running.
+pub(crate) const READ_CUT: &str =
+    "Interrupted by the user before this read finished (no side effects).";
+pub(crate) const OUTCOME_LOST: &str =
+    "Interrupted by the user while this call was running, before it reported a result: \
+     whether it took effect is unknown. Check before repeating it.";
+
+/// The result of a call that came after a command the user's message moved to
+/// the background.
+pub(crate) const STEERED_PAST: &str =
+    "Not run: the user sent a message while an earlier command of this reply was running. \
+     Read it first, then decide whether this call is still needed.";
 
 const TITLE_PROMPT: &str = "\
 Write a 3 to 6 word title for this conversation. Reply with the title only: \
@@ -113,6 +141,8 @@ pub struct Agent {
     /// The task engine: the active task, its budget and ladder, the
     /// background verifier (see `task.rs`). Default: plain chat.
     pub task: TaskRuntime,
+    /// Diagnostic records: who this agent is in them (see `crate::events`).
+    pub events: crate::events::Scope,
 }
 
 impl Agent {
@@ -125,6 +155,7 @@ impl Agent {
             model: self.provider.model().into(),
             effort: self.provider.effort().map(Into::into),
             fast: self.provider.fast(),
+            connection: self.provider.connection().map(|c| c.identity),
         };
         if let Err(e) = s.set_prefs(&prefs) {
             crate::ui::error(&format!("could not save session settings: {e:#}"));
@@ -219,7 +250,11 @@ impl Agent {
             return Ok(TurnEnd::Done);
         };
         self.push_counted(input);
-        self.drive(ui, cancel, false).await
+        let naming = self.start_naming();
+        let end = self.drive(ui, cancel, false).await;
+        self.finish_naming(naming, matches!(end, Ok(TurnEnd::Done)))
+            .await;
+        end
     }
 
     /// Run extensions' `user_prompt` handlers: they may block the prompt
@@ -259,7 +294,7 @@ impl Agent {
 
     /// Whether the session model cannot read images (see `tools::image::VISION`).
     fn text_only(&self) -> bool {
-        crate::tools::image::text_only(self.provider.pricing_provider(), self.provider.model())
+        !crate::tools::image::reads_images(self.provider.as_ref())
     }
 
     /// The tools offered on the next request: `vision` replaces `view_image`
@@ -303,6 +338,7 @@ impl Agent {
         self.context_tokens = 0;
         self.context_estimated = false;
         self.compaction.clear();
+        self.compaction.image_limits.clear();
         self.submitted = 0;
         self.undo = Default::default();
         crate::tools::workset::lock(&self.workset).clear();
@@ -332,6 +368,7 @@ impl Agent {
         self.context_tokens = 0;
         self.context_estimated = false;
         self.compaction.clear();
+        self.compaction.image_limits.clear();
         self.submitted = 0;
         self.undo = Default::default();
         self.tools.file_ledger().clear();
@@ -347,7 +384,7 @@ impl Agent {
             anyhow::bail!("Interrupted.");
         }
         self.bind_conversation();
-        let mut items = self.items.clone();
+        let mut items = self.request_items().into_owned();
         items.push(Item::user(TITLE_PROMPT));
         let specs = [];
         let req = Request {

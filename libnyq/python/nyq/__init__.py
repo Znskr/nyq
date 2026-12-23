@@ -102,7 +102,8 @@ class PermissionRequest:
 
 @dataclass
 class Event:
-    """`text_delta` and `thinking_delta` carry `text`; `tool_call` and
+    """`text_delta` and `thinking_delta` carry `text`, and so does `notice`, a
+    status message from nyq rather than the model; `tool_call` and
     `tool_update` carry the call in `data`; `done` ends the turn. Any other
     ACP update keeps its own name. `data` is always the raw message."""
 
@@ -113,6 +114,10 @@ class Event:
 
 @dataclass
 class Result:
+    """`stop_reason` is `end_turn`, `cancelled`, `max_tokens` (the reply kept
+    reaching the output limit), `max_turn_requests` (a step, time or cost limit)
+    or `refusal`."""
+
     text: str
     stop_reason: str
 
@@ -402,7 +407,8 @@ class Turn:
             chunk = content.get("text", "") if isinstance(content, dict) else ""
             if kind == "agent_message_chunk":
                 self._text.append(chunk)
-            yield Event(_NAMES.get(kind, kind), chunk, update)
+            nyq = (update.get("_meta") or {}).get("nyq") or {}
+            yield Event("notice" if nyq.get("notice") else _NAMES.get(kind, kind), chunk, update)
 
     def result(self) -> Result:
         """Wait for the end of the turn and return the whole answer. A turn that

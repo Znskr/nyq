@@ -22,7 +22,9 @@ pub enum Channel {
     /// Published, non-prerelease versions.
     #[default]
     Stable,
-    /// The newest release, prereleases included.
+    /// The newest release, prereleases included (also `dev`).
+    #[value(alias = "dev")]
+    #[serde(alias = "dev")]
     Latest,
 }
 
@@ -800,6 +802,9 @@ pub async fn run(home: &Path, channel: Option<Channel>, check: bool, json: bool)
         }
     };
 
+    if !json && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        println!("nyq v{CURRENT}");
+    }
     eprintln!("Checking for updates ({} channel)...", channel.label());
     let mut gh = Github::new(Duration::from_secs(300))?;
     let (release, latest) = newest(&mut gh, channel).await?;
@@ -828,7 +833,11 @@ pub async fn run(home: &Path, channel: Option<Channel>, check: bool, json: bool)
     report(
         "upgraded",
         &latest,
-        format!("Upgraded nyq {CURRENT} -> {latest} ({}).", exe.display()),
+        format!(
+            "Upgraded nyq {CURRENT} -> {latest} ({}).\nWhat changed: https://github.com/{REPO}/releases/tag/{}",
+            exe.display(),
+            release.tag_name
+        ),
     );
     Ok(())
 }

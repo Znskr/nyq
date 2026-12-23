@@ -46,6 +46,20 @@ pub const ROLES: [(&str, Color); 10] = [
 type Palette = [[Option<Color>; ROLES.len()]; 2];
 const EMPTY: Palette = [[None; ROLES.len()]; 2];
 
+/// `off`: the terminal's own colors, in `ROLES` order.
+const TERMINAL: [Option<Color>; ROLES.len()] = [
+    Some(Color::Default),
+    Some(Color::Default),
+    Some(Color::DarkGray),
+    Some(Color::DarkGray),
+    Some(Color::Red),
+    Some(Color::Yellow),
+    Some(Color::Green),
+    Some(Color::Blue),
+    Some(Color::Purple),
+    Some(Color::Yellow),
+];
+
 /// The named theme's colors and the `theme_colors` that go on top of them.
 static LAYERS: Mutex<[Palette; 2]> = Mutex::new([EMPTY; 2]);
 /// Both layers merged: what `color` reads.
@@ -64,6 +78,8 @@ const NO_TRUECOLOR: u8 = 2;
 const DETECTED_LIGHT: u8 = 4;
 const NO_COLOR: u8 = 8;
 const ASCII: u8 = 16;
+/// The `off` theme: no fills either.
+const OWN: u8 = 32;
 
 /// Bits above. Zero (dark, truecolor) until `init` runs, which tests rely on.
 static MODE: AtomicU8 = AtomicU8::new(0);
@@ -137,6 +153,24 @@ pub fn init(setting: &str, query: bool) {
     }
     MODE.store(bits, Ordering::Relaxed);
     apply_setting(setting);
+    if query {
+        SHOWN.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether the UI is on screen, so that the background is really known.
+static SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// `COLORFGBG` for commands, so that they pick colors for this background.
+pub fn colorfgbg() -> Option<&'static str> {
+    SHOWN
+        .load(Ordering::Relaxed)
+        .then(|| if light_on() { "0;15" } else { "15;0" })
+}
+
+/// The colors are those for a light background.
+pub fn light_on() -> bool {
+    bits() & LIGHT != 0
 }
 
 /// Whether the locale promises UTF-8: the first of `LC_ALL`, `LC_CTYPE` and
@@ -180,10 +214,16 @@ pub fn selected(setting: &str) -> String {
         .unwrap_or_else(|| setting.trim().to_string())
 }
 
+/// The theme that uses only the terminal's own colors.
+pub const OFF: &str = "off";
+
 /// The background a theme insists on (None: follow the terminal) and its colors.
 fn pick(home: &std::path::Path, name: &str) -> (Option<Theme>, Palette) {
     if name == "auto" || parse(name).is_some() {
         return (parse(name), EMPTY);
+    }
+    if name == OFF {
+        return (None, [TERMINAL; 2]);
     }
     let Ok(t) = crate::themes::load(home, name) else {
         return (None, EMPTY);
@@ -234,6 +274,7 @@ pub fn preview(name: &str) {
     } else {
         bits & !LIGHT
     };
+    let bits = if name == OFF { bits | OWN } else { bits & !OWN };
     MODE.store(bits, Ordering::Relaxed);
 }
 
@@ -330,7 +371,7 @@ fn truecolor(env: impl Fn(&str) -> Option<String>) -> bool {
 }
 
 /// A light background is one whose luminance is over half.
-fn from_rgb((r, g, b): (u8, u8, u8)) -> Theme {
+pub fn from_rgb((r, g, b): (u8, u8, u8)) -> Theme {
     let lum = 0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64;
     if lum > 127.5 {
         Theme::Light
@@ -488,9 +529,10 @@ pub fn fg(c: Color) -> Style {
     }
 }
 
-/// `style` on a role-colored background; reversed under `NO_COLOR`.
+/// `style` on a role-colored background; reversed under `NO_COLOR` and with
+/// the `off` theme.
 pub fn on(style: Style, c: Color) -> Style {
-    if no_color() {
+    if bits() & (NO_COLOR | OWN) != 0 {
         style.reverse()
     } else {
         style.on(color(c))
@@ -501,6 +543,24 @@ pub fn on(style: Style, c: Color) -> Style {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_off_theme_keeps_the_terminals_colors() {
+        let (only, palette) = pick(std::path::Path::new("/none"), OFF);
+        assert!(only.is_none());
+        for theme in [Theme::Dark, Theme::Light] {
+            for (_, c) in ROLES {
+                let shown = resolve(c, theme, true, Some(&palette));
+                assert!(
+                    !matches!(shown, Color::Rgb(..) | Color::Fixed(_)),
+                    "{shown:?}"
+                );
+            }
+        }
+        TEST_MODE.with(|m| m.set(Some(OWN)));
+        assert!(on(Style::new(), YELLOW).is_reverse);
+        TEST_MODE.with(|m| m.set(None));
+    }
 
     #[test]
     fn detects_backgrounds() {

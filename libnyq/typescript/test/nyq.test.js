@@ -63,6 +63,16 @@ test('asks for permission', async () => {
   assert.equal(asked, 2)
 })
 
+test('an unfinished answer says so', async () => {
+  const session = await (await start()).session()
+  const notices = []
+  const turn = session.prompt('cut')
+  for await (const event of turn) if (event.type === 'notice') notices.push(event.text)
+  assert.match(notices[0], /output limit/)
+  assert.equal((await turn.result()).stopReason, 'max_tokens')
+  assert.equal((await session.prompt('filtered').result()).stopReason, 'refusal')
+})
+
 test('cancels a turn', async () => {
   const session = await (await start()).session()
   const turn = session.prompt('slow')

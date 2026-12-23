@@ -532,7 +532,8 @@ fn child(
             }
         },
     };
-    let context_window = crate::config::context_window_for(provider.name(), None);
+    let context_window =
+        crate::config::context_window_for(provider.name(), provider.context_window());
     let mut system = format!(
         "{}\n\n{PREAMBLE}",
         crate::prompt::system(&cwd, &ctx.sandbox)
@@ -572,6 +573,17 @@ fn child(
         workset: Default::default(),
         nested_instructions: Default::default(),
         task: Default::default(),
+        events: Default::default(),
+    })
+}
+
+/// Where a child records its diagnostics: the parent session's log, tagged
+/// with who it is and the parent call it works for.
+fn child_trace(ctx: &ToolCtx, who: &str) -> Option<crate::events::Trace> {
+    Some(crate::events::Trace {
+        path: ctx.events.clone()?,
+        agent: format!("subagent:{who}"),
+        parent_call: (!ctx.call_id.is_empty()).then(|| ctx.call_id.clone()),
     })
 }
 
@@ -641,16 +653,8 @@ fn with_instructions(task: &str, typed: Option<&TypedRun>) -> String {
     }
 }
 
-fn last_answer(agent: &Agent) -> &str {
-    agent
-        .items
-        .iter()
-        .rev()
-        .find_map(|i| match i {
-            Item::Assistant { text } if !text.trim().is_empty() => Some(text.trim()),
-            _ => None,
-        })
-        .unwrap_or("")
+fn last_answer(agent: &Agent) -> String {
+    crate::agent::final_answer(&agent.items).trim().to_string()
 }
 
 /// Run `fut` as team member `name` when there is a team store.
@@ -730,15 +734,12 @@ async fn drive_child(
         agent.set_task(None);
     }
     if !ctx.cancel.is_cancelled() {
-        let last = agent.items.iter().rev().find_map(|i| match i {
-            Item::Assistant { text } => Some(text.as_str()),
-            _ => None,
-        });
+        let last = last_answer(agent);
         ctx.hooks
             .subagent_stop(
                 &ui.origin,
                 matches!(result, Ok(TurnEnd::Done)),
-                last.unwrap_or(""),
+                &last,
                 &ctx.cwd,
                 ctx.session_id.as_deref(),
             )
@@ -865,6 +866,9 @@ fn report(
                 TIMEOUT.as_secs() / 60
             ));
         }
+        Err(e) if e.is::<crate::agent::OutputLimit>() => {
+            return fail(format!("Subagent failed (output_limit): {e:#}{footer}"));
+        }
         Err(e) => return fail(format!("Subagent failed: {e:#}{footer}")),
         Ok(TurnEnd::Cancelled) => return fail(format!("Subagent cancelled{footer}.")),
         Ok(TurnEnd::Done) => {}
@@ -889,7 +893,8 @@ fn report(
             ..ToolOutput::ok(truncate(&content, MAX_REPORT * 2))
         };
     }
-    let report = match last_answer(agent) {
+    let answer = last_answer(agent);
+    let report = match answer.as_str() {
         "" => "(the subagent produced no report)",
         text => text,
     };
@@ -931,6 +936,7 @@ async fn one_shot(args: &Value, ctx: &ToolCtx) -> ToolOutput {
         t.arm(&mut agent, task, is_general(args));
     }
     let label = one_line(label(args));
+    agent.events.trace = child_trace(ctx, &label);
     let cancel = ctx.cancel.child_token();
     let Some(live) = LiveGuard::start(None, &label, cancel.clone()) else {
         return ToolOutput::err("Subagent could not start.");
@@ -1124,6 +1130,7 @@ pub(crate) async fn run_named(
         Ok(a) => a,
         Err(e) => return e,
     };
+    agent.events.trace = child_trace(ctx, &name);
     // Its index is rebuilt from the transcript each turn; earlier turns'
     // tainted messages and written files come from its ledger.
     agent.taint.restore(&record.taint);
@@ -1269,6 +1276,7 @@ async fn merge(name: &str, dir: &Path, ctx: &ToolCtx) -> ToolOutput {
                     .iter()
                     .flat_map(|f| crate::external_agent::spellings(&ctx.cwd, &wt.repo.join(f)))
                     .collect(),
+                ..Default::default()
             }));
         }
     }
@@ -1449,6 +1457,7 @@ where
     let provenance = crate::taint::Provenance {
         labels: labels.clone(),
         writes: changed.clone(),
+        ..Default::default()
     };
     let notes = notes.join("\n");
     let finish = |mut content: String, is_error: bool| {
@@ -1722,6 +1731,8 @@ mod tests {
         /// Every request's transcript.
         requests: Arc<Mutex<Vec<Vec<Item>>>>,
         hang: bool,
+        /// Hang once the script runs out (instead of failing).
+        hang_when_done: bool,
     }
 
     #[async_trait::async_trait]
@@ -1750,7 +1761,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            if self.hang {
+            if self.hang || (self.hang_when_done && self.script.lock().unwrap().is_empty()) {
                 std::future::pending::<()>().await;
             }
             let mut script = self.script.lock().unwrap();
@@ -2250,7 +2261,11 @@ mod tests {
         assert_eq!(asked.len(), 1);
         assert_eq!(asked[0].0, "subagent: Touch a file");
         assert_eq!(asked[0].1, "touch ran.txt");
-        assert_eq!(asked[0].2.as_deref(), Some("bash:touch ran.txt"));
+        let shown = asked[0].2.as_deref().unwrap_or_default();
+        let (argv, _, workspace) =
+            crate::agent::bash_exact_binding(shown).unwrap_or_else(|| panic!("{shown}"));
+        assert_eq!(argv, ["touch", "ran.txt"]);
+        assert_eq!(workspace, crate::grants::workspace_key(dir.path()));
         assert!(granted.is_empty());
 
         let (dir, out, approver, fake, _) = run_touch(Approval::No, Default::default()).await;
@@ -3505,5 +3520,94 @@ mod tests {
         .map(ToString::to_string)
         .collect();
         assert!(read.contains(&"external:fake".to_string()), "{read:?}");
+    }
+
+    /// The process dies while a named subagent works: what it already did is
+    /// on disk, and `resume` continues after it instead of doing it again.
+    #[tokio::test]
+    async fn a_crashed_named_subagent_resumes_after_its_last_side_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("s.agents");
+        let fake = Fake {
+            hang_when_done: true,
+            ..Fake::default()
+        };
+        *fake.script.lock().unwrap() = vec![resp(vec![Item::ToolCall {
+            id: "w1".into(),
+            name: "write_file".into(),
+            arguments: r#"{"path":"out.txt","content":"once\n"}"#.into(),
+        }])];
+        let c = ToolCtx {
+            yolo: true,
+            ..named_ctx(&fake, dir.path(), &store)
+        };
+        let task = {
+            let c = c.clone();
+            tokio::spawn(async move {
+                Subagent
+                    .run(
+                        json!({"task": "write it", "name": "w", "mode": "general"}),
+                        &c,
+                    )
+                    .await
+            })
+        };
+        let saved = || {
+            subagents::load(&store, "w")
+                .unwrap()
+                .map(|r| r.items)
+                .unwrap_or_default()
+        };
+        for _ in 0..400 {
+            if saved().iter().any(|i| matches!(i, Item::ToolResult { .. })) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The crash: the run is dropped without its final save.
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out.txt")).unwrap(),
+            "once\n"
+        );
+        let record = subagents::load(&store, "w").unwrap().unwrap();
+        assert_eq!(record.status, Status::Running, "saved mid-turn");
+        assert_eq!(record.effective_status(&store), Status::Interrupted);
+        assert!(
+            record
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::ToolResult { id, is_error: false, .. } if id == "w1")),
+            "{:?}",
+            record.items
+        );
+
+        fake.script.lock().unwrap().push(resp(vec![Item::Assistant {
+            text: "Wrote out.txt.".into(),
+        }]));
+        let out = Subagent
+            .run(json!({"action": "resume", "name": "w"}), &c)
+            .await;
+        assert!(
+            !out.is_error && out.content.starts_with("Wrote out.txt."),
+            "{}",
+            out.content
+        );
+        // The model continued from the saved result; the write was not redone.
+        let last = fake.requests.lock().unwrap().last().unwrap().clone();
+        assert!(last
+            .iter()
+            .any(|i| matches!(i, Item::ToolResult { id, .. } if id == "w1")));
+        assert_eq!(
+            last.iter()
+                .filter(|i| matches!(i, Item::ToolCall { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            subagents::load(&store, "w").unwrap().unwrap().status,
+            Status::Idle
+        );
     }
 }

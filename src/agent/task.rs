@@ -256,13 +256,9 @@ impl Agent {
     }
 
     /// Extensions hear that the turn ended, as they do for a normal end.
-    fn task_turn_end(&self) {
+    pub(super) fn task_turn_end(&self) {
         if let Some(ext) = self.hooks.extensions() {
-            let last = self.items.iter().rev().find_map(|i| match i {
-                Item::Assistant { text } => Some(text.as_str()),
-                _ => None,
-            });
-            ext.turn_end(last.unwrap_or(""));
+            ext.turn_end(&super::final_answer(&self.items));
         }
     }
 

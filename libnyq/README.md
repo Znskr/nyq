@@ -107,6 +107,11 @@ Agent.start(Options(onPermission = { PermissionAnswer.Reject })).use { agent ->
   Compare `detail` as a whole: it is the exact command for `bash`, and a command
   that only starts with something harmless can still do anything. `title` is
   shortened.
+- **How a turn ended.** The result's stop reason is `end_turn`, `cancelled`,
+  `max_tokens` (the reply kept reaching the output limit), `max_turn_requests` (a
+  step, time or cost limit; the raw answer's `_meta.nyq.limit` says which) or
+  `refusal`. Only `end_turn` is a finished answer. A `notice` event is a status
+  message from nyq, such as why a turn stopped; it is not the model's reasoning.
 - **Your tools** run without asking unless they set `needsApproval`. The model
   sees their output marked as untrusted, like any outside content.
 - **Sandbox.** On Linux, commands are confined by the `nyq` executable, which must

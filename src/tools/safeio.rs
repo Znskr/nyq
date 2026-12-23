@@ -853,7 +853,7 @@ fn is_symlink_at(dir: &File, name: &std::ffi::OsStr) -> bool {
 }
 
 #[cfg(unix)]
-fn readlink_at(dir: &File, name: &std::ffi::OsStr) -> io::Result<PathBuf> {
+pub(crate) fn readlink_at(dir: &File, name: &std::ffi::OsStr) -> io::Result<PathBuf> {
     use std::ffi::CString;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::io::AsRawFd;
@@ -1917,7 +1917,7 @@ fn open_directory(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-fn open_subdir(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
+pub(crate) fn open_subdir(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -1959,7 +1959,7 @@ fn open_subdir(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-fn open_read(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
+pub(crate) fn open_read(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{AsRawFd, FromRawFd};

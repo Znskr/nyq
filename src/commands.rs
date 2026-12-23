@@ -502,6 +502,11 @@ pub async fn run(cmd: &str, args: &[&str], ctx: Ctx<'_>) -> Result<()> {
                 context_tokens: agent.context_tokens,
                 context_window: agent.context_window,
                 usage: agent.usage,
+                records: agent
+                    .session
+                    .as_ref()
+                    .map(|s| crate::events::tail(&s.path, crate::diagnostics::RECENT_RECORDS))
+                    .unwrap_or_default(),
             };
             let trace = crate::diagnostics::trace(&info, &agent.items);
             let path = crate::diagnostics::write_trace(home, &trace)?;
@@ -615,6 +620,11 @@ pub fn restore_prefs(home: &Path, agent: &mut Agent, prefs: Option<&session::Pre
     let Some(p) = prefs.filter(|p| !p.provider.is_empty() && !p.model.is_empty()) else {
         return;
     };
+    if let Some((provider, why)) = crate::provider::custom::blocked(home, prefs) {
+        agent.provider = provider;
+        ui::error(&why);
+        return;
+    }
     if p.provider != agent.provider.name() || p.model != agent.provider.model() {
         let choice = ModelChoice {
             provider: p.provider.clone(),

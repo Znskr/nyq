@@ -130,8 +130,7 @@ impl Tool for Bash {
     }
 
     fn summary(&self, args: &Value) -> String {
-        let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
-        cmd.lines().next().unwrap_or("").chars().take(120).collect()
+        summary_of(args.get("command").and_then(Value::as_str).unwrap_or(""))
     }
 
     fn preview(&self, args: &Value, _ctx: &ToolCtx) -> Option<String> {
@@ -166,6 +165,7 @@ impl Tool for Bash {
                 .get("interactive")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            crate::sandbox::cache::warm(&ctx.sandbox, &ctx.cwd, command).await;
             return super::background::started_message(
                 command,
                 &ctx.cwd,
@@ -204,6 +204,8 @@ impl Tool for Bash {
             Some(timeout),
             store,
             Some(&ctx.file_ledger),
+            ctx.steering.as_deref(),
+            ctx.line.as_deref(),
         )
         .await;
         if capped_by_turn && out.content.contains("command timed out after") {
@@ -214,6 +216,12 @@ impl Tool for Bash {
         }
         out
     }
+}
+
+/// A command's first line, as its row shows it.
+fn summary_of(command: &str) -> String {
+    let first = command.lines().next().unwrap_or("");
+    first.chars().take(120).collect()
 }
 
 fn trim_path_token(token: &str) -> &str {
@@ -302,6 +310,12 @@ fn sandbox_hint(content: &str, cwd: &std::path::Path, sandbox: &crate::sandbox::
                 path.display()
             );
         }
+        if crate::sandbox::cache::still_preparing(sandbox, cwd, &path) {
+            return format!(
+                "(This workspace's private copy of the cache at `{}` was not ready for writing yet. It is being prepared now: run the command again.)",
+                path.display()
+            );
+        }
         let cache = if sandbox.shared_caches {
             "`sandbox_shared_caches` is already on"
         } else {
@@ -324,9 +338,15 @@ pub(crate) async fn run_shell(
     cancel: &tokio_util::sync::CancellationToken,
     timeout: Option<Duration>,
 ) -> ToolOutput {
-    run_command(command, cwd, sandbox, cancel, timeout, None, None).await
+    run_command(
+        command, cwd, sandbox, cancel, timeout, None, None, None, None,
+    )
+    .await
 }
 
+/// `steering` leaves the command running in the background once a message
+/// from the user waits.
+#[allow(clippy::too_many_arguments)]
 async fn run_command(
     command: &str,
     cwd: &std::path::Path,
@@ -335,6 +355,8 @@ async fn run_command(
     timeout: Option<Duration>,
     store: Option<(std::path::PathBuf, String)>,
     file_ledger: Option<&std::sync::Arc<super::fs::FileLedger>>,
+    steering: Option<&dyn crate::agent::Steering>,
+    line: Option<&crate::mcp_call::Line>,
 ) -> ToolOutput {
     if let Some(error) = ci_network_git_block(command) {
         return ToolOutput::err(error);
@@ -350,22 +372,29 @@ async fn run_command(
     } else {
         Vec::new()
     };
+    crate::sandbox::cache::warm(sandbox, cwd, command).await;
     // Records the .git symlinks a sandboxed command could swap; finish()
     // after the wait (Drop on the early-return paths) reverts a swap.
     let mut git_guard = crate::sandbox::GitLinkGuard::watch(sandbox, cwd);
-    let child = match spawn(command, cwd, sandbox, false) {
+    let child = match spawn(command, cwd, sandbox, false, line) {
         Ok((child, job)) => (child, job),
         Err(e) => return ToolOutput::err(format!("bash: {e}")),
     };
     let job = child.1;
     let mut child = child.0;
     let pid = child.id().unwrap_or(0);
+    let started = std::time::Instant::now();
 
+    let live = LiveKey {
+        instance: crate::instance::current(),
+        session: store.as_ref().map(|(_, key)| key.clone()),
+        summary: summary_of(command),
+    };
     let tail = std::sync::Arc::new(std::sync::Mutex::new(Capture {
         store,
         ..Capture::default()
     }));
-    let _running = Running::new(&tail);
+    let _running = Running::new(live, &tail);
     let mut pumps = Vec::new();
     if let Some(out) = child.stdout.take() {
         let tail = tail.clone();
@@ -380,23 +409,32 @@ async fn run_command(
         Exit(std::process::ExitStatus),
         Cancelled,
         TimedOut,
+        Steered,
     }
-    let outcome = match timeout {
-        Some(timeout) => tokio::select! {
-            status = child.wait() => Outcome::Exit(match status {
-                Ok(s) => s,
-                Err(e) => return ToolOutput::err(format!("bash: waiting for the command: {e}")),
-            }),
-            _ = cancel.cancelled() => Outcome::Cancelled,
-            _ = tokio::time::sleep(timeout) => Outcome::TimedOut,
-        },
-        None => tokio::select! {
-            status = child.wait() => Outcome::Exit(match status {
-                Ok(s) => s,
-                Err(e) => return ToolOutput::err(format!("bash: waiting for the command: {e}")),
-            }),
-            _ = cancel.cancelled() => Outcome::Cancelled,
-        },
+    let timed_out = async {
+        match timeout {
+            Some(timeout) => tokio::time::sleep(timeout).await,
+            None => std::future::pending().await,
+        }
+    };
+    let steered = async {
+        match steering {
+            Some(s) => s.waiting().await,
+            None => std::future::pending().await,
+        }
+        // With the table full it stays in the foreground.
+        if super::background::room().is_err() {
+            std::future::pending().await
+        }
+    };
+    let outcome = tokio::select! {
+        status = child.wait() => Outcome::Exit(match status {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::err(format!("bash: waiting for the command: {e}")),
+        }),
+        _ = cancel.cancelled() => Outcome::Cancelled,
+        _ = timed_out => Outcome::TimedOut,
+        _ = steered => Outcome::Steered,
     };
 
     let (status, timed_out) = match outcome {
@@ -405,12 +443,63 @@ async fn run_command(
             (Some(status), false)
         }
         Outcome::Cancelled => {
-            terminate(&mut child, pid, job.as_ref()).await;
-            abort_pumps(pumps).await;
-            tail.lock().unwrap_or_else(|e| e.into_inner()).finish();
-            return ToolOutput::err("Cancelled by user.");
+            // Stop it, but keep what it printed: the model needs to know how
+            // far it got, and the command may have changed things already.
+            let secs = started.elapsed().as_secs_f32();
+            let stopped = if terminate(&mut child, pid, job.as_ref()).await.is_some() {
+                "its process group was terminated"
+            } else {
+                "nyq signalled its process group but could not confirm that it exited"
+            };
+            let link_warnings = git_guard.finish();
+            finish_pumps(pumps).await;
+            let mut capture = tail.lock().unwrap_or_else(|e| e.into_inner());
+            capture.finish();
+            let mut content = crate::sandbox::first_notes_only(capture.render());
+            content.truncate(content.trim_end().len());
+            for warning in &link_warnings {
+                push_line(&mut content, warning);
+            }
+            push_line(
+                &mut content,
+                &format!(
+                    "{INTERRUPTED_RUN}{secs:.1}s while this command was running; {stopped}. \
+                     It may have partly completed: check its effects before running it again.]"
+                ),
+            );
+            return ToolOutput::err(content);
         }
         Outcome::TimedOut => (terminate(&mut child, pid, job.as_ref()).await, true),
+        Outcome::Steered => {
+            let moved = super::background::Moved {
+                child,
+                pid,
+                job,
+                git_guard,
+                pumps,
+                started,
+            };
+            let (id, output) = super::background::adopt(moved, command, cwd, cancel, |id| {
+                let mut capture = tail.lock().unwrap_or_else(|e| e.into_inner());
+                capture.finish();
+                // What it prints from here on goes to the background process.
+                capture.forward = Some(id);
+                capture.render()
+            });
+            let mut content = crate::sandbox::first_notes_only(output);
+            push_line(
+                &mut content,
+                &format!(
+                    "[The user sent a message, so this command moved to the background as process {id}. It is still \
+                     running and has no result yet. Deal with the message first; then read the command's new output with \
+                     bash_output {{\"id\": {id}}} or stop it with kill_shell {{\"id\": {id}}}.]"
+                ),
+            );
+            return ToolOutput {
+                moved: true,
+                ..ToolOutput::ok(content)
+            };
+        }
     };
 
     if !timed_out && status.as_ref().is_some_and(|s| s.success()) {
@@ -456,16 +545,9 @@ async fn run_command(
     if content.is_empty() {
         content = "(no output)".into();
     }
-    let denied = [
-        "Permission denied",
-        "Read-only file system",
-        "Operation not permitted",
-        "Network is unreachable",
-    ];
-    if status.as_ref().is_some_and(|s| !s.success())
-        && sandbox.mode != crate::sandbox::Mode::Off
-        && denied.iter().any(|d| content.contains(d))
-    {
+    let sandbox_denied =
+        status.as_ref().is_some_and(|s| !s.success()) && sandbox_denied(sandbox, &content);
+    if sandbox_denied {
         let hint = sandbox_hint(&content, cwd, sandbox);
         push_line(&mut content, &hint);
     }
@@ -488,8 +570,44 @@ async fn run_command(
         display: None,
         images: Vec::new(),
         changed: false,
+        sandbox_denied,
         ..ToolOutput::default()
     }
+}
+
+/// How the last line of an interrupted command's output begins.
+const INTERRUPTED_RUN: &str = "[Interrupted by the user after ";
+
+/// Whether [`run_shell`]'s failed result is a command the user interrupted.
+pub(crate) fn interrupted_run(content: &str) -> bool {
+    content
+        .lines()
+        .last()
+        .is_some_and(|l| l.starts_with(INTERRUPTED_RUN))
+}
+
+/// Whether a failed command's output looks like the sandbox refused a write
+/// or (with the network off) a connection. curl, cargo and node word a
+/// refused connection their own way.
+fn sandbox_denied(sandbox: &crate::sandbox::Policy, content: &str) -> bool {
+    const DENIED: &[&str] = &[
+        "Permission denied",
+        "Read-only file system",
+        "Operation not permitted",
+        "Network is unreachable",
+    ];
+    const NO_NETWORK: &[&str] = &[
+        "failed to connect",
+        "could not connect",
+        "couldn't connect",
+        "fetch failed",
+    ];
+    if sandbox.mode == crate::sandbox::Mode::Off {
+        return false;
+    }
+    let lower = content.to_lowercase();
+    DENIED.iter().any(|d| content.contains(d))
+        || (!sandbox.network && NO_NETWORK.iter().any(|d| lower.contains(d)))
 }
 
 /// Output kept from the start and the end of a long run. Together they stay
@@ -509,10 +627,15 @@ struct Capture {
     /// The stored result's id and redacting writer once the output overflowed
     /// (the writer is None after a write error).
     stored: Option<(String, Option<super::artifacts::OpenResult>)>,
+    /// The background process the command became: its output goes there.
+    forward: Option<u32>,
 }
 
 impl Capture {
     fn push(&mut self, mut chunk: &[u8]) {
+        if let Some(id) = self.forward {
+            return super::background::push_output(id, chunk);
+        }
         if let Some((_, writer)) = &mut self.stored {
             if writer.as_mut().is_some_and(|w| w.push(chunk).is_err()) {
                 *writer = None;
@@ -582,18 +705,26 @@ type SharedTail = std::sync::Arc<std::sync::Mutex<Capture>>;
 
 /// Output of the commands running now and the conversation each belongs to,
 /// newest last, for the UI to show.
-static RUNNING: std::sync::Mutex<Vec<(crate::instance::Id, SharedTail)>> =
-    std::sync::Mutex::new(Vec::new());
+static RUNNING: std::sync::Mutex<Vec<(LiveKey, SharedTail)>> = std::sync::Mutex::new(Vec::new());
+
+/// Which conversation a running command belongs to.
+struct LiveKey {
+    instance: crate::instance::Id,
+    /// The session's artifact key, for hosts that run several sessions in
+    /// one instance (`nyq acp`).
+    session: Option<String>,
+    summary: String,
+}
 
 /// Lists a command's output in `RUNNING` while it runs.
 struct Running(SharedTail);
 
 impl Running {
-    fn new(tail: &SharedTail) -> Self {
+    fn new(key: LiveKey, tail: &SharedTail) -> Self {
         RUNNING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((crate::instance::current(), tail.clone()));
+            .push((key, tail.clone()));
         Running(tail.clone())
     }
 }
@@ -610,11 +741,25 @@ impl Drop for Running {
 /// The last `n` non-blank output lines of `of`'s newest running command (raw
 /// text: the caller sanitizes). A carriage return keeps what was written last.
 pub(crate) fn live_tail(of: crate::instance::Id, n: usize) -> Vec<String> {
+    newest_tail(|key| key.instance == of, n)
+}
+
+/// The same for the newest command of session `session` that the tool
+/// reports as `summary`.
+pub(crate) fn live_tail_of(session: &str, summary: &str, n: usize) -> Vec<String> {
+    let session = super::artifacts::session_key(Some(session));
+    newest_tail(
+        |key| key.session.as_ref() == Some(&session) && key.summary == summary,
+        n,
+    )
+}
+
+fn newest_tail(wanted: impl Fn(&LiveKey) -> bool, n: usize) -> Vec<String> {
     let Some(tail) = RUNNING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .rfind(|(id, _)| *id == of)
+        .rfind(|(key, _)| wanted(key))
         .map(|(_, tail)| tail.clone())
     else {
         return Vec::new();
@@ -665,6 +810,7 @@ pub(super) fn spawn(
     cwd: &std::path::Path,
     sandbox: &crate::sandbox::Policy,
     stdin: bool,
+    line: Option<&crate::mcp_call::Line>,
 ) -> io::Result<(Child, Option<WinJob>)> {
     let mut cmd = crate::sandbox::shell_command(sandbox, cwd, command).map_err(io::Error::other)?;
     let input = if stdin { Stdio::piped() } else { Stdio::null() };
@@ -672,8 +818,13 @@ pub(super) fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(not(unix))]
+    let _ = line;
     #[cfg(unix)]
     {
+        if let Some(line) = line {
+            line.attach(&mut cmd);
+        }
         // Start a new session rather than only a new process group: setsid
         // also drops the controlling terminal, so a command cannot write to
         // or inject input into the user's tty through /dev/tty. The new
@@ -740,16 +891,9 @@ pub(super) async fn finish_pumps(pumps: Vec<tokio::task::JoinHandle<()>>) {
     }
 }
 
-async fn abort_pumps(pumps: Vec<tokio::task::JoinHandle<()>>) {
-    for handle in pumps {
-        handle.abort();
-        let _ = handle.await;
-    }
-}
-
 /// SIGTERM (then SIGKILL) the whole process group and reap the child.
 /// On Windows the job object kills every process assigned to it.
-async fn terminate(
+pub(super) async fn terminate(
     child: &mut Child,
     pid: u32,
     job: Option<&WinJob>,
@@ -1025,6 +1169,83 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[test]
+    fn sandbox_denials_are_recognized() {
+        use crate::sandbox::{Mode, Policy};
+        let closed = Policy {
+            mode: Mode::WorkspaceWrite,
+            network: false,
+            ..Default::default()
+        };
+        let curl = "curl: (7) Failed to connect to crates.io port 443: Could not connect to server";
+        assert!(sandbox_denied(&closed, curl));
+        assert!(sandbox_denied(
+            &closed,
+            "touch: cannot touch '/x': Permission denied"
+        ));
+        let networked = Policy {
+            network: true,
+            ..closed.clone()
+        };
+        assert!(!sandbox_denied(&networked, curl));
+        let off = Policy {
+            mode: Mode::Off,
+            ..closed.clone()
+        };
+        assert!(!sandbox_denied(&off, "Permission denied"));
+        assert!(!sandbox_denied(&closed, "error[E0308]: mismatched types"));
+    }
+
+    /// An interrupted command keeps what it printed, and two sessions that
+    /// share a process each see only their own output while it runs.
+    #[tokio::test]
+    async fn interrupted_commands_keep_their_output_per_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let run = |session: &str, word: &str| {
+            let ctx = ToolCtx {
+                session_id: Some(session.into()),
+                ..make_ctx(dir.path(), &cancel)
+            };
+            let command = format!("echo out-$((6*7))-{word}; sleep 30 # same");
+            tokio::spawn(async move { Bash.run(json!({ "command": command }), &ctx).await })
+        };
+        let (a, b) = (run("live-a", "one"), run("live-b", "two"));
+        let summary =
+            |word: &str| summary_of(&format!("echo out-$((6*7))-{word}; sleep 30 # same"));
+        let mut seen = (Vec::new(), Vec::new());
+        for _ in 0..500 {
+            seen = (
+                super::live_tail_of("live-a", &summary("one"), 5),
+                super::live_tail_of("live-b", &summary("two"), 5),
+            );
+            if !seen.0.is_empty() && !seen.1.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            seen,
+            (
+                vec!["out-42-one".to_string()],
+                vec!["out-42-two".to_string()]
+            )
+        );
+        assert!(super::live_tail_of("live-a", &summary("two"), 5).is_empty());
+        cancel.cancel();
+        for (task, word) in [(a, "one"), (b, "two")] {
+            let out = task.await.unwrap();
+            assert!(
+                out.is_error
+                    && out
+                        .content
+                        .starts_with(&format!("out-42-{word}\n[Interrupted")),
+                "{}",
+                out.content
+            );
+        }
+    }
+
+    #[test]
     fn sandbox_hint_names_the_denied_path_and_cache_setting() {
         let cwd = std::path::Path::new("/work/project");
         let sandbox = crate::sandbox::Policy {
@@ -1080,6 +1301,8 @@ mod tests {
             None,
             None,
             Some(&ctx.file_ledger),
+            None,
+            ctx.line.as_deref(),
         )
         .await;
         assert!(!out.is_error, "{}", out.content);
@@ -1097,6 +1320,8 @@ mod tests {
             None,
             None,
             Some(&ctx.file_ledger),
+            None,
+            ctx.line.as_deref(),
         )
         .await;
         assert!(!out.is_error, "{}", out.content);
@@ -1220,7 +1445,12 @@ mod tests {
         let out = handle.await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(out.is_error);
-        assert!(out.content.contains("Cancelled"));
+        assert!(
+            super::interrupted_run(&out.content)
+                && out.content.contains("process group was terminated"),
+            "{}",
+            out.content
+        );
 
         tokio::time::sleep(Duration::from_millis(200)).await;
         let pgrep = std::process::Command::new("pgrep")
@@ -1272,6 +1502,8 @@ mod tests {
             None,
             store,
             None,
+            None,
+            None,
         )
         .await;
         assert!(!out.is_error);
@@ -1315,6 +1547,8 @@ mod tests {
             &ctx.cancel,
             None,
             store,
+            None,
+            None,
             None,
         )
         .await;

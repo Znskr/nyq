@@ -110,6 +110,9 @@ fn escape_message(msg: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The tracer is one per process: tests that set it take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
     #[test]
     fn scopes_parse() {
         assert_eq!(parse_scopes("0"), None);
@@ -134,6 +137,7 @@ mod tests {
 
     #[test]
     fn file_trace_filters_scopes() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("logs/trace.log");
         to_file(&path, Some(vec!["mcp".into()])).unwrap();
@@ -149,6 +153,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn existing_trace_log_is_tightened_and_a_symlink_is_refused() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/trace.log");

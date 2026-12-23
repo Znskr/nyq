@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::bash::{
-    exit_note, finish_pumps, kill_group, reap_leftovers, render_output, spawn, WinJob, GRACE,
+    exit_note, finish_pumps, kill_group, reap_leftovers, render_output, spawn, terminate, WinJob,
+    GRACE,
 };
 use super::{Registry, Tool, ToolCtx, ToolOutput};
 use crate::types::ToolSpec;
@@ -530,7 +531,7 @@ fn trim_output_budget(table: &mut Table, limits: Limits) {
     trim_output_budget_with_offender(table, limits, None);
 }
 
-fn push_output(id: u32, chunk: &[u8]) {
+pub(super) fn push_output(id: u32, chunk: &[u8]) {
     let mut t = table();
     compact_finished(&mut t);
     if let Some(p) = t.procs.iter_mut().find(|p| p.id == id) {
@@ -576,7 +577,7 @@ pub(crate) fn start(
     // Records the .git symlinks a sandboxed command could swap; the wait
     // task re-checks them after the process exits (or is killed) and Drop
     // covers a dropped task. Warnings land in the process output.
-    let mut git_guard = crate::sandbox::GitLinkGuard::watch(sandbox, cwd);
+    let git_guard = crate::sandbox::GitLinkGuard::watch(sandbox, cwd);
     // Admission and id allocation happen before the process exists. Holding
     // this mutex across spawn keeps concurrent starts from racing past the
     // live-process budget; spawn is synchronous and never calls back into
@@ -592,7 +593,8 @@ pub(crate) fn start(
     let id = t
         .allocate_id()
         .ok_or_else(|| "background process ids are exhausted".to_string())?;
-    let (mut child, job) = spawn(command, cwd, sandbox, interactive).map_err(|e| e.to_string())?;
+    let (mut child, job) =
+        spawn(command, cwd, sandbox, interactive, None).map_err(|e| e.to_string())?;
     let pid = child.id().unwrap_or(0);
     let job = job.map(Arc::new);
     let stdin = child
@@ -623,25 +625,114 @@ pub(crate) fn start(
     if let Some(err) = child.stderr.take() {
         pumps.push(tokio::spawn(pump(err, id)));
     }
-    tokio::spawn(async move {
-        let status = child.wait().await;
-        reap_leftovers(&mut child, pid, job.as_deref()).await;
-        finish_pumps(pumps).await;
-        let link_warnings = git_guard.finish();
-        for warning in &link_warnings {
-            push_output(id, format!("\n{warning}").as_bytes());
-        }
-        with_proc(id, |p| {
-            p.ended = Some(Instant::now());
-            p.stdin = None;
-            p.state = match status {
-                _ if p.kill_requested => State::Killed,
-                Ok(s) => State::Exited(exit_note(&s)),
-                Err(e) => State::Failed(e.to_string()),
-            };
-        });
-    });
+    let moved = Moved {
+        child,
+        pid,
+        job: None,
+        git_guard,
+        pumps,
+        started: Instant::now(),
+    };
+    tokio::spawn(watch(id, moved, job, None));
     Ok(id)
+}
+
+/// A running command and what its wait task needs.
+pub(super) struct Moved {
+    pub child: tokio::process::Child,
+    pub pid: u32,
+    pub job: Option<WinJob>,
+    pub git_guard: crate::sandbox::GitLinkGuard,
+    pub pumps: Vec<tokio::task::JoinHandle<()>>,
+    pub started: Instant,
+}
+
+/// Wait for process `id` to end and record how. `stop` ends it, as an
+/// interrupt does for a command its turn moved here.
+async fn watch(
+    id: u32,
+    mut p: Moved,
+    job: Option<Arc<WinJob>>,
+    stop: Option<tokio_util::sync::CancellationToken>,
+) {
+    let stopped = async {
+        match stop {
+            Some(token) => token.cancelled_owned().await,
+            None => std::future::pending().await,
+        }
+    };
+    let status = tokio::select! {
+        status = p.child.wait() => status,
+        _ = stopped => {
+            with_proc(id, |p| p.kill_requested = true);
+            terminate(&mut p.child, p.pid, job.as_deref())
+                .await
+                .ok_or_else(|| std::io::Error::other("could not confirm that it exited"))
+        }
+    };
+    reap_leftovers(&mut p.child, p.pid, job.as_deref()).await;
+    finish_pumps(p.pumps).await;
+    for warning in &p.git_guard.finish() {
+        push_output(id, format!("\n{warning}").as_bytes());
+    }
+    with_proc(id, |p| {
+        p.ended = Some(Instant::now());
+        p.stdin = None;
+        p.state = match status {
+            _ if p.kill_requested => State::Killed,
+            Ok(s) => State::Exited(exit_note(&s)),
+            Err(e) => State::Failed(e.to_string()),
+        };
+    });
+}
+
+/// Whether the table takes one more running process.
+pub(super) fn room() -> Result<(), String> {
+    let mut t = table();
+    compact_finished(&mut t);
+    let limits = limits();
+    trim_output_budget(&mut t, limits);
+    evict_finished_for_entry_budget(&mut t, limits);
+    t.admission_error(limits).map_or(Ok(()), Err)
+}
+
+/// Take over a command that ran in the foreground. `redirect` sends its later
+/// output to the new process id and returns what it printed so far. Cancelling
+/// `turn` stops the command.
+pub(super) fn adopt(
+    mut p: Moved,
+    command: &str,
+    cwd: &Path,
+    turn: &tokio_util::sync::CancellationToken,
+    redirect: impl FnOnce(u32) -> String,
+) -> (u32, String) {
+    let job = p.job.take().map(Arc::new);
+    let id = {
+        let mut t = table();
+        // Ids run out only with four billion processes in the table.
+        let id = t.allocate_id().unwrap_or(u32::MAX);
+        t.procs.push(Proc {
+            id,
+            command: retained_command(command),
+            cwd: cwd.to_path_buf(),
+            url: None,
+            stdin: None,
+            started: p.started,
+            ended: None,
+            state: State::Running,
+            pid: p.pid,
+            job: job.clone(),
+            kill_requested: false,
+            buf: OutputRing::new(BUF_CAP),
+            base: 0,
+            read: 0,
+        });
+        id
+    };
+    let output = redirect(id);
+    with_proc(id, |p| p.url = p.url.take().or_else(|| server_url(&output)));
+    tokio::spawn(watch(id, p, job, Some(turn.clone())));
+    (id, output)
 }
 
 async fn pump<R: tokio::io::AsyncRead + Unpin>(mut r: R, id: u32) {

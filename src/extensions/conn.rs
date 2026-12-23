@@ -18,6 +18,24 @@ use super::protocol::Manifest;
 /// How long a closing extension may take to exit after its stdin closes.
 const GRACE: Duration = Duration::from_secs(2);
 
+/// Why a request has no result.
+#[derive(Debug)]
+pub enum Failure {
+    /// The extension answered with an error, or the request was never sent.
+    Refused(String),
+    /// It exited before answering.
+    Gone(String),
+    /// It did not answer in time.
+    Timeout(String),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Failure::Refused(e) | Failure::Gone(e) | Failure::Timeout(e)) = self;
+        f.write_str(e)
+    }
+}
+
 /// Answers a request or notification the extension sent: `(method, params)`.
 pub type Handler =
     Arc<dyn Fn(String, Value) -> BoxFuture<'static, Result<Value, String>> + Send + Sync>;
@@ -71,6 +89,9 @@ impl Conn {
             .args(&manifest.command[1..])
             .current_dir(dir)
             .env("NYQ_EXTENSION_DIR", dir)
+            // Python would otherwise write bytecode into the extension's
+            // directory, changing the files its trust hash covers.
+            .env("PYTHONDONTWRITEBYTECODE", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr))
@@ -192,21 +213,50 @@ impl Conn {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.request_as(self.next_id(), method, params, timeout)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// A fresh request id, for [`Conn::request_as`] when the caller may need
+    /// to cancel the request.
+    pub fn next_id(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Tell the extension that request `id` is no longer wanted
+    /// (`$/cancelRequest`, as in LSP). Best effort: there is no answer.
+    pub fn cancel(&self, id: u64) {
+        lock(&self.pending).remove(&id);
+        let _ =
+            self.send(json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": id}}));
+    }
+
+    /// [`Conn::request`] with a caller-chosen id from [`Conn::next_id`].
+    pub async fn request_as(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, Failure> {
         let (tx, rx) = oneshot::channel();
         lock(&self.pending).insert(id, tx);
         if let Err(e) =
             self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
         {
             lock(&self.pending).remove(&id);
-            return Err(e);
+            return Err(Failure::Refused(e));
         }
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("the extension exited before answering".into()),
+            Ok(Ok(result)) => result.map_err(Failure::Refused),
+            Ok(Err(_)) => Err(Failure::Gone("it exited before answering".into())),
             Err(_) => {
                 lock(&self.pending).remove(&id);
-                Err(format!("no answer within {}ms", timeout.as_millis()))
+                Err(Failure::Timeout(format!(
+                    "no answer within {}ms",
+                    timeout.as_millis()
+                )))
             }
         }
     }

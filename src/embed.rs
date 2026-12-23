@@ -245,6 +245,7 @@ fn prepare(cfg: Config) -> Result<acp::Options> {
     let applied = settings::apply_set(&mut user, &pairs)?;
     settings::note_cli_overrides(applied);
     let trust_repo = user.ci_trust_repo;
+    crate::agent::start_auto_compact(user.auto_compact)?;
     settings::install(user);
     for w in warnings {
         eprintln!("nyq: {w}");
@@ -283,8 +284,7 @@ fn prepare(cfg: Config) -> Result<acp::Options> {
         no_additional_dirs: false,
         log_file: None,
         host_tools: cfg.tools,
-        // The user's terminal default is not the embedding program's to change.
-        remember_model: false,
+        embedded: true,
     })
 }
 
