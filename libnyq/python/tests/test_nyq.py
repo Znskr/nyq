@@ -187,8 +187,8 @@ class NyqTest(unittest.TestCase):
         (self.home / "settings.toml").write_text("sandbox_shared_caches = true\n")
         agent = self.agent(sandbox="workspace-write", helper_path=helper, on_permission=lambda _: True)
         session = agent.session()
-        session.prompt("touch inside.txt").result()
-        self.assertTrue((self.work / "inside.txt").exists())
+        result = session.prompt("touch inside.txt").result()
+        self.assertTrue((self.work / "inside.txt").exists(), result.text)
         session.prompt(f"touch {outside}").result()
         self.assertFalse(outside.exists())
 

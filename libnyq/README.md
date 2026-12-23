@@ -114,6 +114,11 @@ Agent.start(Options(onPermission = { PermissionAnswer.Reject })).use { agent ->
   It must not be in a folder the agent can write, such as the project or `/tmp`.
   Otherwise the agent does not start, unless `sandbox` is `off`. macOS needs no
   helper.
+- **Ubuntu 23.10 and newer** block unprivileged user namespaces, which the sandbox
+  needs to hide credential files such as `~/.netrc`. When there are any, commands
+  are refused with "sandbox protection failed". Allow namespaces for nyq with an
+  AppArmor profile, or on a disposable machine run
+  `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
 - **Close the agent.** That cancels running turns and stops its commands. In
   Node, an open agent keeps the process alive.
 - **Mobile.** nyq runs shell commands and edits files, so the packages target
