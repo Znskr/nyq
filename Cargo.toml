@@ -15,10 +15,12 @@ default-members = ["."]
 default = ["tls-rustls", "scripting"]
 # `run_code` and `workflow`: an embedded QuickJS engine (about 0.8 MB).
 scripting = ["dep:rquickjs"]
-# Pure-Rust TLS on ring: no system TLS library, identical behaviour everywhere.
-tls-rustls = ["dep:rustls", "reqwest/rustls-no-provider"]
+# Pure-Rust TLS on ring, with post-quantum key exchange (src/pq_tls.rs): no
+# system TLS library, identical behaviour everywhere.
+tls-rustls = ["dep:rustls", "dep:ml-kem", "reqwest/rustls-no-provider"]
 # Platform TLS (Security.framework on macOS, OpenSSL on Linux): smaller binary,
-# but adds an OpenSSL build/runtime dependency on Linux.
+# but adds an OpenSSL build/runtime dependency on Linux, and key exchange is
+# only post-quantum when that library offers it (OpenSSL 3.5 or newer).
 tls-native = ["reqwest/native-tls"]
 # Deliberately absent: a `outline-tree-sitter` feature for grammar-based file
 # outlines. src/outline.rs is a hand-rolled scanner because tree-sitter grammars
@@ -64,6 +66,7 @@ rmcp = { version = "3.12", default-features = false, features = ["client", "tran
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sse-stream = "0.2.4"
+ml-kem = { version = "0.3", default-features = false, features = ["alloc", "getrandom", "zeroize"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 similar = "3"
 tokio = { version = "1", features = ["full"] }

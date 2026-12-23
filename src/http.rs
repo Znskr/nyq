@@ -1,7 +1,7 @@
 //! HTTP clients.
 //!
-//! With `tls-rustls` (the default) rustls runs on the ring crypto provider,
-//! installed once before the first client is built. With `tls-native` the
+//! With `tls-rustls` (the default) rustls runs on the ring crypto provider with
+//! post-quantum key exchange ([`crate::pq_tls`]), installed once before the first client is built. With `tls-native` the
 //! platform TLS stack is used and there is no process-wide provider to install.
 
 #[cfg(feature = "tls-rustls")]
@@ -17,7 +17,7 @@ use futures::StreamExt;
 pub fn init() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::pq_tls::install();
     });
 }
 

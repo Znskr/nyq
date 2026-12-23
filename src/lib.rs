@@ -43,6 +43,8 @@ mod notify;
 mod orchestration;
 mod outline;
 mod permissions;
+#[cfg(feature = "tls-rustls")]
+mod pq_tls;
 mod pricing;
 mod profiles;
 mod prompt;
