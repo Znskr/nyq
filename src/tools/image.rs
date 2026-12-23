@@ -158,11 +158,14 @@ impl Tool for Vision {
         let Some(parent) = &ctx.provider else {
             return ToolOutput::err("vision: no model provider in this context");
         };
-        let Some(model) = crate::catalog::vision_model(
-            &crate::config::home(),
-            parent.pricing_provider(),
-            parent.model(),
-        ) else {
+        let own = parent.connection().and_then(|c| c.vision_model);
+        let Some(model) = own.or_else(|| {
+            crate::catalog::vision_model(
+                &crate::config::home(),
+                parent.pricing_provider(),
+                parent.model(),
+            )
+        }) else {
             return ToolOutput::err(
                 "vision: no vision-capable model is known for this provider. Set NYQ_VISION_MODEL to one, or ask the user to describe the image.",
             );
