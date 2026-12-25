@@ -15,6 +15,7 @@ pub mod keys;
 pub mod mcp_menu;
 pub mod menu;
 pub mod mode_menu;
+mod model_steps;
 pub mod picker;
 mod render;
 pub mod settings;

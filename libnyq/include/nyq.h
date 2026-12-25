@@ -2,7 +2,7 @@
  *
  * An engine speaks the Agent Client Protocol (https://agentclientprotocol.com):
  * send it JSON-RPC messages with nyq_send, read its messages with nyq_recv.
- * libnyq/README.md lists the config keys and the one extension, host tools.
+ * libnyq/README.md lists the config keys and the "_nyq/" extensions.
  *
  * Strings are NUL-terminated UTF-8. Every function may be called from any
  * thread. One engine runs per process at a time; it holds many sessions.
@@ -37,14 +37,25 @@ char *nyq_recv(nyq_engine engine, uint32_t timeout_ms);
 int nyq_is_open(nyq_engine engine);
 
 /* Cancel running turns, stop the engine's commands and free it. A nyq_recv
- * waiting on another thread returns NULL. Closing twice is harmless. */
+ * waiting on another thread returns NULL. Closing twice is harmless:
+ * every call returns once the engine has stopped. */
 void nyq_close(nyq_engine engine);
 
 /* Why the last call on this thread failed, or NULL. Reading clears it.
  * Free it with nyq_string_free. */
 char *nyq_last_error(void);
 
-/* Free a string from nyq_recv or nyq_last_error. NULL is ignored. */
+/* A stable code for that error, such as "bad_config" or "already_running"
+ * (libnyq/README.md lists them); it stays after nyq_last_error cleared the
+ * text. Static: do not free. */
+const char *nyq_last_error_code(void);
+
+/* Check this library and a config without starting an engine. JSON:
+ * {"ok", "version", "apiRevision", "platform", "running", "error"?}.
+ * Free it with nyq_string_free. */
+char *nyq_check(const char *config_json);
+
+/* Free a string from nyq_recv, nyq_check or nyq_last_error. NULL is ignored. */
 void nyq_string_free(char *text);
 
 #ifdef __cplusplus

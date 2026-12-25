@@ -237,6 +237,9 @@ fn read_key(path: &Path, id: &str) -> Option<String> {
 /// environment variable (Anthropic: then `ANTHROPIC_AUTH_TOKEN`); for
 /// Zalthar, then nyq's own sign-in in `auth.json`.
 pub fn api_key(home: &Path, service: Service) -> Option<String> {
+    if let Some(key) = crate::embed::keys::hosted(service) {
+        return Some(key);
+    }
     if let Some(key) = env(service.key_env()) {
         return Some(key);
     }
@@ -272,6 +275,7 @@ pub fn key_source(home: &Path, service: Service) -> Option<String> {
 /// `ANTHROPIC_API_KEY` is unset) rather than an `x-api-key` key.
 pub fn bearer(service: Service) -> bool {
     service == Service::Anthropic
+        && crate::embed::keys::hosted(service).is_none()
         && env(service.key_env()).is_none()
         && env(ANTHROPIC_AUTH_TOKEN).is_some()
 }
@@ -324,12 +328,25 @@ pub struct HostedProvider {
     pub bearer: bool,
     pub model: String,
     pub effort: Option<String>,
+    /// Fast mode was asked for; it applies while the model offers it.
+    fast: bool,
     session: String,
     models: Arc<Models>,
     /// models.dev provider id for metadata and prices.
     catalog: String,
     /// Wire state DeepSeek remembers between requests of a conversation.
     deepseek: Arc<Mutex<deepseek::State>>,
+}
+
+/// Whether the Messages API at `base_url` offers fast mode for `model`: only
+/// Anthropic's own is known to.
+fn fast_at(base_url: &str, model: &str) -> bool {
+    host_is(base_url, "anthropic.com") && anthropic::offers_fast(model)
+}
+
+/// [`Provider::supports_fast`] for a hosted model that is not in use.
+pub(crate) fn offers_fast(provider: &str, model: &str) -> bool {
+    provider == Service::Anthropic.id() && fast_at(&Service::Anthropic.base_url(), model)
 }
 
 impl HostedProvider {
@@ -348,6 +365,7 @@ impl HostedProvider {
             bearer: false,
             model,
             effort: effort.filter(|e| e != "auto"),
+            fast: false,
             session: uuid::Uuid::new_v4().to_string(),
             models,
             catalog: service.id().into(),
@@ -392,6 +410,11 @@ impl HostedProvider {
         provider.bearer = bearer(service);
         provider.catalog = catalog.into();
         Ok(provider)
+    }
+
+    /// The key to send: the embedding program's for this request, if any.
+    fn key(&self) -> Option<String> {
+        crate::embed::keys::current(self.service.id(), Some(&self.api_key))
     }
 
     fn meta(&self) -> Option<&ModelMeta> {
@@ -456,7 +479,7 @@ impl HostedProvider {
             ..OpenAiProvider::with_label(
                 self.service.id().into(),
                 self.base_url.clone(),
-                Some(self.api_key.clone()),
+                self.key(),
                 self.model.clone(),
             )
         }
@@ -466,6 +489,11 @@ impl HostedProvider {
     /// Image, video and embedding models, and models served over protocols
     /// nyq does not speak, are left out.
     pub async fn list_models(&self) -> Result<Vec<ModelChoice>> {
+        let (id, own) = (self.service.id(), Some(self.api_key.as_str()));
+        crate::embed::keys::for_request(id, &self.model, own, self.fetch_models()).await
+    }
+
+    async fn fetch_models(&self) -> Result<Vec<ModelChoice>> {
         if self.service == Service::Zalthar {
             return self.list_zalthar_report().await.0;
         }
@@ -584,7 +612,7 @@ impl HostedProvider {
         };
         let listed = tokio::time::timeout(
             std::time::Duration::from_secs(8),
-            anthropic::list_models(&self.base_url, Some(&self.api_key), self.bearer),
+            anthropic::list_models(&self.base_url, self.key().as_deref(), self.bearer),
         )
         .await
         .context("timed out listing models");
@@ -650,7 +678,7 @@ impl HostedProvider {
         };
         let listed = tokio::time::timeout(
             std::time::Duration::from_secs(6),
-            deepseek::list_models(&self.base_url, Some(&self.api_key)),
+            deepseek::list_models(&self.base_url, self.key().as_deref()),
         )
         .await
         .context("timed out listing models");
@@ -721,7 +749,7 @@ impl HostedProvider {
     ) -> Result<Response> {
         let info = anthropic::describe(
             &self.base_url,
-            Some(&self.api_key),
+            self.key().as_deref(),
             self.bearer,
             &self.model,
         )
@@ -729,13 +757,14 @@ impl HostedProvider {
         let mut provider = AnthropicProvider::new(
             self.service.id().into(),
             self.base_url.clone(),
-            Some(self.api_key.clone()),
+            self.key(),
             self.model.clone(),
         );
         provider.bearer = self.bearer;
         provider.effort = self.effort.clone();
         provider.headers = self.headers();
         provider.think_by_default = true;
+        provider.fast = self.fast();
         provider.thinking = info
             .as_ref()
             .map_or(anthropic::Thinking::Unknown, |i| i.thinking);
@@ -753,11 +782,11 @@ impl HostedProvider {
     }
 
     async fn stream_deepseek(&self, req: Request<'_>, on_event: EventSink<'_>) -> Result<Response> {
-        let listed = deepseek::describe(&self.base_url, Some(&self.api_key), &self.model).await;
+        let listed = deepseek::describe(&self.base_url, self.key().as_deref(), &self.model).await;
         let mut provider = DeepSeekProvider::new(
             self.service.id().into(),
             self.base_url.clone(),
-            Some(self.api_key.clone()),
+            self.key(),
             self.model.clone(),
         );
         provider.effort = self.effort.clone();
@@ -872,6 +901,15 @@ impl Provider for HostedProvider {
         }
         self.session = id.to_string();
     }
+    fn fast(&self) -> bool {
+        self.fast && self.supports_fast()
+    }
+    fn set_fast(&mut self, fast: bool) {
+        self.fast = fast;
+    }
+    fn supports_fast(&self) -> bool {
+        self.service == Service::Anthropic && fast_at(&self.base_url, &self.model)
+    }
     fn fork(&self) -> Box<dyn Provider> {
         let mut fork = Self::new(
             self.service,
@@ -883,10 +921,19 @@ impl Provider for HostedProvider {
         );
         fork.session = uuid::Uuid::new_v4().to_string();
         fork.bearer = self.bearer;
+        fork.fast = self.fast;
         fork.catalog = self.catalog.clone();
         Box::new(fork)
     }
     async fn stream(&self, req: Request<'_>, on_event: EventSink<'_>) -> Result<Response> {
+        let (id, own) = (self.service.id(), Some(self.api_key.as_str()));
+        let sent = self.stream_as_is(req, on_event);
+        crate::embed::keys::for_request(id, &self.model, own, sent).await
+    }
+}
+
+impl HostedProvider {
+    async fn stream_as_is(&self, req: Request<'_>, on_event: EventSink<'_>) -> Result<Response> {
         if self.is_deepseek() {
             return self.stream_deepseek(req, on_event).await;
         }
@@ -900,7 +947,7 @@ impl Provider for HostedProvider {
                 let provider = ResponsesProvider {
                     label,
                     base_url: self.base_url.clone(),
-                    api_key: Some(self.api_key.clone()),
+                    api_key: self.key(),
                     model: self.model.clone(),
                     effort: self.effort.clone(),
                     headers: self.headers(),
@@ -911,7 +958,7 @@ impl Provider for HostedProvider {
                 let mut provider = AnthropicProvider::new(
                     label,
                     self.base_url.clone(),
-                    Some(self.api_key.clone()),
+                    self.key(),
                     self.model.clone(),
                 );
                 provider.effort = self.effort.clone();
@@ -1619,6 +1666,21 @@ mod tests {
             None,
             Arc::new(models),
         )
+    }
+
+    #[test]
+    fn fast_mode_needs_a_model_and_an_api_that_offer_it() {
+        let api = "https://api.anthropic.com";
+        let mut p = anthropic(api, "claude-opus-5-5", Models::new());
+        assert!(p.supports_fast() && !p.fast());
+        p.set_fast(true);
+        assert!(p.fast() && p.fork().fast());
+        p.set_model("claude-opus-5-6".into());
+        assert!(!p.supports_fast() && !p.fast());
+
+        let mut proxy = anthropic("https://llm.example.test", "claude-opus-5-5", Models::new());
+        proxy.set_fast(true);
+        assert!(!proxy.supports_fast() && !proxy.fast());
     }
 
     #[tokio::test]

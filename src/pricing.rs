@@ -10,6 +10,10 @@ pub struct Price {
     /// Prompt-cache writes (Anthropic `cache_creation`); the input rate when unlisted.
     pub cache_write: f64,
 }
+/// Anthropic's fast mode costs this many times the standard rates, for every
+/// kind of token (platform.claude.com, fast mode, read 2026-12-23).
+const FAST: f64 = 2.0;
+
 impl Price {
     pub fn cost(self, u: Usage) -> f64 {
         let cached = u.cached_tokens.min(u.input_tokens);
@@ -18,6 +22,7 @@ impl Price {
             + cached as f64 * self.cached
             + written as f64 * self.cache_write
             + u.output_tokens as f64 * self.output)
+            * if u.fast { FAST } else { 1.0 }
             / 1_000_000.0
     }
 }
@@ -158,6 +163,24 @@ mod tests {
             Some("https://api.deepseek.com/v1")
         )
         .is_none());
+    }
+    #[test]
+    fn a_fast_reply_costs_twice_the_standard_one() {
+        let p = Price {
+            input: 5.0,
+            output: 25.0,
+            cached: 0.5,
+            cache_write: 6.25,
+        };
+        let u = Usage {
+            input_tokens: 1000,
+            cached_tokens: 500,
+            cache_write_tokens: 200,
+            output_tokens: 100,
+            ..Usage::default()
+        };
+        let fast = Usage { fast: true, ..u };
+        assert!((p.cost(fast) - 2.0 * p.cost(u)).abs() < 1e-12);
     }
     #[test]
     fn cached_input_is_not_billed_twice() {

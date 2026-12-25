@@ -166,9 +166,10 @@ pub(crate) fn openai_config(
 ) -> Result<(Option<String>, Option<String>, Option<String>)> {
     let file: ModelFile = read_json(&home.join("model.json"))?;
     let settings = user_settings(home)?;
+    let (url, key) = crate::embed::keys::openai();
     Ok((
-        env("NYQ_BASE_URL").or(file.base_url),
-        env("NYQ_API_KEY").or(file.api_key),
+        url.or_else(|| env("NYQ_BASE_URL")).or(file.base_url),
+        key.or_else(|| env("NYQ_API_KEY")).or(file.api_key),
         env("NYQ_MODEL")
             .or(file.model)
             .or_else(|| settings.models.get("openai").cloned()),
@@ -380,6 +381,13 @@ fn build_last(home: &Path, last: LastModel) -> Result<Box<dyn Provider>> {
     )
 }
 
+/// Whether the environment chooses the provider or model of this run.
+pub(crate) fn env_chooses_model() -> bool {
+    ["NYQ_PROVIDER", "NYQ_BASE_URL", "NYQ_MODEL"]
+        .iter()
+        .any(|k| env(k).is_some())
+}
+
 fn resolve(
     home: &Path,
     provider_flag: Option<&str>,
@@ -393,9 +401,7 @@ fn resolve(
     let model_file: ModelFile = read_json(&home.join("model.json"))?;
     let explicit = provider_flag.is_some()
         || model_flag.is_some()
-        || ["NYQ_PROVIDER", "NYQ_BASE_URL", "NYQ_MODEL"]
-            .iter()
-            .any(|k| env(k).is_some())
+        || env_chooses_model()
         || ["provider", "models"]
             .iter()
             .any(|k| crate::settings::cli_override(k).is_some());
@@ -479,7 +485,9 @@ fn resolve(
         .unzip();
     match kind {
         Some("openai") => {
-            let base_url = env("NYQ_BASE_URL")
+            let (url, key) = crate::embed::keys::openai();
+            let base_url = url
+                .or_else(|| env("NYQ_BASE_URL"))
                 .or(model_file.base_url)
                 .context("openai provider needs NYQ_BASE_URL or base_url in model.json")?;
             let model = model_flag
@@ -490,7 +498,7 @@ fn resolve(
                 .context(
                     "openai provider needs a model: --model, NYQ_MODEL, or model in model.json",
                 )?;
-            let api_key = env("NYQ_API_KEY").or(model_file.api_key);
+            let api_key = key.or_else(|| env("NYQ_API_KEY")).or(model_file.api_key);
             Ok(Box::new(OpenAiProvider::new(base_url, api_key, model)))
         }
         Some("ollama") => {

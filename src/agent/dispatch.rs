@@ -1083,6 +1083,7 @@ impl Agent {
             return ToolOutput::err(super::NOT_DISPATCHED);
         }
         self.journal_started(&ready.id, &ready.summary);
+        ui.tool_call(id, name, &ready.args);
         ui.tool_start(name, &ready.summary);
         // Taint is sticky inside a script: its sub-calls inherit the
         // script's own taint and every label an earlier sub-call consumed.
@@ -1256,6 +1257,7 @@ impl Agent {
         };
         if let Some(ready) = alone {
             let started = std::time::Instant::now();
+            ui.tool_call(&ready.id, &ready.name, &ready.args);
             ui.tool_start(&ready.name, &ready.summary);
             let mut n = 0;
             let mut out = self
@@ -1308,6 +1310,7 @@ impl Agent {
                 outs.push(match p {
                     Prepared::Done(out) => (out.clone(), Vec::new(), None),
                     Prepared::Run(ready) => {
+                        ui.tool_call(&ready.id, &ready.name, &ready.args);
                         ui.tool_start(&ready.name, &ready.summary);
                         let next = match early.pop_front() {
                             Some(out) => Some(out),
@@ -1667,14 +1670,18 @@ impl Agent {
         };
         let mut summary = summary_of(&args);
         // Reported without running: shown as a finished row.
-        fn done(ui: &mut dyn Ui, name: &str, summary: &str, out: ToolOutput) -> Prepared {
+        let done = |ui: &mut dyn Ui, name: &str, summary: &str, args: &Value, out: ToolOutput| {
+            ui.tool_call(id, name, args);
             ui.tool_start(name, summary);
             ui.tool_end(name, &out);
             Prepared::Done(out)
-        }
+        };
 
         let session_id = ctx.session_id.clone();
         Self::normalize_builtin_args(name, &mut args);
+        if let Some(tool) = self.tools.get(name) {
+            tool.normalize(&mut args);
+        }
         let mut arguments: std::borrow::Cow<str> = std::borrow::Cow::Owned(args.to_string());
         let mut rewritten = false;
         match self
@@ -1682,7 +1689,7 @@ impl Agent {
             .pre_tool_use(name, &args, &self.cwd, session_id.as_deref(), cancel)
             .await
         {
-            Err(msg) => return done(ui, name, &summary, ToolOutput::err(msg)),
+            Err(msg) => return done(ui, name, &summary, &args, ToolOutput::err(msg)),
             Ok(Some(updated)) => {
                 // A hook rewrote the call: everything below sees the new input.
                 rewritten = updated != args;
@@ -1702,6 +1709,7 @@ impl Agent {
                     ui,
                     name,
                     &summary,
+                    &args,
                     ToolOutput::err(format!("Unknown tool `{name}`.")),
                 )
             }
@@ -1711,7 +1719,13 @@ impl Agent {
             if let Some(spec) = self.tools.spec_of(name) {
                 let problems = crate::mcp_schema::check(&spec.parameters, &args);
                 if !problems.is_empty() {
-                    return done(ui, name, &summary, ToolOutput::err(problems.join("; ")));
+                    return done(
+                        ui,
+                        name,
+                        &summary,
+                        &args,
+                        ToolOutput::err(problems.join("; ")),
+                    );
                 }
             }
         }
@@ -1779,12 +1793,14 @@ impl Agent {
         self.taint
             .sync_with_mcp(projected.as_ref(), &self.cwd, self.tools.mcp_origins());
         self.taint.reconcile_context(projected.as_ref());
-        // MCP server instructions are embedded in the system prompt on every
-        // request. They are externally supplied control-plane text even when
+        // MCP server instructions are in the notes requests carry, also after
+        // the server disconnected. They are externally supplied text even when
         // the model arrived through a meta-tool rather than `mcp__server__*`.
-        // Re-arm after transcript reconciliation because system-prompt text is
-        // policy-visible rather than a User/ToolResult transcript item.
-        for (server, note) in self.tools.mcp_notes() {
+        // Re-arm after transcript reconciliation because notes are not
+        // User/ToolResult transcript items.
+        let mut instructions = self.compaction.notes.mcp.clone();
+        instructions.extend(self.tools.mcp_notes());
+        for (server, note) in instructions {
             self.taint.note_input(
                 &format!("[mcp-instructions:{server}]"),
                 vec![crate::taint::Label::Mcp(server)],
@@ -1798,7 +1814,7 @@ impl Agent {
         // detection, and promote it to a visible input only when the user or
         // model explicitly selected a deferred schema into context. Server
         // instructions above remain active because they are genuinely embedded
-        // in the system prompt; actual tool results are labeled when used.
+        // in the request's notes; actual tool results are labeled when used.
         for spec in self
             .tools
             .advertised()
@@ -1966,7 +1982,7 @@ parameters: {}",
                     } else {
                         "Denied by the prompt-injection boundary: untrusted checkout content is in context,                              no person is available in the CI profile, and this side effect is not covered by a                              user-level allow rule or ci_allowed_commands. Workspace-file writes and read-only                              commands remain available; ask the user to allowlist this exact action if it is required."
                     };
-                    return done(ui, name, &summary, ToolOutput::err(message));
+                    return done(ui, name, &summary, &args, ToolOutput::err(message));
                 }
                 if self.taint.show_boundary_notice() {
                     let sources = self.taint.untrusted_sources(&self.cwd, trust).join(", ");
@@ -2048,6 +2064,7 @@ parameters: {}",
                     ui,
                     name,
                     &summary,
+                    &args,
                     ToolOutput::err(format!(
                         "This call was blocked by permissions.json rule `{rule}` and did not run. \
                          Do not retry it; find another way or ask the user."
@@ -2069,15 +2086,24 @@ parameters: {}",
                 None
             }
             Decision::Classify => {
+                let started = std::time::Instant::now();
                 let (review, classifier_preview) = self
                     .auto_review(id, name, arguments, &policy_args, &ctx, &taint, cancel)
                     .await;
+                let ms = started.elapsed().as_millis() as u64;
+                self.record_auto_review(id, name, &summary, &review, ms);
                 reviewed_preview = classifier_preview;
                 if let Some(usage) = review.usage {
                     self.account_usage(Some(usage), ui);
                 }
                 if review.cancelled {
-                    return done(ui, name, &summary, ToolOutput::err(super::NOT_DISPATCHED));
+                    return done(
+                        ui,
+                        name,
+                        &summary,
+                        &args,
+                        ToolOutput::err(super::NOT_DISPATCHED),
+                    );
                 }
                 match &review.verdict {
                     crate::classifier::Verdict::Allow { .. } => {
@@ -2107,6 +2133,7 @@ parameters: {}",
                             ui,
                             name,
                             &summary,
+                            &args,
                             ToolOutput::err(format!(
                                 "The permission classifier denied this call ({reason}) and it did not run. \
                                  Do not retry it; find another way or ask the user."
@@ -2128,7 +2155,7 @@ parameters: {}",
         // Hidden MCP tools are not callable by a remembered name. Deny rules
         // and hooks above still apply; this runs only once the call is allowed.
         if let Some(msg) = self.tools.deferred_block(name) {
-            return done(ui, name, &summary, ToolOutput::err(msg));
+            return done(ui, name, &summary, &args, ToolOutput::err(msg));
         }
         // A deferred built-in called directly: list its schema from now on.
         self.tools.note_called(name);
@@ -2192,7 +2219,13 @@ parameters: {}",
                 answer = ui.approve(&req) => Some(answer),
             };
             let Some(answer) = decision else {
-                return done(ui, name, &summary, ToolOutput::err(super::NOT_DISPATCHED));
+                return done(
+                    ui,
+                    name,
+                    &summary,
+                    &args,
+                    ToolOutput::err(super::NOT_DISPATCHED),
+                );
             };
             note = ui.approval_note();
             match answer {
@@ -2270,6 +2303,7 @@ parameters: {}",
                     ui,
                     name,
                     &summary,
+                    &args,
                     ToolOutput::err(
                         "The file changed after the approval preview was shown, so nothing was written.                          Read the file again and make a new call.",
                     ),
@@ -2311,6 +2345,7 @@ parameters: {}",
                 labels.dedup();
                 self.taint.ingest(id, labels, &out.content);
             }
+            ui.tool_call(id, name, &args);
             ui.tool_start(name, &summary);
             ui.tool_end(name, &out);
             if let Some(args) = hook_args {
@@ -4297,6 +4332,13 @@ mod tests {
             &runs,
             vec![call(), decision("deny", "touches production"), done()],
         );
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("s.jsonl");
+        agent.events.trace = Some(crate::events::Trace {
+            path: crate::events::path_for(&log),
+            agent: "root".into(),
+            parent_call: None,
+        });
         agent.taint.trust_untrusted_for_session();
         let mut ui = ScriptUi {
             answer: Approval::Yes,
@@ -4317,6 +4359,14 @@ mod tests {
             "{:?}",
             results(&agent)
         );
+        let recorded = crate::events::tail(&log, 100);
+        let review = recorded.iter().find(|r| r["kind"] == "auto_review");
+        let review = review.expect("the review is recorded");
+        assert_eq!(
+            (&review["call_id"], &review["decision"]),
+            (&"1".into(), &"deny".into())
+        );
+        assert_eq!(review["reason"], "touches production");
 
         let runs = std::sync::Arc::new(AtomicUsize::new(0));
         let mut agent = scripted(

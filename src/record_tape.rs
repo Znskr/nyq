@@ -57,9 +57,23 @@ pub fn env_path() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+fn switched_on(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// `NYQ_DEBUG_RECORD=1`: record as `--record` does.
+pub fn debug_env() -> bool {
+    switched_on("NYQ_DEBUG_RECORD")
+}
+
+/// `NYQ_DEBUG_RECORD_SILENT_BANNER=1`: do not show where the tape goes.
+pub fn silent_env() -> bool {
+    switched_on("NYQ_DEBUG_RECORD_SILENT_BANNER")
+}
+
 /// `NYQ_RECORD_INPUT=1`: also record keystrokes as input (`i`) events.
 fn records_input() -> bool {
-    std::env::var_os("NYQ_RECORD_INPUT").is_some_and(|v| !v.is_empty() && v != "0")
+    switched_on("NYQ_RECORD_INPUT")
 }
 
 /// Record typed input (when `NYQ_RECORD_INPUT` is set and a tape is open).
@@ -101,12 +115,22 @@ pub fn key_text(key: &crossterm::event::KeyEvent) -> Option<String> {
     Some(text)
 }
 
-pub struct Capture;
+pub struct Capture {
+    pub path: std::path::PathBuf,
+}
 impl Capture {
-    /// Start recording to `path`, or `<home>/tapes/<session>.cast`.
+    /// Start recording to `path`, replacing a file there, or to a new
+    /// `<home>/tapes/<session>.cast`.
     pub fn start(home: &Path, session: &str, path: Option<std::path::PathBuf>) -> Result<Self> {
-        let path = path.unwrap_or_else(|| home.join("tapes").join(format!("{session}.cast")));
-        ensure!(!path.exists(), "tape already exists: {}", path.display());
+        let path = path.unwrap_or_else(|| {
+            let tapes = home.join("tapes");
+            // A session that is resumed gets another tape each time.
+            std::iter::once(format!("{session}.cast"))
+                .chain((2..).map(|n| format!("{session}-{n}.cast")))
+                .map(|name| tapes.join(name))
+                .find(|p| !p.exists())
+                .expect("a free name")
+        });
         let size = crossterm::terminal::size()
             .ok()
             .filter(|(w, h)| *w > 0 && *h > 0)
@@ -123,7 +147,7 @@ impl Capture {
             failure: None,
             input: records_input(),
         });
-        Ok(Self)
+        Ok(Self { path })
     }
 }
 impl Drop for Capture {
@@ -254,6 +278,15 @@ mod tests {
                 0o600
             );
         }
+
+        // The session's next tape gets its own name; a named file is replaced.
+        let again = Capture::start(tmp.path(), "test-session", None).unwrap();
+        assert!(again.path.ends_with("tapes/test-session-2.cast"));
+        drop(again);
+        let named = tmp.path().join("repro.cast");
+        fs::write(&named, "an old tape").unwrap();
+        drop(Capture::start(tmp.path(), "test-session", Some(named.clone())).unwrap());
+        assert!(read(&named).unwrap().is_empty());
     }
     #[test]
     fn keys_become_terminal_input() {

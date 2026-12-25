@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use super::{
     anthropic::{self, AnthropicProvider},
+    binding,
     connection::{
         self, Auth, Credentials, FromEnv, Identity, Info, ModelOptions, Ordered, Timeouts,
         ToolChoiceMode,
@@ -113,8 +114,13 @@ impl Definition {
             Some(Auth::Bearer { env }) => Some(env.as_str()),
             _ => None,
         };
-        auth.into_iter()
-            .chain(self.headers.0.iter().map(|(_, from)| from.env.as_str()))
+        auth.into_iter().chain(
+            self.headers
+                .0
+                .iter()
+                .filter(|(_, from)| from.value.is_none())
+                .map(|(_, from)| from.env.as_str()),
+        )
     }
 }
 
@@ -264,8 +270,18 @@ fn normalize(definition: &Definition, require_model: bool) -> Result<Definition>
     Ok(d)
 }
 
-/// Read the private JSON array. Invalid existing data is never silently discarded.
+/// `definition` as it would be saved, or what is wrong with it.
+pub(crate) fn checked(definition: &Definition) -> Result<Definition> {
+    normalize(definition, true)
+}
+
+/// Every connection: the saved ones, and those an embedding program gave.
 pub fn load(home: &Path) -> Result<Vec<Definition>> {
+    Ok(crate::embed::keys::with_connections(load_saved(home)?))
+}
+
+/// Read the private JSON array. Invalid existing data is never silently discarded.
+fn load_saved(home: &Path) -> Result<Vec<Definition>> {
     let path = home.join("providers.json");
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -316,7 +332,7 @@ fn persist(home: &Path, definitions: &[Definition]) -> Result<()> {
 
 pub fn save(home: &Path, definition: &Definition) -> Result<()> {
     let d = normalize(definition, true)?;
-    let mut definitions = load(home)?;
+    let mut definitions = load_saved(home)?;
     match definitions.iter_mut().find(|known| known.id == d.id) {
         Some(known) => *known = d,
         None => definitions.push(d),
@@ -326,7 +342,7 @@ pub fn save(home: &Path, definition: &Definition) -> Result<()> {
 
 pub fn remove(home: &Path, id: &str) -> Result<bool> {
     let id = normalize_id(id)?;
-    let mut definitions = load(home)?;
+    let mut definitions = load_saved(home)?;
     let before = definitions.len();
     definitions.retain(|d| d.id != id);
     let changed = definitions.len() != before;
@@ -339,7 +355,7 @@ pub fn remove(home: &Path, id: &str) -> Result<bool> {
 /// Clear only this endpoint's saved key, keeping its URL, protocol and model.
 pub fn logout(home: &Path, id: &str) -> Result<bool> {
     let id = normalize_id(id)?;
-    let mut definitions = load(home)?;
+    let mut definitions = load_saved(home)?;
     let changed = definitions
         .iter_mut()
         .find(|d| d.id == id)
@@ -401,6 +417,11 @@ pub async fn discover(definition: &Definition) -> Result<Vec<ModelChoice>> {
 }
 
 async fn discover_inner(d: &Definition) -> Result<Vec<ModelChoice>> {
+    let listed = fetch_models(d);
+    crate::embed::keys::for_request(&d.id, &d.model, d.api_key.as_deref(), listed).await
+}
+
+async fn fetch_models(d: &Definition) -> Result<Vec<ModelChoice>> {
     let client = crate::http::no_redirect_builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
@@ -873,6 +894,24 @@ impl CustomProvider {
         req: Request<'_>,
         on_event: EventSink<'_>,
     ) -> Result<Response> {
+        let body = self.body(req);
+        if self.definition.protocol != Protocol::Anthropic {
+            return self.send_body(credentials, &body, on_event).await;
+        }
+        match self.send_body(credentials, &body, on_event).await {
+            Err(e) if binding::refused(&e, &body) => {
+                self.send_body(credentials, &self.body(req), on_event).await
+            }
+            done => done,
+        }
+    }
+
+    async fn send_body(
+        &self,
+        credentials: &Credentials,
+        body: &Value,
+        on_event: EventSink<'_>,
+    ) -> Result<Response> {
         let d = &self.definition;
         connection::check_transport(d, credentials).await?;
         // Keys and headers must never follow a redirect to another host.
@@ -888,7 +927,7 @@ impl CustomProvider {
         if d.protocol == Protocol::Anthropic {
             request = request.header("anthropic-version", anthropic::VERSION);
         }
-        let (request, default_limit) = super::json_request(request, &self.body(req))?;
+        let (request, default_limit) = super::json_request(request, body)?;
         let limit = d.timeouts.first_response().unwrap_or(default_limit);
         let mut http =
             crate::http::send_with_header_timeout(authorize(request, credentials), limit)
@@ -900,7 +939,13 @@ impl CustomProvider {
         let result = match d.protocol {
             Protocol::Openai => OpenAiProvider::read_stream(http, on_event).await,
             Protocol::Responses => responses::read_stream(http, &d.id, on_event).await,
-            Protocol::Anthropic => anthropic::read_stream(http, &d.id, on_event).await,
+            Protocol::Anthropic => {
+                let reply = anthropic::read_stream(http, &d.id, on_event).await;
+                if let Ok(reply) = &reply {
+                    binding::Prefix::of(body).bind(&reply.items);
+                }
+                reply
+            }
         };
         result.map_err(|e| self.explain_timeout(e))
     }
@@ -1040,7 +1085,15 @@ impl Provider for CustomProvider {
         if let Ok(saved) = load(&self.home) {
             Identity::of(d).verify(&d.id, saved.iter().find(|s| s.id == d.id))?;
         }
-        let credentials = Credentials::read(d)?;
+        let sent = self.send_masked(req, on_event);
+        crate::embed::keys::for_request(&d.id, &self.model, d.api_key.as_deref(), sent).await
+    }
+}
+
+impl CustomProvider {
+    /// Send the request; errors never show a credential.
+    async fn send_masked(&self, req: Request<'_>, on_event: EventSink<'_>) -> Result<Response> {
+        let credentials = Credentials::read(&self.definition)?;
         self.send(&credentials, req, on_event)
             .await
             .map_err(|error| {

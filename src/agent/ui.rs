@@ -78,6 +78,10 @@ pub trait Ui: Send {
     fn end_cut_message(&mut self) {
         self.end_message();
     }
+    /// The user's message is saved; the model has not been asked yet.
+    fn accepted(&mut self) {}
+    /// The call [`Ui::tool_start`] is about to show: its id and arguments.
+    fn tool_call(&mut self, _id: &str, _tool: &str, _args: &serde_json::Value) {}
     fn tool_start(&mut self, tool: &str, summary: &str);
     fn tool_end(&mut self, tool: &str, output: &ToolOutput);
     /// The model asked for this call; it has not been checked yet.

@@ -159,7 +159,8 @@ pub fn print(text: &str) -> Result<()> {
     }
 }
 
-fn resolved() -> serde_json::Map<String, Value> {
+/// Every setting with its value and where that comes from.
+pub(crate) fn resolved() -> serde_json::Map<String, Value> {
     let mut all = settings::dump_config()["settings"]
         .as_object()
         .cloned()

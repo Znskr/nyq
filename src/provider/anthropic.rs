@@ -65,15 +65,29 @@ fn claude_version(id: &str) -> Option<(u32, u32)> {
 
 /// Whether a model rejects signed thinking once anything before it has
 /// changed (<https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks>):
-/// Claude 5.1 and later.
+/// Claude 5.1 and later, and any Claude whose version its id does not tell.
+/// They get only the thinking `binding` proves unchanged.
 pub(crate) fn binds_thinking(model: &str) -> bool {
     let id = model.to_ascii_lowercase();
-    id.contains("claude") && claude_version(&id).is_some_and(|v| v >= (5, 1))
+    id.contains("claude") && claude_version(&id).is_none_or(|v| v >= (5, 1))
 }
 
 /// Whether an item is thinking signed by a Claude model.
 pub(crate) fn is_signed_thinking(item: &Item) -> bool {
     matches!(item, Item::Reasoning { id: Some(id), encrypted: Some(_), .. } if id == THINKING || id == REDACTED)
+}
+
+/// Whether Anthropic's own API runs a model in fast mode for every account
+/// (<https://platform.claude.com/docs/en/build-with-claude/fast-mode>).
+/// Other models answer a fast request with an error.
+pub(crate) fn offers_fast(model: &str) -> bool {
+    ["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5"]
+        .iter()
+        .any(|id| {
+            let rest = model.strip_prefix(id);
+            // The model itself, or a dated version of it.
+            rest.is_some_and(|r| r.is_empty() || r.starts_with("-2"))
+        })
 }
 
 /// Efforts a model takes when the Models API has not said: the adaptive
@@ -103,6 +117,8 @@ pub struct AnthropicProvider {
     pub thinking: Thinking,
     /// Ask adaptive models to think even when no effort is chosen.
     pub think_by_default: bool,
+    /// Fast mode, for a model that [offers it](offers_fast).
+    pub fast: bool,
     /// Output token cap per response.
     pub max_tokens: u64,
     pub headers: Vec<(String, String)>,
@@ -119,28 +135,29 @@ impl AnthropicProvider {
             effort: None,
             thinking: Thinking::Unknown,
             think_by_default: false,
+            fast: false,
             max_tokens: 32_000,
             headers: Vec::new(),
         }
     }
 
     pub(super) fn body(&self, req: Request<'_>) -> Value {
-        // Every request ends with a note the next one no longer has, so these
-        // models would refuse the thinking that followed it with a 400. They
-        // accept a conversation without any of it.
-        let unbound: Vec<Item>;
-        let items = if binds_thinking(&self.model) {
-            unbound = req
-                .items
-                .iter()
-                .filter(|item| !is_signed_thinking(item))
-                .cloned()
-                .collect();
-            unbound.as_slice()
-        } else {
-            req.items
-        };
-        let mut messages = wire_messages(items, Reasoning::Signed);
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "stream": true,
+        });
+        if !req.system.is_empty() {
+            body["system"] =
+                json!([{"type":"text","text":req.system,"cache_control":{"type":"ephemeral"}}]);
+        }
+        if !req.tools.is_empty() {
+            body["tools"] = req.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters})).collect();
+        }
+        let mut messages = wire_messages(req.items, Reasoning::Signed);
+        if binds_thinking(&self.model) {
+            super::binding::keep_provable(&body, &mut messages);
+        }
         // Cache the conversation prefix up to the newest message, and up to
         // the previous user message (where the last request's breakpoint
         // was), so long tool rounds still find it. With the system prompt
@@ -164,18 +181,9 @@ impl AnthropicProvider {
                 block["cache_control"] = json!({"type":"ephemeral"});
             }
         }
-        let mut body = json!({
-            "model": self.model,
-            "max_tokens": self.max_tokens,
-            "stream": true,
-            "messages": messages,
-        });
-        if !req.system.is_empty() {
-            body["system"] =
-                json!([{"type":"text","text":req.system,"cache_control":{"type":"ephemeral"}}]);
-        }
-        if !req.tools.is_empty() {
-            body["tools"] = req.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters})).collect();
+        body["messages"] = messages.into();
+        if self.fast {
+            body["speed"] = "fast".into();
         }
         let thinking = match self.thinking {
             Thinking::Unknown => infer_thinking(&self.model),
@@ -332,6 +340,7 @@ fn usage_from(usage: &Value, into: &mut Usage) {
     let get = |k: &str| usage[k].as_u64();
     let read = get("cache_read_input_tokens");
     let write = get("cache_creation_input_tokens");
+    into.fast |= usage["speed"] == "fast";
     if let Some(input) = get("input_tokens") {
         into.input_tokens = input + read.unwrap_or(0) + write.unwrap_or(0);
     }
@@ -388,6 +397,8 @@ pub async fn read_stream_opts(
     // A stop_reason finishes the message. Later content blocks are rejected;
     // `message_stop` still ends the stream.
     let mut terminal = false;
+    // A block nyq does not know, and so cannot send back.
+    let mut unknown: Option<u64> = None;
     while let Some(event) = events.next().await {
         let event = event.map_err(sse::event_error)?;
         let data: Value = serde_json::from_str(&event.data)?;
@@ -445,7 +456,10 @@ pub async fn read_stream_opts(
                             json: String::new(),
                         }
                     }
-                    _ => continue,
+                    _ => {
+                        unknown = Some(unknown.map_or(index, |first| first.min(index)));
+                        continue;
+                    }
                 };
                 blocks.insert(index, new);
             }
@@ -549,6 +563,19 @@ pub async fn read_stream_opts(
         }
         .into());
     }
+    let empty = |b: &Block| matches!(b, Block::Text(text) if text.is_empty());
+    let left_out = blocks.iter().find(|(_, b)| empty(b)).map(|(i, _)| *i);
+    if let Some(first) = left_out.into_iter().chain(unknown).min() {
+        for block in blocks.range(first..).map(|(_, b)| b) {
+            if let Block::Thinking {
+                signature: mark, ..
+            }
+            | Block::Redacted(mark) = block
+            {
+                super::binding::doubt(mark);
+            }
+        }
+    }
     let items = blocks
         .into_values()
         .filter_map(|block| match block {
@@ -610,31 +637,44 @@ impl Provider for AnthropicProvider {
         Box::new(self.clone())
     }
     async fn stream(&self, req: Request<'_>, on_event: EventSink<'_>) -> Result<Response> {
+        let body = self.body(req);
+        match self.send(&body, on_event).await {
+            Err(e) if super::binding::refused(&e, &body) => {
+                self.send(&self.body(req), on_event).await
+            }
+            done => done,
+        }
+    }
+}
+
+impl AnthropicProvider {
+    async fn send(&self, body: &Value, on_event: EventSink<'_>) -> Result<Response> {
         // x-api-key is not an Authorization header: never forward it through
         // redirects (including redirects to another host).
         let client = crate::http::no_redirect_builder()
             .build()
             .context("creating Messages client")?;
-        let body = self.body(req);
         let (request, header_timeout) = super::json_request(
             client
                 .post(format!("{}/messages", self.base_url.trim_end_matches('/')))
                 .header("anthropic-version", VERSION)
                 .header("accept", "text/event-stream"),
-            &body,
+            body,
         )?;
         let mut request = authorize(request, self.api_key.as_deref(), self.bearer);
         for (k, v) in &self.headers {
             request = request.header(k, v);
         }
-        read_stream(
+        let response = read_stream(
             crate::http::send_with_header_timeout(request, header_timeout)
                 .await
                 .context("sending request")?,
             &self.label,
             on_event,
         )
-        .await
+        .await?;
+        super::binding::Prefix::of(body).bind(&response.items);
+        Ok(response)
     }
 }
 
@@ -852,7 +892,7 @@ mod tests {
             "opencode".into(),
             url,
             Some("key".into()),
-            "claude-test".into(),
+            "claude-opus-5".into(),
         )
     }
 
@@ -862,6 +902,7 @@ mod tests {
             "claude-opus-5-6",
             "anthropic/claude-haiku-5.5",
             "claude-fable-5-1",
+            "claude-opus-latest",
         ] {
             assert!(binds_thinking(yes), "{yes}");
         }
@@ -874,6 +915,39 @@ mod tests {
         ] {
             assert!(!binds_thinking(no), "{no}");
         }
+    }
+
+    #[test]
+    fn fast_mode_is_asked_for_and_the_reply_says_whether_it_ran() {
+        for (model, offered) in [
+            ("claude-opus-5-5", true),
+            ("claude-opus-5-5-20260901", true),
+            ("claude-fable-5-2", true),
+            ("claude-opus-5-6", false),
+            ("claude-opus-5", false),
+            ("claude-opus-5-55", false),
+        ] {
+            assert_eq!(offers_fast(model), offered, "{model}");
+        }
+        let mut p = provider("unused".into());
+        let body = |p: &AnthropicProvider| {
+            p.body(Request {
+                system: "sys",
+                items: &[Item::user("hi")],
+                tools: &[],
+            })
+        };
+        assert!(body(&p).get("speed").is_none());
+        p.fast = true;
+        assert_eq!(body(&p)["speed"], "fast");
+
+        let mut usage = Usage::default();
+        usage_from(&json!({"input_tokens":3,"speed":"standard"}), &mut usage);
+        assert!(!usage.fast);
+        usage_from(&json!({"input_tokens":3,"speed":"fast"}), &mut usage);
+        // The last event of a reply may leave the speed out.
+        usage_from(&json!({"output_tokens":5}), &mut usage);
+        assert!(usage.fast);
     }
 
     #[test]

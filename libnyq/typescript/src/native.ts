@@ -28,6 +28,8 @@ function load() {
       async(engine: number, done: (error: Error | null) => void): void
     },
     lastError: lib.func('nyq_last_error', owned, []) as () => string | null,
+    lastErrorCode: lib.func('nyq_last_error_code', 'str', []) as () => string,
+    check: lib.func('nyq_check', owned, ['str']) as (config: string) => string | null,
   }
 }
 

@@ -921,12 +921,18 @@ pub(crate) fn context_lines() -> Vec<String> {
             } else {
                 ""
             };
+            // Without the time it has run, so the line changes only when the
+            // process does.
+            let status = match (&p.state, &p.url) {
+                (State::Running, Some(url)) => format!("running, serving {url}"),
+                (State::Running, None) => "running".into(),
+                _ => p.status(),
+            };
             format!(
-                "- #{} `{cmd}` in {} (pid {}): {}{stdin}",
+                "- #{} `{cmd}` in {} (pid {}): {status}{stdin}",
                 p.id,
                 p.cwd.display(),
                 p.pid,
-                p.status()
             )
         })
         .collect()

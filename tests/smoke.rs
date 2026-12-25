@@ -226,8 +226,11 @@ fn release_smoke_typed_task_export_and_profile() {
         1,
         "{third}"
     );
-    // Sections in order: task, verify, intents, session state.
-    let order: Vec<usize> = ["[Task]", "[Verify]", "[Recent intents]", "[Session state]"]
+    // The session state was told once and has not changed.
+    assert!(first.contains("[Session state]"), "{first}");
+    assert!(!third.contains("[Session state]"), "{third}");
+    // Sections in order: task, verify, intents.
+    let order: Vec<usize> = ["[Task]", "[Verify]", "[Recent intents]"]
         .iter()
         .map(|h| {
             third
@@ -268,7 +271,7 @@ fn release_smoke_typed_task_export_and_profile() {
     );
     let ws = work.path().to_string_lossy().to_string();
     assert!(!text.contains(&ws), "{text}");
-    // The trailing note is send-only: it never reached the stored session.
+    // Notes never reach the stored session.
     assert!(!text.contains("[Session state]"), "{text}");
     assert!(!text.contains("LATEST COMPILE/TEST STATE"), "{text}");
 

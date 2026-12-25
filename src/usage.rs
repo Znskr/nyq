@@ -86,6 +86,7 @@ impl Record {
             cached_tokens: self.cached,
             reasoning_tokens: self.reasoning,
             cache_write_tokens: self.cache_write,
+            fast: false,
         }
     }
 }

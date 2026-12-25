@@ -55,8 +55,8 @@ const RECENT_ROWS: usize = 1000;
 /// What the app loop receives from the input task.
 pub enum Command {
     Submit(String),
-    /// A model picked in the switcher.
-    SetModel(ModelChoice),
+    /// A model picked in the switcher, with the effort and speed for it.
+    SetModel(ModelChoice, crate::models::ModelArgs),
     /// A session picked in the resume picker (its id).
     Resume(String),
     /// Ctrl+T: next reasoning effort.
@@ -310,6 +310,8 @@ struct ModelMenu {
     selected: usize,
     loading: bool,
     warnings: Vec<String>,
+    /// A model is chosen; its effort and speed are next.
+    steps: Option<super::model_steps::Steps>,
 }
 
 impl ModelMenu {
@@ -2031,6 +2033,20 @@ impl Screen {
                         .unwrap_or(0),
                     keys,
                 )
+            } else if let Some(s) = self.menu.as_ref().and_then(|m| m.steps.as_ref()) {
+                let model = sanitize_text(&s.choice.model);
+                let header = format!("{}  ", paint(fg(BRIGHT).bold(), s.title()));
+                let row = |(label, detail): (&str, &str)| MenuItem {
+                    label: label.to_string(),
+                    detail: detail.to_string(),
+                    tag: String::new(),
+                };
+                (
+                    fit_header(header, &model, true, w),
+                    s.rows().into_iter().map(row).collect(),
+                    s.selected,
+                    vec![("↑↓", "Navigate"), ("Enter", "Use"), ("Esc", "Back")],
+                )
             } else if let Some(m) = &self.menu {
                 let visible = m.visible();
                 let tabs: Vec<String> = m
@@ -2076,6 +2092,7 @@ impl Screen {
                             } else {
                                 format!("effort {}", c.efforts.join("/"))
                             },
+                            super::model_steps::speed_label(c),
                             c.price.clone().unwrap_or_default(),
                         ]
                         .into_iter()
@@ -3229,6 +3246,16 @@ impl Screen {
 
     /// Copy text to the clipboard: a native tool when one is available, and
     /// always the OSC 52 terminal escape (works over SSH in most terminals).
+    /// What a trace says about the screen.
+    pub fn diagnostics(&self) -> serde_json::Value {
+        serde_json::json!({
+            "width": self.width, "height": self.height, "pane_rows": self.pane_rows,
+            "cursor_row": self.cursor_row, "rows_missed_off_screen": self.missed,
+            "queued_messages": self.queue.len(), "style": crate::settings::current().ui_style,
+            "keyboard_enhanced": KEYBOARD_ENHANCED.load(Ordering::SeqCst),
+        })
+    }
+
     pub fn copy_osc52(&mut self, text: &str) {
         use base64::Engine;
         let osc = format!(
@@ -3283,6 +3310,7 @@ impl Screen {
             selected: 0,
             loading: true,
             warnings: Vec::new(),
+            steps: None,
         });
         self.redraw();
     }
@@ -4084,8 +4112,34 @@ impl Screen {
         self.redraw();
     }
 
+    fn use_model(
+        &mut self,
+        choice: ModelChoice,
+        options: crate::models::ModelArgs,
+        commands: &mpsc::UnboundedSender<Command>,
+    ) {
+        if self.is_busy() {
+            self.hint = Some(format!("{} from the next turn", choice.model));
+        }
+        let _ = commands.send(Command::SetModel(choice, options));
+        self.menu = None;
+    }
+
     fn on_menu_key(&mut self, key: KeyEvent, commands: &mpsc::UnboundedSender<Command>) {
+        use super::model_steps::{Action, Steps};
         let Some(m) = &mut self.menu else { return };
+        if let Some(steps) = &mut m.steps {
+            match steps.on_key(key) {
+                Action::None => {}
+                Action::Back => m.steps = None,
+                Action::Close => self.menu = None,
+                Action::Done(options) => {
+                    let choice = steps.choice.clone();
+                    self.use_model(choice, options, commands);
+                }
+            }
+            return self.redraw();
+        }
         let count = m.visible().len();
         match key.code {
             KeyCode::Esc => self.menu = None,
@@ -4113,11 +4167,12 @@ impl Screen {
             }
             KeyCode::Enter => {
                 if let Some(c) = m.visible().get(m.selected).map(|c| (*c).clone()) {
-                    if self.is_busy() {
-                        self.hint = Some(format!("{} from the next turn", c.model));
+                    let same = c.provider == self.footer.provider && c.model == self.footer.model;
+                    let fast = same && self.footer.fast;
+                    match Steps::new(c.clone(), self.footer.effort.as_deref(), fast) {
+                        Some(steps) => m.steps = Some(steps),
+                        None => self.use_model(c, Default::default(), commands),
                     }
-                    let _ = commands.send(Command::SetModel(c));
-                    self.menu = None;
                 }
             }
             KeyCode::Char('c')
@@ -4561,10 +4616,8 @@ impl Screen {
             self.dequeue_newest();
             return self.redraw();
         }
-        let again = self
-            .interrupt_armed
-            .take()
-            .is_some_and(|at| at.elapsed() < INTERRUPT_WINDOW);
+        let gap = self.interrupt_armed.take().map(|at| at.elapsed());
+        let again = gap.is_some_and(|gap| gap < INTERRUPT_WINDOW);
         self.hint = None;
         let action = self.editor.handle_key(key, busy);
         // An image lives as long as its token: deleting it drops the image.
@@ -4627,6 +4680,11 @@ impl Screen {
                 }
             }
             Action::Interrupt => {
+                if busy {
+                    let key = self.keys.hint(KeyAction::Interrupt);
+                    let key = key.as_deref().unwrap_or("Esc");
+                    crate::diagnostics::key_stop(self.instance, key, gap);
+                }
                 self.interrupt();
                 if !busy && !self.editor.is_empty() {
                     if let Some(key) = self.keys.hint(KeyAction::Interrupt) {
@@ -4641,6 +4699,7 @@ impl Screen {
             }
             Action::CtrlC { exit } => {
                 if busy && was_empty {
+                    crate::diagnostics::key_stop(self.instance, "Ctrl+C", None);
                     self.interrupt();
                 } else if exit && !busy {
                     let _ = commands.send(Command::Exit);
@@ -5124,6 +5183,7 @@ impl Tui {
         commands: Vec<(String, String)>,
     ) -> io::Result<(Self, Terminal)> {
         let history = super::history::load(&home.join("history"), &footer.cwd);
+        let crash_home = home.clone();
         let screen = Arc::new(Mutex::new(Screen::new(
             footer,
             Editor::new(history, commands),
@@ -5161,6 +5221,11 @@ impl Tui {
         std::panic::set_hook(Box::new(move |info| {
             restore_terminal();
             prev(info);
+            let _ = writeln!(
+                io::stderr(),
+                "{}",
+                crate::diagnostics::save_panic(&crash_home, info)
+            );
         }));
         let (tx, rx) = mpsc::unbounded_channel();
         let id = crate::instance::FIRST;
@@ -7031,6 +7096,7 @@ mod tests {
             selected: 0,
             loading: false,
             warnings: Vec::new(),
+            steps: None,
         });
         let (rows, _, _) = s.pane();
         assert!(rows.iter().all(|r| visible_width(r) <= 30), "{rows:?}");
@@ -7382,6 +7448,11 @@ mod tests {
         assert!(!cancel.is_cancelled());
         press(&mut s, KeyCode::Esc);
         assert!(cancel.is_cancelled());
+        // A trace can say which key it was and how far apart the presses were.
+        let stops = crate::diagnostics::noted("key_stop");
+        assert!(stops
+            .iter()
+            .any(|k| k["key"] == "esc" && k["gap_ms"].is_u64()));
     }
 
     #[test]
@@ -8111,6 +8182,48 @@ mod tests {
     }
 
     #[test]
+    fn choosing_a_model_asks_for_its_effort_first() {
+        let mut s = screen();
+        s.height = 40;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let model = |model: &str, efforts: &[&str]| ModelChoice {
+            provider: "openai".into(),
+            model: model.into(),
+            efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            ..Default::default()
+        };
+        let choices = vec![model("thinker", &["low", "high"]), model("plain", &[])];
+        let press = |s: &mut Screen, code| s.on_key(KeyEvent::new(code, KeyModifiers::NONE), &tx);
+        s.show_models(choices.clone(), Vec::new(), "");
+        press(&mut s, KeyCode::Enter);
+        let shown = super::super::render::strip_ansi(&s.pane().0.join("\n"));
+        assert!(
+            shown.contains("Reasoning effort") && shown.contains("thinker"),
+            "{shown}"
+        );
+        assert!(rx.try_recv().is_err());
+        // Esc returns to the list, not out of it.
+        press(&mut s, KeyCode::Esc);
+        assert!(s.menu.is_some());
+        press(&mut s, KeyCode::Enter);
+        press(&mut s, KeyCode::Down);
+        press(&mut s, KeyCode::Enter);
+        let Ok(Command::SetModel(c, options)) = rx.try_recv() else {
+            panic!("no model was chosen");
+        };
+        assert_eq!(
+            (c.model.as_str(), options.effort.as_deref()),
+            ("thinker", Some("low"))
+        );
+        assert!(s.menu.is_none());
+
+        // Nothing to choose: used at once.
+        s.show_models(choices, Vec::new(), "plain");
+        press(&mut s, KeyCode::Enter);
+        assert!(matches!(rx.try_recv(), Ok(Command::SetModel(c, _)) if c.model == "plain"));
+    }
+
+    #[test]
     fn model_menu_labels_are_sanitized() {
         let mut s = screen();
         s.width = 60;
@@ -8127,6 +8240,7 @@ mod tests {
             selected: 0,
             loading: false,
             warnings: Vec::new(),
+            steps: None,
         });
         let (rows, _, _) = s.pane();
         let joined = rows.join("\n");
